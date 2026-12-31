@@ -615,7 +615,8 @@ impl App {
                 .as_ref()
                 .is_some_and(|old| old.0 != self.generation)
         {
-            self.extensions.release();
+            self.extensions
+                .clear_panel_host(&mut self.scene.script.extension_panel_host().borrow_mut());
             self.ext_bridge.clear_panel_errors();
         }
         self.ext_bridge.surface_key = Some(key);
@@ -809,7 +810,8 @@ impl App {
             "reload" => {
                 self.controllers.retry_failed(&id);
                 self.ext_bridge.invalidate_plugin(&id);
-                self.extensions.release();
+                self.extensions
+                    .clear_panel_host(&mut self.scene.script.extension_panel_host().borrow_mut());
                 self.sync_controllers();
                 self.invalidate();
                 return;

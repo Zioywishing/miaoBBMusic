@@ -1537,13 +1537,14 @@ export function createTextInputController(
       },
       destroy() {
         if (destroyed) return;
+        if (hostBound) {
+          api.detach?.(rawId);
+          hostBound = false;
+        }
+        // Only mark destroyed and drop host listeners AFTER native destruction succeeds.
+        api.destroy(rawId);
         destroyed = true;
         hostListeners.delete(rawId);
-        if (hostBound) {
-          hostBound = false;
-          api.detach?.(rawId);
-        }
-        api.destroy(rawId);
       },
     };
 

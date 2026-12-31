@@ -557,7 +557,7 @@ describe('MeView pure TS Signals rendering, layout, interaction & lifecycle', ()
     // Verify light surface color on shortcut card, then switch to dark theme.
     const shortcutCardNode = harness.mock.core.engine.parent(gridNodes[0]!)!;
     const lightVisual = harness.mock.getNodeVisual(shortcutCardNode);
-    expect(lightVisual?.shape).toMatchObject({ kind: 'RRect', radius: 20 });
+    expect(lightVisual?.shape).toMatchObject({ kind: 'SelfRRect', radius: 20 });
     expect(lightVisual?.underlay?.[0]).toMatchObject({
       op: 'shape',
       paint: { color: color4f(LIGHT_PALETTE.surface) },
@@ -923,7 +923,7 @@ describe('MeView pure TS Signals rendering, layout, interaction & lifecycle', ()
     // Card has fill + 1dp stroke underlay ops
     const cardNode = harness.mock.core.engine.children(harness.root)[0]!;
     const cardVisual = harness.mock.getNodeVisual(cardNode);
-    expect(cardVisual?.shape).toMatchObject({ kind: 'RRect', radius: 20 });
+    expect(cardVisual?.shape).toMatchObject({ kind: 'SelfRRect', radius: 20 });
     expect(cardVisual?.underlay).toHaveLength(2);
 
     // Disabled primary button ignores clicks until re-enabled

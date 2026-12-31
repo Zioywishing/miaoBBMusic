@@ -248,7 +248,7 @@ describe('RetryState component', () => {
     // Mount initial failure, capture button handle, then clear back to null
     failureSig({ phase: 'initial', message: '网络连接失败', retryable: true });
     expect(mock.core.engine.children(root)).toHaveLength(1);
-    expect(observedLayoutCount()).toBeGreaterThan(0);
+    expect(observedLayoutCount()).toBe(0);
 
     const retryBtn = findButtonNode(a11yNodes);
     expect(retryBtn).toBeDefined();
@@ -301,11 +301,16 @@ describe('RetryState component', () => {
       { viewport: 0, root },
     );
 
-    // 1. Initial phase: centered card (20dp RRect), 56x56 danger 12% medallion, heading, message, primary button
+    // 1. Initial phase: centered card (20dp SelfRRect), 56x56 danger 12% medallion, heading, message, primary button
     const initialOuter = mock.core.engine.children(root)[0]!;
     const initialCard = mock.core.engine.children(initialOuter)[0]!;
     const cardVis = mock.getNodeVisual(initialCard)!;
-    expect(cardVis.shape).toMatchObject({ kind: NodeShapeKind.RRect, radius: RADIUS.card });
+    expect(cardVis.shape).toMatchObject({ kind: NodeShapeKind.SelfRRect, radius: RADIUS.card });
+    expect((cardVis.underlay?.[1] as ShapeDrawOp | undefined)?.geometry).toEqual({
+      kind: NodeShapeKind.SelfRRect,
+      radius: RADIUS.card,
+      inset: 0.5,
+    });
     expect(shapeOpColor(cardVis.underlay, 0)).toEqual(color4f(LIGHT_PALETTE.surface));
 
     const [medallion] = mock.core.engine.children(initialCard);
@@ -349,7 +354,12 @@ describe('RetryState component', () => {
 
     const refreshBanner = mock.core.engine.children(root)[0]!;
     const refreshVis = mock.getNodeVisual(refreshBanner)!;
-    expect(refreshVis.shape).toMatchObject({ kind: NodeShapeKind.RRect, radius: RADIUS.thumb });
+    expect(refreshVis.shape).toMatchObject({ kind: NodeShapeKind.SelfRRect, radius: RADIUS.thumb });
+    expect((refreshVis.underlay?.[1] as ShapeDrawOp | undefined)?.geometry).toEqual({
+      kind: NodeShapeKind.SelfRRect,
+      radius: RADIUS.thumb,
+      inset: 0.5,
+    });
     expect(shapeOpColor(refreshVis.underlay, 0)).toEqual(color4f(LIGHT_PALETTE.danger, 0.08));
     expect(shapeOpColor(refreshVis.underlay, 1)).toEqual(color4f(LIGHT_PALETTE.danger, 0.24));
     expect(boundSpecs.some((s) => s.text === '刷新失败')).toBe(true);
@@ -380,7 +390,7 @@ describe('RetryState component', () => {
     expect(appendStyle.padding.left).toEqual(mock.core.taffy.LengthPercentage.length(16));
     expect(appendStyle.padding.right).toEqual(mock.core.taffy.LengthPercentage.length(16));
     expect(mock.getNodeVisual(appendBar)?.shape).toMatchObject({
-      kind: NodeShapeKind.RRect,
+      kind: NodeShapeKind.SelfRRect,
       radius: RADIUS.thumb,
     });
     expect(boundSpecs.some((s) => s.text === '无法继续加载')).toBe(true);
@@ -392,8 +402,9 @@ describe('RetryState component', () => {
     expect(interactions.bridge.dispatchNodeClick(appendBtn)).toBe(true);
     expect(retries).toBe(3);
 
-    // Verify syncObservedLayouts runs cleanly while mounted
-    expect(syncObservedLayouts(0, true)).toBe(true);
+    // Verify RetryState registers zero observeNodeLayout observers (uses native SelfRRect)
+    expect(observedLayoutCount()).toBe(0);
+    expect(syncObservedLayouts(0, true)).toBe(false);
 
     app.unmount();
     flushDeferredDisposals();

@@ -14,7 +14,7 @@ export type {
 export { Grid } from './Grid';
 export type { GridProps } from './Grid';
 
-export { Text, truncateTextWithEllipsis } from './Text';
+export { Text } from './Text';
 export type { TextAlignInput, TextProps } from './Text';
 
 export { Icon } from './Icon';

@@ -10,14 +10,13 @@
  *   secondary retry button.
  *
  * Zero nodes are mounted while `props.failure()` is `null`. All rounded surfaces use Taffy Flex
- * layout with `observeNodeLayout`-managed RRect bounds and clean up strictly on scope disposal.
+ * layout with native `SelfRRect` shapes and clean up strictly on scope disposal.
  */
 
 import {
   LimNode,
   Show,
   fixed,
-  signal,
   untrack,
   type Accessor,
   type LimChild,
@@ -28,7 +27,6 @@ import {
   taffy,
   type Color4f,
   type DrawOp,
-  type NodeHandle,
   type NodeShape,
   type TaffyStyle,
   type TaffyStyleFull,
@@ -36,7 +34,6 @@ import {
 } from '@lim/ui-core';
 import { A11yRole, type InteractionRegistry } from '@lim/signals-widgets';
 import type { LoadFailure, LoadFailurePhase } from '../contracts/loadFailure';
-import { observeNodeLayout } from '../native/layoutMeasure';
 import {
   HIT_TARGET_MIN,
   RADIUS,
@@ -117,27 +114,9 @@ interface RoundedSurfaceOptions {
 }
 
 function RoundedSurface(opts: RoundedSurfaceOptions, ...children: readonly LimChild[]): LimChild {
-  const measured = signal<{ readonly width: number; readonly height: number } | null>(null);
-  let unobserveLayout: (() => void) | undefined;
-
-  const cleanupObserver = (): void => {
-    unobserveLayout?.();
-    unobserveLayout = undefined;
-  };
-
   const visual = (): VisualSpec => {
-    const box = measured();
-    const hasBounds = box !== null && box.width > 0 && box.height > 0;
     const radius = Math.max(0, opts.radius);
-
-    const shape: NodeShape =
-      radius > 0 && hasBounds
-        ? {
-            kind: 'RRect',
-            rect: { x: 0, y: 0, width: box.width, height: box.height },
-            radius,
-          }
-        : { kind: 'SelfBox' };
+    const shape: NodeShape = radius > 0 ? { kind: 'SelfRRect', radius } : { kind: 'SelfBox' };
 
     const underlay: DrawOp[] = [
       {
@@ -151,35 +130,16 @@ function RoundedSurface(opts: RoundedSurfaceOptions, ...children: readonly LimCh
 
     const strokeColor = opts.stroke?.() ?? null;
     if (strokeColor !== null) {
-      const strokePaint = {
-        style: 'Stroke' as const,
-        strokeWidth: 1,
-        color: strokeColor,
-        antiAlias: true,
-      };
-      if (hasBounds && box.width > 1 && box.height > 1) {
-        const strokeGeometry: NodeShape =
-          radius > 0
-            ? {
-                kind: 'RRect',
-                rect: { x: 0.5, y: 0.5, width: box.width - 1, height: box.height - 1 },
-                radius: Math.max(0, radius - 0.5),
-              }
-            : {
-                kind: 'Rect',
-                rect: { x: 0.5, y: 0.5, width: box.width - 1, height: box.height - 1 },
-              };
-        underlay.push({
-          op: 'shape',
-          geometry: strokeGeometry,
-          paint: strokePaint,
-        });
-      } else {
-        underlay.push({
-          op: 'shape',
-          paint: strokePaint,
-        });
-      }
+      underlay.push({
+        op: 'shape',
+        geometry: { kind: 'SelfRRect', radius, inset: 0.5 },
+        paint: {
+          style: 'Stroke',
+          strokeWidth: 1,
+          color: strokeColor,
+          antiAlias: true,
+        },
+      });
     }
 
     return {
@@ -189,29 +149,10 @@ function RoundedSurface(opts: RoundedSurfaceOptions, ...children: readonly LimCh
     };
   };
 
-  const onMountNode = (handle: NodeHandle): void => {
-    cleanupObserver();
-    unobserveLayout = observeNodeLayout(handle, (box) => {
-      const prev = measured();
-      if (
-        prev === null ||
-        Math.abs(prev.width - box.width) > 0.25 ||
-        Math.abs(prev.height - box.height) > 0.25
-      ) {
-        measured(box);
-      }
-    });
-  };
-
   return LimNode(
     {
       style: opts.buildStyle,
       visual,
-      onMountNode,
-      onUnmountNode: () => {
-        cleanupObserver();
-        measured(null);
-      },
     },
     ...children,
   );
@@ -282,8 +223,7 @@ function renderInitialPhase(
 
   const medallionVisual = (): VisualSpec => ({
     shape: {
-      kind: 'RRect',
-      rect: { x: 0, y: 0, width: MEDALLION_SIZE, height: MEDALLION_SIZE },
+      kind: 'SelfRRect',
       radius: MEDALLION_RADIUS,
     },
     hit: HitMode.IgnoreSubtree,

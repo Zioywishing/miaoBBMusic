@@ -3,14 +3,14 @@ import {
   HitMode,
   hexColor4f,
   type Color4f,
+  type Matrix3,
   type NativePictureCmd,
-  type PathCommand,
+  type SvgPathSpec,
 } from '@lim/ui-core';
 import { fixed, mountLimApp, signal } from '@lim/signals-runtime';
 import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
 import { Icon } from '../Icon';
 import { buildIconCommands, ICON_NAMES, type IconName } from './lucide';
-import { parseSvgPath } from './svgPath';
 import {
   color4f,
   DARK_PALETTE,
@@ -33,29 +33,13 @@ import {
   SPRING_PRESETS,
 } from '../../theme/motion';
 
-function collectCoords(cmd: NativePictureCmd): number[] {
+function applyMatrix2D(m: Matrix3, x: number, y: number): readonly [number, number] {
+  return [m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]];
+}
+
+function collectNonPathCoords(cmd: NativePictureCmd): number[] {
   const nums: number[] = [];
   switch (cmd.op) {
-    case 'drawPath':
-      for (const p of cmd.path.commands) {
-        switch (p.op) {
-          case 'moveTo':
-          case 'lineTo':
-            nums.push(p.x, p.y);
-            break;
-          case 'quadTo':
-            nums.push(p.cx, p.cy, p.x, p.y);
-            break;
-          case 'cubicTo':
-            nums.push(p.c1x, p.c1y, p.c2x, p.c2y, p.x, p.y);
-            break;
-          case 'close':
-            break;
-          default:
-            break;
-        }
-      }
-      break;
     case 'drawCircle':
       nums.push(cmd.cx - cmd.radius, cmd.cy - cmd.radius, cmd.cx + cmd.radius, cmd.cy + cmd.radius);
       break;
@@ -68,6 +52,7 @@ function collectCoords(cmd: NativePictureCmd): number[] {
       if ('ry' in cmd && cmd.ry !== undefined) nums.push(cmd.ry);
       break;
     }
+    case 'drawPath':
     case 'drawRect':
     case 'drawLine':
     case 'drawText':
@@ -156,130 +141,65 @@ describe('theme tokens & motion tokens', () => {
   });
 });
 
-describe('svgPath parser', () => {
-  test('parses H/h/V/v, Q/q/T/t, and S/s reflection accurately', () => {
-    const hv = parseSvgPath('M2 3H10h4V15v-5');
-    expect(hv).toEqual([
-      { op: 'moveTo', x: 2, y: 3 },
-      { op: 'lineTo', x: 10, y: 3 },
-      { op: 'lineTo', x: 14, y: 3 },
-      { op: 'lineTo', x: 14, y: 15 },
-      { op: 'lineTo', x: 14, y: 10 },
-    ]);
-
-    // Quadratic smooth chain Q -> T -> t
-    const qt = parseSvgPath('M0 10Q5 0 10 10T20 10t10 0');
-    expect(qt).toEqual([
-      { op: 'moveTo', x: 0, y: 10 },
-      { op: 'quadTo', cx: 5, cy: 0, x: 10, y: 10 },
-      { op: 'quadTo', cx: 15, cy: 20, x: 20, y: 10 },
-      { op: 'quadTo', cx: 25, cy: 0, x: 30, y: 10 },
-    ]);
-
-    // Smooth cubic after non-cubic M (like lucide smile): first s uses current point as c1,
-    // second s reflects previous c2 across midpoint (12, 16) -> (14.5, 16).
-    const smoothCubic = parseSvgPath('M8 14s1.5 2 4 2 4-2 4-2');
-    expect(smoothCubic).toEqual([
-      { op: 'moveTo', x: 8, y: 14 },
-      { op: 'cubicTo', c1x: 8, c1y: 14, c2x: 9.5, c2y: 16, x: 12, y: 16 },
-      { op: 'cubicTo', c1x: 14.5, c1y: 16, c2x: 16, c2y: 14, x: 16, y: 14 },
-    ]);
-  });
-
-  test('converts W3C elliptical arcs A/a (including compressed flags) to accurate cubics', () => {
-    // 180-degree semicircle of radius 5 from (7, 12) to (17, 12) sweeping clockwise (top half: y <= 12)
-    const semi = parseSvgPath('M7 12A5 5 0 0 1 17 12');
-    expect(semi[0]).toEqual({ op: 'moveTo', x: 7, y: 12 });
-    const cubics = semi.slice(1) as Extract<PathCommand, { op: 'cubicTo' }>[];
-    expect(cubics).toHaveLength(2);
-    // Midpoint between the two 90-degree segments must sit at the top apex (12, 7)
-    expect(cubics[0]!.x).toBeCloseTo(12, 5);
-    expect(cubics[0]!.y).toBeCloseTo(7, 5);
-    expect(cubics[1]!.x).toBeCloseTo(17, 5);
-    expect(cubics[1]!.y).toBeCloseTo(12, 5);
-
-    // Compressed arc flags (`01` with no whitespace) must match separated flags (`0 1`)
-    const compressed = parseSvgPath('M7 12a5 5 0 0110 0');
-    expect(compressed).toHaveLength(semi.length);
-    for (let i = 0; i < semi.length; i++) {
-      expect(compressed[i]).toEqual(semi[i]);
-    }
-
-    // Scale applies cleanly to arc geometry and endpoints
-    const scaled = parseSvgPath('M7 12A5 5 0 0 1 17 12', 2);
-    const scaledFirst = scaled[1] as Extract<PathCommand, { op: 'cubicTo' }>;
-    expect(scaledFirst.x).toBeCloseTo(24, 5);
-    expect(scaledFirst.y).toBeCloseTo(14, 5);
-
-    // Large arc (270 degrees) splits into 3 cubic segments and ends at target
-    const largeArc = parseSvgPath('M12 2A10 10 0 1 1 2 12');
-    expect(largeArc.slice(1)).toHaveLength(3);
-    const largeEnd = largeArc[3] as Extract<PathCommand, { op: 'cubicTo' }>;
-    expect(largeEnd.x).toBeCloseTo(2, 5);
-    expect(largeEnd.y).toBeCloseTo(12, 5);
-
-    // F.6.6.3 out-of-range radii auto-scaling + rotated ellipse + degenerate rx=0 -> lineTo
-    const upscaled = parseSvgPath('M0 0A1 1 45 0 1 10 0');
-    expect(upscaled.length).toBeGreaterThan(1);
-    const upscaledLast = upscaled[upscaled.length - 1] as Extract<PathCommand, { op: 'cubicTo' }>;
-    expect(upscaledLast.x).toBeCloseTo(10, 5);
-    expect(upscaledLast.y).toBeCloseTo(0, 5);
-
-    expect(parseSvgPath('M1 2A0 5 0 0 1 8 9')).toEqual([
-      { op: 'moveTo', x: 1, y: 2 },
-      { op: 'lineTo', x: 8, y: 9 },
-    ]);
-
-    // Consecutive leading-dot decimals without spaces (as in Lucide `moon`)
-    const moonCubic = parseSvgPath('M10 10c.405-.022.617.46.402.803');
-    expect(moonCubic).toEqual([
-      { op: 'moveTo', x: 10, y: 10 },
-      {
-        op: 'cubicTo',
-        c1x: 10.405,
-        c1y: 9.978,
-        c2x: 10.617,
-        c2y: 10.46,
-        x: 10.402,
-        y: 10.803,
-      },
-    ]);
-  });
-
-  test('horizontal flipX mirrors rewind coordinates exactly across x = 12', () => {
+describe('native SVG PathSpec & icon transforms', () => {
+  test('emits native { svg, matrix } drawPath specs with exact scale matrices', () => {
     const color: Color4f = [1, 1, 1, 1];
-    const forward = buildIconCommands('forward', 24, color);
-    const rewind = buildIconCommands('rewind', 24, color);
-    expect(forward).toHaveLength(1);
-    expect(rewind).toHaveLength(1);
-    const fCmds = (forward[0] as Extract<NativePictureCmd, { op: 'drawPath' }>).path.commands;
-    const rCmds = (rewind[0] as Extract<NativePictureCmd, { op: 'drawPath' }>).path.commands;
-    expect(rCmds).toHaveLength(fCmds.length);
+    for (const size of [16, 24, 36]) {
+      const scale = size / 24;
+      const home = buildIconCommands('home', size, color);
+      expect(home).toHaveLength(1);
+      const drawPath = home[0] as Extract<NativePictureCmd, { op: 'drawPath' }>;
+      expect(drawPath.op).toBe('drawPath');
+      expect('svg' in drawPath.path).toBe(true);
+      expect('commands' in drawPath.path).toBe(false);
+      const svgPath = drawPath.path as SvgPathSpec;
+      expect(svgPath.svg.trim().startsWith('M')).toBe(true);
+      expect(svgPath.matrix).toEqual([scale, 0, 0, 0, scale, 0, 0, 0, 1]);
+      expect(applyMatrix2D(svgPath.matrix!, 12, 6)).toEqual([12 * scale, 6 * scale]);
+    }
+  });
 
-    for (let i = 0; i < fCmds.length; i++) {
-      const f = fCmds[i]!;
-      const r = rCmds[i]!;
-      expect(r.op).toBe(f.op);
-      if (f.op === 'moveTo' && r.op === 'moveTo') {
-        expect(r.x).toBeCloseTo(24 - f.x, 5);
-        expect(r.y).toBeCloseTo(f.y, 5);
-      } else if (f.op === 'lineTo' && r.op === 'lineTo') {
-        expect(r.x).toBeCloseTo(24 - f.x, 5);
-        expect(r.y).toBeCloseTo(f.y, 5);
-      } else if (f.op === 'cubicTo' && r.op === 'cubicTo') {
-        expect(r.c1x).toBeCloseTo(24 - f.c1x, 5);
-        expect(r.c1y).toBeCloseTo(f.c1y, 5);
-        expect(r.c2x).toBeCloseTo(24 - f.c2x, 5);
-        expect(r.c2y).toBeCloseTo(f.c2y, 5);
-        expect(r.x).toBeCloseTo(24 - f.x, 5);
-        expect(r.y).toBeCloseTo(f.y, 5);
+  test('horizontal flipX emits [-scale, 0, size, 0, scale, 0, 0, 0, 1] mirroring x across 24x24 viewBox', () => {
+    const color: Color4f = [1, 1, 1, 1];
+    for (const [normalName, flippedName] of [
+      ['forward', 'rewind'],
+      ['next', 'prev'],
+    ] as const) {
+      for (const size of [16, 24, 36]) {
+        const scale = size / 24;
+        const normal = buildIconCommands(normalName, size, color);
+        const flipped = buildIconCommands(flippedName, size, color);
+        expect(normal).toHaveLength(1);
+        expect(flipped).toHaveLength(1);
+
+        const normalPath = (normal[0] as Extract<NativePictureCmd, { op: 'drawPath' }>)
+          .path as SvgPathSpec;
+        const flippedPath = (flipped[0] as Extract<NativePictureCmd, { op: 'drawPath' }>)
+          .path as SvgPathSpec;
+
+        expect(flippedPath.svg).toBe(normalPath.svg);
+        expect(normalPath.matrix).toEqual([scale, 0, 0, 0, scale, 0, 0, 0, 1]);
+        expect(flippedPath.matrix).toEqual([-scale, 0, size, 0, scale, 0, 0, 0, 1]);
+
+        // Verify exact coordinate mirror: x' = (24 - x) * scale, y' = y * scale
+        const [x0, y0] = applyMatrix2D(flippedPath.matrix!, 0, 6);
+        expect(x0).toBeCloseTo(size, 5);
+        expect(y0).toBeCloseTo(6 * scale, 5);
+
+        const [xMid, yMid] = applyMatrix2D(flippedPath.matrix!, 12, 12);
+        expect(xMid).toBeCloseTo(size * 0.5, 5);
+        expect(yMid).toBeCloseTo(12 * scale, 5);
+
+        const [x24, y24] = applyMatrix2D(flippedPath.matrix!, 24, 18);
+        expect(x24).toBeCloseTo(0, 5);
+        expect(y24).toBeCloseTo(18 * scale, 5);
       }
     }
   });
 });
 
 describe('lucide icon catalog & Icon component', () => {
-  test('every icon in ICON_NAMES (all 87 icons including cloud/calendar/arrow-up-right, qr-code, down/up/chevron and menu/player glyphs) compiles in bounds', () => {
+  test('every icon in ICON_NAMES (all 87 icons including cloud/calendar/arrow-up-right, qr-code, down/up/chevron and menu/player glyphs) compiles cleanly', () => {
     expect(ICON_NAMES).toHaveLength(87);
     expect(new Set(ICON_NAMES).size).toBe(87);
     expect(ICON_NAMES).toContain('down');
@@ -288,17 +208,38 @@ describe('lucide icon catalog & Icon component', () => {
 
     const color = color4f(LIGHT_PALETTE.ink);
     for (const size of [16, 24, 36]) {
+      const scale = size / 24;
       for (const name of ICON_NAMES) {
         const cmds = buildIconCommands(name, size, color);
         expect(cmds.length).toBeGreaterThan(0);
 
         for (const cmd of cmds) {
-          const coords = collectCoords(cmd);
-          expect(coords.length).toBeGreaterThan(0);
-          for (const val of coords) {
-            expect(Number.isFinite(val)).toBe(true);
-            expect(val).toBeGreaterThanOrEqual(-0.01);
-            expect(val).toBeLessThanOrEqual(size + 0.01);
+          if (cmd.op === 'drawPath') {
+            expect('svg' in cmd.path).toBe(true);
+            const svgSpec = cmd.path as SvgPathSpec;
+            expect(svgSpec.svg.trim().length).toBeGreaterThan(0);
+            expect(/^[Mm]/.test(svgSpec.svg.trim())).toBe(true);
+            expect(svgSpec.matrix).toBeDefined();
+            expect(svgSpec.matrix).toHaveLength(9);
+            for (const entry of svgSpec.matrix!) {
+              expect(Number.isFinite(entry)).toBe(true);
+            }
+            const isNormal =
+              Math.abs(svgSpec.matrix![0] - scale) < 1e-6 && Math.abs(svgSpec.matrix![2]) < 1e-6;
+            const isFlipped =
+              Math.abs(svgSpec.matrix![0] + scale) < 1e-6 &&
+              Math.abs(svgSpec.matrix![2] - size) < 1e-6;
+            expect(isNormal || isFlipped).toBe(true);
+            expect(svgSpec.matrix![4]).toBeCloseTo(scale, 6);
+            expect(svgSpec.matrix![8]).toBe(1);
+          } else {
+            const coords = collectNonPathCoords(cmd);
+            expect(coords.length).toBeGreaterThan(0);
+            for (const val of coords) {
+              expect(Number.isFinite(val)).toBe(true);
+              expect(val).toBeGreaterThanOrEqual(-0.01);
+              expect(val).toBeLessThanOrEqual(size + 0.01);
+            }
           }
         }
       }

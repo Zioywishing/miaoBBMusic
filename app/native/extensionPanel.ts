@@ -19,8 +19,15 @@ export interface LimExtensionPanelGlobal {
     node: NodeHandle,
     pluginId: string,
     versionSlot: SlotHandle<'scalar'>,
+    mount?: string | undefined,
+    revision?: number | undefined,
   ): ExtensionPanelBindResult;
-  update(id: number, pluginId: string): boolean;
+  update(
+    id: number,
+    pluginId: string,
+    mount?: string | undefined,
+    revision?: number | undefined,
+  ): boolean;
   unbind(id: number): boolean;
 }
 

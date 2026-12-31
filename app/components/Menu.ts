@@ -102,7 +102,6 @@ export interface MenuProps {
 
 export interface MenuHandle {
   readonly node: LimChild;
-  readonly sample: (nowMs: number) => boolean;
   readonly active: () => boolean;
   readonly isClosing: () => boolean;
   readonly focusedIndex: Accessor<number | null>;
@@ -1120,17 +1119,19 @@ export function Menu(scope: Scope, props: MenuProps): MenuHandle {
     return true;
   };
 
-  const sample = (nowMs: number): boolean => {
-    const running = popover.sample(nowMs);
-    if (!running && !untrack(props.open) && !popover.isClosing()) {
-      focusedIndex(null);
-    }
-    return running;
-  };
+  watch(
+    scope,
+    () => [props.open(), popover.isClosing()] as const,
+    ([isOpen, closing]) => {
+      if (!isOpen && !closing) {
+        focusedIndex(null);
+      }
+    },
+    { equals: shallowArrayEqual },
+  );
 
   return {
     node: popover.node,
-    sample,
     active: popover.active,
     isClosing: popover.isClosing,
     focusedIndex,

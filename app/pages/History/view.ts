@@ -17,7 +17,6 @@ import {
   ClipScope,
   HitMode,
   SlotKind,
-  engine,
   skia,
   taffy,
   type DrawOp,
@@ -27,12 +26,7 @@ import {
   type TaffyStyleFull,
   type VisualSpec,
 } from '@lim/ui-core';
-import {
-  A11yRole,
-  useInteractive,
-  type InteractionRegistry,
-  type PointerDetail,
-} from '@lim/signals-widgets';
+import { A11yRole, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
 import {
   Badge,
   Button,
@@ -66,7 +60,7 @@ import type {
   M4PageFrame,
 } from '../../contracts/m4';
 import type { PageInput } from '../../contracts/sections';
-import { observeNodeLayout } from '../../native/layoutMeasure';
+import { measureAnchorBox } from '../../native/measureAnchor';
 import {
   createElasticController,
   createSpringController,
@@ -193,40 +187,6 @@ export function estimateHistoryVirtualRowHeight(
   return Math.ceil(coverH + 95 + HISTORY_DESKTOP_ROW_GAP);
 }
 
-function resolveAnchorTuple(
-  handle: NodeHandle | null,
-  pointer: PointerDetail | null | undefined,
-  fallbackW: number,
-  fallbackH: number,
-): AnchorBoxTuple {
-  if (handle !== null) {
-    const eng = engine();
-    try {
-      const vp = eng.nodeViewport(handle);
-      const world = eng.withSpatial(vp, (snap) =>
-        snap.contains(handle) ? snap.worldRect(handle) : null,
-      );
-      if (world !== null && (world.width > 0 || world.height > 0)) {
-        return [world.x, world.y, world.width, world.height];
-      }
-    } catch {
-      // Fall back to local layout rect below.
-    }
-    try {
-      const rect = eng.layout(handle);
-      if (rect.width > 0 || rect.height > 0) {
-        return [rect.x, rect.y, rect.width, rect.height];
-      }
-    } catch {
-      // Fall back to pointer position below.
-    }
-  }
-  if (pointer?.viewportPos !== undefined) {
-    return [pointer.viewportPos[0], pointer.viewportPos[1], 1, 1];
-  }
-  return [0, 0, fallbackW, fallbackH];
-}
-
 function createDisclosureMotion(
   scope: Scope,
   reduced: Accessor<boolean>,
@@ -333,7 +293,6 @@ interface OutlinedCapsuleButtonProps {
 
 function OutlinedCapsuleButton(scope: Scope, props: OutlinedCapsuleButtonProps): LimChild {
   const t = taffy();
-  const measured = signal<{ readonly width: number; readonly height: number } | null>(null);
   const pillHeight = 32;
 
   const interactive = useInteractive(scope, props.interactions, {
@@ -352,23 +311,11 @@ function OutlinedCapsuleButton(scope: Scope, props: OutlinedCapsuleButtonProps):
     }),
   });
 
-  let unobserve: (() => void) | undefined;
-
   const visual = (): VisualSpec => {
     const p = props.palette();
     const disabled = props.disabled();
     const hovered = !disabled && !props.reduced() && interactive.hovered();
     const pressed = !disabled && interactive.pressed();
-    const box = measured();
-    const hasBounds = box !== null && box.width > 0 && box.height > 0;
-    const radius = hasBounds ? Math.min(box.width, box.height) * 0.5 : pillHeight * 0.5;
-    const shape: NodeShape = hasBounds
-      ? {
-          kind: 'RRect',
-          rect: { x: 0, y: 0, width: box.width, height: box.height },
-          radius,
-        }
-      : { kind: 'SelfBox' };
 
     const underlay: DrawOp[] = [];
     if (hovered) {
@@ -379,14 +326,7 @@ function OutlinedCapsuleButton(scope: Scope, props: OutlinedCapsuleButtonProps):
     }
     underlay.push({
       op: 'shape',
-      geometry:
-        hasBounds && box.width > 1 && box.height > 1
-          ? {
-              kind: 'RRect',
-              rect: { x: 0.5, y: 0.5, width: box.width - 1, height: box.height - 1 },
-              radius: Math.max(0, radius - 0.5),
-            }
-          : shape,
+      geometry: { kind: 'SelfRRect', radius: 9999, inset: 0.5 },
       paint: {
         style: 'Stroke',
         strokeWidth: 1,
@@ -396,7 +336,7 @@ function OutlinedCapsuleButton(scope: Scope, props: OutlinedCapsuleButtonProps):
     });
 
     const spec: VisualSpec = {
-      shape,
+      shape: { kind: 'SelfRRect', radius: 9999 },
       hit: HitMode.Auto,
       underlay,
     };
@@ -424,24 +364,6 @@ function OutlinedCapsuleButton(scope: Scope, props: OutlinedCapsuleButtonProps):
       }),
       visual,
       attach: interactive.attach,
-      onMountNode: (handle) => {
-        unobserve?.();
-        unobserve = observeNodeLayout(handle, (box) => {
-          const prev = measured();
-          if (
-            prev === null ||
-            Math.abs(prev.width - box.width) > 0.25 ||
-            Math.abs(prev.height - box.height) > 0.25
-          ) {
-            measured(box);
-          }
-        });
-      },
-      onUnmountNode: () => {
-        unobserve?.();
-        unobserve = undefined;
-        measured(null);
-      },
     },
     Text(scope, {
       text: props.label,
@@ -474,7 +396,9 @@ function CircularIconAction(scope: Scope, props: CircularIconActionProps): LimCh
     onClick: (handle, pointer) => {
       if (isDisabled()) return;
       const side = props.size();
-      props.onClick(resolveAnchorTuple(handle, pointer, side, side));
+      props.onClick(
+        measureAnchorBox(handle, pointer, { fallbackWidth: side, fallbackHeight: side }),
+      );
     },
     trackPress: true,
     trackHover: true,
@@ -556,29 +480,6 @@ interface DurationBadgeProps {
 
 function DurationCoverBadge(scope: Scope, props: DurationBadgeProps): LimChild {
   const t = taffy();
-  const measured = signal<{ readonly width: number; readonly height: number } | null>(null);
-  let mountedHandle: NodeHandle | null = null;
-  let unobserve: (() => void) | undefined;
-
-  const measureNode = (handle: NodeHandle): void => {
-    unobserve?.();
-    unobserve = observeNodeLayout(handle, (box) => {
-      const prev = measured();
-      if (
-        prev === null ||
-        Math.abs(prev.width - box.width) > 0.25 ||
-        Math.abs(prev.height - box.height) > 0.25
-      ) {
-        measured(box);
-      }
-    });
-  };
-
-  watch(scope, props.text, () => {
-    if (mountedHandle !== null) {
-      measureNode(mountedHandle);
-    }
-  });
 
   return LimNode(
     {
@@ -597,37 +498,16 @@ function DurationCoverBadge(scope: Scope, props: DurationBadgeProps): LimChild {
         st.padding.bottom = t.LengthPercentage.length(2);
         return st;
       }),
-      visual: computed<VisualSpec>(() => {
-        const box = measured();
-        const shape: NodeShape =
-          box !== null && box.width > 0 && box.height > 0
-            ? {
-                kind: 'RRect',
-                rect: { x: 0, y: 0, width: box.width, height: box.height },
-                radius: DURATION_BADGE_RADIUS,
-              }
-            : { kind: 'SelfBox' };
-        return {
-          shape,
-          hit: HitMode.IgnoreSubtree,
-          underlay: [
-            {
-              op: 'shape',
-              paint: { color: DURATION_BADGE_BG, antiAlias: true },
-            },
-          ],
-        };
+      visual: fixed<VisualSpec>({
+        shape: { kind: 'SelfRRect', radius: DURATION_BADGE_RADIUS },
+        hit: HitMode.IgnoreSubtree,
+        underlay: [
+          {
+            op: 'shape',
+            paint: { color: DURATION_BADGE_BG, antiAlias: true },
+          },
+        ],
       }),
-      onMountNode: (handle) => {
-        mountedHandle = handle;
-        measureNode(handle);
-      },
-      onUnmountNode: () => {
-        unobserve?.();
-        unobserve = undefined;
-        mountedHandle = null;
-        measured(null);
-      },
     },
     Text(scope, {
       text: props.text,
@@ -1721,7 +1601,10 @@ export function HistoryView(scope: Scope, props: HistoryViewProps): LimChild {
         if (!cur.unavailable && cur.hasMenu) {
           props.store.openItemMenu(
             cur.index,
-            resolveAnchorTuple(handle, pointer, desktopCardWidth(), coverH() + 95),
+            measureAnchorBox(handle, pointer, {
+              fallbackWidth: desktopCardWidth(),
+              fallbackHeight: coverH() + 95,
+            }),
           );
         }
       },
@@ -1742,7 +1625,10 @@ export function HistoryView(scope: Scope, props: HistoryViewProps): LimChild {
         if (!cur.unavailable && cur.hasMenu) {
           props.store.openItemMenu(
             cur.index,
-            resolveAnchorTuple(cardHandle, pointer, desktopCardWidth(), coverH() + 95),
+            measureAnchorBox(cardHandle, pointer, {
+              fallbackWidth: desktopCardWidth(),
+              fallbackHeight: coverH() + 95,
+            }),
           );
         }
       },
@@ -1854,7 +1740,10 @@ export function HistoryView(scope: Scope, props: HistoryViewProps): LimChild {
         if (!cur.unavailable && cur.hasMenu) {
           props.store.openItemMenu(
             cur.index,
-            resolveAnchorTuple(handle, pointer, contentWidth(), 88),
+            measureAnchorBox(handle, pointer, {
+              fallbackWidth: contentWidth(),
+              fallbackHeight: 88,
+            }),
           );
         }
       },
@@ -1875,7 +1764,10 @@ export function HistoryView(scope: Scope, props: HistoryViewProps): LimChild {
         if (!cur.unavailable && cur.hasMenu) {
           props.store.openItemMenu(
             cur.index,
-            resolveAnchorTuple(cardHandle, pointer, contentWidth(), 88),
+            measureAnchorBox(cardHandle, pointer, {
+              fallbackWidth: contentWidth(),
+              fallbackHeight: 88,
+            }),
           );
         }
       },

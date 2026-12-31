@@ -41,7 +41,7 @@ import {
   readFeedFrame,
   type FeedPageAddress,
 } from '../../features/videoFeed/FeedGridView';
-import { observedLayoutCount, syncObservedLayouts } from '../../native/layoutMeasure';
+import { observedLayoutCount } from '../../native/layoutMeasure';
 import type { LimMediaImageGlobal, MediaImageBindOptions } from '../../native/mediaImage';
 import type { LimMotionGlobal } from '../../native/motion';
 import {
@@ -1392,11 +1392,11 @@ describe('Home FeedGridView & mountHomePage', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 4. Ranking Page: 14 boards, playChart CTA/skeleton, weekly picker + observeNodeLayout, rank 01..03
+// 4. Ranking Page: 14 boards, playChart CTA/skeleton, weekly picker + SelfRRect, rank 01..03
 // ---------------------------------------------------------------------------
 
 describe('Ranking FeedGridView & mountRankingPage', () => {
-  test('renders 14 boards, responsive playChart CTA/skeleton, weekly picker with observeNodeLayout, and rank 01..03 emphasis + editorial notes', () => {
+  test('renders 14 boards, responsive playChart CTA/skeleton, weekly picker with SelfRRect, and rank 01..03 emphasis + editorial notes', () => {
     const harness = setupHarness(1280, 800);
     activeHarness = harness;
 
@@ -1517,7 +1517,7 @@ describe('Ranking FeedGridView & mountRankingPage', () => {
       ),
     ).toHaveLength(0);
 
-    // Weekly loaded state -> picker pill uses observeNodeLayout for RRect shape + opens weekly menu with anchor
+    // Weekly loaded state -> picker pill uses SelfRRect capsule shape + opens weekly menu with measureAnchorBox anchor
     store.sync(
       makeRankingProjection({
         activeBoard: 'weekly',
@@ -1537,17 +1537,24 @@ describe('Ranking FeedGridView & mountRankingPage', () => {
     const pickerBtn = harness.findA11yNodes(
       (s) => s.role === A11yRole.Button && s.label === '第371期 05.01 - 05.07',
     )[0]!;
-    // Simulate post-layout measurement for auto-width capsule pill -> NodeShape becomes RRect with radius = h/2
-    harness.setMockLayout(pickerBtn, { x: 48, y: 92, width: 228, height: 40 });
-    expect(syncObservedLayouts(1, true)).toBeTrue();
+    // Auto-width capsule pill directly uses NodeShape::SelfRRect (zero observeNodeLayout round-trip)
     const pickerVisual = harness.mock.getNodeVisual(pickerBtn);
     expect(pickerVisual?.shape).toEqual({
-      kind: 'RRect',
-      rect: { x: 0, y: 0, width: 228, height: 40 },
-      radius: 20,
+      kind: 'SelfRRect',
+      radius: 9999,
+    });
+    expect(pickerVisual?.underlay?.[1]).toMatchObject({
+      op: 'shape',
+      geometry: {
+        kind: 'SelfRRect',
+        radius: 9999,
+        inset: 0.5,
+      },
     });
     expect(harness.getAllTexts()).toContain('05.01 - 05.07 · 共 4 个视频');
 
+    // Mock layout rect for measureAnchorBox click anchor resolution
+    harness.setMockLayout(pickerBtn, { x: 48, y: 92, width: 228, height: 40 });
     intents.length = 0;
     harness.interactions.dispatchClick(pickerBtn);
     expect(intents).toEqual([

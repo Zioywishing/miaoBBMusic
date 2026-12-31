@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { flushAll, mountLimApp, signal, type MountedLimApp } from '@lim/signals-runtime';
+import {
+  batch,
+  flushAll,
+  flushDeferredDisposals,
+  mountLimApp,
+  signal,
+  type MountedLimApp,
+} from '@lim/signals-runtime';
 import type {
   Dim,
   LimCoreGlobal,
@@ -226,8 +233,17 @@ interface PanelBindingRecord {
   readonly id: number;
   readonly node: NodeHandle;
   pluginId: string;
+  mount?: string | undefined;
+  revision?: number | undefined;
   readonly versionSlot: SlotHandle<'scalar'>;
   readonly picture: ReactivePictureHandle;
+}
+
+interface PanelCallRecord {
+  readonly id: number;
+  readonly pluginId: string;
+  readonly mount?: string | undefined;
+  readonly revision?: number | undefined;
 }
 
 interface TestHarness {
@@ -241,8 +257,8 @@ interface TestHarness {
   readonly activeCapabilities: Map<NodeHandle, number>;
   readonly dragAxes: Map<NodeHandle, 'any' | 'horizontal' | 'vertical'>;
   readonly activePanelBindings: Map<number, PanelBindingRecord>;
-  readonly panelBindCalls: Array<{ readonly id: number; readonly pluginId: string }>;
-  readonly panelUpdateCalls: Array<{ readonly id: number; readonly pluginId: string }>;
+  readonly panelBindCalls: PanelCallRecord[];
+  readonly panelUpdateCalls: PanelCallRecord[];
   readonly panelUnbindCalls: number[];
   readonly lifecycleEvents: string[];
   readonly springTargets: Array<{
@@ -276,8 +292,8 @@ function setupHarness(width = 390, height = 844): TestHarness {
   const activeElastics = new Set<number>();
   const activeSprings = new Set<number>();
   const activePanelBindings = new Map<number, PanelBindingRecord>();
-  const panelBindCalls: Array<{ readonly id: number; readonly pluginId: string }> = [];
-  const panelUpdateCalls: Array<{ readonly id: number; readonly pluginId: string }> = [];
+  const panelBindCalls: PanelCallRecord[] = [];
+  const panelUpdateCalls: PanelCallRecord[] = [];
   const panelUnbindCalls: number[] = [];
   const lifecycleEvents: string[] = [];
   const springTargets: Array<{
@@ -441,20 +457,22 @@ function setupHarness(width = 390, height = 844): TestHarness {
   };
 
   g.__lim_extension_panel = {
-    bind(node, pluginId, versionSlot) {
+    bind(node, pluginId, versionSlot, mount, revision) {
       const id = nextPanelId++;
       const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
-      const rec: PanelBindingRecord = { id, node, pluginId, versionSlot, picture };
+      const rec: PanelBindingRecord = { id, node, pluginId, mount, revision, versionSlot, picture };
       activePanelBindings.set(id, rec);
-      panelBindCalls.push({ id, pluginId });
+      panelBindCalls.push({ id, pluginId, mount, revision });
       lifecycleEvents.push(`bind:${id}:${pluginId}`);
       return { id, picture };
     },
-    update(id, pluginId) {
+    update(id, pluginId, mount, revision) {
       const rec = activePanelBindings.get(id);
       if (!rec) return false;
       rec.pluginId = pluginId;
-      panelUpdateCalls.push({ id, pluginId });
+      rec.mount = mount;
+      rec.revision = revision;
+      panelUpdateCalls.push({ id, pluginId, mount, revision });
       return true;
     },
     unbind(id) {
@@ -785,9 +803,29 @@ describe('Plugins stores & pure helpers', () => {
       { kind: 'extensionAction', op: 'controllerAction', id: 'com.demo.eq', actionKey: 'export' },
       { kind: 'extensionAction', op: 'panelHit', id: 'com.demo.eq', hitIndex: 2 },
       { kind: 'extensionAction', op: 'panelSlider', id: 'com.demo.eq', hitIndex: 3, value: 1 },
-      { kind: 'extensionAction', op: 'setPreset', id: 'com.demo.eq', presetIndex: 1 },
-      { kind: 'extensionAction', op: 'setParam', id: 'com.demo.eq', index: 0, value: 0 },
-      { kind: 'extensionAction', op: 'setParam', id: 'com.demo.eq', index: 1, value: 0.25 },
+      {
+        kind: 'extensionAction',
+        op: 'setPreset',
+        id: 'com.demo.eq',
+        presetIndex: 1,
+        presetLabel: '人声增强',
+      },
+      {
+        kind: 'extensionAction',
+        op: 'setParam',
+        id: 'com.demo.eq',
+        index: 0,
+        paramId: 'bypass',
+        value: 0,
+      },
+      {
+        kind: 'extensionAction',
+        op: 'setParam',
+        id: 'com.demo.eq',
+        index: 1,
+        paramId: 'gain',
+        value: 0.25,
+      },
       { kind: 'extensionAction', op: 'runTask', id: 'com.demo.eq', taskId: 'calibrate' },
       { kind: 'extensionAction', op: 'graphPreset', id: 'com.demo.eq', preset: 'vocal' },
       { kind: 'extensionAction', op: 'openGraphMenu', id: 'com.demo.eq' },
@@ -877,13 +915,13 @@ describe('PluginsView & mountPluginsPage', () => {
     expect(intents).toEqual([{ kind: 'extensionAction', op: 'import' }]);
     intents.length = 0;
 
-    const skelCards = harness
-      .walkSubtree(harness.root)
-      .filter(
-        (n) =>
-          dimLength(harness.mock.getNodeStyle(n)?.size?.height) === PLUGINS_ITEM_CARD_HEIGHT &&
-          harness.mock.getNodeVisual(n)?.shape?.kind === 'RRect',
+    const skelCards = harness.walkSubtree(harness.root).filter((n) => {
+      const shapeKind = harness.mock.getNodeVisual(n)?.shape?.kind;
+      return (
+        dimLength(harness.mock.getNodeStyle(n)?.size?.height) === PLUGINS_ITEM_CARD_HEIGHT &&
+        (shapeKind === 'SelfRRect' || shapeKind === 'RRect')
       );
+    });
     expect(skelCards).toHaveLength(2);
     expect(dimLength(harness.mock.getNodeStyle(skelCards[0]!)?.size?.width)).toBe(
       PLUGINS_MAX_CONTENT_WIDTH,
@@ -1583,10 +1621,37 @@ describe('PluginDetailView & mountPluginDetailPage', () => {
       { kind: 'extensionAction', op: 'reload', id: 'com.demo.eq' },
       { kind: 'extensionAction', op: 'controllerJob', id: 'com.demo.eq', cancel: true },
       { kind: 'extensionAction', op: 'controllerAction', id: 'com.demo.eq', actionKey: 'measure' },
-      { kind: 'extensionAction', op: 'setPreset', id: 'com.demo.eq', presetIndex: 1 },
-      { kind: 'extensionAction', op: 'setParam', id: 'com.demo.eq', index: 0, value: 0 },
-      { kind: 'extensionAction', op: 'setParam', id: 'com.demo.eq', index: 1, value: 0.25 },
-      { kind: 'extensionAction', op: 'setParam', id: 'com.demo.eq', index: 1, value: 0.75 },
+      {
+        kind: 'extensionAction',
+        op: 'setPreset',
+        id: 'com.demo.eq',
+        presetIndex: 1,
+        presetLabel: '人声增强',
+      },
+      {
+        kind: 'extensionAction',
+        op: 'setParam',
+        id: 'com.demo.eq',
+        index: 0,
+        paramId: 'bypass',
+        value: 0,
+      },
+      {
+        kind: 'extensionAction',
+        op: 'setParam',
+        id: 'com.demo.eq',
+        index: 1,
+        paramId: 'gain',
+        value: 0.25,
+      },
+      {
+        kind: 'extensionAction',
+        op: 'setParam',
+        id: 'com.demo.eq',
+        index: 1,
+        paramId: 'gain',
+        value: 0.75,
+      },
       { kind: 'extensionAction', op: 'runTask', id: 'com.demo.eq', taskId: 'calibrate' },
       { kind: 'extensionAction', op: 'graphPreset', id: 'com.demo.eq', preset: 'dry' },
       { kind: 'extensionAction', op: 'openGraphMenu', id: 'com.demo.eq' },
@@ -1827,6 +1892,7 @@ describe('ExtensionPanelSurface sandbox host & PluginDetailView panel integratio
           state: 'loading',
           error: '',
           height: 0,
+          mount: '',
           revision: 0,
           hits: [],
         },
@@ -1868,6 +1934,7 @@ describe('ExtensionPanelSurface sandbox host & PluginDetailView panel integratio
           state: 'ready',
           error: '',
           height: 112,
+          mount: 'm-1',
           revision: 1,
           hits: initialHits,
         },
@@ -1875,10 +1942,13 @@ describe('ExtensionPanelSurface sandbox host & PluginDetailView panel integratio
     });
     flushAll();
 
-    expect(harness.panelBindCalls).toEqual([{ id: 1, pluginId: 'com.demo.panel' }]);
+    expect(harness.panelBindCalls).toEqual([
+      { id: 1, pluginId: 'com.demo.panel', mount: 'm-1', revision: 1 },
+    ]);
     const binding = harness.activePanelBindings.get(1)!;
     expect(binding).toBeDefined();
-    expect(harness.mock.core.engine.getSlot(binding.versionSlot)).toBe(1);
+    const initialVersionToken = harness.mock.core.engine.getSlot(binding.versionSlot);
+    expect(initialVersionToken).toBeGreaterThan(0);
     expect(harness.mock.getNodeStyle(binding.node)?.position).toBe(
       harness.mock.core.taffy.Position.Relative,
     );
@@ -1922,13 +1992,22 @@ describe('ExtensionPanelSurface sandbox host & PluginDetailView panel integratio
     harness.interactions.dispatchDrag(sliderHitNode, 100, 14, DragPhase.Cancel); // ignored
 
     expect(intents).toEqual([
-      { kind: 'extensionAction', op: 'panelHit', id: 'com.demo.panel', hitIndex: 0 },
+      {
+        kind: 'extensionAction',
+        op: 'panelHit',
+        id: 'com.demo.panel',
+        hitIndex: 0,
+        mount: 'm-1',
+        revision: 1,
+      },
       {
         kind: 'extensionAction',
         op: 'panelSlider',
         id: 'com.demo.panel',
         hitIndex: 1,
         value: 0.25,
+        mount: 'm-1',
+        paramIndex: 0,
       },
       {
         kind: 'extensionAction',
@@ -1936,13 +2015,31 @@ describe('ExtensionPanelSurface sandbox host & PluginDetailView panel integratio
         id: 'com.demo.panel',
         hitIndex: 1,
         value: 0.75,
+        mount: 'm-1',
+        paramIndex: 0,
       },
-      { kind: 'extensionAction', op: 'panelSlider', id: 'com.demo.panel', hitIndex: 1, value: 1 },
-      { kind: 'extensionAction', op: 'panelSlider', id: 'com.demo.panel', hitIndex: 1, value: 0 },
+      {
+        kind: 'extensionAction',
+        op: 'panelSlider',
+        id: 'com.demo.panel',
+        hitIndex: 1,
+        value: 1,
+        mount: 'm-1',
+        paramIndex: 0,
+      },
+      {
+        kind: 'extensionAction',
+        op: 'panelSlider',
+        id: 'com.demo.panel',
+        hitIndex: 1,
+        value: 0,
+        mount: 'm-1',
+        paramIndex: 0,
+      },
     ]);
     intents.length = 0;
 
-    // Revision update writes versionSlot WITHOUT rebinding panel
+    // Revision update writes monotonically increasing versionSlot WITHOUT rebinding panel
     store.sync({
       pluginId: 'com.demo.panel',
       present: true,
@@ -1957,6 +2054,7 @@ describe('ExtensionPanelSurface sandbox host & PluginDetailView panel integratio
           state: 'ready',
           error: '',
           height: 128,
+          mount: 'm-1',
           revision: 4,
           hits: initialHits,
         },
@@ -1964,7 +2062,12 @@ describe('ExtensionPanelSurface sandbox host & PluginDetailView panel integratio
     });
     flushAll();
     expect(harness.panelBindCalls).toHaveLength(1);
-    expect(harness.mock.core.engine.getSlot(binding.versionSlot)).toBe(4);
+    expect(harness.panelUpdateCalls).toEqual([
+      { id: 1, pluginId: 'com.demo.panel', mount: 'm-1', revision: 4 },
+    ]);
+    expect(harness.mock.core.engine.getSlot(binding.versionSlot)).toBeGreaterThan(
+      initialVersionToken,
+    );
     expect(dimLength(harness.mock.getNodeStyle(binding.node)?.size?.height)).toBe(128);
 
     // Disconnecting (connected: false) removes hit overlays while keeping panel picture alive
@@ -1982,6 +2085,7 @@ describe('ExtensionPanelSurface sandbox host & PluginDetailView panel integratio
           state: 'ready',
           error: '',
           height: 128,
+          mount: 'm-1',
           revision: 4,
           hits: initialHits,
         },
@@ -2011,6 +2115,7 @@ describe('ExtensionPanelSurface sandbox host & PluginDetailView panel integratio
           state: 'error',
           error: '面板脚本超出预算',
           height: 0,
+          mount: '',
           revision: 4,
           hits: [],
         },
@@ -2051,6 +2156,7 @@ describe('ExtensionPanelSurface sandbox host & PluginDetailView panel integratio
     activeHarness = harness;
 
     const pluginId = signal('plugin.alpha');
+    const mount = signal('m-alpha-1');
     const revision = signal(2);
     const hits = signal<readonly PluginPanelHitProjection[]>([
       { hitIndex: 0, rect: [0, 0, 100, 40], kind: 'click' },
@@ -2062,28 +2168,35 @@ describe('ExtensionPanelSurface sandbox host & PluginDetailView panel integratio
       (scope) =>
         ExtensionPanelSurface(scope, {
           pluginId,
+          mount,
           width: () => 400,
           height: () => 120,
           revision,
           hits,
           interactive,
           interactions: harness.interactions,
-          onHit: (idx) => events.push(`hit:${idx}`),
-          onSlider: (idx, val) => events.push(`slider:${idx}:${val}`),
+          onHit: (idx, m, rev) => events.push(`hit:${idx}:${m}:${rev}`),
+          onSlider: (idx, val, m, pIdx) => events.push(`slider:${idx}:${val}:${m}:${pIdx ?? ''}`),
         }),
       { viewport: 1, root: harness.root },
     );
     flushAll();
 
     const binding = harness.activePanelBindings.get(1)!;
-    expect(harness.mock.core.engine.getSlot(binding.versionSlot)).toBe(2);
+    const v1 = harness.mock.core.engine.getSlot(binding.versionSlot);
+    expect(v1).toBeGreaterThan(0);
 
-    // Changing pluginId calls hostExtensionPanel.update
-    pluginId('plugin.beta');
-    revision(5);
+    // Changing pluginId/mount/revision in one batch calls hostExtensionPanel.update once and bumps versionSlot
+    batch(() => {
+      pluginId('plugin.beta');
+      mount('m-beta-1');
+      revision(5);
+    });
     flushAll();
-    expect(harness.panelUpdateCalls).toEqual([{ id: 1, pluginId: 'plugin.beta' }]);
-    expect(harness.mock.core.engine.getSlot(binding.versionSlot)).toBe(5);
+    expect(harness.panelUpdateCalls).toEqual([
+      { id: 1, pluginId: 'plugin.beta', mount: 'm-beta-1', revision: 5 },
+    ]);
+    expect(harness.mock.core.engine.getSlot(binding.versionSlot)).toBeGreaterThan(v1);
 
     // Full scope unmount follows strict unbind -> removeNode -> destroyPicture -> destroySlot
     const surfaceNodeId = harness.mock.getNodeId(binding.node);
@@ -2107,5 +2220,464 @@ describe('ExtensionPanelSurface sandbox host & PluginDetailView panel integratio
     expect(harness.activePanelBindings.size).toBe(0);
     expect(harness.activeCapabilities.size).toBe(0);
     expect(events).toEqual([]);
+  });
+
+  test('P1-06: bumps versionSlot across cross-plugin/remount switches at same revision=1, passes (mount, revision) on click, and keeps slider node alive across revision increments while dragging', () => {
+    const harness = setupHarness(640, 400);
+    activeHarness = harness;
+
+    const pluginId = signal('plugin.one');
+    const mount = signal('mount-1');
+    const revision = signal(1);
+    const hits = signal<readonly PluginPanelHitProjection[]>([
+      { hitIndex: 0, rect: [10, 10, 100, 36], kind: 'click' },
+      { hitIndex: 1, rect: [20, 60, 200, 32], kind: 'slider', paramIndex: 7 },
+    ]);
+    const interactive = signal(true);
+
+    const hitCalls: Array<{
+      readonly hitIndex: number;
+      readonly mount: string;
+      readonly revision: number;
+    }> = [];
+    const sliderCalls: Array<{
+      readonly hitIndex: number;
+      readonly value: number;
+      readonly mount: string;
+      readonly paramIndex?: number | undefined;
+    }> = [];
+
+    activeApp = mountLimApp(
+      (scope) =>
+        ExtensionPanelSurface(scope, {
+          pluginId,
+          mount,
+          width: () => 400,
+          height: () => 120,
+          revision,
+          hits,
+          interactive,
+          interactions: harness.interactions,
+          onHit: (hitIndex, m, rev) => hitCalls.push({ hitIndex, mount: m, revision: rev }),
+          onSlider: (hitIndex, value, m, paramIndex) =>
+            sliderCalls.push({ hitIndex, value, mount: m, paramIndex }),
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    const binding = harness.activePanelBindings.get(1)!;
+    const v1 = harness.mock.core.engine.getSlot(binding.versionSlot);
+    expect(harness.panelBindCalls).toEqual([
+      { id: 1, pluginId: 'plugin.one', mount: 'mount-1', revision: 1 },
+    ]);
+
+    // 1. Click passes (hitIndex, mount, revision)
+    const clickNode = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === 'panel-hit-0',
+    )[0]!;
+    harness.interactions.dispatchClick(clickNode);
+    expect(hitCalls).toEqual([{ hitIndex: 0, mount: 'mount-1', revision: 1 }]);
+    hitCalls.length = 0;
+
+    // 2. Continuous slider drag keeps the exact same NodeHandle alive across revision bumps
+    const sliderNodeInitial = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Slider && s.label === 'panel-slider-1',
+    )[0]!;
+    harness.interactions.dispatchDrag(sliderNodeInitial, 50, 16, DragPhase.Down);
+
+    // Increment revision twice while dragging (even shifting hitIndex & rect, keeping paramIndex=7 and mount='mount-1')
+    revision(2);
+    hits([
+      { hitIndex: 0, rect: [10, 10, 100, 36], kind: 'click' },
+      { hitIndex: 2, rect: [20, 62, 200, 32], kind: 'slider', paramIndex: 7 },
+    ]);
+    flushAll();
+
+    const v2 = harness.mock.core.engine.getSlot(binding.versionSlot);
+    expect(v2).toBeGreaterThan(v1);
+
+    const sliderNodeAfterRev2 = harness.findA11yNodes((s) => s.role === A11yRole.Slider)[0]!;
+    expect(sliderNodeAfterRev2).toBe(sliderNodeInitial);
+
+    harness.interactions.dispatchDrag(sliderNodeInitial, 150, 16, DragPhase.Move);
+
+    revision(3);
+    flushAll();
+    const v3 = harness.mock.core.engine.getSlot(binding.versionSlot);
+    expect(v3).toBeGreaterThan(v2);
+
+    const sliderNodeAfterRev3 = harness.findA11yNodes((s) => s.role === A11yRole.Slider)[0]!;
+    expect(sliderNodeAfterRev3).toBe(sliderNodeInitial);
+
+    harness.interactions.dispatchDrag(sliderNodeInitial, 200, 16, DragPhase.Up);
+
+    expect(sliderCalls).toEqual([
+      { hitIndex: 1, value: 0.25, mount: 'mount-1', paramIndex: 7 },
+      { hitIndex: 2, value: 0.75, mount: 'mount-1', paramIndex: 7 },
+      { hitIndex: 2, value: 1, mount: 'mount-1', paramIndex: 7 },
+    ]);
+
+    // Click at revision=3 carries updated revision
+    harness.interactions.dispatchClick(clickNode);
+    expect(hitCalls).toEqual([{ hitIndex: 0, mount: 'mount-1', revision: 3 }]);
+
+    // 3. Cross-plugin switch at same revision=1 must STILL call update & bump versionSlot
+    revision(1);
+    flushAll();
+    const vAtRev1 = harness.mock.core.engine.getSlot(binding.versionSlot);
+    harness.panelUpdateCalls.length = 0;
+
+    batch(() => {
+      pluginId('plugin.two');
+      mount('mount-2');
+    });
+    // revision remains 1!
+    flushAll();
+
+    const vCrossPlugin = harness.mock.core.engine.getSlot(binding.versionSlot);
+    expect(vCrossPlugin).toBeGreaterThan(vAtRev1);
+    expect(harness.panelUpdateCalls).toEqual([
+      { id: 1, pluginId: 'plugin.two', mount: 'mount-2', revision: 1 },
+    ]);
+
+    // 4. Same-plugin remount at same revision=1 must STILL call update & bump versionSlot
+    harness.panelUpdateCalls.length = 0;
+    mount('mount-3');
+    flushAll();
+
+    const vRemount = harness.mock.core.engine.getSlot(binding.versionSlot);
+    expect(vRemount).toBeGreaterThan(vCrossPlugin);
+    expect(harness.panelUpdateCalls).toEqual([
+      { id: 1, pluginId: 'plugin.two', mount: 'mount-3', revision: 1 },
+    ]);
+
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+    expect(harness.mock.livePictureCount()).toBe(0);
+    expect(harness.activePanelBindings.size).toBe(0);
+  });
+
+  test('P1-06: PluginDetailView wires panel().mount and forwards (mount, revision, paramIndex) to store', () => {
+    const harness = setupHarness(1138, 711);
+    activeHarness = harness;
+
+    const width = signal(1138);
+    const height = signal(711);
+    const viewportHeight = signal(711);
+    const frame = signal<M2PageFrame>(makeFrame(1138, 711));
+    const dark = signal(false);
+    const reduced = signal(false);
+
+    const forwardedHits: unknown[][] = [];
+    const forwardedSliders: unknown[][] = [];
+    const baseStore = createPluginDetailStore(() => {}, {
+      pluginId: 'com.demo.panel',
+      present: true,
+      loading: false,
+      mbx: true,
+      item: sampleDetailItem({
+        id: 'com.demo.panel',
+        hasPanel: true,
+        connected: true,
+        ready: true,
+        panel: {
+          state: 'ready',
+          error: '',
+          height: 120,
+          mount: 'mount-42',
+          revision: 7,
+          hits: [
+            { hitIndex: 0, rect: [12, 12, 100, 36], kind: 'click' },
+            { hitIndex: 1, rect: [12, 64, 200, 32], kind: 'slider', paramIndex: 3 },
+          ],
+        },
+      }),
+    });
+
+    const spyStore = {
+      ...baseStore,
+      panelHit: (...args: unknown[]) => {
+        forwardedHits.push(args);
+      },
+      panelSlider: (...args: unknown[]) => {
+        forwardedSliders.push(args);
+      },
+    } as typeof baseStore;
+
+    activeApp = mountLimApp(
+      (scope) =>
+        PluginDetailView(scope, {
+          width,
+          height,
+          viewportHeight,
+          frame,
+          dark,
+          reduced,
+          store: spyStore,
+          interactions: harness.interactions,
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    expect(harness.panelBindCalls).toEqual([
+      { id: 1, pluginId: 'com.demo.panel', mount: 'mount-42', revision: 7 },
+    ]);
+
+    const clickNode = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === 'panel-hit-0',
+    )[0]!;
+    const sliderNode = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Slider && s.label === 'panel-slider-1',
+    )[0]!;
+
+    harness.interactions.dispatchClick(clickNode);
+    harness.interactions.dispatchDrag(sliderNode, 100, 16, DragPhase.Move);
+
+    expect(forwardedHits).toEqual([[0, 'mount-42', 7]]);
+    expect(forwardedSliders).toEqual([[1, 0.5, 'mount-42', 3]]);
+
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
+    expect(harness.activePanelBindings.size).toBe(0);
+    expect(harness.mock.livePictureCount()).toBe(0);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+  });
+
+  test('P1-07: preserves bindingId on unbind failure, independently disposes picture/slot, and succeeds cleanly on retry', () => {
+    const harness = setupHarness(640, 400);
+    activeHarness = harness;
+
+    const origPanel = g.__lim_extension_panel!;
+    let failUnbind = true;
+    let unbindAttempts = 0;
+    g.__lim_extension_panel = {
+      bind: origPanel.bind,
+      update: origPanel.update,
+      unbind(id) {
+        unbindAttempts += 1;
+        if (failUnbind) {
+          throw new Error('transient unbind failure');
+        }
+        return origPanel.unbind(id);
+      },
+    };
+
+    const hits = signal<readonly PluginPanelHitProjection[]>([]);
+    const interactive = signal(true);
+
+    activeApp = mountLimApp(
+      (scope) =>
+        ExtensionPanelSurface(scope, {
+          pluginId: () => 'plugin.retry',
+          mount: () => 'm-retry',
+          width: () => 400,
+          height: () => 120,
+          revision: () => 1,
+          hits,
+          interactive,
+          interactions: harness.interactions,
+          onHit: () => {},
+          onSlider: () => {},
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    expect(harness.activePanelBindings.size).toBe(1);
+    expect(harness.mock.livePictureCount()).toBe(1);
+
+    // First unmount fails during unbind: bindingId is retained while picture & slot are disposed independently
+    expect(() => activeApp!.unmount()).toThrow('transient unbind failure');
+    expect(unbindAttempts).toBeGreaterThanOrEqual(1);
+    expect(harness.activePanelBindings.size).toBe(1);
+    expect(harness.mock.livePictureCount()).toBe(0);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+
+    // Retry succeeds and clears bindingId with zero leaks
+    failUnbind = false;
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
+
+    expect(harness.activePanelBindings.size).toBe(0);
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.livePictureCount()).toBe(0);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+  });
+
+  test('P1-07: Show branch unbind failure recovers on flushDeferredDisposals retry', () => {
+    const harness = setupHarness(1138, 711);
+    activeHarness = harness;
+
+    const origPanel = g.__lim_extension_panel!;
+    let failUnbindOnce = true;
+    g.__lim_extension_panel = {
+      bind: origPanel.bind,
+      update: origPanel.update,
+      unbind(id) {
+        if (failUnbindOnce) {
+          failUnbindOnce = false;
+          throw new Error('transient branch unbind failure');
+        }
+        return origPanel.unbind(id);
+      },
+    };
+
+    const width = signal(1138);
+    const height = signal(711);
+    const viewportHeight = signal(711);
+    const frame = signal<M2PageFrame>(makeFrame(1138, 711));
+    const dark = signal(false);
+    const reduced = signal(false);
+
+    const store = createPluginDetailStore(() => {}, {
+      pluginId: 'com.demo.retry',
+      present: true,
+      loading: false,
+      mbx: true,
+      item: sampleDetailItem({
+        id: 'com.demo.retry',
+        hasPanel: true,
+        connected: true,
+        ready: true,
+        panel: {
+          state: 'ready',
+          error: '',
+          height: 112,
+          mount: 'm-1',
+          revision: 1,
+          hits: [],
+        },
+      }),
+    });
+
+    activeApp = mountLimApp(
+      (scope) =>
+        PluginDetailView(scope, {
+          width,
+          height,
+          viewportHeight,
+          frame,
+          dark,
+          reduced,
+          store,
+          interactions: harness.interactions,
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+    expect(harness.activePanelBindings.size).toBe(1);
+    const panelPicture = harness.activePanelBindings.get(1)!.picture;
+    const origDestroyPic = harness.mock.core.skia.destroyPicture.bind(harness.mock.core.skia);
+    let destroyedPanelPicture = false;
+    harness.mock.core.skia.destroyPicture = (pic) => {
+      if (pic === panelPicture) {
+        destroyedPanelPicture = true;
+      }
+      origDestroyPic(pic);
+    };
+
+    // Transition ready -> error throws on Phase 1a unbind, retaining bindingId for deferred retry
+    expect(() =>
+      store.sync({
+        pluginId: 'com.demo.retry',
+        present: true,
+        loading: false,
+        mbx: true,
+        item: sampleDetailItem({
+          id: 'com.demo.retry',
+          hasPanel: true,
+          connected: true,
+          ready: true,
+          panel: {
+            state: 'error',
+            error: '面板重载',
+            height: 0,
+            mount: '',
+            revision: 1,
+            hits: [],
+          },
+        }),
+      }),
+    ).toThrow('transient branch unbind failure');
+    expect(harness.activePanelBindings.size).toBe(1);
+    expect(destroyedPanelPicture).toBeFalse();
+
+    // Deferred retry cleans up bindingId, panel picture, and panel versionSlot
+    flushDeferredDisposals();
+    expect(harness.activePanelBindings.size).toBe(0);
+    expect(destroyedPanelPicture).toBeTrue();
+
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.livePictureCount()).toBe(0);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+  });
+
+  test('P1-07: preserves boundPicture on destroyPicture failure, independently unbinds bindingId, and clears picture on retry', () => {
+    const harness = setupHarness(640, 400);
+    activeHarness = harness;
+
+    const hits = signal<readonly PluginPanelHitProjection[]>([]);
+    const interactive = signal(true);
+
+    activeApp = mountLimApp(
+      (scope) =>
+        ExtensionPanelSurface(scope, {
+          pluginId: () => 'plugin.picretry',
+          mount: () => 'm-pic',
+          width: () => 400,
+          height: () => 120,
+          revision: () => 1,
+          hits,
+          interactive,
+          interactions: harness.interactions,
+          onHit: () => {},
+          onSlider: () => {},
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    const binding = harness.activePanelBindings.get(1)!;
+    const targetPicture = binding.picture;
+    const origDestroyPicture = harness.mock.core.skia.destroyPicture.bind(harness.mock.core.skia);
+    let failPictureOnce = true;
+    let destroyAttempts = 0;
+    harness.mock.core.skia.destroyPicture = (pic) => {
+      if (pic === targetPicture) {
+        destroyAttempts += 1;
+        if (failPictureOnce) {
+          failPictureOnce = false;
+          throw new Error('transient destroyPicture failure');
+        }
+      }
+      origDestroyPicture(pic);
+    };
+
+    // First unmount: unbind succeeds independently while destroyPicture throws and preserves boundPicture
+    expect(() => activeApp!.unmount()).toThrow('transient destroyPicture failure');
+    expect(destroyAttempts).toBe(1);
+    expect(harness.activePanelBindings.size).toBe(0);
+    expect(harness.mock.livePictureCount()).toBe(1);
+
+    // Retry unmount destroys boundPicture cleanly with zero leaks
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
+
+    expect(destroyAttempts).toBe(2);
+    expect(harness.activePanelBindings.size).toBe(0);
+    expect(harness.mock.livePictureCount()).toBe(0);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+    expect(harness.mock.liveNodeCount()).toBe(1);
   });
 });

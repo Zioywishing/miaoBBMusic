@@ -637,7 +637,7 @@ describe('LoginView pure TS Signals QR states, Image(role="qr"), signed-in UI & 
 
     const qrBoxNode = findQrBox();
     const qrBoxVisual = harness.mock.getNodeVisual(qrBoxNode);
-    expect(qrBoxVisual?.shape).toMatchObject({ kind: 'RRect', radius: 12 });
+    expect(qrBoxVisual?.shape).toMatchObject({ kind: 'SelfRRect', radius: 12 });
     expect(qrBoxVisual?.underlay).toHaveLength(2);
     expect(qrBoxVisual?.underlay?.[0]).toMatchObject({
       op: 'shape',
@@ -863,7 +863,7 @@ describe('LoginView pure TS Signals QR states, Image(role="qr"), signed-in UI & 
       LOGIN_ACCOUNT_CARD_HEIGHT,
     );
     expect(harness.mock.getNodeVisual(accountBtn)?.shape).toMatchObject({
-      kind: 'RRect',
+      kind: 'SelfRRect',
       radius: 20,
     });
     expect(harness.mock.getNodeVisual(accountBtn)?.underlay).toHaveLength(2);

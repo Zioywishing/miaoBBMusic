@@ -1,5 +1,14 @@
-import { createSlot, fixed, LimNode, Show, signal, type Scope } from '@lim/signals-runtime';
-import { hexColor4f, HitMode, skia, SlotKind, taffy } from '@lim/ui-core';
+import {
+  batch,
+  createSlot,
+  fixed,
+  LimNode,
+  Show,
+  signal,
+  untrack,
+  type Scope,
+} from '@lim/signals-runtime';
+import { hexColor4f, HitMode, skia, SlotKind, taffy, type Vec4 } from '@lim/ui-core';
 import {
   A11yRole,
   LimText,
@@ -8,19 +17,25 @@ import {
   type InteractionRegistry,
 } from '@lim/signals-widgets';
 import { ensureTextFonts } from '../native/fonts';
+import { createMatrixTweenController, createScalarTweenController } from '../native/motion';
 import { emitUiIntent } from '../native/uiIntents';
 import { colors } from '../theme/layout';
-import { DURATION, easeCurve } from '../theme/motion';
+import { DURATION } from '../theme/motion';
 import { isPrimary } from './Chrome';
 import type { Shell, ShellState } from './Shell';
 
 type Expiration = Readonly<{ epoch: number; revision: number; expired: boolean }>;
+type BannerPhase = 'closed' | 'opening' | 'open' | 'closing';
 
 const BANNER_TRAVEL_DP = -8;
+const BANNER_DURATION_SECS = DURATION.micro / 1000;
+const CLOSED_MATRIX: Vec4 = [1, 1, 0, BANNER_TRAVEL_DP];
+const OPEN_MATRIX: Vec4 = [1, 1, 0, 0];
+const IMMEDIATE_CLOSE_MIN_ALPHA = 0.01;
 
-// The shell samples the notification only while holding the engine. Dismissing
-// it retires both interactive targets immediately, while the 120 ms exit keeps
-// the frozen paint cleanly fading and sliding upward.
+// Native lim-motion driven notification banner. Dismissing retires both interactive
+// targets immediately, while the 120 ms exit keeps the frozen paint cleanly fading
+// and sliding upward before `onSettled` clears `scene(null)`.
 export function SessionBanner(scope: Scope, ui: Shell, interactions: InteractionRegistry) {
   const scene = signal<{ key: number; active: boolean } | null>(null);
   const t = taffy();
@@ -39,37 +54,36 @@ export function SessionBanner(scope: Scope, ui: Shell, interactions: Interaction
   );
   const alphaSlot = createSlot(scope, SlotKind.Scalar, 0);
 
-  let value = 0;
-  let from = 0;
-  let target = 0;
-  let startMs: number | null = null;
-  let running = false;
+  const matrixTween = createMatrixTweenController(scope, matrixSlot.handle, {
+    pivot: [0, 0],
+    initial: CLOSED_MATRIX,
+    curve: 'ease',
+    durationSecs: BANNER_DURATION_SECS,
+  });
+  const alphaTween = createScalarTweenController(scope, alphaSlot.handle, {
+    initial: 0,
+    curve: 'ease',
+    durationSecs: BANNER_DURATION_SECS,
+  });
+
+  let phase: BannerPhase = 'closed';
   let epoch = -1;
 
-  function applySlots(): void {
-    alphaSlot.set(value);
-    const dy = BANNER_TRAVEL_DP * (1 - value);
-    matrixSlot.set(Math.abs(dy) > 1e-4 ? skia().Matrix.translate(0, dy) : skia().Matrix.identity());
-  }
+  const handleOpenSettled = (): void => {
+    if (scope.disposed || scope.closing) return;
+    if (phase === 'opening') {
+      phase = 'open';
+    }
+  };
 
-  function animateTo(nextTarget: number, reduced: boolean, nowMs: number): void {
-    if (reduced) {
-      value = nextTarget;
-      from = nextTarget;
-      target = nextTarget;
-      startMs = null;
-      running = false;
-      applySlots();
-      return;
-    }
-    if (Math.abs(target - nextTarget) > 1e-5) {
-      from = value;
-      target = nextTarget;
-      startMs = nowMs;
-      running = Math.abs(value - nextTarget) > 1e-4;
-      applySlots();
-    }
-  }
+  const handleCloseSettled = (): void => {
+    if (scope.disposed || scope.closing) return;
+    if (phase !== 'closing') return;
+    batch(() => {
+      phase = 'closed';
+      scene(null);
+    });
+  };
 
   const node = Show({
     when: () => scene()?.key,
@@ -106,7 +120,7 @@ export function SessionBanner(scope: Scope, ui: Shell, interactions: Interaction
                 : HitMode.IgnoreSubtree,
             transform: matrixSlot.handle,
             layer: { opacity: ui.compositeCover() ? 0 : alphaSlot.handle },
-            shape: { kind: 'RRect', rect: { x: 0, y: 0, width: width(), height: 48 }, radius: 24 },
+            shape: { kind: 'SelfRRect', radius: 24 },
             underlay: [
               { op: 'shape', paint: { color: hexColor4f(palette().surface), antiAlias: true } },
             ],
@@ -168,85 +182,101 @@ export function SessionBanner(scope: Scope, ui: Shell, interactions: Interaction
     },
   });
 
-  function present(s: ShellState, notice: Expiration, nowMs: number): void {
-    const prior = scene();
+  function present(s: ShellState, notice: Expiration, _nowMs?: number): void {
+    const prior = untrack(scene);
     const eligible = isPrimary(s.route) && !s.fullscreen;
-    const active = eligible && notice.expired;
+    const wantActive = eligible && notice.expired;
     const sameEpoch = epoch === notice.epoch;
     epoch = notice.epoch;
 
     if (!eligible) {
       if (prior) scene(null);
-      if (value !== 0 || target !== 0 || running) {
-        animateTo(0, true, nowMs);
+      if (phase !== 'closed') {
+        phase = 'closed';
+        matrixTween.snap(CLOSED_MATRIX);
+        alphaTween.snap(0);
       }
       return;
     }
 
-    if (active) {
+    if (wantActive) {
       const key = notice.revision;
       if (prior?.key !== key || !prior.active) {
         scene({ key, active: true });
       }
-      animateTo(1, s.reduced, nowMs);
+      if (s.reduced) {
+        phase = 'open';
+        matrixTween.snap(OPEN_MATRIX);
+        alphaTween.snap(1);
+        return;
+      }
+      if (phase !== 'opening' && phase !== 'open') {
+        const fromClosed = phase === 'closed';
+        phase = 'opening';
+        matrixTween.start(OPEN_MATRIX, {
+          durationSecs: BANNER_DURATION_SECS,
+          curve: 'ease',
+          ...(fromClosed ? { from: CLOSED_MATRIX } : {}),
+          reducedMotion: false,
+        });
+        alphaTween.start(
+          1,
+          {
+            durationSecs: BANNER_DURATION_SECS,
+            curve: 'ease',
+            ...(fromClosed ? { from: 0 } : {}),
+            reducedMotion: false,
+          },
+          handleOpenSettled,
+        );
+      }
       return;
     }
 
-    if (prior && sameEpoch && !s.reduced && (value > 0.001 || running)) {
+    if (prior && sameEpoch && !s.reduced && phase !== 'closed') {
       if (prior.active) {
         scene({ key: prior.key, active: false });
       }
-      animateTo(0, false, nowMs);
+      if (phase !== 'closing') {
+        phase = 'closing';
+        const curAlpha = alphaTween.current();
+        const fromAlpha = curAlpha <= 1e-4 ? IMMEDIATE_CLOSE_MIN_ALPHA : undefined;
+        matrixTween.start(CLOSED_MATRIX, {
+          durationSecs: BANNER_DURATION_SECS,
+          curve: 'ease',
+          reducedMotion: false,
+        });
+        alphaTween.start(
+          0,
+          {
+            durationSecs: BANNER_DURATION_SECS,
+            curve: 'ease',
+            ...(fromAlpha !== undefined ? { from: fromAlpha } : {}),
+            reducedMotion: false,
+          },
+          handleCloseSettled,
+        );
+      }
       return;
     }
 
     if (prior) scene(null);
-    if (value !== 0 || target !== 0 || running) {
-      animateTo(0, true, nowMs);
+    if (phase !== 'closed') {
+      phase = 'closed';
+      matrixTween.snap(CLOSED_MATRIX);
+      alphaTween.snap(0);
     }
   }
 
   function active(): boolean {
-    return running;
-  }
-
-  function sample(nowMs: number): boolean {
-    if (!running) {
-      return false;
-    }
-    if (ui.reduced()) {
-      value = target;
-      from = target;
-      startMs = null;
-      running = false;
-      applySlots();
-      if (target <= 0.001) scene(null);
-      return false;
-    }
-    if (startMs === null) {
-      startMs = nowMs;
-      return true;
-    }
-    const elapsed = Math.max(0, nowMs - startMs);
-    if (elapsed >= DURATION.micro) {
-      value = target;
-      from = target;
-      startMs = null;
-      running = false;
-      applySlots();
-      if (target <= 0.001) scene(null);
-      return false;
-    }
-    const p = easeCurve(elapsed / DURATION.micro);
-    value = from + (target - from) * p;
-    applySlots();
-    return true;
+    return (
+      phase === 'opening' || phase === 'closing' || alphaTween.isActive() || matrixTween.isActive()
+    );
   }
 
   return {
     node,
     present,
     active,
-    sample,
   };
 }

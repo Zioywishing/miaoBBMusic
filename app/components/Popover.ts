@@ -2,8 +2,9 @@
  * Pure anchor-positioned floating surface primitive (`Popover`).
  *
  * Aligns geometry placement, corner-pivot scaling (`0.98 -> 1.0`), vertical lift (`-4 -> 0 dp`),
- * fade (`0 -> 1`, `160 ms` `easeCurve`), exit-freeze semantics, and in-flight retargeting with
- * `src/menu_ui.rs::place`, `src/app/popup.rs`, and `docs/motion-guidelines.md`.
+ * fade (`0 -> 1`, `160 ms` `ease`), exit-freeze semantics, and in-flight retargeting with
+ * `src/menu_ui.rs::place` and `docs/motion-guidelines.md`, driven purely by native `lim-motion`
+ * tweens and versioned `onSettled` completion callbacks with zero per-frame JS re-entry.
  *
  * Strictly zero store/feature/layout/router imports.
  */
@@ -15,12 +16,14 @@ import {
   skia,
   taffy,
   type DrawOp,
-  type Matrix3,
+  type Vec2,
+  type Vec4,
   type VisualSpec,
 } from '@lim/ui-core';
 import {
   LimNode,
   Show,
+  batch,
   createSlot,
   fixed,
   shallowArrayEqual,
@@ -32,7 +35,8 @@ import {
   type Scope,
 } from '@lim/signals-runtime';
 import { useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
-import { DURATION, easeCurve } from '../theme/motion';
+import { createMatrixTweenController, createScalarTweenController } from '../native/motion';
+import { DURATION } from '../theme/motion';
 import { color4f, type ThemePalette } from '../theme/tokens';
 
 export interface RectBox {
@@ -69,7 +73,6 @@ export interface PopoverProps {
 
 export interface PopoverHandle {
   readonly node: LimChild;
-  readonly sample: (nowMs: number) => boolean;
   readonly active: () => boolean;
   readonly isClosing: () => boolean;
 }
@@ -79,8 +82,10 @@ type MotionPhase = 'closed' | 'opening' | 'open' | 'closing';
 const DEFAULT_GAP = 6;
 const DEFAULT_RADIUS = 12;
 const DETAIL_GAP = Math.trunc(5.6 * 64) / 64;
-const ENTER_SCALE_DELTA = 0.02;
-const ENTER_LIFT_DP = 4;
+const STANDARD_DURATION_SECS = DURATION.standard / 1000;
+const CLOSED_MATRIX: Vec4 = [0.98, 0.98, 0, -4];
+const OPEN_MATRIX: Vec4 = [1, 1, 0, 0];
+const IMMEDIATE_CLOSE_MIN_ALPHA = 0.01;
 
 function clamp(value: number, min: number, max: number): number {
   if (value < min) return min;
@@ -92,16 +97,8 @@ function encodePresentationKey(key: string | number): string {
   return `${typeof key}:${String(key)}`;
 }
 
-function computePopoverMatrix(pivotX: number, pivotY: number, progress: number): Matrix3 {
-  const clamped = clamp(progress, 0, 1);
-  const k = 1 - clamped;
-  if (k <= 0) {
-    return skia().Matrix.identity();
-  }
-  const scale = 1 - ENTER_SCALE_DELTA * k;
-  const tx = pivotX * (1 - scale);
-  const ty = pivotY * (1 - scale) - ENTER_LIFT_DP * k;
-  return [scale, 0, tx, 0, scale, ty, 0, 0, 1];
+function pivotOf(placement: PopoverPlacement): Vec2 {
+  return [placement.pivotX, placement.pivotY];
 }
 
 /**
@@ -232,36 +229,46 @@ export function computePopoverPlacement(opts: {
 export function Popover(scope: Scope, props: PopoverProps): PopoverHandle {
   const t = taffy();
   const radius = Math.max(0, props.radius ?? DEFAULT_RADIUS);
+  const initialPlacement = untrack(() => props.placement());
+
   const matrixSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
   const opacitySlot = createSlot(scope, SlotKind.Scalar, 0);
 
+  const matrixTween = createMatrixTweenController(scope, matrixSlot.handle, {
+    pivot: pivotOf(initialPlacement),
+    initial: CLOSED_MATRIX,
+    curve: 'ease',
+    durationSecs: STANDARD_DURATION_SECS,
+  });
+  const opacityTween = createScalarTweenController(scope, opacitySlot.handle, {
+    initial: 0,
+    curve: 'ease',
+    durationSecs: STANDARD_DURATION_SECS,
+  });
+
   let phase: MotionPhase = 'closed';
-  let currentProgress = 0;
-  let originProgress = 0;
-  let startedAt: number | null = null;
-  let lastSampleNow: number | null = null;
   let activeKeyRaw: string | number | null = null;
 
   const mountedKey = signal<string | null>(null);
   const closingSig = signal(false);
-  const frozenPlacement = signal<PopoverPlacement>(untrack(() => props.placement()));
+  const frozenPlacement = signal<PopoverPlacement>(initialPlacement);
 
-  const resolveStartNow = (): number | null => {
-    if (props.nowMs === undefined) return null;
-    const raw = props.nowMs();
-    if (!Number.isFinite(raw)) return null;
-    return lastSampleNow !== null ? Math.max(raw, lastSampleNow) : raw;
+  const handleOpenSettled = (): void => {
+    if (scope.disposed || scope.closing) return;
+    if (phase === 'opening') {
+      phase = 'open';
+    }
   };
 
-  const applySlots = (progress: number, placement: PopoverPlacement): void => {
-    const p = clamp(progress, 0, 1);
-    currentProgress = p;
-    if (!matrixSlot.disposed) {
-      matrixSlot.set(computePopoverMatrix(placement.pivotX, placement.pivotY, p));
-    }
-    if (!opacitySlot.disposed) {
-      opacitySlot.set(p);
-    }
+  const handleCloseSettled = (): void => {
+    if (scope.disposed || scope.closing) return;
+    if (phase !== 'closing') return;
+    batch(() => {
+      phase = 'closed';
+      activeKeyRaw = null;
+      closingSig(false);
+      mountedKey(null);
+    });
   };
 
   const syncTransition = (isOpen: boolean, nextKey: string | number, isReduced: boolean): void => {
@@ -270,35 +277,62 @@ export function Popover(scope: Scope, props: PopoverProps): PopoverHandle {
       frozenPlacement(nextPlacement);
       const encoded = encodePresentationKey(nextKey);
       const keyChanged = activeKeyRaw !== null && !Object.is(activeKeyRaw, nextKey);
+      const pivot = pivotOf(nextPlacement);
 
       if (isReduced) {
         phase = 'open';
-        originProgress = 1;
-        startedAt = null;
         activeKeyRaw = nextKey;
         closingSig(false);
         mountedKey(encoded);
-        applySlots(1, nextPlacement);
+        matrixTween.snap(OPEN_MATRIX, pivot);
+        opacityTween.snap(1);
         return;
       }
 
       if (phase === 'closed' || keyChanged) {
         phase = 'opening';
-        originProgress = 0;
-        startedAt = resolveStartNow();
         activeKeyRaw = nextKey;
         closingSig(false);
         mountedKey(encoded);
-        applySlots(0, nextPlacement);
+        matrixTween.start(OPEN_MATRIX, {
+          durationSecs: STANDARD_DURATION_SECS,
+          curve: 'ease',
+          pivot,
+          from: CLOSED_MATRIX,
+          reducedMotion: false,
+        });
+        opacityTween.start(
+          1,
+          {
+            durationSecs: STANDARD_DURATION_SECS,
+            curve: 'ease',
+            from: 0,
+            reducedMotion: false,
+          },
+          handleOpenSettled,
+        );
       } else if (phase === 'closing') {
-        // Interrupted exit with the same presentation key: smoothly retarget from current progress.
+        // Interrupted exit with the same presentation key: smoothly retarget from current live state.
+        // Calling start() replaces runId immediately, so any stale close completion is ignored.
         phase = 'opening';
-        originProgress = currentProgress;
-        startedAt = resolveStartNow();
         activeKeyRaw = nextKey;
         closingSig(false);
         mountedKey(encoded);
-        applySlots(currentProgress, nextPlacement);
+        matrixTween.start(OPEN_MATRIX, {
+          durationSecs: STANDARD_DURATION_SECS,
+          curve: 'ease',
+          pivot,
+          reducedMotion: false,
+        });
+        opacityTween.start(
+          1,
+          {
+            durationSecs: STANDARD_DURATION_SECS,
+            curve: 'ease',
+            reducedMotion: false,
+          },
+          handleOpenSettled,
+        );
       }
       return;
     }
@@ -308,24 +342,42 @@ export function Popover(scope: Scope, props: PopoverProps): PopoverHandle {
       return;
     }
 
+    const frozen = untrack(frozenPlacement);
+    const pivot = pivotOf(frozen);
+
     if (isReduced) {
       phase = 'closed';
-      originProgress = 0;
-      startedAt = null;
       activeKeyRaw = null;
       closingSig(false);
       mountedKey(null);
-      applySlots(0, untrack(frozenPlacement));
+      matrixTween.snap(CLOSED_MATRIX, pivot);
+      opacityTween.snap(0);
       return;
     }
 
     if (phase !== 'closing') {
       // Freeze placement & content geometry for the full exit animation.
+      // Guard t=0 same-frame immediate close so non-reduced toggles still enter exit freeze.
       phase = 'closing';
-      originProgress = currentProgress;
-      startedAt = resolveStartNow();
       closingSig(true);
-      applySlots(currentProgress, untrack(frozenPlacement));
+      const curOpacity = opacityTween.current();
+      const fromOpacity = curOpacity <= 1e-4 ? IMMEDIATE_CLOSE_MIN_ALPHA : undefined;
+      matrixTween.start(CLOSED_MATRIX, {
+        durationSecs: STANDARD_DURATION_SECS,
+        curve: 'ease',
+        pivot,
+        reducedMotion: false,
+      });
+      opacityTween.start(
+        0,
+        {
+          durationSecs: STANDARD_DURATION_SECS,
+          curve: 'ease',
+          ...(fromOpacity !== undefined ? { from: fromOpacity } : {}),
+          reducedMotion: false,
+        },
+        handleCloseSettled,
+      );
     }
   };
 
@@ -337,7 +389,8 @@ export function Popover(scope: Scope, props: PopoverProps): PopoverHandle {
     if (initialOpen) {
       syncTransition(true, initialKey, initialReduced);
     } else {
-      applySlots(0, frozenPlacement());
+      matrixTween.snap(CLOSED_MATRIX, pivotOf(initialPlacement));
+      opacityTween.snap(0);
     }
   });
 
@@ -357,65 +410,10 @@ export function Popover(scope: Scope, props: PopoverProps): PopoverHandle {
     (nextPlacement) => {
       if (phase === 'opening' || phase === 'open') {
         frozenPlacement(nextPlacement);
-        applySlots(currentProgress, nextPlacement);
+        matrixTween.setPivot(pivotOf(nextPlacement));
       }
     },
   );
-
-  const sample = (nowMs: number): boolean => {
-    if (scope.disposed || scope.closing) return false;
-    if (Number.isFinite(nowMs)) {
-      lastSampleNow = nowMs;
-    }
-    if (phase !== 'opening' && phase !== 'closing') {
-      return false;
-    }
-    if (untrack(() => props.reduced())) {
-      const target = phase === 'opening' ? 1 : 0;
-      phase = target === 1 ? 'open' : 'closed';
-      startedAt = null;
-      closingSig(false);
-      if (target === 0) {
-        activeKeyRaw = null;
-        mountedKey(null);
-      }
-      applySlots(target, untrack(frozenPlacement));
-      return false;
-    }
-
-    if (startedAt === null) {
-      startedAt = nowMs;
-    }
-    const elapsed = Math.max(0, nowMs - startedAt);
-    const done = elapsed >= DURATION.standard;
-    const eased = done ? 1 : easeCurve(elapsed / DURATION.standard);
-    const placement = untrack(frozenPlacement);
-
-    if (phase === 'opening') {
-      const nextP = done ? 1 : originProgress + (1 - originProgress) * eased;
-      applySlots(nextP, placement);
-      if (done) {
-        phase = 'open';
-        startedAt = null;
-        return false;
-      }
-      return true;
-    }
-
-    // phase === 'closing'
-    const nextP = done ? 0 : originProgress * (1 - eased);
-    applySlots(nextP, placement);
-    if (done) {
-      phase = 'closed';
-      originProgress = 0;
-      startedAt = null;
-      activeKeyRaw = null;
-      closingSig(false);
-      mountedKey(null);
-      return false;
-    }
-    return true;
-  };
 
   const node = Show({
     when: mountedKey,
@@ -576,8 +574,11 @@ export function Popover(scope: Scope, props: PopoverProps): PopoverHandle {
 
   return {
     node,
-    sample,
-    active: () => phase === 'opening' || phase === 'closing',
+    active: () =>
+      phase === 'opening' ||
+      phase === 'closing' ||
+      opacityTween.isActive() ||
+      matrixTween.isActive(),
     isClosing: () => closingSig(),
   };
 }

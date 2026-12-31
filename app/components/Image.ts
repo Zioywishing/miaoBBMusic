@@ -70,23 +70,28 @@ export function Image(scope: Scope, props: ImageProps): LimChild {
   const releaseBinding = (): void => {
     if (bindingId !== null) {
       const id = bindingId;
-      bindingId = null;
       hostMediaImage()?.unbind(id);
+      bindingId = null;
     }
   };
 
+  // Phase 2 (`Reactive`): unbind the media binding strictly BEFORE `destroyPicture` (Phase 2
+  // Picture) and `destroySlot` (Phase 3 Slot), preserving `bindingId` if `unbind` throws so
+  // subsequent retries via `scope.dispose()` / `flushDeferredDisposals()` succeed cleanly.
+  scope.onResourceDispose(NativeResourcePhase.Reactive, () => {
+    releaseBinding();
+  });
+
   // Phase 2 (`Picture`): destroy the reactive picture strictly AFTER `removeNode` (Phase 1b)
   // and strictly BEFORE `destroySlot` (Phase 3) so `SlotInUse` / `PictureInUse` can never trigger.
+  // Preserve `boundPicture` if `destroyPicture` throws so disposal retries recover cleanly.
   scope.onResourceDispose(NativeResourcePhase.Picture, () => {
     if (boundPicture !== null) {
       const pic = boundPicture;
-      boundPicture = null;
       skia().destroyPicture(pic);
+      boundPicture = null;
+      pictureSig(null);
     }
-  });
-
-  scope.onCleanup(() => {
-    releaseBinding();
   });
 
   const attachImage: NodeAttachment = (handle: NodeHandle) => {
@@ -118,12 +123,24 @@ export function Image(scope: Scope, props: ImageProps): LimChild {
     }
 
     return () => {
-      releaseBinding();
-      if (boundPicture !== null && !scope.closing && !scope.disposed) {
-        const pic = boundPicture;
-        boundPicture = null;
-        pictureSig(null);
-        deferDisposePicture(pic);
+      if (!scope.closing && !scope.disposed) {
+        let unbindErr: unknown = undefined;
+        let hasUnbindErr = false;
+        try {
+          releaseBinding();
+        } catch (err) {
+          unbindErr = err;
+          hasUnbindErr = true;
+        }
+        if (boundPicture !== null) {
+          const pic = boundPicture;
+          pictureSig(null);
+          deferDisposePicture(pic);
+          boundPicture = null;
+        }
+        if (hasUnbindErr) {
+          throw unbindErr;
+        }
       }
     };
   };

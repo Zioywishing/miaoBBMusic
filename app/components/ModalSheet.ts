@@ -1,13 +1,14 @@
 /**
  * Unified native overlay / modal / edge-sheet / lightbox container (`ModalSheet`).
  *
- * Strictly enforces `docs/motion-guidelines.md`:
+ * Strictly enforces `docs/motion-guidelines.md` driven purely by native `lim-motion` tweens
+ * and versioned `onSettled` completion callbacks (zero per-frame JS re-entry):
  * - `'dialog'`       : synced scrim fade + `scale 0.98 -> 1.0` + `translateY +8 -> 0 dp` + fade
- * - `'bottom-sheet'` : pure axial bottom-edge slide `translateY(sheetHeight * (1 - p))`, no scale
- * - `'side-sheet'`   : pure axial right-edge slide `translateX(sheetWidth * (1 - p))`, clipped
+ * - `'bottom-sheet'` : pure axial bottom-edge slide `translateY(sheetHeight -> 0)`, no scale
+ * - `'side-sheet'`   : pure axial right-edge slide `translateX(sheetWidth -> 0)`, clipped
  * - `'lightbox'`     : dark scrim + `scale 0.96 -> 1.0` + fade
  * - Independent `matrixSlot` & `opacitySlot` per instance (Invariant #3: layer isolation)
- * - In-flight retargeting from current progress (Invariant #4)
+ * - In-flight retargeting from current live tween state (Invariant #4)
  * - Exit geometry freeze + `HitMode.IgnoreSubtree` during closing (Invariant #2)
  * - `reducedMotion` snaps directly to terminal state (Invariant #5)
  *
@@ -20,14 +21,16 @@ import {
   SlotKind,
   skia,
   taffy,
-  type Matrix3,
   type SlotHandle,
   type TaffyStyle,
+  type Vec2,
+  type Vec4,
   type VisualSpec,
 } from '@lim/ui-core';
 import {
   LimNode,
   Show,
+  batch,
   createSlot,
   fixed,
   shallowArrayEqual,
@@ -39,7 +42,8 @@ import {
   type Scope,
 } from '@lim/signals-runtime';
 import { useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
-import { DURATION, easeCurve } from '../theme/motion';
+import { createMatrixTweenController, createScalarTweenController } from '../native/motion';
+import { DURATION } from '../theme/motion';
 import { color4f, type ThemePalette } from '../theme/tokens';
 
 export type ModalSheetVariant = 'dialog' | 'bottom-sheet' | 'side-sheet' | 'lightbox';
@@ -66,7 +70,6 @@ export interface ModalSheetProps {
 
 export interface ModalSheetHandle {
   readonly node: LimChild;
-  readonly sample: (nowMs: number) => boolean;
   readonly active: () => boolean;
   readonly isClosing: () => boolean;
   readonly progress: Accessor<number>;
@@ -86,62 +89,39 @@ interface FrozenSheetGeometry {
   readonly embedded: boolean;
 }
 
-const DIALOG_SCALE_DELTA = 0.02;
-const DIALOG_OFFSET_Y = 8;
-const LIGHTBOX_SCALE_DELTA = 0.04;
+const STANDARD_DURATION_SECS = DURATION.standard / 1000;
+const OPEN_MATRIX: Vec4 = [1, 1, 0, 0];
 const LIGHTBOX_SCRIM_HEX = '#000000e6';
-
-function clamp(v: number, min: number, max: number): number {
-  if (v < min) return min;
-  if (v > max) return max;
-  return v;
-}
+const IMMEDIATE_CLOSE_MIN_ALPHA = 0.01;
 
 function encodePresentationKey(key: string | number | undefined): string {
   return key === undefined ? 'default' : `${typeof key}:${String(key)}`;
 }
 
-function computeSheetMatrix(geom: FrozenSheetGeometry, progress: number): Matrix3 {
-  const clamped = clamp(progress, 0, 1);
-  const k = 1 - clamped;
-  if (k <= 0) {
-    return skia().Matrix.identity();
-  }
-
+function closedMatrixAndPivot(geom: FrozenSheetGeometry): {
+  readonly closed: Vec4;
+  readonly pivot: Vec2;
+} {
   switch (geom.variant) {
     case 'bottom-sheet':
-      return skia().Matrix.translate(0, geom.sheetHeight * k);
+      return { closed: [1, 1, 0, geom.sheetHeight], pivot: [0, 0] };
     case 'side-sheet':
-      return skia().Matrix.translate(geom.sheetWidth * k, 0);
-    case 'lightbox': {
-      const scale = 1 - LIGHTBOX_SCALE_DELTA * k;
-      const cx = geom.viewportWidth * 0.5;
-      const cy = geom.viewportHeight * 0.5;
-      return [scale, 0, cx * (1 - scale), 0, scale, cy * (1 - scale), 0, 0, 1];
-    }
-    case 'dialog': {
-      const scale = 1 - DIALOG_SCALE_DELTA * k;
-      const cx = geom.viewportWidth * 0.5;
-      const cy = geom.viewportHeight * 0.5;
-      return [
-        scale,
-        0,
-        cx * (1 - scale),
-        0,
-        scale,
-        cy * (1 - scale) + DIALOG_OFFSET_Y * k,
-        0,
-        0,
-        1,
-      ];
-    }
+      return { closed: [1, 1, geom.sheetWidth, 0], pivot: [0, 0] };
+    case 'lightbox':
+      return {
+        closed: [0.96, 0.96, 0, 0],
+        pivot: [geom.viewportWidth * 0.5, geom.viewportHeight * 0.5],
+      };
+    case 'dialog':
+      return {
+        closed: [0.98, 0.98, 0, 8],
+        pivot: [geom.viewportWidth * 0.5, geom.viewportHeight * 0.5],
+      };
   }
 }
 
 export function ModalSheet(scope: Scope, props: ModalSheetProps): ModalSheetHandle {
   const t = taffy();
-  const matrixSlotRef = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
-  const opacitySlotRef = createSlot(scope, SlotKind.Scalar, 0);
 
   const readGeometry = (): FrozenSheetGeometry => {
     const variant = props.variant();
@@ -164,36 +144,49 @@ export function ModalSheet(scope: Scope, props: ModalSheetProps): ModalSheetHand
     };
   };
 
+  const initialGeom = untrack(readGeometry);
+  const initialSpec = closedMatrixAndPivot(initialGeom);
+
+  const matrixSlotRef = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const opacitySlotRef = createSlot(scope, SlotKind.Scalar, 0);
+
+  const matrixTween = createMatrixTweenController(scope, matrixSlotRef.handle, {
+    pivot: initialSpec.pivot,
+    initial: initialSpec.closed,
+    curve: 'ease',
+    durationSecs: STANDARD_DURATION_SECS,
+  });
+  const opacityTween = createScalarTweenController(scope, opacitySlotRef.handle, {
+    initial: 0,
+    curve: 'ease',
+    durationSecs: STANDARD_DURATION_SECS,
+  });
+
   let phase: MotionPhase = 'closed';
-  let currentProgress = 0;
-  let originProgress = 0;
-  let startedAt: number | null = null;
-  let lastSampleNow: number | null = null;
   let activeKeyRaw: string | number | undefined = undefined;
   let hasActiveKey = false;
 
-  const progressSig = signal(0);
   const mountedKey = signal<string | null>(null);
   const closingSig = signal(false);
-  const frozenGeom = signal<FrozenSheetGeometry>(untrack(readGeometry));
+  const frozenGeom = signal<FrozenSheetGeometry>(initialGeom);
 
-  const resolveStartNow = (): number | null => {
-    if (props.nowMs === undefined) return null;
-    const raw = props.nowMs();
-    if (!Number.isFinite(raw)) return null;
-    return lastSampleNow !== null ? Math.max(raw, lastSampleNow) : raw;
+  const handleOpenSettled = (): void => {
+    if (scope.disposed || scope.closing) return;
+    if (phase === 'opening') {
+      phase = 'open';
+    }
   };
 
-  const applySlots = (progress: number, geom: FrozenSheetGeometry): void => {
-    const p = clamp(progress, 0, 1);
-    currentProgress = p;
-    progressSig(p);
-    if (!matrixSlotRef.disposed) {
-      matrixSlotRef.set(computeSheetMatrix(geom, p));
-    }
-    if (!opacitySlotRef.disposed) {
-      opacitySlotRef.set(p);
-    }
+  const handleCloseSettled = (): void => {
+    if (scope.disposed || scope.closing) return;
+    if (phase !== 'closing') return;
+    batch(() => {
+      phase = 'closed';
+      activeKeyRaw = undefined;
+      hasActiveKey = false;
+      closingSig(false);
+      mountedKey(null);
+    });
   };
 
   const syncTransition = (
@@ -206,38 +199,64 @@ export function ModalSheet(scope: Scope, props: ModalSheetProps): ModalSheetHand
       frozenGeom(nextGeom);
       const encoded = encodePresentationKey(nextKey);
       const keyChanged = hasActiveKey && !Object.is(activeKeyRaw, nextKey);
+      const { closed, pivot } = closedMatrixAndPivot(nextGeom);
 
       if (isReduced) {
         phase = 'open';
-        originProgress = 1;
-        startedAt = null;
         activeKeyRaw = nextKey;
         hasActiveKey = true;
         closingSig(false);
         mountedKey(encoded);
-        applySlots(1, nextGeom);
+        matrixTween.snap(OPEN_MATRIX, pivot);
+        opacityTween.snap(1);
         return;
       }
 
       if (phase === 'closed' || keyChanged) {
         phase = 'opening';
-        originProgress = 0;
-        startedAt = resolveStartNow();
         activeKeyRaw = nextKey;
         hasActiveKey = true;
         closingSig(false);
         mountedKey(encoded);
-        applySlots(0, nextGeom);
+        matrixTween.start(OPEN_MATRIX, {
+          durationSecs: STANDARD_DURATION_SECS,
+          curve: 'ease',
+          pivot,
+          from: closed,
+          reducedMotion: false,
+        });
+        opacityTween.start(
+          1,
+          {
+            durationSecs: STANDARD_DURATION_SECS,
+            curve: 'ease',
+            from: 0,
+            reducedMotion: false,
+          },
+          handleOpenSettled,
+        );
       } else if (phase === 'closing') {
-        // Interrupted exit: smoothly retarget from current in-flight progress back to 1.0.
+        // Interrupted exit: smoothly retarget from live tween state back to open.
         phase = 'opening';
-        originProgress = currentProgress;
-        startedAt = resolveStartNow();
         activeKeyRaw = nextKey;
         hasActiveKey = true;
         closingSig(false);
         mountedKey(encoded);
-        applySlots(currentProgress, nextGeom);
+        matrixTween.start(OPEN_MATRIX, {
+          durationSecs: STANDARD_DURATION_SECS,
+          curve: 'ease',
+          pivot,
+          reducedMotion: false,
+        });
+        opacityTween.start(
+          1,
+          {
+            durationSecs: STANDARD_DURATION_SECS,
+            curve: 'ease',
+            reducedMotion: false,
+          },
+          handleOpenSettled,
+        );
       }
       return;
     }
@@ -247,25 +266,43 @@ export function ModalSheet(scope: Scope, props: ModalSheetProps): ModalSheetHand
       return;
     }
 
+    const frozen = untrack(frozenGeom);
+    const { closed, pivot } = closedMatrixAndPivot(frozen);
+
     if (isReduced) {
       phase = 'closed';
-      originProgress = 0;
-      startedAt = null;
       activeKeyRaw = undefined;
       hasActiveKey = false;
       closingSig(false);
       mountedKey(null);
-      applySlots(0, untrack(frozenGeom));
+      matrixTween.snap(closed, pivot);
+      opacityTween.snap(0);
       return;
     }
 
     if (phase !== 'closing') {
       // Freeze sheet/dialog geometry for the entire 160 ms exit animation.
+      // Guard same-frame t=0 immediate close so exit freeze is never bypassed.
       phase = 'closing';
-      originProgress = currentProgress;
-      startedAt = resolveStartNow();
       closingSig(true);
-      applySlots(currentProgress, untrack(frozenGeom));
+      const curOpacity = opacityTween.current();
+      const fromOpacity = curOpacity <= 1e-4 ? IMMEDIATE_CLOSE_MIN_ALPHA : undefined;
+      matrixTween.start(closed, {
+        durationSecs: STANDARD_DURATION_SECS,
+        curve: 'ease',
+        pivot,
+        reducedMotion: false,
+      });
+      opacityTween.start(
+        0,
+        {
+          durationSecs: STANDARD_DURATION_SECS,
+          curve: 'ease',
+          ...(fromOpacity !== undefined ? { from: fromOpacity } : {}),
+          reducedMotion: false,
+        },
+        handleCloseSettled,
+      );
     }
   };
 
@@ -276,7 +313,8 @@ export function ModalSheet(scope: Scope, props: ModalSheetProps): ModalSheetHand
     if (initialOpen) {
       syncTransition(true, initialKey, initialReduced);
     } else {
-      applySlots(0, frozenGeom());
+      matrixTween.snap(initialSpec.closed, initialSpec.pivot);
+      opacityTween.snap(0);
     }
   });
 
@@ -306,68 +344,11 @@ export function ModalSheet(scope: Scope, props: ModalSheetProps): ModalSheetHand
       if (phase === 'opening' || phase === 'open') {
         const nextGeom = untrack(readGeometry);
         frozenGeom(nextGeom);
-        applySlots(currentProgress, nextGeom);
+        matrixTween.setPivot(closedMatrixAndPivot(nextGeom).pivot);
       }
     },
     { equals: shallowArrayEqual },
   );
-
-  const sample = (nowMs: number): boolean => {
-    if (scope.disposed || scope.closing) return false;
-    if (Number.isFinite(nowMs)) {
-      lastSampleNow = nowMs;
-    }
-    if (phase !== 'opening' && phase !== 'closing') {
-      return false;
-    }
-    if (untrack(() => props.reduced())) {
-      const target = phase === 'opening' ? 1 : 0;
-      phase = target === 1 ? 'open' : 'closed';
-      startedAt = null;
-      closingSig(false);
-      if (target === 0) {
-        activeKeyRaw = undefined;
-        hasActiveKey = false;
-        mountedKey(null);
-      }
-      applySlots(target, untrack(frozenGeom));
-      return false;
-    }
-
-    if (startedAt === null) {
-      startedAt = nowMs;
-    }
-    const elapsed = Math.max(0, nowMs - startedAt);
-    const done = elapsed >= DURATION.standard;
-    const eased = done ? 1 : easeCurve(elapsed / DURATION.standard);
-    const geom = untrack(frozenGeom);
-
-    if (phase === 'opening') {
-      const nextP = done ? 1 : originProgress + (1 - originProgress) * eased;
-      applySlots(nextP, geom);
-      if (done) {
-        phase = 'open';
-        startedAt = null;
-        return false;
-      }
-      return true;
-    }
-
-    // phase === 'closing'
-    const nextP = done ? 0 : originProgress * (1 - eased);
-    applySlots(nextP, geom);
-    if (done) {
-      phase = 'closed';
-      originProgress = 0;
-      startedAt = null;
-      activeKeyRaw = undefined;
-      hasActiveKey = false;
-      closingSig(false);
-      mountedKey(null);
-      return false;
-    }
-    return true;
-  };
 
   const node = Show({
     when: mountedKey,
@@ -580,10 +561,13 @@ export function ModalSheet(scope: Scope, props: ModalSheetProps): ModalSheetHand
 
   return {
     node,
-    sample,
-    active: () => phase === 'opening' || phase === 'closing',
+    active: () =>
+      phase === 'opening' ||
+      phase === 'closing' ||
+      opacityTween.isActive() ||
+      matrixTween.isActive(),
     isClosing: () => closingSig(),
-    progress: () => progressSig(),
+    progress: () => opacityTween.current(),
     matrixSlot: matrixSlotRef.handle,
     opacitySlot: opacitySlotRef.handle,
   };

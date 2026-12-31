@@ -14,7 +14,7 @@ import type {
 import {
   emitUiIntent,
   type AnchorBoxTuple,
-  type UiIntent,
+  type UiIntentEmitter,
   type WatchLaterActionIntent,
 } from '../../native/uiIntents';
 
@@ -116,7 +116,7 @@ export interface WatchLaterStore {
   openCleanMenu(anchor?: AnchorBoxTuple): void;
   openItem(index: number): void;
   openAuthor(mid: string): void;
-  removeItem(index: number): void;
+  removeItem(index: number, id?: string): void;
   openItemMenu(index: number, anchor?: AnchorBoxTuple): void;
   goLogin(): void;
 }
@@ -253,7 +253,7 @@ export function buildWatchLaterRows(
 
 export function createWatchLaterStore(
   initial?: WatchLaterProjection | null,
-  emitIntent: (intent: UiIntent) => void = emitUiIntent,
+  emitIntent: UiIntentEmitter = emitUiIntent,
   initialLoadFailure?: LoadFailure | null,
 ): WatchLaterStore {
   const gateSig = signal<LibraryGateProjection | null>(DEFAULT_WATCH_LATER_PROJECTION.gate);
@@ -464,15 +464,24 @@ export function createWatchLaterStore(
     emit({ kind: 'watchLaterAction', op: 'openAuthor', mid: trimmed });
   }
 
-  function removeItem(index: number): void {
+  function removeItem(index: number, id?: string): void {
     if (untrack(pendingSig)) {
       return;
     }
-    const item = findItem(index);
+    const item =
+      id !== undefined && id.length > 0
+        ? untrack(itemsSig).find((entry) => entry.id === id)
+        : findItem(index);
     if (item === undefined || !item.canRemove) {
       return;
     }
-    emit({ kind: 'watchLaterAction', op: 'removeItem', index: item.index });
+    const stableId = id !== undefined && id.length > 0 ? id : item.id;
+    emit({
+      kind: 'watchLaterAction',
+      op: 'removeItem',
+      index: item.index,
+      ...(stableId.length > 0 ? { id: stableId } : {}),
+    });
   }
 
   function openItemMenu(index: number, anchor?: AnchorBoxTuple): void {

@@ -589,6 +589,18 @@ pub(crate) fn resolve_login_action(op: &LoginActionOp, page: &Page) -> Action {
 // 3. Messages projection & action resolution
 // ---------------------------------------------------------------------------
 
+fn message_row_business_id(item: &Value) -> Option<String> {
+    let raw = decimal_id(&item["id"]);
+    if !raw.is_empty() {
+        return Some(raw);
+    }
+    let rpid = decimal_id(&item["target"]["rpid"]);
+    if !rpid.is_empty() {
+        return Some(format!("rpid:{rpid}"));
+    }
+    None
+}
+
 pub(crate) fn messages_projection(
     route: &Route,
     auth: &Value,
@@ -659,14 +671,7 @@ pub(crate) fn messages_projection(
                 })
             })
             .collect();
-        let row_id = {
-            let raw = decimal_id(&item["id"]);
-            if raw.is_empty() {
-                format!("{tab}:{index}")
-            } else {
-                raw
-            }
-        };
+        let row_id = message_row_business_id(item).unwrap_or_else(|| format!("{tab}:{index}"));
         items.push(json!({
             "index": index,
             "id": row_id,
@@ -735,11 +740,34 @@ pub(crate) fn resolve_message_action(op: &MessageActionOp, page: &Page) -> Actio
         MessageActionOp::Control {
             index,
             control_index,
+            item_id,
         } => {
-            let Some(binding) = page.messages.get(*index) else {
+            let items = list(&page.extra["items"]);
+            let resolved_index = if let Some(target_id) = item_id.as_deref().filter(|v| !v.is_empty())
+            {
+                if let Some(pos) = items
+                    .iter()
+                    .position(|item| message_row_business_id(item).as_deref() == Some(target_id))
+                {
+                    pos
+                } else if let Some((_, suffix)) = target_id.split_once(':')
+                    && let Ok(fallback_idx) = suffix.parse::<usize>()
+                    && fallback_idx == *index
+                    && items
+                        .get(*index)
+                        .is_some_and(|item| message_row_business_id(item).is_none())
+                {
+                    *index
+                } else {
+                    return Action::None;
+                }
+            } else {
+                *index
+            };
+            let Some(binding) = page.messages.get(resolved_index) else {
                 return Action::None;
             };
-            let Some(item) = list(&page.extra["items"]).get(*index) else {
+            let Some(item) = items.get(resolved_index) else {
                 return Action::None;
             };
             binding
@@ -1145,5 +1173,90 @@ mod tests {
         assert!(!serialized.contains("SESSDATA"));
         assert!(!serialized.contains("secretPath"));
         assert!(projected["avatarAsset"].as_str().unwrap().starts_with("m:"));
+    }
+
+    #[test]
+    fn message_control_resolves_by_stable_item_id_after_list_prepend() {
+        let binding: crate::library::MessageBinding = serde_json::from_value(json!({
+            "system": false,
+            "titleFallback": "",
+            "summary": "回复了你的评论",
+            "actor": "actor",
+            "body": "detail",
+            "cover": "detail",
+            "controls": [{
+                "action": "like",
+                "label": "赞",
+                "icon": "like",
+                "selectedLabel": "已赞",
+                "selectedIcon": "liked"
+            }],
+            "post": null,
+            "parent": true,
+            "root": true,
+            "includeOid": false,
+            "includeType": false
+        }))
+        .unwrap();
+
+        let mut page = Page::default();
+        page.messages = vec![binding.clone(), binding];
+        page.extra = json!({
+            "items": [
+                {
+                    "id": 2002,
+                    "actorName": "新评论者",
+                    "content": "新来的回复",
+                    "target": { "bvid": "BV1NEW", "aid": 22, "oidStr": "22", "replyType": 1, "rpid": 9002, "rootRpid": 9002, "liked": false }
+                },
+                {
+                    "id": 1001,
+                    "actorName": "原评论者",
+                    "content": "原来的回复",
+                    "target": { "bvid": "BV1OLD", "aid": 11, "oidStr": "11", "replyType": 1, "rpid": 9001, "rootRpid": 9001, "liked": false }
+                }
+            ]
+        });
+
+        let mut media = MediaImageStore::new();
+        let proj = messages_projection(
+            &Route::new("messages", json!({ "tab": "reply" })),
+            &json!({ "status": "authenticated" }),
+            &page,
+            &json!({}),
+            false,
+            false,
+            false,
+            false,
+            &mut media,
+        );
+        assert_eq!(proj["items"][0]["id"], "2002");
+        assert_eq!(proj["items"][1]["id"], "1001");
+
+        // Stale index=0 carrying item_id="1001" MUST like rpid 9001 (now at index 1), NOT 9002.
+        let liked = resolve_message_action(
+            &MessageActionOp::Control {
+                index: 0,
+                control_index: 0,
+                item_id: Some("1001".into()),
+            },
+            &page,
+        );
+        assert!(matches!(
+            liked,
+            Action::Run("comments.like", ref payload)
+                if payload["rpid"] == 9001 && payload["videoId"] == "BV1OLD" && payload["liked"] == true
+        ));
+
+        // Non-existent item_id returns Action::None instead of mutating row 0.
+        let missing = resolve_message_action(
+            &MessageActionOp::Control {
+                index: 0,
+                control_index: 0,
+                item_id: Some("9999".into()),
+            },
+            &page,
+        );
+        assert_eq!(missing, Action::None);
     }
 }

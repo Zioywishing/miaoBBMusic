@@ -162,10 +162,10 @@ export function createGlassEffects(scope: Scope): GlassEffectsHandle {
     },
     dispose() {
       if (disposed || rawId === null) return;
+      // Preserve handle on failure so subsequent disposal retries succeed cleanly.
+      api.destroyEffects(rawId);
       disposed = true;
-      const target = rawId;
       rawId = null;
-      api.destroyEffects(target);
     },
   };
 

@@ -236,6 +236,14 @@ impl Extensions {
         self.controller = Default::default();
     }
 
+    /// Drops the active sandboxed panel session and clears all cached panel
+    /// pictures from `panel_host` (called when leaving the plugin page or
+    /// tearing down a panel session).
+    pub fn clear_panel_host(&mut self, panel_host: &mut ExtensionPanelHostStore) {
+        self.release();
+        panel_host.clear_pictures();
+    }
+
     pub fn sync_panel(
         &mut self,
         id: &str,
@@ -482,15 +490,28 @@ impl Extensions {
             || self.state["loading"] == true
             || !self.state["items"].is_array();
         let mbx = self.state["mbx"] == true;
-        let has_panel = find(&self.state, id)
-            .is_some_and(|item| item["enabled"] == true && item["panel"] != false);
+        let Some(has_panel) =
+            find(&self.state, id).map(|item| item["enabled"] == true && item["panel"] != false)
+        else {
+            panel_host.clear_pictures();
+            return json!({
+                "pluginId": id,
+                "present": false,
+                "loading": loading,
+                "mbx": mbx,
+                "item": Value::Null,
+            });
+        };
 
+        panel_host.retain_only(Some(id));
         let panel_json = if has_panel {
             match self.render_panel_session(id, panel_width, dpr, dark, playing) {
                 PanelRenderState::Ready {
-                    frame, revision, ..
+                    frame,
+                    mount,
+                    revision,
                 } => {
-                    panel_host.set_picture(id, Some(frame.picture.clone()));
+                    panel_host.set_frame(id, mount, revision, Some(frame.picture.clone()));
                     let hits: Vec<Value> = frame
                         .hits
                         .iter()
@@ -523,33 +544,36 @@ impl Extensions {
                         "state": "ready",
                         "error": "",
                         "height": frame.height,
+                        "mount": mount,
                         "revision": revision,
                         "hits": hits,
                     })
                 }
                 PanelRenderState::Error(msg) => {
-                    panel_host.set_picture(id, None);
+                    panel_host.remove_picture(id);
                     json!({
                         "state": "error",
                         "error": msg,
                         "height": 0.0,
+                        "mount": "",
                         "revision": 0,
                         "hits": [],
                     })
                 }
                 PanelRenderState::Loading => {
-                    panel_host.set_picture(id, None);
+                    panel_host.remove_picture(id);
                     json!({
                         "state": "loading",
                         "error": "",
                         "height": 0.0,
+                        "mount": "",
                         "revision": 0,
                         "hits": [],
                     })
                 }
             }
         } else {
-            panel_host.set_picture(id, None);
+            panel_host.remove_picture(id);
             Value::Null
         };
 
@@ -965,7 +989,12 @@ impl Extensions {
                 arg["delta"] = json!(delta);
                 Action::Run("extension.move", arg)
             }
-            ExtensionActionOp::SetParam { id, index, value } => {
+            ExtensionActionOp::SetParam {
+                id,
+                index,
+                param_id,
+                value,
+            } => {
                 let Some(item) = find(&self.state, id) else {
                     return Action::None;
                 };
@@ -974,7 +1003,18 @@ impl Extensions {
                     return Action::None;
                 }
                 let params = list(&item["parameters"]);
-                let Some(param) = params.get(*index) else {
+                let resolved_index = if let Some(target_param_id) =
+                    param_id.as_deref().filter(|v| !v.is_empty())
+                {
+                    let Some(pos) = params.iter().position(|p| s(&p["id"]) == target_param_id)
+                    else {
+                        return Action::None;
+                    };
+                    pos
+                } else {
+                    *index
+                };
+                let Some(param) = params.get(resolved_index) else {
                     return Action::None;
                 };
                 let lo = param["min"].as_f64().unwrap_or(0.0);
@@ -986,9 +1026,13 @@ impl Extensions {
                 } else {
                     clamped
                 };
-                parameter(item, *index, quantized as f32)
+                parameter(item, resolved_index, quantized as f32)
             }
-            ExtensionActionOp::SetPreset { id, preset_index } => {
+            ExtensionActionOp::SetPreset {
+                id,
+                preset_index,
+                preset_label,
+            } => {
                 let Some(item) = find(&self.state, id) else {
                     return Action::None;
                 };
@@ -996,7 +1040,18 @@ impl Extensions {
                 if !ready {
                     return Action::None;
                 }
-                let Some(preset) = list(&item["presets"]).get(*preset_index) else {
+                let presets = list(&item["presets"]);
+                let preset = if let Some(target_label) =
+                    preset_label.as_deref().filter(|v| !v.is_empty())
+                {
+                    presets
+                        .get(*preset_index)
+                        .filter(|p| s(&p["label"]) == target_label)
+                        .or_else(|| presets.iter().find(|p| s(&p["label"]) == target_label))
+                } else {
+                    presets.get(*preset_index)
+                };
+                let Some(preset) = preset else {
                     return Action::None;
                 };
                 let mut arg = target(item);
@@ -1094,72 +1149,143 @@ impl Extensions {
                 }
                 Action::Menu(choices)
             }
-            ExtensionActionOp::PanelHit { id, hit_index } => {
-                let Some(item) = find(&self.state, id) else {
-                    return Action::None;
-                };
-                let ready = item["connected"] == true && item["stats"]["ready"] == true;
-                if !ready {
-                    return Action::None;
-                }
-                let Some(session) = &self.session else {
-                    return Action::None;
-                };
-                if !same(item, &session.key) {
-                    return Action::None;
-                }
-                let Some(hit) = session.frame.as_ref().and_then(|f| f.hits.get(*hit_index)) else {
-                    return Action::None;
-                };
-                let mut action = match &hit.action {
-                    Interaction::Set(index, value) => parameter(item, *index, *value),
-                    Interaction::Task(task_id) => task(item, task_id),
-                    Interaction::Message(data) => {
-                        let mut arg = target(item);
-                        arg["message"] = data.clone();
-                        Action::Run("extension.controller", arg)
-                    }
-                    Interaction::Cancel if item["running"] == true => {
-                        Action::Run("extension.cancel", target(item))
-                    }
-                    Interaction::Cancel | Interaction::Slider(_) => Action::None,
-                };
-                if let Action::Run(_, arg) = &mut action {
-                    arg["mount"] = session.mount.clone().into();
-                }
-                action
-            }
+            ExtensionActionOp::PanelHit {
+                id,
+                hit_index,
+                mount,
+                revision,
+            } => self.resolve_panel_hit_checked(id, *hit_index, mount.as_deref(), *revision),
             ExtensionActionOp::PanelSlider {
                 id,
                 hit_index,
                 value,
-            } => {
-                let Some(item) = find(&self.state, id) else {
-                    return Action::None;
-                };
-                let ready = item["connected"] == true && item["stats"]["ready"] == true;
-                if !ready {
-                    return Action::None;
-                }
-                let Some(session) = &self.session else {
-                    return Action::None;
-                };
-                if !same(item, &session.key) {
-                    return Action::None;
-                }
-                let Some(hit) = session.frame.as_ref().and_then(|f| f.hits.get(*hit_index)) else {
-                    return Action::None;
-                };
-                let Interaction::Slider(param_index) = hit.action else {
-                    return Action::None;
-                };
-                let mut action = parameter(item, param_index, *value);
-                if let Action::Run(_, arg) = &mut action {
-                    arg["mount"] = session.mount.clone().into();
-                }
-                action
-            }
+                mount,
+                param_index,
+            } => self.resolve_panel_slider_checked(
+                id,
+                *hit_index,
+                mount.as_deref(),
+                *param_index,
+                *value,
+            ),
         }
+    }
+
+    /// Resolves a declarative panel click hit against the active sandboxed
+    /// session, rejecting stale clicks whose `(mount, revision)` no longer
+    /// matches the currently mounted frame.
+    pub(crate) fn resolve_panel_hit_checked(
+        &self,
+        id: &str,
+        hit_index: usize,
+        mount: Option<&str>,
+        revision: Option<u64>,
+    ) -> Action {
+        let Some(item) = find(&self.state, id) else {
+            return Action::None;
+        };
+        let ready = item["connected"] == true && item["stats"]["ready"] == true;
+        if !ready {
+            return Action::None;
+        }
+        let Some(session) = &self.session else {
+            return Action::None;
+        };
+        if !same(item, &session.key) {
+            return Action::None;
+        }
+        if let Some(expected_mount) = mount
+            && expected_mount != session.mount
+        {
+            return Action::None;
+        }
+        if let Some(expected_rev) = revision
+            && expected_rev != session.revision
+        {
+            return Action::None;
+        }
+        let Some(hit) = session.frame.as_ref().and_then(|f| f.hits.get(hit_index)) else {
+            return Action::None;
+        };
+        let mut action = match &hit.action {
+            Interaction::Set(index, value) => parameter(item, *index, *value),
+            Interaction::Task(task_id) => task(item, task_id),
+            Interaction::Message(data) => {
+                let mut arg = target(item);
+                arg["message"] = data.clone();
+                Action::Run("extension.controller", arg)
+            }
+            Interaction::Cancel if item["running"] == true => {
+                Action::Run("extension.cancel", target(item))
+            }
+            Interaction::Cancel | Interaction::Slider(_) => Action::None,
+        };
+        if let Action::Run(_, arg) = &mut action {
+            arg["mount"] = session.mount.clone().into();
+        }
+        action
+    }
+
+    /// Resolves a continuous panel slider drag update against the active
+    /// sandboxed session. Checks `mount` (and `param_index` when provided) so
+    /// switching or remounting rejects stale drags while `revision` bumps from
+    /// parameter feedback never interrupt an ongoing drag.
+    pub(crate) fn resolve_panel_slider_checked(
+        &self,
+        id: &str,
+        hit_index: usize,
+        mount: Option<&str>,
+        param_index: Option<usize>,
+        value: f32,
+    ) -> Action {
+        let Some(item) = find(&self.state, id) else {
+            return Action::None;
+        };
+        let ready = item["connected"] == true && item["stats"]["ready"] == true;
+        if !ready {
+            return Action::None;
+        }
+        let Some(session) = &self.session else {
+            return Action::None;
+        };
+        if !same(item, &session.key) {
+            return Action::None;
+        }
+        if let Some(expected_mount) = mount
+            && expected_mount != session.mount
+        {
+            return Action::None;
+        }
+        let Some(frame) = session.frame.as_ref() else {
+            return Action::None;
+        };
+        let resolved_param = match param_index {
+            Some(expected_param) => {
+                let matches_slider = frame.hits.get(hit_index).is_some_and(|h| {
+                    matches!(h.action, Interaction::Slider(p) if p == expected_param)
+                }) || frame
+                    .hits
+                    .iter()
+                    .any(|h| matches!(h.action, Interaction::Slider(p) if p == expected_param));
+                if matches_slider {
+                    expected_param
+                } else {
+                    return Action::None;
+                }
+            }
+            None => match frame.hits.get(hit_index) {
+                Some(hit) => match hit.action {
+                    Interaction::Slider(p) => p,
+                    _ => return Action::None,
+                },
+                None => return Action::None,
+            },
+        };
+        let mut action = parameter(item, resolved_param, value);
+        if let Action::Run(_, arg) = &mut action {
+            arg["mount"] = session.mount.clone().into();
+        }
+        action
     }
 }
 
@@ -1322,6 +1448,7 @@ mod tests {
             ext.resolve_intent(&ExtensionActionOp::SetParam {
                 id: "test.external".into(),
                 index: 0,
+                param_id: Some("bypass".into()),
                 value: 0.0,
             }),
             Action::None,
@@ -1355,9 +1482,287 @@ mod tests {
             ext.resolve_intent(&ExtensionActionOp::SetParam {
                 id: "test.external".into(),
                 index: 0,
+                param_id: Some("bypass".into()),
                 value: 0.0,
             }),
             Action::Run("extension.set", v) if v["index"] == 0 && v["value"] == 0.0
         ));
+    }
+
+    const INTERACTIVE_PANEL_SCRIPT: &str = r#"
+      const { engine: e, taffy: t } = __lim_core;
+      const px = t.Dimension.length, inset = t.LengthPercentageAuto.length;
+      const place = (x, y, w, h) => ({
+        position: t.Position.Absolute,
+        inset: { left: inset(x), top: inset(y) },
+        size: { width: px(w), height: px(h) },
+      });
+      let sliderNode, btnNode;
+      __mbxMountPanel((vp, root, s, w) => {
+        if (!sliderNode) {
+          sliderNode = e.createNode(vp);
+          btnNode = e.createNode(vp);
+          e.insertBefore(root, sliderNode, null);
+          e.insertBefore(root, btnNode, null);
+        }
+        e.setStyle(sliderNode, place(10, 4, Math.max(40, w - 20), 20));
+        e.setStyle(btnNode, place(10, 30, 120, 24));
+        const shifted = s.values[0] >= 0.7;
+        return {
+          height: 60,
+          hits: shifted
+            ? [
+                { node: btnNode, action: { kind: 'task', id: 'runB' } },
+                { node: sliderNode, action: { kind: 'slider', index: 0 } },
+              ]
+            : [
+                { node: sliderNode, action: { kind: 'slider', index: 0 } },
+                { node: btnNode, action: { kind: 'task', id: 'runA' } },
+              ],
+        };
+      });
+    "#;
+
+    fn ready_panel_item(id: &str, v0: f64) -> Value {
+        json!({
+            "id": id,
+            "revision": "signed-1",
+            "name": id,
+            "author": "A",
+            "version": "1.0",
+            "enabled": true,
+            "connected": true,
+            "panel": true,
+            "stats": { "ready": true },
+            "values": [v0, 0.25],
+            "parameters": [
+                { "id": "gain", "label": "增益" },
+                { "id": "mix", "label": "混合" }
+            ],
+            "tasks": [
+                { "id": "runA", "label": "运行 A" },
+                { "id": "runB", "label": "运行 B" }
+            ]
+        })
+    }
+
+    #[test]
+    fn detail_projection_publishes_mount_and_evicts_stale_panel_pictures() {
+        let mut ext = Extensions::default();
+        let mut panel_host = ExtensionPanelHostStore::new();
+        ext.update(json!({
+            "items": [ready_panel_item("plugin.a", 0.4), ready_panel_item("plugin.b", 0.4)]
+        }));
+
+        assert!(ext.sync_panel("plugin.a", |_| Ok(INTERACTIVE_PANEL_SCRIPT.into())));
+        let detail_a = ext.detail_projection("plugin.a", 320.0, 1.0, false, false, &mut panel_host);
+        assert_eq!(detail_a["item"]["panel"]["state"], "ready");
+        assert_eq!(detail_a["item"]["panel"]["mount"], "1");
+        assert_eq!(detail_a["item"]["panel"]["revision"], 1);
+        assert_eq!(panel_host.cached_picture_count(), 1);
+
+        // Switching to plugin.b starts a new mount ("2") at revision 1 and evicts plugin.a's picture.
+        assert!(ext.sync_panel("plugin.b", |_| Ok(INTERACTIVE_PANEL_SCRIPT.into())));
+        let detail_b = ext.detail_projection("plugin.b", 320.0, 1.0, false, false, &mut panel_host);
+        assert_eq!(detail_b["item"]["panel"]["state"], "ready");
+        assert_eq!(detail_b["item"]["panel"]["mount"], "2");
+        assert_eq!(detail_b["item"]["panel"]["revision"], 1);
+        assert_eq!(panel_host.cached_picture_count(), 1);
+
+        // Missing plugin clears panel_host cache completely.
+        let missing = ext.detail_projection("plugin.missing", 320.0, 1.0, false, false, &mut panel_host);
+        assert_eq!(missing["present"], false);
+        assert_eq!(panel_host.cached_picture_count(), 0);
+
+        // Reloading and then clearing via clear_panel_host drops both session and cached pictures.
+        let _ = ext.detail_projection("plugin.b", 320.0, 1.0, false, false, &mut panel_host);
+        assert_eq!(panel_host.cached_picture_count(), 1);
+        ext.clear_panel_host(&mut panel_host);
+        assert!(ext.session.is_none());
+        assert_eq!(panel_host.cached_picture_count(), 0);
+    }
+
+    #[test]
+    fn stale_panel_hits_are_rejected_while_continuous_sliders_survive_revision_bumps() {
+        let mut ext = Extensions::default();
+        let mut panel_host = ExtensionPanelHostStore::new();
+        ext.update(json!({ "items": [ready_panel_item("plugin.a", 0.4)] }));
+        assert!(ext.sync_panel("plugin.a", |_| Ok(INTERACTIVE_PANEL_SCRIPT.into())));
+
+        let d1 = ext.detail_projection("plugin.a", 320.0, 1.0, false, false, &mut panel_host);
+        let mount1 = d1["item"]["panel"]["mount"].as_str().unwrap().to_owned();
+        let rev1 = d1["item"]["panel"]["revision"].as_u64().unwrap();
+        assert_eq!(mount1, "1");
+        assert_eq!(rev1, 1);
+
+        // Valid (mount1, rev1) hit triggers runA.
+        assert!(matches!(
+            ext.resolve_panel_hit_checked("plugin.a", 1, Some(&mount1), Some(rev1)),
+            Action::Run("extension.run", arg) if arg["task"] == "runA" && arg["mount"] == "1"
+        ));
+        // Wrong mount or wrong revision is strictly rejected.
+        assert_eq!(
+            ext.resolve_panel_hit_checked("plugin.a", 1, Some("999"), Some(rev1)),
+            Action::None
+        );
+        assert_eq!(
+            ext.resolve_panel_hit_checked("plugin.a", 1, Some(&mount1), Some(rev1 + 1)),
+            Action::None
+        );
+
+        // Parameter change re-renders panel under the SAME mount ("1"), bumping revision 1 -> 2
+        // and shifting hit indices ([Task("runB"), Slider(0)]).
+        ext.update(json!({ "items": [ready_panel_item("plugin.a", 0.8)] }));
+        let d2 = ext.detail_projection("plugin.a", 320.0, 1.0, false, false, &mut panel_host);
+        assert_eq!(d2["item"]["panel"]["mount"], "1");
+        assert_eq!(d2["item"]["panel"]["revision"], 2);
+
+        // Stale panelHit carrying rev1 is strictly rejected even though hit_index 0 is now clickable.
+        assert_eq!(
+            ext.resolve_panel_hit_checked("plugin.a", 0, Some(&mount1), Some(rev1)),
+            Action::None
+        );
+        assert_eq!(
+            ext.resolve_panel_hit_checked("plugin.a", 1, Some(&mount1), Some(rev1)),
+            Action::None
+        );
+        // Fresh (mount1, rev2) click on hit_index 0 triggers runB.
+        assert!(matches!(
+            ext.resolve_panel_hit_checked("plugin.a", 0, Some(&mount1), Some(2)),
+            Action::Run("extension.run", arg) if arg["task"] == "runB" && arg["mount"] == "1"
+        ));
+
+        // Continuous slider drag started on rev1 (hit_index=0, param_index=Some(0)) keeps working
+        // smoothly across rev1 -> rev2 even after hit_index shifted to 1!
+        assert!(matches!(
+            ext.resolve_panel_slider_checked("plugin.a", 0, Some(&mount1), Some(0), 0.75),
+            Action::Run("extension.set", arg)
+                if arg["index"] == 0 && arg["value"] == 0.75 && arg["mount"] == "1"
+        ));
+        assert!(matches!(
+            ext.resolve_panel_slider_checked("plugin.a", 1, Some(&mount1), Some(0), 0.9),
+            Action::Run("extension.set", arg)
+                if arg["index"] == 0 && arg["mount"] == "1"
+        ));
+        // Undeclared slider param_index is rejected.
+        assert_eq!(
+            ext.resolve_panel_slider_checked("plugin.a", 1, Some(&mount1), Some(1), 0.5),
+            Action::None
+        );
+
+        // After remounting (mount changes "1" -> "2"), old drag carrying mount="1" is rejected.
+        ext.clear_panel_host(&mut panel_host);
+        assert!(ext.sync_panel("plugin.a", |_| Ok(INTERACTIVE_PANEL_SCRIPT.into())));
+        let d3 = ext.detail_projection("plugin.a", 320.0, 1.0, false, false, &mut panel_host);
+        assert_eq!(d3["item"]["panel"]["mount"], "2");
+        assert_eq!(
+            ext.resolve_panel_slider_checked("plugin.a", 1, Some(&mount1), Some(0), 0.3),
+            Action::None
+        );
+        assert!(matches!(
+            ext.resolve_panel_slider_checked("plugin.a", 1, Some("2"), Some(0), 0.3),
+            Action::Run("extension.set", arg) if arg["index"] == 0 && arg["mount"] == "2"
+        ));
+
+        // Verify resolve_intent end-to-end forwarding of (mount, revision) & (mount, param_index).
+        assert_eq!(
+            ext.resolve_intent(&ExtensionActionOp::PanelHit {
+                id: "plugin.a".into(),
+                hit_index: 0,
+                mount: Some(mount1.clone()),
+                revision: Some(1),
+            }),
+            Action::None
+        );
+        assert!(matches!(
+            ext.resolve_intent(&ExtensionActionOp::PanelHit {
+                id: "plugin.a".into(),
+                hit_index: 0,
+                mount: Some("2".into()),
+                revision: Some(1),
+            }),
+            Action::Run("extension.run", arg) if arg["task"] == "runB" && arg["mount"] == "2"
+        ));
+        assert!(matches!(
+            ext.resolve_intent(&ExtensionActionOp::PanelSlider {
+                id: "plugin.a".into(),
+                hit_index: 0,
+                value: 0.65,
+                mount: Some("2".into()),
+                param_index: Some(0),
+            }),
+            Action::Run("extension.set", arg) if arg["index"] == 0 && arg["mount"] == "2"
+        ));
+    }
+
+    #[test]
+    fn set_param_and_set_preset_resolve_by_stable_identity_after_reorder_and_reject_missing() {
+        let mut ext = Extensions::default();
+        ext.update(json!({
+            "items": [{
+                "id": "demo.eq",
+                "revision": "signed-2",
+                "name": "十段均衡器",
+                "enabled": true,
+                "connected": true,
+                "panel": false,
+                "stats": { "ready": true },
+                "values": [0.5, 1.0],
+                // Parameters reordered: gain is now index 0, bypass is index 1.
+                "parameters": [
+                    { "id": "gain", "label": "主增益", "min": -12, "max": 12, "step": 3 },
+                    { "id": "bypass", "label": "开关", "min": 0, "max": 1, "step": 1 }
+                ],
+                // Presets reordered: "人声增强" is now index 0, "默认" is index 1.
+                "presets": [
+                    { "label": "人声增强", "values": { "gain": 0.75, "bypass": 1.0 } },
+                    { "label": "默认", "values": { "gain": 0.5, "bypass": 1.0 } }
+                ]
+            }]
+        }));
+
+        // Stale index=1 with param_id="gain" resolves to index 0 and quantizes with gain's step.
+        assert!(matches!(
+            ext.resolve_intent(&ExtensionActionOp::SetParam {
+                id: "demo.eq".into(),
+                index: 1,
+                param_id: Some("gain".into()),
+                value: 0.2,
+            }),
+            Action::Run("extension.set", arg)
+                if arg["index"] == 0 && (arg["value"].as_f64().unwrap() - 0.25).abs() < 1e-6
+        ));
+
+        // Unknown param_id must return Action::None rather than mutating the parameter at index 0.
+        assert_eq!(
+            ext.resolve_intent(&ExtensionActionOp::SetParam {
+                id: "demo.eq".into(),
+                index: 0,
+                param_id: Some("removed_param".into()),
+                value: 0.5,
+            }),
+            Action::None
+        );
+
+        // Stale preset_index=1 with preset_label="人声增强" applies "人声增强" (now at index 0).
+        assert!(matches!(
+            ext.resolve_intent(&ExtensionActionOp::SetPreset {
+                id: "demo.eq".into(),
+                preset_index: 1,
+                preset_label: Some("人声增强".into()),
+            }),
+            Action::Run("extension.setMany", arg)
+                if arg["values"] == json!({ "gain": 0.75, "bypass": 1.0 })
+        ));
+
+        // Unknown preset_label must return Action::None rather than applying index 0's preset.
+        assert_eq!(
+            ext.resolve_intent(&ExtensionActionOp::SetPreset {
+                id: "demo.eq".into(),
+                preset_index: 0,
+                preset_label: Some("不存在的预设".into()),
+            }),
+            Action::None
+        );
     }
 }

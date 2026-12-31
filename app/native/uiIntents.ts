@@ -100,6 +100,7 @@ export type MessageActionIntent =
       readonly op: 'control';
       readonly index: number;
       readonly controlIndex: number;
+      readonly itemId?: string | undefined;
     }
   | {
       readonly kind: 'messageAction';
@@ -160,6 +161,7 @@ export type ExtensionActionIntent =
       readonly op: 'setParam';
       readonly id: string;
       readonly index: number;
+      readonly paramId?: string | undefined;
       readonly value: number;
     }
   | {
@@ -167,6 +169,7 @@ export type ExtensionActionIntent =
       readonly op: 'setPreset';
       readonly id: string;
       readonly presetIndex: number;
+      readonly presetLabel?: string | undefined;
     }
   | {
       readonly kind: 'extensionAction';
@@ -197,6 +200,8 @@ export type ExtensionActionIntent =
       readonly op: 'panelHit';
       readonly id: string;
       readonly hitIndex: number;
+      readonly mount?: string | undefined;
+      readonly revision?: number | undefined;
     }
   | {
       readonly kind: 'extensionAction';
@@ -204,6 +209,8 @@ export type ExtensionActionIntent =
       readonly id: string;
       readonly hitIndex: number;
       readonly value: number;
+      readonly mount?: string | undefined;
+      readonly paramIndex?: number | undefined;
     };
 
 export type AnchorBoxTuple = readonly [x: number, y: number, width: number, height: number];
@@ -344,8 +351,14 @@ export type FavoritesActionIntent =
     }
   | {
       readonly kind: 'favoritesAction';
-      readonly op: 'openVideo' | 'removeVideo' | 'pickerToggle' | 'openSeason' | 'openEpisode';
+      readonly op: 'openVideo' | 'openSeason' | 'openEpisode';
       readonly index: number;
+    }
+  | {
+      readonly kind: 'favoritesAction';
+      readonly op: 'removeVideo' | 'pickerToggle';
+      readonly index: number;
+      readonly id?: string | undefined;
     }
   | { readonly kind: 'favoritesAction'; readonly op: 'openVideoAuthor'; readonly mid: string }
   | {
@@ -394,8 +407,14 @@ export type HistoryActionIntent =
     }
   | {
       readonly kind: 'historyAction';
-      readonly op: 'openItem' | 'removeItem';
+      readonly op: 'openItem';
       readonly index: number;
+    }
+  | {
+      readonly kind: 'historyAction';
+      readonly op: 'removeItem';
+      readonly index: number;
+      readonly id?: string | undefined;
     }
   | { readonly kind: 'historyAction'; readonly op: 'openAuthor'; readonly mid: string }
   | {
@@ -423,8 +442,14 @@ export type WatchLaterActionIntent =
     }
   | {
       readonly kind: 'watchLaterAction';
-      readonly op: 'openItem' | 'removeItem';
+      readonly op: 'openItem';
       readonly index: number;
+    }
+  | {
+      readonly kind: 'watchLaterAction';
+      readonly op: 'removeItem';
+      readonly index: number;
+      readonly id?: string | undefined;
     }
   | { readonly kind: 'watchLaterAction'; readonly op: 'openAuthor'; readonly mid: string }
   | {
@@ -466,8 +491,35 @@ export type UiIntent =
   | HistoryActionIntent
   | WatchLaterActionIntent;
 
+/**
+ * Unicode scalar character limits mirrored 1:1 with `src/bindings/ui_intents.rs`.
+ * Measured in Unicode code points (`countUnicodeChars` / Rust `text.chars().count()`),
+ * not UTF-8 bytes or UTF-16 code units.
+ */
+export const UI_INTENT_LIMITS = Object.freeze({
+  editDraft: 1024,
+  queryText: 512,
+  localQuery: 512,
+  cloudKeyword: 512,
+  historyQuery: 512,
+  searchKeyword: 512,
+  weeklyName: 512,
+  blockKeyword: 256,
+} as const);
+
+export type UiIntentEmitResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly code: 'TOO_LONG';
+      readonly field: string;
+      readonly maxChars: number;
+    };
+
+export type UiIntentEmitter = (intent: UiIntent) => unknown;
+
 export interface LimUiIntentsGlobal {
-  emit(intent: UiIntent): void;
+  emit(intent: UiIntent): UiIntentEmitResult | void;
 }
 
 interface UiIntentsGlobalScope {
@@ -476,15 +528,67 @@ interface UiIntentsGlobalScope {
 
 const g = globalThis as unknown as UiIntentsGlobalScope;
 
-let testSink: ((intent: UiIntent) => void) | null = null;
+let testSink: UiIntentEmitter | null = null;
 
-export function setTestUiIntentSink(fn: ((intent: UiIntent) => void) | null): void {
+export function countUnicodeChars(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length;) {
+    const cp = text.codePointAt(i)!;
+    i += cp > 0xffff ? 2 : 1;
+    count += 1;
+  }
+  return count;
+}
+
+export function clampUnicodeChars(text: string, maxChars: number): string {
+  if (maxChars <= 0) return '';
+  if (text.length <= maxChars) return text;
+  let count = 0;
+  let utf16Index = 0;
+  while (utf16Index < text.length && count < maxChars) {
+    const cp = text.codePointAt(utf16Index)!;
+    utf16Index += cp > 0xffff ? 2 : 1;
+    count += 1;
+  }
+  return utf16Index >= text.length ? text : text.slice(0, utf16Index);
+}
+
+export function isUiIntentEmitResult(value: unknown): value is UiIntentEmitResult {
+  if (typeof value !== 'object' || value === null || !('ok' in value)) {
+    return false;
+  }
+  const candidate = value as {
+    readonly ok?: unknown;
+    readonly code?: unknown;
+    readonly field?: unknown;
+    readonly maxChars?: unknown;
+  };
+  if (candidate.ok === true) {
+    return true;
+  }
+  return (
+    candidate.ok === false &&
+    candidate.code === 'TOO_LONG' &&
+    typeof candidate.field === 'string' &&
+    typeof candidate.maxChars === 'number'
+  );
+}
+
+export function setTestUiIntentSink(fn: UiIntentEmitter | null): void {
   testSink = fn;
 }
 
-export function emitUiIntent(intent: UiIntent): void {
+export function emitUiIntent(intent: UiIntent): UiIntentEmitResult {
+  let sinkResult: unknown;
   if (testSink !== null) {
-    testSink(intent);
+    sinkResult = testSink(intent);
   }
-  g.__lim_ui_intents?.emit(intent);
+  const hostResult: unknown = g.__lim_ui_intents?.emit(intent);
+  if (isUiIntentEmitResult(hostResult)) {
+    return hostResult;
+  }
+  if (isUiIntentEmitResult(sinkResult)) {
+    return sinkResult;
+  }
+  return { ok: true };
 }

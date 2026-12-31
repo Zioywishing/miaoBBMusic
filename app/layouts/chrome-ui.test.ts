@@ -9,6 +9,8 @@ import type {
   SlotHandle,
   SlotKindValue,
   TaffyStyleFull,
+  Vec2,
+  Vec4,
 } from '@lim/ui-core';
 import {
   createSlot,
@@ -23,6 +25,13 @@ import { createStrictMockLimCore } from '../../lim/bindings/js/signals-runtime/t
 import type { GlassBackdropSlots, GlassBackdropSpec, LimLiquidGlassGlobal } from '../native/glass';
 import { createAppInteractions } from '../native/interactions';
 import type { LimMediaImageGlobal } from '../native/mediaImage';
+import {
+  clearMotionSettledListeners,
+  dispatchMotionSettledEvents,
+  resetMockTweens,
+  stepMockTweens,
+  type LimMotionGlobal,
+} from '../native/motion';
 import { setTestUiIntentSink, type LimUiIntentsGlobal, type UiIntent } from '../native/uiIntents';
 import {
   computeDockGeometry,
@@ -39,6 +48,7 @@ interface TestGlobals {
   __lim_core?: LimCoreGlobal | undefined;
   __lim_liquid_glass?: LimLiquidGlassGlobal | undefined;
   __lim_media_image?: LimMediaImageGlobal | undefined;
+  __lim_motion?: LimMotionGlobal | undefined;
   __lim_ui_intents?: LimUiIntentsGlobal | undefined;
   __lim_interactions?: StandardInteractionBridge | undefined;
   __lim_text?: LimTextGlobal | undefined;
@@ -228,6 +238,161 @@ function installMockTextAndMedia(mock: ReturnType<typeof createStrictMockLimCore
   return { texts, boundImages, unboundImages };
 }
 
+function installFakeHostMotion() {
+  let nextId = 1;
+  let nextRunId = 1;
+  const scalarState = new Map<
+    number,
+    { value: number; target: number; active: boolean; runId: number }
+  >();
+  const matrixState = new Map<
+    number,
+    { value: Vec4; target: Vec4; pivot: Vec2; active: boolean; runId: number }
+  >();
+  const clocks = new Map<number, { running: boolean }>();
+  const startedScalarRuns: { controllerId: number; runId: number; target: number }[] = [];
+
+  const api: LimMotionGlobal = {
+    createSpring: () => nextId++,
+    setSpringTarget: () => {},
+    snapSpring: () => {},
+    impulseSpring: () => {},
+    destroySpring: () => {},
+    createLiquidLens: () => nextId++,
+    setLensTarget: () => {},
+    snapLens: () => {},
+    impulseLens: () => {},
+    destroyLiquidLens: () => {},
+    createHero: () => nextId++,
+    setHeroState: () => {},
+    impulseHero: () => {},
+    destroyHero: () => {},
+    createElastic: () => nextId++,
+    setElasticTarget: () => {},
+    impulseElastic: () => {},
+    snapElastic: () => {},
+    destroyElastic: () => {},
+    createClock: () => {
+      const id = nextId++;
+      clocks.set(id, { running: false });
+      return id;
+    },
+    setClockRunning: (id, running) => {
+      const c = clocks.get(id);
+      if (c) c.running = running;
+    },
+    destroyClock: (id) => {
+      clocks.delete(id);
+    },
+    createScalarTween: (_slot, params) => {
+      const id = nextId++;
+      const init = params?.initial ?? 0;
+      scalarState.set(id, { value: init, target: init, active: false, runId: 0 });
+      return id;
+    },
+    createMatrixTween: (_slot, params) => {
+      const id = nextId++;
+      const init: Vec4 = params?.initial ? [...params.initial] : [1, 1, 0, 0];
+      const pivot: Vec2 = params?.pivot ? [params.pivot[0], params.pivot[1]] : [0, 0];
+      matrixState.set(id, { value: init, target: init, pivot, active: false, runId: 0 });
+      return id;
+    },
+    startScalarTween: (id, target, opts) => {
+      const st = scalarState.get(id)!;
+      const runId = nextRunId++;
+      const from = opts?.from ?? st.value;
+      st.runId = runId;
+      if (opts?.reducedMotion || Math.abs(from - target) <= 1e-5) {
+        st.value = target;
+        st.target = target;
+        st.active = false;
+      } else {
+        st.value = from;
+        st.target = target;
+        st.active = true;
+      }
+      startedScalarRuns.push({ controllerId: id, runId, target });
+      return runId;
+    },
+    startMatrixTween: (id, target, opts) => {
+      const st = matrixState.get(id)!;
+      const runId = nextRunId++;
+      const from: Vec4 = opts?.from ? [...opts.from] : [...st.value];
+      if (opts?.pivot) st.pivot = [opts.pivot[0], opts.pivot[1]];
+      st.runId = runId;
+      if (opts?.reducedMotion) {
+        st.value = [...target];
+        st.target = [...target];
+        st.active = false;
+      } else {
+        st.value = from;
+        st.target = [...target];
+        st.active = true;
+      }
+      return runId;
+    },
+    snapScalarTween: (id, value) => {
+      const st = scalarState.get(id)!;
+      st.value = value;
+      st.target = value;
+      st.active = false;
+      st.runId = nextRunId++;
+    },
+    snapMatrixTween: (id, value, pivot) => {
+      const st = matrixState.get(id)!;
+      st.value = [...value];
+      st.target = [...value];
+      if (pivot) st.pivot = [pivot[0], pivot[1]];
+      st.active = false;
+      st.runId = nextRunId++;
+    },
+    setMatrixTweenPivot: (id, pivot) => {
+      const st = matrixState.get(id);
+      if (st) st.pivot = [pivot[0], pivot[1]];
+    },
+    cancelTween: (id) => {
+      const s = scalarState.get(id);
+      if (s) {
+        s.active = false;
+        s.runId = nextRunId++;
+      }
+      const m = matrixState.get(id);
+      if (m) {
+        m.active = false;
+        m.runId = nextRunId++;
+      }
+    },
+    destroyTween: (id) => {
+      scalarState.delete(id);
+      matrixState.delete(id);
+    },
+    getScalarTween: (id) => scalarState.get(id)?.value ?? 0,
+    getMatrixTween: (id) => matrixState.get(id)?.value ?? [1, 1, 0, 0],
+    isActive: (id) =>
+      scalarState.get(id)?.active ??
+      matrixState.get(id)?.active ??
+      clocks.get(id)?.running ??
+      false,
+    hasActiveAnimations: () =>
+      Array.from(scalarState.values()).some((s) => s.active) ||
+      Array.from(matrixState.values()).some((m) => m.active),
+    currentRunId: (id) => scalarState.get(id)?.runId ?? matrixState.get(id)?.runId ?? 0,
+  };
+
+  g.__lim_motion = api;
+  return {
+    startedScalarRuns,
+    settleAll(controllerId: number, runId: number) {
+      const s = scalarState.get(controllerId);
+      if (s && s.runId === runId) {
+        s.value = s.target;
+        s.active = false;
+      }
+      dispatchMotionSettledEvents([{ controllerId, runId }]);
+    },
+  };
+}
+
 function collectAllNodes(
   mock: ReturnType<typeof createStrictMockLimCore>,
   start: NodeHandle,
@@ -240,7 +405,10 @@ function collectAllNodes(
 }
 
 afterEach(() => {
+  resetMockTweens();
+  clearMotionSettledListeners();
   setTestUiIntentSink(null);
+  g.__lim_motion = undefined;
   g.__lim_liquid_glass = undefined;
   g.__lim_media_image = undefined;
   g.__lim_ui_intents = undefined;
@@ -343,7 +511,7 @@ describe('computeDockGeometry and resolveGlassMode', () => {
 });
 
 describe('NavigationBar', () => {
-  test('supports continuous horizontal/vertical drag, guards return-to-origin/out-of-bounds/search/cancel, and avoids Taffy relayout', () => {
+  test('supports continuous horizontal/vertical drag, Taffy Flex tabs, guards, and zero relayout/rerecording', () => {
     const { mock, root } = setupMockCore(390, 844, 2);
     const interactions = createAppInteractions();
     const intents: UiIntent[] = [];
@@ -363,13 +531,33 @@ describe('NavigationBar', () => {
 
     const navRoot = mock.core.engine.children(root)[0]!;
     const [trackWrapper, searchWrapper] = mock.core.engine.children(navRoot);
-    const [, trackFace] = mock.core.engine.children(trackWrapper!);
-    const [, searchFace] = mock.core.engine.children(searchWrapper!);
-    const tabNodes = mock.core.engine.children(trackFace!);
+    const trackChildren = mock.core.engine.children(trackWrapper!);
+    const searchChildren = mock.core.engine.children(searchWrapper!);
+    const trackFace = trackChildren[trackChildren.length - 1]!;
+    const searchFace = searchChildren[searchChildren.length - 1]!;
+    const tabNodes = mock.core.engine.children(trackFace);
     expect(tabNodes).toHaveLength(4);
 
-    // Clear style call tracking after initial mount to assert zero Taffy relayout on drag & tab switch.
+    // Track face uses Taffy Flexbox Row (phone) with 6dp padding; tabs use flexGrow: 1, flexBasis: 0, Relative.
+    const trackFaceStyle = mock.getNodeStyle(trackFace) as TaffyStyleFull;
+    expect(trackFaceStyle.display).toBe(mock.core.taffy.Display.Flex);
+    expect(trackFaceStyle.flexDirection).toBe(mock.core.taffy.FlexDirection.Row);
+    expect(trackFaceStyle.padding.left).toMatchObject({ value: 6 });
+    for (const tab of tabNodes) {
+      const st = mock.getNodeStyle(tab) as TaffyStyleFull;
+      expect(st.display).toBe(mock.core.taffy.Display.Flex);
+      expect(st.flexGrow).toBe(1);
+      expect(st.flexBasis).toMatchObject({ tag: 'length', value: 0 });
+      expect(st.position).toBe(mock.core.taffy.Position.Relative);
+    }
+
+    // Track recordPicture + setVisual + setStyle calls AFTER initial mount.
+    let recordPictureCount = 0;
+    mock.setOnRecordPictureHook(() => {
+      recordPictureCount++;
+    });
     mock.setStyleCalls.clear();
+    mock.setVisualCalls.clear();
 
     // 1. Horizontal continuous drag on phone: press tab 0 -> drag to tab 2 -> release navigates to 'messages'.
     const d = store.dock();
@@ -377,52 +565,77 @@ describe('NavigationBar', () => {
     const btn2X = d.buttons[2].x - d.track.x + d.buttons[2].width * 0.5; // 146
     const cy = d.track.height * 0.5; // 30
 
-    expect(interactions.bridge.resolveDragTarget([tabNodes[0]!, trackFace!])).toBe(trackFace!);
-    interactions.bridge.dispatchNodeDrag(trackFace!, btn0X, cy, DragPhase.Down);
+    expect(interactions.bridge.resolveDragTarget([tabNodes[0]!, trackFace])).toBe(trackFace);
+    interactions.bridge.dispatchNodeDrag(trackFace, btn0X, cy, DragPhase.Down);
     expect(handle.inspect().tracking).toBe(true);
 
-    interactions.bridge.dispatchNodeDrag(trackFace!, btn2X, cy, DragPhase.Move);
+    interactions.bridge.dispatchNodeDrag(trackFace, btn2X, cy, DragPhase.Move);
     expect(handle.inspect().position).toBeCloseTo(2, 3);
     expect(intents).toHaveLength(0); // Never switches until release!
 
-    interactions.bridge.dispatchNodeDrag(trackFace!, btn2X, cy, DragPhase.Up);
+    interactions.bridge.dispatchNodeDrag(trackFace, btn2X, cy, DragPhase.Up);
     expect(intents).toEqual([{ kind: 'go', route: 'messages' }]);
     expect(handle.inspect().tracking).toBe(false);
 
-    // Sync route to messages and assert ZERO setStyle calls during drag + tab switch.
+    // Sync route to messages (also flips contrast dark -> light) and step animations to settle.
+    store.sync(baseSyncInput({ route: 'messages', unread: 0 }));
+    flushAll();
+    stepMockTweens(0.08);
+    stepMockTweens(0.16);
+    stepMockTweens(0.16);
+    // ZERO Taffy relayout, ZERO SkPicture re-recording, ZERO setVisual during drag, tab switch, and contrast!
+    expect(recordPictureCount).toBe(0);
+    expect(mock.setStyleCalls.size).toBe(0);
+    expect(mock.setVisualCalls.size).toBe(0);
+
+    // Toggling unread count mounts the independent static red dot with 0 SkPicture re-recordings
+    // and 0 setStyle mutations on existing track/tab nodes.
+    const msgIconBox = mock.core.engine.children(tabNodes[2]!)[0]!;
+    expect(mock.core.engine.children(msgIconBox)).toHaveLength(1);
     store.sync(baseSyncInput({ route: 'messages', unread: 3 }));
     flushAll();
-    expect(mock.setStyleCalls.size).toBe(0);
+    expect(mock.core.engine.children(msgIconBox)).toHaveLength(2);
+    expect(recordPictureCount).toBe(0);
+    expect(mock.setStyleCalls.has(trackFace)).toBe(false);
+    expect(mock.setStyleCalls.has(tabNodes[2]!)).toBe(false);
+    mock.setStyleCalls.clear();
+    mock.setVisualCalls.clear();
 
     // 2. Drag away then drag BACK to original item (messages=2) -> keeps original page (zero intent).
     intents.length = 0;
-    interactions.bridge.dispatchNodeDrag(trackFace!, btn2X, cy, DragPhase.Down);
-    interactions.bridge.dispatchNodeDrag(trackFace!, btn0X, cy, DragPhase.Move);
+    interactions.bridge.dispatchNodeDrag(trackFace, btn2X, cy, DragPhase.Down);
+    interactions.bridge.dispatchNodeDrag(trackFace, btn0X, cy, DragPhase.Move);
     expect(handle.inspect().position).toBeCloseTo(0, 3);
-    interactions.bridge.dispatchNodeDrag(trackFace!, btn2X, cy, DragPhase.Move);
-    interactions.bridge.dispatchNodeDrag(trackFace!, btn2X, cy, DragPhase.Up);
+    interactions.bridge.dispatchNodeDrag(trackFace, btn2X, cy, DragPhase.Move);
+    interactions.bridge.dispatchNodeDrag(trackFace, btn2X, cy, DragPhase.Up);
     expect(intents).toHaveLength(0);
+    stepMockTweens(0.24);
+    expect(recordPictureCount).toBe(0);
+    expect(mock.setVisualCalls.size).toBe(0);
 
     // 3. Drag outside track onto the independent search button -> lens springs back, lift -> 0, release emits NOTHING.
     const searchLocalX = d.search.x - d.track.x + d.search.width * 0.5;
-    interactions.bridge.dispatchNodeDrag(trackFace!, btn2X, cy, DragPhase.Down);
-    interactions.bridge.dispatchNodeDrag(trackFace!, searchLocalX, cy, DragPhase.Move);
-    handle.sample(100);
-    handle.sample(240);
+    interactions.bridge.dispatchNodeDrag(trackFace, btn2X, cy, DragPhase.Down);
+    stepMockTweens(0.06);
+    interactions.bridge.dispatchNodeDrag(trackFace, searchLocalX, cy, DragPhase.Move);
+    stepMockTweens(0.14);
     expect(handle.inspect().lift).toBeCloseTo(0, 3);
     expect(handle.inspect().position).toBeLessThan(2.5);
-    interactions.bridge.dispatchNodeDrag(trackFace!, searchLocalX, cy, DragPhase.Up);
+    interactions.bridge.dispatchNodeDrag(trackFace, searchLocalX, cy, DragPhase.Up);
     expect(intents).toHaveLength(0);
+    stepMockTweens(0.24);
+    expect(recordPictureCount).toBe(0);
 
     // 4. Drag then system Cancel -> keeps original page, tracking false.
-    interactions.bridge.dispatchNodeDrag(trackFace!, btn2X, cy, DragPhase.Down);
-    interactions.bridge.dispatchNodeDrag(trackFace!, btn0X, cy, DragPhase.Move);
-    interactions.bridge.dispatchNodeDrag(trackFace!, btn0X, cy, DragPhase.Cancel);
+    interactions.bridge.dispatchNodeDrag(trackFace, btn2X, cy, DragPhase.Down);
+    interactions.bridge.dispatchNodeDrag(trackFace, btn0X, cy, DragPhase.Move);
+    interactions.bridge.dispatchNodeDrag(trackFace, btn0X, cy, DragPhase.Cancel);
     expect(handle.inspect().tracking).toBe(false);
     expect(intents).toHaveLength(0);
+    stepMockTweens(0.24);
 
     // 5. Independent click on search button emits `{ kind: 'go', route: 'search' }`.
-    interactions.bridge.dispatchNodeClick(searchFace!);
+    interactions.bridge.dispatchNodeClick(searchFace);
     expect(intents).toEqual([{ kind: 'go', route: 'search' }]);
 
     // 6. `separateSearch` hides independent search button and blocks clicks.
@@ -430,25 +643,29 @@ describe('NavigationBar', () => {
     store.sync(baseSyncInput({ route: 'home', fromRoute: 'search' }));
     flushAll();
     expect(store.separateSearch()).toBe(true);
-    expect(mock.getNodeVisual(searchFace!)?.hit).toBe(HitMode.IgnoreSubtree);
-    interactions.bridge.dispatchNodeClick(searchFace!);
+    expect(mock.getNodeVisual(searchFace)?.hit).toBe(HitMode.IgnoreSubtree);
+    interactions.bridge.dispatchNodeClick(searchFace);
     expect(intents).toHaveLength(0);
 
-    // 7. Wide vertical drag along side rail (tablet 1138).
+    // 7. Wide vertical drag along side rail (tablet 1138): trackFace switches to FlexDirection.Column.
     store.sync(
       baseSyncInput({ width: 1138, height: 711, safeTop: 0, safeBottom: 0, route: 'home' }),
     );
     flushAll();
+    const wideFaceStyle = mock.getNodeStyle(trackFace) as TaffyStyleFull;
+    expect(wideFaceStyle.flexDirection).toBe(mock.core.taffy.FlexDirection.Column);
+
     const wd = store.dock();
     expect(wd.phone).toBe(false);
     const wCx = wd.track.width * 0.5;
     const wBtn0Y = wd.buttons[0].y - wd.track.y + wd.buttons[0].height * 0.5;
     const wBtn3Y = wd.buttons[3].y - wd.track.y + wd.buttons[3].height * 0.5;
-    interactions.bridge.dispatchNodeDrag(trackFace!, wCx, wBtn0Y, DragPhase.Down);
-    interactions.bridge.dispatchNodeDrag(trackFace!, wCx, wBtn3Y, DragPhase.Move);
+    interactions.bridge.dispatchNodeDrag(trackFace, wCx, wBtn0Y, DragPhase.Down);
+    interactions.bridge.dispatchNodeDrag(trackFace, wCx, wBtn3Y, DragPhase.Move);
     expect(handle.inspect().position).toBeCloseTo(3, 3);
-    interactions.bridge.dispatchNodeDrag(trackFace!, wCx, wBtn3Y, DragPhase.Up);
+    interactions.bridge.dispatchNodeDrag(trackFace, wCx, wBtn3Y, DragPhase.Up);
     expect(intents).toEqual([{ kind: 'go', route: 'me' }]);
+    expect(recordPictureCount).toBe(0);
 
     app.unmount();
     flushDeferredDisposals();
@@ -536,7 +753,46 @@ describe('NavigationBar', () => {
     expect(firstSlot).toBeGreaterThan(firstEffects);
   });
 
-  test('synchronizes phone miniShiftSlot 1:1 with nav show/hide animation and honors reducedMotion', () => {
+  test('P1-07: independent retry-safe disposal survives transient destroyReactive failure on either filter', () => {
+    for (const failOnCallIndex of [1, 2] as const) {
+      const { mock, root } = setupMockCore(390, 844, 2);
+      const glass = installMockLiquidGlass(mock);
+      const interactions = createAppInteractions();
+      const store = createChromeStore(baseSyncInput({ glassMode: 'liquid' }));
+
+      const app = mountLimApp(
+        (s) => NavigationBar(s, { store, interactions: interactions.registry }).node,
+        { viewport: 0, root },
+      );
+      flushAll();
+      expect(mock.liveReactiveCount()).toBe(2);
+
+      // Inject a one-shot failure on either the 1st or 2nd destroyReactive call during unmount.
+      let destroyAttempts = 0;
+      const realDestroyReactive = mock.core.skia.destroyReactive.bind(mock.core.skia);
+      mock.core.skia.destroyReactive = (h) => {
+        destroyAttempts++;
+        if (destroyAttempts === failOnCallIndex) {
+          throw new Error(`Injected transient ReactiveInUse #${failOnCallIndex}`);
+        }
+        realDestroyReactive(h);
+      };
+
+      expect(() => app.unmount()).toThrow(`Injected transient ReactiveInUse #${failOnCallIndex}`);
+      // Because track & search filters have independent disposers, the OTHER filter succeeded!
+      expect(mock.liveReactiveCount()).toBe(1);
+
+      // Retry unmount once transient error clears -> surviving filter, effects & slots drop to 0!
+      mock.core.skia.destroyReactive = realDestroyReactive;
+      app.unmount();
+      flushDeferredDisposals();
+
+      expect(glass.liveEffects()).toBe(0);
+      assertZeroLeaks(mock);
+    }
+  });
+
+  test('synchronizes phone miniShiftSlot 1:1 with nav show/hide animation, zero mid-flight setVisual/recordPicture, and honors reducedMotion', () => {
     const { mock, root } = setupMockCore(390, 844, 2);
     const interactions = createAppInteractions();
     const store = createChromeStore(baseSyncInput({ route: 'home', safeBottom: 16 }));
@@ -551,6 +807,11 @@ describe('NavigationBar', () => {
     );
     flushAll();
 
+    let recordCount = 0;
+    mock.setOnRecordPictureHook(() => {
+      recordCount++;
+    });
+
     // At rest on primary route: shown = 1, navShift = identity, miniShift = identity.
     expect(handle.inspect().shown).toBe(1);
     expect(mock.core.engine.getSlot(handle.navShiftSlot)).toEqual([1, 0, 0, 0, 1, 0, 0, 0, 1]);
@@ -559,13 +820,17 @@ describe('NavigationBar', () => {
     // Navigate to secondary route ('detail'): nav hides over 240ms and miniShift immediately compensates -72dp!
     const lift = store.dock().track.height + 12; // 72
     store.sync(baseSyncInput({ route: 'detail', safeBottom: 16 }));
+    flushAll();
     expect(handle.active()).toBe(true);
     const immediateMiniShift = mock.core.engine.getSlot(handle.miniShiftSlot) as Matrix3;
     expect(immediateMiniShift[5]).toBeCloseTo(-lift, 3);
 
-    // Anchor at t=1000, step halfway at t=1120 -> nav shifts down +(104+16)*(1-shown), miniShift = -lift*shown.
-    expect(handle.sample(1000)).toBe(true);
-    expect(handle.sample(1120)).toBe(true);
+    // Clear visual tracking right as animation starts to assert ZERO mid-animation setVisual (踩坑备忘 #12).
+    mock.setVisualCalls.clear();
+    mock.setStyleCalls.clear();
+
+    // Step halfway (120 ms) -> nav shifts down +(104+16)*(1-shown), miniShift = -lift*shown.
+    expect(stepMockTweens(0.12)).toBe(true);
     const midShown = handle.inspect().shown;
     expect(midShown).toBeGreaterThan(0);
     expect(midShown).toBeLessThan(1);
@@ -573,39 +838,51 @@ describe('NavigationBar', () => {
     const midMini = mock.core.engine.getSlot(handle.miniShiftSlot) as Matrix3;
     expect(midNav[5]).toBeCloseTo((104 + 16) * (1 - midShown), 3);
     expect(midMini[5]).toBeCloseTo(-lift * midShown, 3);
+    expect(mock.setVisualCalls.size).toBe(0);
+    expect(mock.setStyleCalls.size).toBe(0);
 
-    // Finish at t=1240 -> shown = 0, nav hidden offscreen, miniShift settled to 0.
-    expect(handle.sample(1240)).toBe(false);
+    // Finish at 240 ms -> onSettled snaps nav offscreen (-32768), miniShift settled to 0, STILL 0 setVisual!
+    expect(stepMockTweens(0.12)).toBe(false);
+    expect(handle.active()).toBe(false);
     expect(handle.inspect().shown).toBe(0);
     expect((mock.core.engine.getSlot(handle.navShiftSlot) as Matrix3)[2]).toBe(-32768);
     expect((mock.core.engine.getSlot(handle.miniShiftSlot) as Matrix3)[5]).toBeCloseTo(0, 4);
+    expect(mock.setVisualCalls.size).toBe(0);
+    expect(mock.setStyleCalls.size).toBe(0);
+    expect(recordCount).toBe(0);
 
     // Return to primary route ('home') -> miniShift starts at +lift and glides to 0 as shown goes 0 -> 1.
     store.sync(baseSyncInput({ route: 'home', safeBottom: 16 }));
+    flushAll();
     expect((mock.core.engine.getSlot(handle.miniShiftSlot) as Matrix3)[5]).toBeCloseTo(lift, 3);
-    handle.sample(2000);
-    handle.sample(2120);
+    mock.setVisualCalls.clear();
+    stepMockTweens(0.12);
     const backShown = handle.inspect().shown;
     expect((mock.core.engine.getSlot(handle.miniShiftSlot) as Matrix3)[5]).toBeCloseTo(
       lift * (1 - backShown),
       3,
     );
+    expect(mock.setVisualCalls.size).toBe(0);
 
     // Wide rail slides left on hide, leaving miniShiftSlot identity.
     store.sync(
       baseSyncInput({ width: 1138, height: 711, safeLeft: 10, safeBottom: 0, route: 'home' }),
     );
-    handle.sample(3000);
-    handle.sample(3240);
+    flushAll();
+    stepMockTweens(0.24);
     store.sync(
       baseSyncInput({ width: 1138, height: 711, safeLeft: 10, safeBottom: 0, route: 'detail' }),
     );
-    handle.sample(4000);
-    handle.sample(4120);
+    flushAll();
+    mock.setVisualCalls.clear();
+    stepMockTweens(0.12);
     const wideShown = handle.inspect().shown;
     const wideNav = mock.core.engine.getSlot(handle.navShiftSlot) as Matrix3;
     expect(wideNav[2]).toBeCloseTo(-(24 + 84 + 10) * (1 - wideShown), 3);
     expect(mock.core.engine.getSlot(handle.miniShiftSlot)).toEqual([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    stepMockTweens(0.12);
+    expect(mock.setVisualCalls.size).toBe(0);
+    expect(recordCount).toBe(0);
 
     // reducedMotion jumps immediately to final state with zero active animations.
     store.sync(baseSyncInput({ route: 'home', reduced: true }));
@@ -757,7 +1034,7 @@ describe('TopBar', () => {
 });
 
 describe('MiniPlayer', () => {
-  test('renders phone/wide geometry & controlsEvent button sets, handles restore & control intents', () => {
+  test('uses internal Taffy Flexbox layout, renders phone/wide controls, handles intents and loading pulse clock', () => {
     const { mock, root } = setupMockCore(390, 844, 2);
     const { texts, boundImages } = installMockTextAndMedia(mock);
     const interactions = createAppInteractions();
@@ -785,8 +1062,11 @@ describe('MiniPlayer', () => {
     const inner = mock.core.engine.children(outer)[0]!;
     const card = mock.core.engine.children(inner)[0]!;
 
-    // Phone: 308 x 72, radius 36, no outer border overlay, 3 buttons (pause, queue, close) at 44dp.
+    // Phone: 308 x 72, Flex Row card, radius 36, no outer border overlay, 3 buttons (pause, queue, close) at 44dp.
     const cardStyle = mock.getNodeStyle(card) as TaffyStyleFull;
+    expect(cardStyle.display).toBe(mock.core.taffy.Display.Flex);
+    expect(cardStyle.flexDirection).toBe(mock.core.taffy.FlexDirection.Row);
+    expect(cardStyle.alignItems).toBe(mock.core.taffy.AlignItems.Center);
     expect(cardStyle.size.width).toMatchObject({ value: 308 });
     expect(cardStyle.size.height).toMatchObject({ value: 72 });
     const cardVis = mock.getNodeVisual(card)!;
@@ -796,18 +1076,43 @@ describe('MiniPlayer', () => {
     expect(texts.some((p) => p.text === '海阔天空')).toBe(true);
     expect(texts.some((p) => p.text === 'Beyond')).toBe(true);
 
-    // Card children: [railBase, railFill, mainClip, mainHit, controlsRow].
+    // Card children: [railBase, railFill, mainArea (Flex growing), controlsRow (Flex shrink=0)].
     const cardChildren = mock.core.engine.children(card);
-    const mainHit = cardChildren[3]!;
-    const controlsRow = cardChildren[4]!;
+    expect(cardChildren).toHaveLength(4);
+    const mainArea = cardChildren[2]!;
+    const controlsRow = cardChildren[3]!;
+    const mainAreaStyle = mock.getNodeStyle(mainArea) as TaffyStyleFull;
+    expect(mainAreaStyle.display).toBe(mock.core.taffy.Display.Flex);
+    expect(mainAreaStyle.flexGrow).toBe(1);
+    expect(mainAreaStyle.flexShrink).toBe(1);
+    expect(mainAreaStyle.minSize.width).toMatchObject({ value: 0 });
+    const controlsRowStyle = mock.getNodeStyle(controlsRow) as TaffyStyleFull;
+    expect(controlsRowStyle.display).toBe(mock.core.taffy.Display.Flex);
+    expect(controlsRowStyle.flexShrink).toBe(0);
+
     const phoneButtons = mock.core.engine.children(controlsRow);
     expect(phoneButtons).toHaveLength(3);
     expect((mock.getNodeStyle(phoneButtons[0]!) as TaffyStyleFull).size.width).toMatchObject({
       value: 44,
     });
 
+    // Steady-state non-loading has ZERO active animations / clocks and zero compiled pulse shaders!
+    expect(miniHandle.active()).toBe(false);
+    expect(mock.liveEffectCount()).toBe(0);
+
+    // Loading state activates ClockController; turning off loading or enabling reducedMotion stops it cleanly.
+    store.sync(baseSyncInput({ mini: baseMini({ loading: true }) }));
+    flushAll();
+    expect(miniHandle.active()).toBe(true);
+    store.sync(baseSyncInput({ mini: baseMini({ loading: true }), reduced: true }));
+    flushAll();
+    expect(miniHandle.active()).toBe(false);
+    store.sync(baseSyncInput({ mini: baseMini({ loading: false }), reduced: false }));
+    flushAll();
+    expect(miniHandle.active()).toBe(false);
+
     // Click main area -> restore player.
-    interactions.bridge.dispatchNodeClick(mainHit);
+    interactions.bridge.dispatchNodeClick(mainArea);
     expect(intents).toEqual([{ kind: 'go', route: 'player' }]);
 
     // Click pause, queue, close buttons.
@@ -889,55 +1194,52 @@ describe('MiniPlayer', () => {
     const miniOuter = mock.core.engine.children(root)[1]!;
     const miniInner = mock.core.engine.children(miniOuter)[0]!;
     const card = mock.core.engine.children(miniInner)[0]!;
-    const [, , mainClip, mainHit] = mock.core.engine.children(card);
-    const mainSlide = mock.core.engine.children(mainClip!)[0]!;
-    const dragSlot = mock.getNodeVisual(mainSlide!)?.transform as SlotHandle<'matrix'>;
+    const mainArea = mock.core.engine.children(card)[2]!;
+    const mainSlide = mock.core.engine.children(mainArea)[0]!;
+    const dragSlot = mock.getNodeVisual(mainSlide)?.transform as SlotHandle<'matrix'>;
 
     // Inner layer binds navMiniShiftSlot directly.
     expect(mock.getNodeVisual(miniInner)?.transform).toBe(navHandle.miniShiftSlot);
 
     // 1. Horizontal swipe left >= 48dp clamps visual offset to [-36, 36], emits player.next, and rebounds in 160ms.
-    interactions.bridge.dispatchNodeDrag(mainHit!, 120, 30, DragPhase.Down);
-    interactions.bridge.dispatchNodeDrag(mainHit!, 10, 30, DragPhase.Move); // dx = -110 -> -110*0.4 = -44 -> clamped -36
+    interactions.bridge.dispatchNodeDrag(mainArea, 120, 30, DragPhase.Down);
+    interactions.bridge.dispatchNodeDrag(mainArea, 10, 30, DragPhase.Move); // dx = -110 -> -110*0.4 = -44 -> clamped -36
     expect((mock.core.engine.getSlot(dragSlot) as Matrix3)[2]).toBeCloseTo(-36, 3);
 
-    interactions.bridge.dispatchNodeDrag(mainHit!, 10, 30, DragPhase.Up);
+    interactions.bridge.dispatchNodeDrag(mainArea, 10, 30, DragPhase.Up);
     expect(intents).toEqual([{ kind: 'run', command: 'player.next' }]);
     expect(miniHandle.active()).toBe(true);
-    miniHandle.sample(1000);
-    miniHandle.sample(1080);
+    stepMockTweens(0.08);
     const midDragX = (mock.core.engine.getSlot(dragSlot) as Matrix3)[2];
     expect(midDragX).toBeGreaterThan(-36);
     expect(midDragX).toBeLessThan(0);
-    expect(miniHandle.sample(1160)).toBe(false);
+    expect(stepMockTweens(0.08)).toBe(false);
     expect((mock.core.engine.getSlot(dragSlot) as Matrix3)[2]).toBeCloseTo(0, 4);
 
     // 2. Horizontal swipe right >= 48dp emits player.prev; short swipe < 48dp emits nothing.
     intents.length = 0;
-    interactions.bridge.dispatchNodeDrag(mainHit!, 40, 30, DragPhase.Down);
-    interactions.bridge.dispatchNodeDrag(mainHit!, 100, 30, DragPhase.Move); // dx = +60 -> +24
+    interactions.bridge.dispatchNodeDrag(mainArea, 40, 30, DragPhase.Down);
+    interactions.bridge.dispatchNodeDrag(mainArea, 100, 30, DragPhase.Move); // dx = +60 -> +24
     expect((mock.core.engine.getSlot(dragSlot) as Matrix3)[2]).toBeCloseTo(24, 3);
-    interactions.bridge.dispatchNodeDrag(mainHit!, 100, 30, DragPhase.Up);
+    interactions.bridge.dispatchNodeDrag(mainArea, 100, 30, DragPhase.Up);
     expect(intents).toEqual([{ kind: 'run', command: 'player.prev' }]);
-    miniHandle.sample(2000);
-    miniHandle.sample(2160);
+    stepMockTweens(0.16);
 
     intents.length = 0;
-    interactions.bridge.dispatchNodeDrag(mainHit!, 80, 30, DragPhase.Down);
-    interactions.bridge.dispatchNodeDrag(mainHit!, 50, 30, DragPhase.Move); // dx = -30 < 48
-    interactions.bridge.dispatchNodeDrag(mainHit!, 50, 30, DragPhase.Up);
+    interactions.bridge.dispatchNodeDrag(mainArea, 80, 30, DragPhase.Down);
+    interactions.bridge.dispatchNodeDrag(mainArea, 50, 30, DragPhase.Move); // dx = -30 < 48
+    interactions.bridge.dispatchNodeDrag(mainArea, 50, 30, DragPhase.Up);
     expect(intents).toHaveLength(0);
-    miniHandle.sample(3000);
-    miniHandle.sample(3160);
+    stepMockTweens(0.16);
 
     // 3. Dormant mode shows '· 上次队列' and disables swipe offset/skip.
     store.sync(baseSyncInput({ mini: baseMini({ dormant: true }) }));
     flushAll();
     expect(texts.some((p) => p.text === '· 上次队列')).toBe(true);
-    interactions.bridge.dispatchNodeDrag(mainHit!, 120, 30, DragPhase.Down);
-    interactions.bridge.dispatchNodeDrag(mainHit!, 20, 30, DragPhase.Move);
+    interactions.bridge.dispatchNodeDrag(mainArea, 120, 30, DragPhase.Down);
+    interactions.bridge.dispatchNodeDrag(mainArea, 20, 30, DragPhase.Move);
     expect((mock.core.engine.getSlot(dragSlot) as Matrix3)[2]).toBe(0);
-    interactions.bridge.dispatchNodeDrag(mainHit!, 20, 30, DragPhase.Up);
+    interactions.bridge.dispatchNodeDrag(mainArea, 20, 30, DragPhase.Up);
     expect(intents).toHaveLength(0);
 
     // 4. Exit transition freezes the last snapshot during 160ms fade + 16dp travel and ignores hits.
@@ -954,11 +1256,10 @@ describe('MiniPlayer', () => {
 
     const outerMatrixSlot = mock.getNodeVisual(miniOuter)?.transform as SlotHandle<'matrix'>;
     const outerAlphaSlot = mock.getNodeVisual(miniOuter)?.layer?.opacity as SlotHandle<'scalar'>;
-    miniHandle.sample(4000);
     expect(mock.core.engine.getSlot(outerAlphaSlot)).toBeCloseTo(1, 3);
     expect((mock.core.engine.getSlot(outerMatrixSlot) as Matrix3)[5]).toBeCloseTo(0, 3);
 
-    miniHandle.sample(4044); // 44ms of 160ms -> ease ≈ 0.8 -> alpha ≈ 0.2, dy ≈ 12.8
+    stepMockTweens(0.044); // 44ms of 160ms -> ease ≈ 0.8 -> alpha ≈ 0.2, dy ≈ 12.8
     const midAlpha = mock.core.engine.getSlot(outerAlphaSlot) as number;
     expect(midAlpha).toBeGreaterThan(0.1);
     expect(midAlpha).toBeLessThan(0.35);
@@ -967,12 +1268,25 @@ describe('MiniPlayer', () => {
       2,
     );
 
-    // Finish exit at 4160ms -> snapshot unmounts cleanly.
-    expect(miniHandle.sample(4160)).toBe(false);
+    // Finish exit at 160ms -> onSettled unmounts snapshot cleanly.
+    expect(stepMockTweens(0.116)).toBe(false);
     flushAll();
+    expect(miniHandle.active()).toBe(false);
     expect(mock.core.engine.children(miniInner)).toHaveLength(0);
 
-    // 5. reducedMotion enters and exits immediately with zero active animations.
+    // 5. Same-frame t=0 immediate close enters exit freeze (踩坑备忘 #7) before unmounting on settle.
+    store.sync(baseSyncInput({ mini: baseMini({ title: '同帧闪关' }) }));
+    flushAll();
+    store.sync(baseSyncInput({ mini: null }));
+    flushAll();
+    expect(miniHandle.active()).toBe(true);
+    expect(mock.core.engine.children(miniInner)).toHaveLength(1);
+    stepMockTweens(0.16);
+    flushAll();
+    expect(miniHandle.active()).toBe(false);
+    expect(mock.core.engine.children(miniInner)).toHaveLength(0);
+
+    // 6. reducedMotion enters and exits immediately with zero active animations.
     store.sync(baseSyncInput({ reduced: true, mini: baseMini({ loading: true }) }));
     flushAll();
     expect(miniHandle.active()).toBe(false);
@@ -985,6 +1299,62 @@ describe('MiniPlayer', () => {
 
     // Assert every mounted node was cleaned up cleanly.
     expect(collectAllNodes(mock, root).length).toBeGreaterThan(1);
+    app.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
+  });
+
+  test('is immune to stale runId settled completion events after mid-close reopen', () => {
+    const { mock, root } = setupMockCore(390, 844, 2);
+    installMockTextAndMedia(mock);
+    const fakeMotion = installFakeHostMotion();
+    const interactions = createAppInteractions();
+
+    const store = createChromeStore(baseSyncInput({ mini: baseMini() }));
+    let miniHandle!: ReturnType<typeof MiniPlayer>;
+
+    const app = mountLimApp(
+      (s) => {
+        const navShift = createSlot(s, SlotKind.Matrix, mock.core.skia.Matrix.identity());
+        miniHandle = MiniPlayer(s, {
+          store,
+          interactions: interactions.registry,
+          navMiniShiftSlot: navShift.handle,
+        });
+        return miniHandle.node;
+      },
+      { viewport: 0, root },
+    );
+    flushAll();
+    expect(miniHandle.visible()).toBe(true);
+
+    // Begin closing -> captures close (controllerId, runId).
+    store.sync(baseSyncInput({ mini: null }));
+    flushAll();
+    const closeRun = fakeMotion.startedScalarRuns.find((r) => r.target === 0)!;
+    expect(closeRun).toBeDefined();
+
+    // Reopen BEFORE close finishes -> starts a new runId.
+    store.sync(baseSyncInput({ mini: baseMini({ title: '重开歌曲' }) }));
+    flushAll();
+    expect(miniHandle.visible()).toBe(true);
+
+    // Deliver stale close runId -> MUST NOT unmount the reopened MiniPlayer!
+    dispatchMotionSettledEvents([{ controllerId: closeRun.controllerId, runId: closeRun.runId }]);
+    flushAll();
+    expect(miniHandle.visible()).toBe(true);
+
+    // Deliver current open runId, then close properly and deliver the fresh close runId -> unmounts cleanly.
+    const openRun = fakeMotion.startedScalarRuns[fakeMotion.startedScalarRuns.length - 1]!;
+    fakeMotion.settleAll(openRun.controllerId, openRun.runId);
+    store.sync(baseSyncInput({ mini: null }));
+    flushAll();
+    const finalCloseRun = fakeMotion.startedScalarRuns[fakeMotion.startedScalarRuns.length - 1]!;
+    expect(finalCloseRun.target).toBe(0);
+    fakeMotion.settleAll(finalCloseRun.controllerId, finalCloseRun.runId);
+    flushAll();
+    expect(miniHandle.visible()).toBe(false);
+
     app.unmount();
     flushDeferredDisposals();
     assertZeroLeaks(mock);

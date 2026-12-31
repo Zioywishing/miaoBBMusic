@@ -698,7 +698,7 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
       SETTINGS_ACCOUNT_CARD_HEIGHT,
     );
     expect(harness.mock.getNodeVisual(accountCardNode)?.shape).toMatchObject({
-      kind: 'RRect',
+      kind: 'SelfRRect',
       radius: 20,
     });
     expect(harness.mock.getNodeVisual(accountCardNode)?.underlay?.[0]).toMatchObject({

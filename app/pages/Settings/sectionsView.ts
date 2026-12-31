@@ -6,7 +6,6 @@ import {
   Switch as ControlSwitch,
   computed,
   fixed,
-  signal,
   type Accessor,
   type LimChild,
   type Scope,
@@ -16,8 +15,6 @@ import {
   HitMode,
   taffy,
   type DrawOp,
-  type NodeHandle,
-  type NodeShape,
   type TaffyStyle,
   type TaffyStyleFull,
   type VisualSpec,
@@ -38,7 +35,6 @@ import {
   TextInput,
   type TextInputInstance,
 } from '../../components';
-import { observeNodeLayout } from '../../native/layoutMeasure';
 import type { AllowedSettingSelectKey } from '../../native/uiIntents';
 import {
   BLOCKLIST_LIMIT,
@@ -145,7 +141,6 @@ interface SelectPillProps {
 
 function SelectPillButton(scope: Scope, props: SelectPillProps): LimChild {
   const t = taffy();
-  const measured = signal<{ readonly width: number; readonly height: number } | null>(null);
 
   const interactive = useInteractive(scope, props.interactions, {
     onClick: () => {
@@ -183,47 +178,23 @@ function SelectPillButton(scope: Scope, props: SelectPillProps): LimChild {
     const disabled = props.disabled();
     const pressed = !disabled && interactive.pressed();
     const hovered = !disabled && !props.reduced() && interactive.hovered();
-    const h = props.height();
-    const box = measured();
-    const w = box?.width ?? 0;
-    const hasBounds = w > 0 && h > 0;
-    const radius = h * 0.5;
-
-    const shape: NodeShape = hasBounds
-      ? { kind: 'RRect', rect: { x: 0, y: 0, width: w, height: h }, radius }
-      : { kind: 'SelfBox' };
-
     const bgHex = hovered ? p.hover : p.soft;
-    const underlay: DrawOp[] = [{ op: 'shape', paint: { color: color4f(bgHex), antiAlias: true } }];
-    if (hasBounds && w > 1 && h > 1) {
-      underlay.push({
+    const underlay: DrawOp[] = [
+      { op: 'shape', paint: { color: color4f(bgHex), antiAlias: true } },
+      {
         op: 'shape',
-        geometry: {
-          kind: 'RRect',
-          rect: { x: 0.5, y: 0.5, width: w - 1, height: h - 1 },
-          radius: Math.max(0, radius - 0.5),
-        },
+        geometry: { kind: 'SelfRRect', radius: 9999, inset: 0.5 },
         paint: {
           style: 'Stroke',
           strokeWidth: 1,
           color: color4f(p.line),
           antiAlias: true,
         },
-      });
-    } else {
-      underlay.push({
-        op: 'shape',
-        paint: {
-          style: 'Stroke',
-          strokeWidth: 1,
-          color: color4f(p.line),
-          antiAlias: true,
-        },
-      });
-    }
+      },
+    ];
 
     const spec: VisualSpec = {
-      shape,
+      shape: { kind: 'SelfRRect', radius: 9999 },
       hit: HitMode.Auto,
       underlay,
     };
@@ -235,30 +206,11 @@ function SelectPillButton(scope: Scope, props: SelectPillProps): LimChild {
     return spec;
   };
 
-  let unobserveBtn: (() => void) | undefined;
   return LimNode(
     {
       style,
       visual,
       attach: interactive.attach,
-      onMountNode: (handle: NodeHandle) => {
-        unobserveBtn?.();
-        unobserveBtn = observeNodeLayout(handle, (box) => {
-          const prev = measured();
-          if (
-            prev === null ||
-            Math.abs(prev.width - box.width) > 0.25 ||
-            Math.abs(prev.height - box.height) > 0.25
-          ) {
-            measured(box);
-          }
-        });
-      },
-      onUnmountNode: () => {
-        unobserveBtn?.();
-        unobserveBtn = undefined;
-        measured(null);
-      },
     },
     Text(scope, {
       text: props.label,
@@ -1648,10 +1600,6 @@ export function SettingsDiagnosticsSection(scope: Scope, ctx: SettingsSectionRen
                   (() => {
                     const checkDisabled = computed(() => view().checking || ctx.store.pending());
                     const checkLabel = computed(() => (view().checking ? '检查中…' : '检查更新'));
-                    const checkMeasured = signal<{
-                      readonly width: number;
-                      readonly height: number;
-                    } | null>(null);
                     const checkInteractive = useInteractive(readyScope, ctx.interactions, {
                       onClick: () => {
                         if (!checkDisabled()) {
@@ -1668,7 +1616,6 @@ export function SettingsDiagnosticsSection(scope: Scope, ctx: SettingsSectionRen
                       }),
                     });
 
-                    let unobserveCheck: (() => void) | undefined;
                     return LimNode(
                       {
                         style: () => {
@@ -1692,20 +1639,6 @@ export function SettingsDiagnosticsSection(scope: Scope, ctx: SettingsSectionRen
                           const disabled = checkDisabled();
                           const pressed = !disabled && checkInteractive.pressed();
                           const hovered = !disabled && !ctx.reduced() && checkInteractive.hovered();
-                          const box = checkMeasured();
-                          const hasBounds = box !== null && box.width > 0 && box.height > 0;
-                          const radius = hasBounds
-                            ? Math.min(box.width, box.height) * 0.5
-                            : isTouch()
-                              ? 22
-                              : 15;
-                          const shape: NodeShape = hasBounds
-                            ? {
-                                kind: 'RRect',
-                                rect: { x: 0, y: 0, width: box.width, height: box.height },
-                                radius,
-                              }
-                            : { kind: 'SelfBox' };
                           const underlay: DrawOp[] = [
                             {
                               op: 'shape',
@@ -1716,20 +1649,7 @@ export function SettingsDiagnosticsSection(scope: Scope, ctx: SettingsSectionRen
                             },
                             {
                               op: 'shape',
-                              ...(hasBounds && box.width > 1 && box.height > 1
-                                ? {
-                                    geometry: {
-                                      kind: 'RRect' as const,
-                                      rect: {
-                                        x: 0.5,
-                                        y: 0.5,
-                                        width: box.width - 1,
-                                        height: box.height - 1,
-                                      },
-                                      radius: Math.max(0, radius - 0.5),
-                                    },
-                                  }
-                                : {}),
+                              geometry: { kind: 'SelfRRect', radius: 9999, inset: 0.5 },
                               paint: {
                                 style: 'Stroke',
                                 strokeWidth: 1,
@@ -1739,7 +1659,7 @@ export function SettingsDiagnosticsSection(scope: Scope, ctx: SettingsSectionRen
                             },
                           ];
                           const spec: VisualSpec = {
-                            shape,
+                            shape: { kind: 'SelfRRect', radius: 9999 },
                             hit: HitMode.Auto,
                             underlay,
                           };
@@ -1751,24 +1671,6 @@ export function SettingsDiagnosticsSection(scope: Scope, ctx: SettingsSectionRen
                           return spec;
                         },
                         attach: checkInteractive.attach,
-                        onMountNode: (handle: NodeHandle) => {
-                          unobserveCheck?.();
-                          unobserveCheck = observeNodeLayout(handle, (box) => {
-                            const prev = checkMeasured();
-                            if (
-                              prev === null ||
-                              Math.abs(prev.width - box.width) > 0.25 ||
-                              Math.abs(prev.height - box.height) > 0.25
-                            ) {
-                              checkMeasured(box);
-                            }
-                          });
-                        },
-                        onUnmountNode: () => {
-                          unobserveCheck?.();
-                          unobserveCheck = undefined;
-                          checkMeasured(null);
-                        },
                       },
                       Text(readyScope, {
                         text: checkLabel,
@@ -1972,7 +1874,6 @@ function RegexToggleCapsule(
   ctx: SettingsSectionRenderCtx,
 ): LimChild {
   const t = taffy();
-  const measured = signal<{ readonly width: number; readonly height: number } | null>(null);
 
   const capsuleInteractive = useInteractive(scope, ctx.interactions, {
     onClick: () => ctx.store.toggleDraftIsRegex(),
@@ -1983,28 +1884,11 @@ function RegexToggleCapsule(
 
   const visual = (): VisualSpec => {
     const p = ctx.palette();
-    const h = height();
-    const box = measured();
-    const w = box?.width ?? 0;
-    const hasBounds = w > 0 && h > 0;
-    const radius = h * 0.5;
-    const shape: NodeShape = hasBounds
-      ? { kind: 'RRect', rect: { x: 0, y: 0, width: w, height: h }, radius }
-      : { kind: 'SelfBox' };
-
     const underlay: DrawOp[] = [
       { op: 'shape', paint: { color: color4f(p.soft), antiAlias: true } },
       {
         op: 'shape',
-        ...(hasBounds && w > 1 && h > 1
-          ? {
-              geometry: {
-                kind: 'RRect' as const,
-                rect: { x: 0.5, y: 0.5, width: w - 1, height: h - 1 },
-                radius: Math.max(0, radius - 0.5),
-              },
-            }
-          : {}),
+        geometry: { kind: 'SelfRRect', radius: 9999, inset: 0.5 },
         paint: {
           style: 'Stroke',
           strokeWidth: 1,
@@ -2015,14 +1899,13 @@ function RegexToggleCapsule(
     ];
 
     return {
-      shape,
+      shape: { kind: 'SelfRRect', radius: 9999 },
       hit: HitMode.Auto,
       underlay,
       ...(capsuleInteractive.pressed() ? { layer: { opacity: 0.85 } } : {}),
     };
   };
 
-  let unobserveCapsule: (() => void) | undefined;
   return LimNode(
     {
       style: () => {
@@ -2039,24 +1922,6 @@ function RegexToggleCapsule(
       },
       visual,
       attach: capsuleInteractive.attach,
-      onMountNode: (handle: NodeHandle) => {
-        unobserveCapsule?.();
-        unobserveCapsule = observeNodeLayout(handle, (box) => {
-          const prev = measured();
-          if (
-            prev === null ||
-            Math.abs(prev.width - box.width) > 0.25 ||
-            Math.abs(prev.height - box.height) > 0.25
-          ) {
-            measured(box);
-          }
-        });
-      },
-      onUnmountNode: () => {
-        unobserveCapsule?.();
-        unobserveCapsule = undefined;
-        measured(null);
-      },
     },
     Text(scope, {
       text: fixed('正则'),
@@ -2089,7 +1954,6 @@ function KeywordRulePill(
   ctx: SettingsSectionRenderCtx,
 ): LimChild {
   const t = taffy();
-  const measured = signal<{ readonly width: number; readonly height: number } | null>(null);
 
   const closeInteractive = useInteractive(scope, ctx.interactions, {
     onClick: () => ctx.store.removeBlockKeyword(item().id),
@@ -2105,26 +1969,11 @@ function KeywordRulePill(
 
   const pillVisual = (): VisualSpec => {
     const p = ctx.palette();
-    const box = measured();
-    const hasBounds = box !== null && box.width > 0 && box.height > 0;
-    const radius = hasBounds ? Math.min(box.width, box.height) * 0.5 : 22;
-    const shape: NodeShape = hasBounds
-      ? { kind: 'RRect', rect: { x: 0, y: 0, width: box.width, height: box.height }, radius }
-      : { kind: 'SelfBox' };
-
     const underlay: DrawOp[] = [
       { op: 'shape', paint: { color: color4f(p.soft), antiAlias: true } },
       {
         op: 'shape',
-        ...(hasBounds && box.width > 1 && box.height > 1
-          ? {
-              geometry: {
-                kind: 'RRect' as const,
-                rect: { x: 0.5, y: 0.5, width: box.width - 1, height: box.height - 1 },
-                radius: Math.max(0, radius - 0.5),
-              },
-            }
-          : {}),
+        geometry: { kind: 'SelfRRect', radius: 9999, inset: 0.5 },
         paint: {
           style: 'Stroke',
           strokeWidth: 1,
@@ -2134,13 +1983,12 @@ function KeywordRulePill(
       },
     ];
     return {
-      shape,
+      shape: { kind: 'SelfRRect', radius: 9999 },
       hit: HitMode.PassThroughSelf,
       underlay,
     };
   };
 
-  let unobserveKwPill: (() => void) | undefined;
   return LimNode(
     {
       style: () => {
@@ -2157,24 +2005,6 @@ function KeywordRulePill(
         return st;
       },
       visual: pillVisual,
-      onMountNode: (handle: NodeHandle) => {
-        unobserveKwPill?.();
-        unobserveKwPill = observeNodeLayout(handle, (box) => {
-          const prev = measured();
-          if (
-            prev === null ||
-            Math.abs(prev.width - box.width) > 0.25 ||
-            Math.abs(prev.height - box.height) > 0.25
-          ) {
-            measured(box);
-          }
-        });
-      },
-      onUnmountNode: () => {
-        unobserveKwPill?.();
-        unobserveKwPill = undefined;
-        measured(null);
-      },
     },
     Text(scope, {
       text: () => item().pattern,

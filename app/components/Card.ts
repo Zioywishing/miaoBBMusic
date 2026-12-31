@@ -1,10 +1,9 @@
-import { LimNode, signal, type Accessor, type LimChild, type Scope } from '@lim/signals-runtime';
+import { LimNode, type Accessor, type LimChild, type Scope } from '@lim/signals-runtime';
 import {
   HitMode,
   taffy,
   type ClipScopeValue,
   type DrawOp,
-  type NodeHandle,
   type NodeShape,
   type TaffyStyle,
   type TaffyStyleFull,
@@ -16,7 +15,6 @@ import {
   type InteractionRegistry,
   type LimA11yNodeSpec,
 } from '@lim/signals-widgets';
-import { observeNodeLayout } from '../native/layoutMeasure';
 import { RADIUS, color4f, type ThemePalette } from '../theme/tokens';
 import {
   applyPadding,
@@ -44,7 +42,6 @@ export interface CardProps {
 
 export function Card(scope: Scope, props: CardProps, ...children: readonly LimChild[]): LimChild {
   const t = taffy();
-  const measured = signal<{ readonly width: number; readonly height: number } | null>(null);
 
   const interactive =
     props.interactions !== undefined && props.onClick !== undefined
@@ -92,21 +89,7 @@ export function Card(scope: Scope, props: CardProps, ...children: readonly LimCh
     const outlined = resolveMaybeProp(props.outlined) ?? false;
     const clip = resolveMaybeProp(props.clip);
 
-    const explicitW = resolveMaybeProp(props.width);
-    const explicitH = resolveMaybeProp(props.height);
-    const box = measured();
-    const resolvedW = explicitW ?? box?.width ?? 0;
-    const resolvedH = explicitH ?? box?.height ?? 0;
-    const hasBounds = resolvedW > 0 && resolvedH > 0;
-
-    const shape: NodeShape =
-      radius > 0 && hasBounds
-        ? {
-            kind: 'RRect',
-            rect: { x: 0, y: 0, width: resolvedW, height: resolvedH },
-            radius,
-          }
-        : { kind: 'SelfBox' };
+    const shape: NodeShape = radius > 0 ? { kind: 'SelfRRect', radius } : { kind: 'SelfBox' };
 
     const underlay: DrawOp[] = [
       {
@@ -119,35 +102,16 @@ export function Card(scope: Scope, props: CardProps, ...children: readonly LimCh
     ];
 
     if (outlined) {
-      const strokePaint = {
-        style: 'Stroke' as const,
-        strokeWidth: 1,
-        color: color4f(palette.line),
-        antiAlias: true,
-      };
-      if (hasBounds && resolvedW > 1 && resolvedH > 1) {
-        const strokeGeometry: NodeShape =
-          radius > 0
-            ? {
-                kind: 'RRect',
-                rect: { x: 0.5, y: 0.5, width: resolvedW - 1, height: resolvedH - 1 },
-                radius: Math.max(0, radius - 0.5),
-              }
-            : {
-                kind: 'Rect',
-                rect: { x: 0.5, y: 0.5, width: resolvedW - 1, height: resolvedH - 1 },
-              };
-        underlay.push({
-          op: 'shape',
-          geometry: strokeGeometry,
-          paint: strokePaint,
-        });
-      } else {
-        underlay.push({
-          op: 'shape',
-          paint: strokePaint,
-        });
-      }
+      underlay.push({
+        op: 'shape',
+        geometry: { kind: 'SelfRRect', radius, inset: 0.5 },
+        paint: {
+          style: 'Stroke',
+          strokeWidth: 1,
+          color: color4f(palette.line),
+          antiAlias: true,
+        },
+      });
     }
 
     const spec: VisualSpec = {
@@ -167,34 +131,10 @@ export function Card(scope: Scope, props: CardProps, ...children: readonly LimCh
     return spec;
   };
 
-  let unobserveLayout: (() => void) | undefined;
-  const onMountNode = (handle: NodeHandle): void => {
-    const explicitW = resolveMaybeProp(props.width);
-    const explicitH = resolveMaybeProp(props.height);
-    if (explicitW !== undefined && explicitH !== undefined) return;
-    unobserveLayout?.();
-    unobserveLayout = observeNodeLayout(handle, (box) => {
-      const prev = measured();
-      if (
-        prev === null ||
-        Math.abs(prev.width - box.width) > 0.25 ||
-        Math.abs(prev.height - box.height) > 0.25
-      ) {
-        measured(box);
-      }
-    });
-  };
-
   return LimNode(
     {
       style,
       visual,
-      onMountNode,
-      onUnmountNode: () => {
-        unobserveLayout?.();
-        unobserveLayout = undefined;
-        measured(null);
-      },
       ...(interactive !== undefined ? { attach: interactive.attach } : {}),
     },
     ...children,

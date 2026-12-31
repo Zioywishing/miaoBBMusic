@@ -1553,6 +1553,16 @@ impl Scene {
         key: &str,
         viewport: Rect,
     ) -> Option<MediaHit> {
+        self.visible_media_with_preference(engine, key, viewport, None)
+    }
+
+    pub fn visible_media_with_preference(
+        &mut self,
+        engine: &mut UiEngine,
+        key: &str,
+        viewport: Rect,
+        preferred_node: Option<NodeId>,
+    ) -> Option<MediaHit> {
         // A related item and the hero (or two feed pages) can share a BV.
         // Never animate to an off-screen duplicate merely because it came first.
         for index in 0..self.images.len() {
@@ -1572,7 +1582,7 @@ impl Scene {
         self.script
             .media_images()
             .borrow()
-            .visible_media(engine, self.viewport, key, viewport)
+            .visible_media_with_preference(engine, self.viewport, key, viewport, preferred_node)
     }
 
     fn media_at(&mut self, engine: &mut UiEngine, index: usize) -> Option<MediaHit> {

@@ -1,7 +1,9 @@
 import {
+  batch,
   createSlot,
   fixed,
   computed,
+  shallowArrayEqual,
   Show,
   For,
   LimNode,
@@ -17,13 +19,15 @@ import {
   hexColor4f,
   HitMode,
   taffy,
-  type Matrix3,
   type NodeHandle,
+  type Vec2,
+  type Vec4,
 } from '@lim/ui-core';
 import { LimText, TextAlign, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
 import { ensureTextFonts } from '../native/fonts';
+import { createMatrixTweenController, createScalarTweenController } from '../native/motion';
 import { screen, colors } from '../theme/layout';
-import { DURATION, easeCurve } from '../theme/motion';
+import { DURATION } from '../theme/motion';
 import { color4f, resolvePalette } from '../theme/tokens';
 
 export type DialogBounds = {
@@ -80,18 +84,27 @@ type Props = {
 
 type DialogPhase = 'closed' | 'opening' | 'open' | 'closing';
 
-function dialogMatrix(cx: number, cy: number, progress: number): Matrix3 {
-  const k = 1 - Math.max(0, Math.min(1, progress));
-  if (k <= 0) return skia().Matrix.identity();
-  const scale = 1 - 0.02 * k;
-  return [scale, 0, cx * (1 - scale), 0, scale, cy * (1 - scale) + 8 * k, 0, 0, 1];
-}
+const STANDARD_DURATION_SECS = DURATION.standard / 1000;
+const CLOSED_MATRIX: Vec4 = [0.98, 0.98, 0, 8];
+const OPEN_MATRIX: Vec4 = [1, 1, 0, 0];
+const IMMEDIATE_CLOSE_MIN_ALPHA = 0.01;
 
 export function Dialog(owner: Scope, p: Props) {
-  // One TS-driven transform + opacity pair per dialog overlay plane. Stays alive
-  // across interruptions so the departing binding unsubscribes cleanly.
+  // Native lim-motion driven transform + opacity pair per dialog overlay plane.
   const matrix = createSlot(owner, SlotKind.Matrix, skia().Matrix.identity());
   const opacity = createSlot(owner, SlotKind.Scalar, 0);
+  const matrixTween = createMatrixTweenController(owner, matrix.handle, {
+    pivot: [0, 0],
+    initial: CLOSED_MATRIX,
+    curve: 'ease',
+    durationSecs: STANDARD_DURATION_SECS,
+  });
+  const opacityTween = createScalarTweenController(owner, opacity.handle, {
+    initial: 0,
+    curve: 'ease',
+    durationSecs: STANDARD_DURATION_SECS,
+  });
+
   const t = taffy();
   const palette = () => (p.dark() ? colors.dark : colors.light);
   const tokenPalette = () => resolvePalette(p.dark());
@@ -115,29 +128,26 @@ export function Dialog(owner: Scope, p: Props) {
   });
 
   let phase: DialogPhase = 'closed';
-  let currentProgress = 0;
-  let originProgress = 0;
-  let startedAt: number | null = null;
   let activeKey: string | null = null;
-  let centerX = 0;
-  let centerY = 0;
+  let center: Vec2 = [0, 0];
   const closingSig = signal(false);
 
-  const resolveNow = (): number | null => {
-    const raw = p.nowMs?.();
-    return raw !== undefined && Number.isFinite(raw) ? raw : null;
+  const handleOpenSettled = (): void => {
+    if (owner.disposed || owner.closing) return;
+    if (phase === 'opening') {
+      phase = 'open';
+    }
   };
 
-  function applySlots(progress: number): void {
-    const clamped = Math.max(0, Math.min(1, progress));
-    currentProgress = clamped;
-    if (!matrix.disposed) {
-      matrix.set(dialogMatrix(centerX, centerY, clamped));
-    }
-    if (!opacity.disposed) {
-      opacity.set(clamped);
-    }
-  }
+  const handleCloseSettled = (): void => {
+    if (owner.disposed || owner.closing) return;
+    if (phase !== 'closing') return;
+    batch(() => {
+      phase = 'closed';
+      activeKey = null;
+      closingSig(false);
+    });
+  };
 
   watch(
     owner,
@@ -155,37 +165,47 @@ export function Dialog(owner: Scope, p: Props) {
       if (key === null) {
         if (phase !== 'closed') {
           phase = 'closed';
-          currentProgress = 0;
-          originProgress = 0;
-          startedAt = null;
           activeKey = null;
           closingSig(false);
-          applySlots(0);
+          matrixTween.snap(CLOSED_MATRIX, center);
+          opacityTween.snap(0);
         }
         return;
       }
 
-      centerX = cx;
-      centerY = cy;
+      center = [cx, cy];
 
       if (isClosing) {
         if (isReduced || phase === 'closed') {
           phase = 'closed';
-          currentProgress = 0;
-          originProgress = 0;
-          startedAt = null;
           activeKey = null;
           closingSig(false);
-          applySlots(0);
+          matrixTween.snap(CLOSED_MATRIX, center);
+          opacityTween.snap(0);
           return;
         }
         if (phase !== 'closing' || activeKey !== key) {
           phase = 'closing';
-          originProgress = currentProgress > 0 ? currentProgress : 1;
-          startedAt = resolveNow();
           activeKey = key;
           closingSig(true);
-          applySlots(originProgress);
+          const curOpacity = opacityTween.current();
+          const fromOpacity = curOpacity <= 1e-4 ? IMMEDIATE_CLOSE_MIN_ALPHA : undefined;
+          matrixTween.start(CLOSED_MATRIX, {
+            durationSecs: STANDARD_DURATION_SECS,
+            curve: 'ease',
+            pivot: center,
+            reducedMotion: false,
+          });
+          opacityTween.start(
+            0,
+            {
+              durationSecs: STANDARD_DURATION_SECS,
+              curve: 'ease',
+              ...(fromOpacity !== undefined ? { from: fromOpacity } : {}),
+              reducedMotion: false,
+            },
+            handleCloseSettled,
+          );
         }
         return;
       }
@@ -194,67 +214,56 @@ export function Dialog(owner: Scope, p: Props) {
       const keyChanged = activeKey !== key;
       if (isReduced) {
         phase = 'open';
-        originProgress = 1;
-        startedAt = null;
         activeKey = key;
         closingSig(false);
-        applySlots(1);
+        matrixTween.snap(OPEN_MATRIX, center);
+        opacityTween.snap(1);
       } else if (phase === 'closed' || keyChanged) {
         phase = 'opening';
-        originProgress = 0;
-        startedAt = resolveNow();
         activeKey = key;
         closingSig(false);
-        applySlots(0);
+        matrixTween.start(OPEN_MATRIX, {
+          durationSecs: STANDARD_DURATION_SECS,
+          curve: 'ease',
+          pivot: center,
+          from: CLOSED_MATRIX,
+          reducedMotion: false,
+        });
+        opacityTween.start(
+          1,
+          {
+            durationSecs: STANDARD_DURATION_SECS,
+            curve: 'ease',
+            from: 0,
+            reducedMotion: false,
+          },
+          handleOpenSettled,
+        );
       } else if (phase === 'closing') {
+        // Reopened mid-close: retarget from live values and invalidate stale close runId.
         phase = 'opening';
-        originProgress = currentProgress;
-        startedAt = resolveNow();
         closingSig(false);
-        applySlots(currentProgress);
+        matrixTween.start(OPEN_MATRIX, {
+          durationSecs: STANDARD_DURATION_SECS,
+          curve: 'ease',
+          pivot: center,
+          reducedMotion: false,
+        });
+        opacityTween.start(
+          1,
+          {
+            durationSecs: STANDARD_DURATION_SECS,
+            curve: 'ease',
+            reducedMotion: false,
+          },
+          handleOpenSettled,
+        );
+      } else {
+        matrixTween.setPivot(center);
       }
     },
+    { immediate: true, equals: shallowArrayEqual },
   );
-
-  function sample(nowMs: number): boolean {
-    if (phase !== 'opening' && phase !== 'closing') {
-      return false;
-    }
-    if (untrack(p.reduced)) {
-      const target = phase === 'opening' ? 1 : 0;
-      phase = target === 1 ? 'open' : 'closed';
-      startedAt = null;
-      closingSig(false);
-      applySlots(target);
-      return false;
-    }
-    if (startedAt === null) {
-      startedAt = nowMs;
-      return true;
-    }
-    const elapsed = Math.max(0, nowMs - startedAt);
-    const done = elapsed >= DURATION.standard;
-    const eased = done ? 1 : easeCurve(elapsed / DURATION.standard);
-    if (phase === 'opening') {
-      applySlots(done ? 1 : originProgress + (1 - originProgress) * eased);
-      if (done) {
-        phase = 'open';
-        startedAt = null;
-        return false;
-      }
-      return true;
-    }
-    applySlots(done ? 0 : originProgress * (1 - eased));
-    if (done) {
-      phase = 'closed';
-      originProgress = 0;
-      startedAt = null;
-      activeKey = null;
-      closingSig(false);
-      return false;
-    }
-    return true;
-  }
 
   let read: (() => object) | undefined;
   const node = Show({
@@ -380,8 +389,11 @@ export function Dialog(owner: Scope, p: Props) {
   return {
     node,
     current: () => read?.(),
-    sample,
-    active: () => phase === 'opening' || phase === 'closing',
+    active: () =>
+      phase === 'opening' ||
+      phase === 'closing' ||
+      opacityTween.isActive() ||
+      matrixTween.isActive(),
     isClosing: () => closingSig(),
   };
 }

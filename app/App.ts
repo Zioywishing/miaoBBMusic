@@ -133,9 +133,7 @@ function Activity(ui: Shell) {
 }
 
 function Toast(ui: Shell) {
-  const size = signal({ width: 0, height: 0 });
-  let card: NodeHandle | undefined;
-  const node = Show({
+  return Show({
     when: ui.toastDisplay,
     children: (scope, text) => {
       const shift = createDerivedSlot(scope, SlotKind.Matrix, () =>
@@ -155,37 +153,24 @@ function Toast(ui: Shell) {
         },
         LimNode(
           {
-            onMountNode: (handle) => {
-              card = handle;
-            },
-            onUnmountNode: () => {
-              card = undefined;
-              size({ width: 0, height: 0 });
-            },
             style: fixed({
               padding: { left: pad(16), right: pad(16), top: pad(10), bottom: pad(10) },
             }),
-            visual: () => {
-              const s = size();
-              return {
-                hit: HitMode.IgnoreSubtree,
-                transform: shift.handle,
-                layer: { opacity: opacity.handle },
-                shape:
-                  s.width > 0 && s.height > 0
-                    ? { kind: 'RRect', rect: { x: 0, y: 0, ...s }, radius: 10 }
-                    : { kind: 'SelfBox' },
-                underlay: [
-                  {
-                    op: 'shape',
-                    paint: {
-                      color: hexColor4f(ui.dark() ? '#edeef0' : '#181a1f'),
-                      antiAlias: true,
-                    },
+            visual: () => ({
+              hit: HitMode.IgnoreSubtree,
+              transform: shift.handle,
+              layer: { opacity: opacity.handle },
+              shape: { kind: 'SelfRRect', radius: 10 },
+              underlay: [
+                {
+                  op: 'shape',
+                  paint: {
+                    color: hexColor4f(ui.dark() ? '#edeef0' : '#181a1f'),
+                    antiAlias: true,
                   },
-                ],
-              };
-            },
+                },
+              ],
+            }),
           },
           (() => {
             ensureTextFonts();
@@ -204,22 +189,6 @@ function Toast(ui: Shell) {
       );
     },
   });
-  // Size the rounded background from SkParagraph's actual wrapped layout.
-  // Read layout inside `withSpatial` (read-only phase) and commit the signal
-  // update afterwards so UiEngine is never mutated during `SpatialQuery`.
-  function readLayout() {
-    if (!card) return undefined;
-    const { width, height } = engine().layout(card);
-    return { width, height };
-  }
-  function applyLayout(box: { width: number; height: number } | undefined) {
-    if (!box) return false;
-    const prev = size();
-    if (prev.width === box.width && prev.height === box.height) return false;
-    size(box);
-    return true;
-  }
-  return { node, readLayout, applyLayout };
 }
 
 function resolveDark(state: ShellState): boolean {
@@ -259,7 +228,6 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
   const menuState = signal<GlobalMenuState | null>(initial.menu ?? null);
   const updateModalState = signal<UpdateModalState | null>(initial.updateModal ?? null);
   const legacyOverlayState = signal<LegacyOverlayPayload | null>(initial.legacyOverlay ?? null);
-  let currentNow = 0;
 
   let banner!: ReturnType<typeof SessionBanner>;
   let navigationBar!: ReturnType<typeof NavigationBar>;
@@ -295,7 +263,6 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       dark: ui.dark,
       reduced: ui.reduced,
       interactions: interactions.registry,
-      nowMs: () => currentNow,
     });
     globalMenu = GlobalMenu(scope, {
       state: menuState,
@@ -304,15 +271,28 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       dark: ui.dark,
       reduced: ui.reduced,
       interactions: interactions.registry,
-      nowMs: () => currentNow,
     });
     const readNavState = () => ({
       ...navigationBar.inspect(),
       navActive: navigationBar.active(),
       miniActive: miniPlayer.active(),
     });
+    const readShellMotionState = () => ({
+      navInspect: navigationBar.inspect(),
+      navActive: navigationBar.active(),
+      miniVisible: miniPlayer.visible(),
+      menuActive: globalMenu.active(),
+      menuClosing: globalMenu.isClosing(),
+      updateActive: updateModal.active(),
+      updateClosing: updateModal.isClosing(),
+      dialogActive: dialog.active(),
+      dialogClosing: dialog.isClosing(),
+      legacyOverlayActive: legacyOverlay.active(),
+      legacyOverlayClosing: legacyOverlay.isClosing(),
+    });
     interactions.setMenuKeyHandler((key) => globalMenu.handleKey(key));
     interactions.setNavInspectReader(readNavState);
+    interactions.setShellMotionReader(readShellMotionState);
     interactions.setPageScrollableHandler((scrollable) => {
       chromeStore.setPageScrollable(scrollable);
     });
@@ -324,14 +304,12 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       dark: ui.dark,
       reduced: ui.reduced,
       interactions: interactions.registry,
-      nowMs: () => currentNow,
     });
     dialog = Dialog(scope, {
       frame: ui.dialog,
       dark: ui.dark,
       reduced: ui.reduced,
       interactions: interactions.registry,
-      nowMs: () => currentNow,
       onDismiss: () => emitUiIntent({ kind: 'run', command: 'ui.dismiss' }),
       labels: ['取消', '确定'],
       placeholder: '请输入',
@@ -449,7 +427,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       globalMenu.node,
       updateModal.node,
       dialog.node,
-      toast.node,
+      toast,
     ];
   }
 
@@ -457,11 +435,9 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
   const app = mountLimApp(App, { viewport, root });
   flushAll();
   let measuredFrame: ReturnType<typeof ui.frame> | undefined;
-  let measuredToast: string | false = false;
   let rect: LayoutRect;
 
   function update(state: ShellState, now: number) {
-    currentNow = now;
     // Only publish a new dialog identity in the engine owner phase. Command
     // delivery has no native engine lease and must never trigger a mount.
     const placement = placePrompt(
@@ -514,49 +490,24 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
     banner.present(state, selectors.expiration(), now);
     ui.update(state, now);
 
-    // Step active TS animations without writing unused slots during cached cover ticks.
-    if (state.chrome) {
-      if (navigationBar.active()) navigationBar.sample(now);
-      if (miniPlayer.active()) miniPlayer.sample(now);
-    }
-    if (!ui.compositeCover()) {
-      if (banner.active()) banner.sample(now);
-      if (globalMenu.active()) globalMenu.sample(now);
-      if (updateModal.active()) updateModal.sample(now);
-      if (dialog.active()) dialog.sample(now);
-      if (legacyOverlay.active()) legacyOverlay.sample(now);
-    }
-
     // withSpatial synchronizes dirty Taffy layout. Read once after the signal
     // batch, before the host repopulates its native children for this frame.
     const frame = ui.frame();
-    const message = ui.toastDisplay();
-    let toastBox: { width: number; height: number } | undefined;
-    if (measuredFrame !== frame || (message && measuredToast !== message)) {
+    if (measuredFrame !== frame) {
       // PageFrame starts at (0, 0). Its child's local box also preserves
       // the non-empty axis when a window is temporarily shorter than chrome.
-      rect = engine().withSpatial(viewport, () => {
-        const measured = engine().layout(content);
-        toastBox = toast.readLayout();
-        return measured;
-      });
-      if (toast.applyLayout(toastBox)) flushAll();
-      if (measuredFrame !== frame) markObservedLayoutsDirty();
+      rect = engine().withSpatial(viewport, () => engine().layout(content));
+      markObservedLayoutsDirty();
       measuredFrame = frame;
     }
     if (!ui.compositeCover()) {
       syncObservedLayouts(viewport);
     }
-    measuredToast = message;
-    const anyAnimating =
-      ui.animating() ||
-      navigationBar.active() ||
-      miniPlayer.active() ||
-      banner.active() ||
-      globalMenu.active() ||
-      updateModal.active() ||
-      dialog.active() ||
-      legacyOverlay.active();
+
+    // Native `lim-motion` Tweens drive NavigationBar, MiniPlayer, SessionBanner,
+    // GlobalMenu, UpdateModal, Dialog, and LegacyOverlayHost with 0 per-frame JS
+    // re-entry; only `Shell.ts` page/toast/loading transitions request JS `update()`.
+    const shellAnimating = ui.animating();
 
     return {
       body: page.foreground(),
@@ -573,7 +524,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       rect,
       dark: ui.dark(),
       view: ui.view(),
-      animating: anyAnimating,
+      animating: shellAnimating,
       navInspect: navigationBar.inspect(),
       navActive: navigationBar.active(),
       navShiftSlot: navigationBar.navShiftSlot,

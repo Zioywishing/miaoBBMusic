@@ -12,6 +12,12 @@
 
 import { engine } from '@lim/ui-core';
 import type { NodeHandle, SlotHandle, SlotKind, Vec2 } from '@lim/ui-core';
+import {
+  batch,
+  createScope,
+  flushPendingAttachments,
+  flushPendingVisuals,
+} from '@lim/signals-runtime';
 import { hostIo } from './host';
 import type { TextInputDevice } from './host';
 
@@ -187,6 +193,16 @@ function nodeKeyOf(handle: NodeHandle): string {
   return engine().nodeKey(handle);
 }
 
+function isNodeAlive(handle: NodeHandle): boolean {
+  try {
+    return engine().containsNode(handle);
+  } catch {
+    return false;
+  }
+}
+
+const MAX_HIT_TREE_CONVERGE_PASSES = 8;
+
 interface ScopedEntry<T> {
   readonly token: symbol;
   readonly fn: T;
@@ -290,9 +306,22 @@ export class InteractionRegistry {
 
   private readonly pressedByPointer = new Map<number, string>();
   private readonly pressedKeyCounts = new Map<string, number>();
+  private readonly pressedHandlesByKey = new Map<string, NodeHandle>();
   private activeHoveredKey: string | null = null;
+  private activeHoveredHandle: NodeHandle | null = null;
 
-  private recomputeObservationMask(): void {
+  private batchDepth = 0;
+  private readonly hostSyncedCapKeys = new Set<string>();
+  private readonly hostRegisteredDragKeys = new Set<string>();
+  private readonly dirtyCapKeys = new Map<string, NodeHandle>();
+  private readonly dirtyDragTargetKeys = new Map<string, NodeHandle>();
+  private readonly dirtyDragAxisKeys = new Map<
+    string,
+    { readonly handle: NodeHandle; readonly axis: DragAxis }
+  >();
+  private observationMaskDirty = false;
+
+  private flushObservationMask(): void {
     let mask = 0;
     for (let i = 0; i < this.pointerObservers.length; i++) {
       mask |= this.pointerObservers[i]!.mask;
@@ -304,9 +333,15 @@ export class InteractionRegistry {
     }
   }
 
-  private syncNodeCapabilities(key: string, handle?: NodeHandle): void {
-    const resolved = handle ?? this.handlesByKey.get(key);
-    if (!resolved) return;
+  private recomputeObservationMask(): void {
+    if (this.batchDepth > 0) {
+      this.observationMaskDirty = true;
+      return;
+    }
+    this.flushObservationMask();
+  }
+
+  private computeCapabilityBits(key: string): number {
     let bits = 0;
     if (this.actions.has(key)) bits |= CAP_CLICK;
     if (this.pressListeners.has(key)) bits |= CAP_PRESS;
@@ -316,16 +351,248 @@ export class InteractionRegistry {
     if (this.drags.has(key) || this.dragEvents.has(key)) bits |= CAP_DRAG;
     if (this.longPressListeners.has(key)) bits |= CAP_LONG_PRESS;
     if (this.contextMenuListeners.has(key)) bits |= CAP_CONTEXT_MENU;
+    return bits;
+  }
+
+  private flushNodeCapabilities(key: string, handle?: NodeHandle, batched = false): void {
+    const resolved = handle ?? this.handlesByKey.get(key);
+    if (!resolved) return;
+    const bits = this.computeCapabilityBits(key);
     if (bits > 0 || this.dragAxes.has(key)) {
       this.handlesByKey.set(key, resolved);
     } else {
       this.handlesByKey.delete(key);
     }
-    syncCapabilitiesToHost(resolved, bits);
+    if (bits > 0) {
+      this.hostSyncedCapKeys.add(key);
+      syncCapabilitiesToHost(resolved, bits);
+    } else {
+      const wasSynced = this.hostSyncedCapKeys.delete(key);
+      if (!batched || wasSynced) {
+        syncCapabilitiesToHost(resolved, 0);
+      }
+    }
+  }
+
+  private syncNodeCapabilities(key: string, handle?: NodeHandle): void {
+    const resolved = handle ?? this.handlesByKey.get(key);
+    if (!resolved) return;
+    if (this.batchDepth > 0) {
+      const bits = this.computeCapabilityBits(key);
+      if (bits > 0 || this.dragAxes.has(key)) {
+        this.handlesByKey.set(key, resolved);
+      } else {
+        this.handlesByKey.delete(key);
+      }
+      this.dirtyCapKeys.set(key, resolved);
+      return;
+    }
+    this.flushNodeCapabilities(key, resolved, false);
+  }
+
+  private flushDragTarget(key: string, handle: NodeHandle): void {
+    const wantDrag = this.drags.has(key) || this.dragEvents.has(key);
+    const isRegistered = this.hostRegisteredDragKeys.has(key);
+    if (wantDrag && !isRegistered) {
+      this.hostRegisteredDragKeys.add(key);
+      try {
+        hostIo()?.registerDragTarget?.(handle);
+      } catch {
+        // Engine handle already torn down during unmount.
+      }
+    } else if (!wantDrag && isRegistered) {
+      this.hostRegisteredDragKeys.delete(key);
+      try {
+        hostIo()?.unregisterDragTarget?.(handle);
+      } catch {
+        // Engine handle already torn down during unmount.
+      }
+    }
+  }
+
+  private scheduleDragTargetSync(key: string, handle: NodeHandle): void {
+    if (this.batchDepth > 0) {
+      this.dirtyDragTargetKeys.set(key, handle);
+      return;
+    }
+    this.flushDragTarget(key, handle);
+  }
+
+  private scheduleDragAxisSync(key: string, handle: NodeHandle, axis: DragAxis): void {
+    if (this.batchDepth > 0) {
+      this.dirtyDragAxisKeys.set(key, { handle, axis });
+      return;
+    }
+    syncDragAxisToHost(handle, axis);
+  }
+
+  private hasPendingHostState(): boolean {
+    return (
+      this.dirtyCapKeys.size > 0 ||
+      this.dirtyDragTargetKeys.size > 0 ||
+      this.dirtyDragAxisKeys.size > 0 ||
+      this.observationMaskDirty
+    );
+  }
+
+  private commitPendingHostState(): void {
+    if (this.dirtyCapKeys.size > 0) {
+      const caps = Array.from(this.dirtyCapKeys.entries());
+      this.dirtyCapKeys.clear();
+      for (let i = 0; i < caps.length; i++) {
+        const [key, handle] = caps[i]!;
+        this.flushNodeCapabilities(key, handle, true);
+      }
+    }
+    if (this.dirtyDragTargetKeys.size > 0) {
+      const targets = Array.from(this.dirtyDragTargetKeys.entries());
+      this.dirtyDragTargetKeys.clear();
+      for (let i = 0; i < targets.length; i++) {
+        const [key, handle] = targets[i]!;
+        this.flushDragTarget(key, handle);
+      }
+    }
+    if (this.dirtyDragAxisKeys.size > 0) {
+      const axes = Array.from(this.dirtyDragAxisKeys.values());
+      this.dirtyDragAxisKeys.clear();
+      for (let i = 0; i < axes.length; i++) {
+        const rec = axes[i]!;
+        syncDragAxisToHost(rec.handle, rec.axis);
+      }
+    }
+    if (this.observationMaskDirty) {
+      this.observationMaskDirty = false;
+      this.flushObservationMask();
+    }
+  }
+
+  private exposeHitTreeAndConverge(): void {
+    for (let pass = 0; pass < MAX_HIT_TREE_CONVERGE_PASSES; pass++) {
+      flushPendingVisuals();
+      flushPendingAttachments();
+      if (!this.hasPendingHostState()) {
+        return;
+      }
+      this.commitPendingHostState();
+    }
+    flushPendingVisuals();
+    flushPendingAttachments();
+    if (this.hasPendingHostState()) {
+      this.commitPendingHostState();
+    }
+  }
+
+  private cancelStaleCaptures(): void {
+    let anyCancelled = false;
+
+    if (this.pressedKeyCounts.size > 0 || this.pressedByPointer.size > 0) {
+      const pointersByKey = new Map<string, number[]>();
+      for (const [pid, key] of this.pressedByPointer) {
+        let list = pointersByKey.get(key);
+        if (!list) {
+          list = [];
+          pointersByKey.set(key, list);
+        }
+        list.push(pid);
+      }
+
+      const keysToCheck = new Set<string>(this.pressedKeyCounts.keys());
+      for (const key of pointersByKey.keys()) {
+        keysToCheck.add(key);
+      }
+
+      for (const key of keysToCheck) {
+        const hasOwner =
+          this.pressListeners.has(key) || this.actions.has(key) || this.pressMoveListeners.has(key);
+        const handle = this.handlesByKey.get(key) ?? this.pressedHandlesByKey.get(key);
+        const nodeMissing = handle !== undefined && !isNodeAlive(handle);
+
+        if (!hasOwner || nodeMissing) {
+          anyCancelled = true;
+          const pids = pointersByKey.get(key);
+          const primaryPid = pids && pids.length > 0 ? pids[0]! : 0;
+          this.dropPressedKeyEntries(key);
+          if (hasOwner && nodeMissing) {
+            const detail: PressDetail = {
+              pointerId: primaryPid,
+              reason: 'targetLost',
+              pointer: null,
+              target: handle,
+            };
+            this.pressListeners.get(key)?.fn(false, detail);
+          }
+        }
+      }
+    }
+
+    if (this.activeHoveredKey !== null) {
+      const key = this.activeHoveredKey;
+      const hasOwner = this.hoverListeners.has(key);
+      const handle = this.handlesByKey.get(key) ?? this.activeHoveredHandle ?? undefined;
+      const nodeMissing = handle !== undefined && !isNodeAlive(handle);
+
+      if (!hasOwner || nodeMissing) {
+        anyCancelled = true;
+        this.activeHoveredKey = null;
+        this.activeHoveredHandle = null;
+        if (hasOwner && nodeMissing) {
+          this.hoverListeners.get(key)?.fn(false, null);
+        }
+      }
+    }
+
+    if (anyCancelled) {
+      if (this.hasPendingHostState()) {
+        this.commitPendingHostState();
+      }
+      this.exposeHitTreeAndConverge();
+    }
+  }
+
+  private runBatchedTransaction<R>(fn: () => R, wrap?: <T>(inner: () => T) => T): R {
+    if (this.batchDepth > 0) {
+      return fn();
+    }
+
+    this.batchDepth++;
+    let result!: R;
+    const txScope = createScope();
+    txScope.onCleanup(() => {
+      try {
+        // Phase 1: Update nodes & listeners inside a single glitch-free signal batch.
+        result = batch(() => (wrap ? wrap(fn) : fn()));
+
+        // Phase 2: Commit coalesced capabilities, drag targets, drag axes & observation mask.
+        this.commitPendingHostState();
+
+        // Phase 3: Expose hit tree (flush visuals & dynamic attachments) and converge capabilities.
+        this.exposeHitTreeAndConverge();
+
+        // Phase 4: Cancel stale press/hover captures whose targets lost listeners or left the tree.
+        this.cancelStaleCaptures();
+      } catch (err) {
+        try {
+          this.commitPendingHostState();
+        } catch {
+          // Preserve primary error.
+        }
+        throw err;
+      }
+    });
+
+    try {
+      // Phase 5: `txScope.dispose()` exits the update guard and performs a single tail `flushAll()`
+      // to reclaim deferred nodes/resources strictly after Phases 1-4 settle.
+      txScope.dispose();
+    } finally {
+      this.batchDepth--;
+    }
+
+    return result;
   }
 
   private dropPressedKeyEntries(key: string): void {
-    if (!this.pressedKeyCounts.has(key)) return;
+    this.pressedHandlesByKey.delete(key);
     this.pressedKeyCounts.delete(key);
     for (const [pid, k] of this.pressedByPointer) {
       if (k === key) {
@@ -341,6 +608,7 @@ export class InteractionRegistry {
     const nextCount = (this.pressedKeyCounts.get(prevKey) ?? 1) - 1;
     if (nextCount <= 0) {
       this.pressedKeyCounts.delete(prevKey);
+      this.pressedHandlesByKey.delete(prevKey);
       this.pressListeners.get(prevKey)?.fn(false, detail ?? null);
     } else {
       this.pressedKeyCounts.set(prevKey, nextCount);
@@ -349,6 +617,10 @@ export class InteractionRegistry {
   }
 
   private clearActiveIfUnowned(key: string): void {
+    if (this.batchDepth > 0) {
+      // Deferred to Phase 4 (`cancelStaleCaptures`) within a batched bridge transaction.
+      return;
+    }
     if (
       !this.pressListeners.has(key) &&
       !this.actions.has(key) &&
@@ -358,6 +630,7 @@ export class InteractionRegistry {
     }
     if (this.activeHoveredKey === key && !this.hoverListeners.has(key)) {
       this.activeHoveredKey = null;
+      this.activeHoveredHandle = null;
     }
   }
 
@@ -374,15 +647,16 @@ export class InteractionRegistry {
     }
     if (reg.onDrag) {
       this.drags.set(key, { token, fn: reg.onDrag });
-      hostIo()?.registerDragTarget?.(handle);
     }
     if (reg.onDragEvent) {
       this.dragEvents.set(key, { token, fn: reg.onDragEvent });
-      hostIo()?.registerDragTarget?.(handle);
+    }
+    if (reg.onDrag || reg.onDragEvent) {
+      this.scheduleDragTargetSync(key, handle);
     }
     if (reg.dragAxis !== undefined) {
       this.dragAxes.set(key, { token, axis: reg.dragAxis });
-      syncDragAxisToHost(handle, reg.dragAxis);
+      this.scheduleDragAxisSync(key, handle, reg.dragAxis);
     }
     if (reg.onPressChange) {
       this.pressListeners.set(key, { token, fn: reg.onPressChange });
@@ -419,14 +693,10 @@ export class InteractionRegistry {
       }
       if (this.dragAxes.get(key)?.token === token) {
         this.dragAxes.delete(key);
-        syncDragAxisToHost(handle, 'any');
+        this.scheduleDragAxisSync(key, handle, 'any');
       }
       if (hadDrag && !this.drags.has(key) && !this.dragEvents.has(key)) {
-        try {
-          hostIo()?.unregisterDragTarget?.(handle);
-        } catch {
-          // Engine handle already torn down during unmount.
-        }
+        this.scheduleDragTargetSync(key, handle);
       }
       if (this.pressListeners.get(key)?.token === token) {
         this.pressListeners.delete(key);
@@ -473,7 +743,7 @@ export class InteractionRegistry {
     const token = Symbol('lim.drag');
     let disposed = false;
     this.drags.set(key, { token, fn });
-    hostIo()?.registerDragTarget?.(handle);
+    this.scheduleDragTargetSync(key, handle);
     this.syncNodeCapabilities(key, handle);
     return () => {
       if (disposed) return;
@@ -481,11 +751,7 @@ export class InteractionRegistry {
       if (this.drags.get(key)?.token === token) {
         this.drags.delete(key);
         if (!this.dragEvents.has(key)) {
-          try {
-            hostIo()?.unregisterDragTarget?.(handle);
-          } catch {
-            // Engine handle already torn down during unmount.
-          }
+          this.scheduleDragTargetSync(key, handle);
         }
         this.syncNodeCapabilities(key, handle);
       }
@@ -627,22 +893,16 @@ export class InteractionRegistry {
       this.dragEvents.delete(key);
     }
     const hasDrag = this.drags.has(key) || this.dragEvents.has(key);
-    if (hasDrag) {
-      hostIo()?.registerDragTarget?.(handle);
-    } else if (hadDrag) {
-      try {
-        hostIo()?.unregisterDragTarget?.(handle);
-      } catch {
-        // Engine handle already torn down during unmount.
-      }
+    if (hasDrag || hadDrag) {
+      this.scheduleDragTargetSync(key, handle);
     }
     const hadDragAxis = this.dragAxes.has(key);
     if (reg.dragAxis !== undefined) {
       this.dragAxes.set(key, { token, axis: reg.dragAxis });
-      syncDragAxisToHost(handle, reg.dragAxis);
+      this.scheduleDragAxisSync(key, handle, reg.dragAxis);
     } else if (hadDragAxis) {
       this.dragAxes.delete(key);
-      syncDragAxisToHost(handle, 'any');
+      this.scheduleDragAxisSync(key, handle, 'any');
     }
     if (reg.onPressChange) {
       this.pressListeners.set(key, { token, fn: reg.onPressChange });
@@ -702,18 +962,21 @@ export class InteractionRegistry {
   registerDrag(handle: NodeHandle, fn: DragHandler): void {
     const key = nodeKeyOf(handle);
     this.drags.set(key, { token: Symbol('lim.drag'), fn });
-    hostIo()?.registerDragTarget?.(handle);
+    this.scheduleDragTargetSync(key, handle);
     this.syncNodeCapabilities(key, handle);
   }
 
   unregisterDrag(handle: NodeHandle): void {
     try {
       const key = nodeKeyOf(handle);
+      const hadDragAxis = this.dragAxes.has(key);
       this.drags.delete(key);
       this.dragEvents.delete(key);
       this.dragAxes.delete(key);
-      syncDragAxisToHost(handle, 'any');
-      hostIo()?.unregisterDragTarget?.(handle);
+      if (hadDragAxis || this.batchDepth === 0) {
+        this.scheduleDragAxisSync(key, handle, 'any');
+      }
+      this.scheduleDragTargetSync(key, handle);
       this.syncNodeCapabilities(key, handle);
     } catch {
       // Engine handle already torn down during unmount.
@@ -743,6 +1006,7 @@ export class InteractionRegistry {
     const keys = Array.from(this.pressedKeyCounts.keys());
     this.pressedByPointer.clear();
     this.pressedKeyCounts.clear();
+    this.pressedHandlesByKey.clear();
     for (let i = 0; i < keys.length; i++) {
       this.pressListeners.get(keys[i]!)?.fn(false, null);
     }
@@ -752,6 +1016,7 @@ export class InteractionRegistry {
     if (this.activeHoveredKey !== null) {
       const prev = this.activeHoveredKey;
       this.activeHoveredKey = null;
+      this.activeHoveredHandle = null;
       this.hoverListeners.get(prev)?.fn(false, null);
     }
   }
@@ -759,15 +1024,37 @@ export class InteractionRegistry {
   clearAll(): void {
     this.clearPressed();
     this.clearHover();
-    for (const [key, handle] of this.handlesByKey) {
-      syncCapabilitiesToHost(handle, 0);
-      if (this.dragAxes.has(key)) {
-        syncDragAxisToHost(handle, 'any');
+    const prevHandles = Array.from(this.handlesByKey.entries());
+    const prevDragAxes = new Set(this.dragAxes.keys());
+    if (this.batchDepth === 0) {
+      this.dirtyCapKeys.clear();
+      this.dirtyDragTargetKeys.clear();
+      this.dirtyDragAxisKeys.clear();
+      this.observationMaskDirty = false;
+      for (let i = 0; i < prevHandles.length; i++) {
+        const [key, handle] = prevHandles[i]!;
+        syncCapabilitiesToHost(handle, 0);
+        if (prevDragAxes.has(key)) {
+          syncDragAxisToHost(handle, 'any');
+        }
+        try {
+          hostIo()?.unregisterDragTarget?.(handle);
+        } catch {
+          // Ignore during unmount.
+        }
       }
-      try {
-        hostIo()?.unregisterDragTarget?.(handle);
-      } catch {
-        // Ignore during unmount.
+      this.hostSyncedCapKeys.clear();
+      this.hostRegisteredDragKeys.clear();
+    } else {
+      for (let i = 0; i < prevHandles.length; i++) {
+        const [key, handle] = prevHandles[i]!;
+        this.dirtyCapKeys.set(key, handle);
+        if (prevDragAxes.has(key)) {
+          this.dirtyDragAxisKeys.set(key, { handle, axis: 'any' });
+        }
+        if (this.hostRegisteredDragKeys.has(key)) {
+          this.dirtyDragTargetKeys.set(key, handle);
+        }
       }
     }
     const io = hostIo();
@@ -842,12 +1129,14 @@ export class InteractionRegistry {
       return this.releasePointerPress(pid, detail);
     }
     if (detail?.target) {
-      const key = nodeKeyOf(detail.target);
+      const targetHandle = detail.target;
+      const key = nodeKeyOf(targetHandle);
       if (this.pressListeners.has(key) || this.actions.has(key)) {
         const prevKey = this.pressedByPointer.get(pid);
         if (prevKey === key) return true;
         if (prevKey !== undefined) this.releasePointerPress(pid, null);
         this.pressedByPointer.set(pid, key);
+        this.pressedHandlesByKey.set(key, targetHandle);
         const prevCount = this.pressedKeyCounts.get(key) ?? 0;
         this.pressedKeyCounts.set(key, prevCount + 1);
         if (prevCount === 0) {
@@ -857,7 +1146,8 @@ export class InteractionRegistry {
       }
     }
     for (let i = 0; i < path.length; i++) {
-      const key = nodeKeyOf(path[i]!);
+      const handle = path[i]!;
+      const key = nodeKeyOf(handle);
       if (this.pressListeners.has(key) || this.actions.has(key)) {
         const prevKey = this.pressedByPointer.get(pid);
         if (prevKey === key) {
@@ -867,6 +1157,7 @@ export class InteractionRegistry {
           this.releasePointerPress(pid, null);
         }
         this.pressedByPointer.set(pid, key);
+        this.pressedHandlesByKey.set(key, handle);
         const prevCount = this.pressedKeyCounts.get(key) ?? 0;
         this.pressedKeyCounts.set(key, prevCount + 1);
         if (prevCount === 0) {
@@ -899,20 +1190,27 @@ export class InteractionRegistry {
   ): void {
     const path = normalizePath(pathOrHandle);
     let nextKey: string | null = null;
+    let nextHandle: NodeHandle | null = null;
     for (let i = 0; i < path.length; i++) {
-      const key = nodeKeyOf(path[i]!);
+      const handle = path[i]!;
+      const key = nodeKeyOf(handle);
       if (this.hoverListeners.has(key)) {
         nextKey = key;
+        nextHandle = handle;
         break;
       }
     }
     if (nextKey === this.activeHoveredKey) {
+      if (nextHandle !== null) {
+        this.activeHoveredHandle = nextHandle;
+      }
       return;
     }
     if (this.activeHoveredKey !== null) {
       this.hoverListeners.get(this.activeHoveredKey)?.fn(false, pointer ?? null);
     }
     this.activeHoveredKey = nextKey;
+    this.activeHoveredHandle = nextHandle;
     if (nextKey !== null) {
       this.hoverListeners.get(nextKey)?.fn(true, pointer ?? null);
     }
@@ -1032,7 +1330,7 @@ export class InteractionRegistry {
   }
 
   bridge(wrap?: <R>(fn: () => R) => R): StandardInteractionBridge {
-    const run = <R>(fn: () => R): R => (wrap ? wrap(fn) : fn());
+    const run = <R>(fn: () => R): R => this.runBatchedTransaction(fn, wrap);
     return {
       dispatchNodeClick: (pathOrHandle, pointer, target) =>
         run(() => this.dispatchClick(pathOrHandle, pointer, target)),

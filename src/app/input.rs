@@ -268,7 +268,14 @@ impl App {
         self.close_modal(false);
         self.pointer_cancel(engine);
         self.clear_ts_hover(engine);
+        self.last_ts_click_node = None;
         self.focus = None;
+        self.scene
+            .script
+            .a11y_store()
+            .borrow_mut()
+            .tree_mut()
+            .set_focus(None);
         self.hover = None;
         self.editor = Editor::from_route(&self.screen.route);
         self.pip = false;
@@ -849,29 +856,442 @@ impl App {
         self.dismiss();
         self.dispatch(engine, action)
     }
-    pub(super) fn focusable_nodes(&self, engine: &UiEngine) -> Vec<NodeId> {
-        if !self.scene.order.is_empty() {
-            return self.scene.order.clone();
+    fn is_subtree_visible_for_focus(
+        &self,
+        engine: &UiEngine,
+        a11y: &lim_a11y_rquickjs::A11yAdapterStore,
+        node: NodeId,
+    ) -> bool {
+        if !engine.contains_node(node) {
+            return false;
         }
-        let reg = self.scene.script.interaction_registry().borrow();
-        let mut nodes = Vec::new();
-        let mut stack = vec![self.scene.root];
+        if let Ok(style) = engine.style(node)
+            && style.display == taffy::Display::None
+        {
+            return false;
+        }
+        if let Ok(visual) = engine.visual(node) {
+            if visual.hit == lim_ui_core::HitMode::IgnoreSubtree {
+                return false;
+            }
+            if let Some(layer) = &visual.layer {
+                let opacity = match layer.opacity {
+                    lim_ui_core::Prop::Static(v) => v,
+                    lim_ui_core::Prop::Slot(slot) => engine.get_slot(slot).copied().unwrap_or(1.0),
+                };
+                if opacity <= 0.001 {
+                    return false;
+                }
+            }
+        }
+        if a11y.tree().get_node(node).is_some_and(|spec| spec.hidden) {
+            return false;
+        }
+        true
+    }
+
+    fn is_candidate_clipped_visible(
+        snapshot: &lim_ui_core::SpatialSnapshot<'_>,
+        clip_sizes: &std::collections::HashMap<NodeId, [f32; 2]>,
+        viewport_rect: Rect,
+        node: NodeId,
+        size: [f32; 2],
+    ) -> bool {
+        if size[0] <= 0.5 || size[1] <= 0.5 {
+            return false;
+        }
+        let Ok(mut visible) = snapshot.map_rect(Some(node), None, Rect::from_wh(size[0], size[1]))
+        else {
+            return false;
+        };
+        if !visible.intersect(viewport_rect) {
+            return false;
+        }
+        if let Ok(path) = snapshot.visual_path(node) {
+            for &ancestor in path.iter().take(path.len().saturating_sub(1)) {
+                if let Some(&[aw, ah]) = clip_sizes.get(&ancestor)
+                    && let Ok(anc_rect) =
+                        snapshot.map_rect(Some(ancestor), None, Rect::from_wh(aw, ah))
+                    && !visible.intersect(anc_rect)
+                {
+                    return false;
+                }
+            }
+        }
+        visible.width() > 0.5 && visible.height() > 0.5
+    }
+
+    fn subtree_contains_modal_backdrop(
+        &self,
+        engine: &UiEngine,
+        a11y: &lim_a11y_rquickjs::A11yAdapterStore,
+        root: NodeId,
+    ) -> bool {
+        let mut stack = vec![root];
         while let Some(node) = stack.pop() {
-            if reg
-                .node_capabilities(node)
-                .contains(NodeInteractionCapabilities::CLICK)
-            {
-                nodes.push(node);
+            if !self.is_subtree_visible_for_focus(engine, a11y, node) {
+                continue;
+            }
+            if self.is_modal_backdrop(engine, node) {
+                return true;
             }
             if let Ok(children) = engine.children(node) {
                 stack.extend(children.iter().rev().copied());
             }
         }
-        nodes
+        false
+    }
+
+    fn active_modal_scope_root(
+        &self,
+        engine: &UiEngine,
+        a11y: &lim_a11y_rquickjs::A11yAdapterStore,
+    ) -> Option<NodeId> {
+        // 1. Prefer the topmost live, visible semantic modal declared in `lim-a11y`.
+        let mut semantic_modal = None;
+        let mut stack = vec![self.scene.root];
+        while let Some(node) = stack.pop() {
+            if !self.is_subtree_visible_for_focus(engine, a11y, node) {
+                continue;
+            }
+            if a11y.tree().get_node(node).is_some_and(|spec| spec.modal) {
+                semantic_modal = Some(node);
+            }
+            if let Ok(children) = engine.children(node) {
+                stack.extend(children.iter().rev().copied());
+            }
+        }
+        if semantic_modal.is_some() {
+            return semantic_modal;
+        }
+        // 2. Fall back to the topmost active overlay wrapper containing a modal backdrop
+        //    when a modal or TS overlay is open.
+        if !(self.modal.is_some() || self.scene.script.overlay_active()) {
+            return None;
+        }
+        let children = engine.children(self.scene.root).ok()?;
+        for &child in children.iter().rev() {
+            if self.subtree_contains_modal_backdrop(engine, a11y, child) {
+                return Some(child);
+            }
+        }
+        None
+    }
+
+    fn ts_visual_path_for_node(&self, engine: &mut UiEngine, node: NodeId) -> Vec<NodeId> {
+        if let Ok(snapshot) = engine.spatial_snapshot(self.scene.viewport)
+            && let Ok(path) = snapshot.visual_path(node)
+            && !path.is_empty()
+        {
+            return path.into_iter().rev().collect();
+        }
+        vec![node]
+    }
+
+    fn reveal_node_into_view(&mut self, engine: &mut UiEngine, id: NodeId) {
+        if let Some(rect) = self.scene.bounds(engine, id) {
+            let y = rect.center_y();
+            if y < 62. || y > self.h - 60. {
+                self.wheel(engine, y - self.h / 2.);
+            }
+        }
+    }
+
+    pub(super) fn focusable_nodes(&self, engine: &mut UiEngine) -> Vec<NodeId> {
+        if !self.scene.order.is_empty() {
+            return self
+                .scene
+                .order
+                .iter()
+                .copied()
+                .filter(|&node| engine.contains_node(node))
+                .collect();
+        }
+        // Phase 0: ensure Taffy layout is synchronized before reading `engine.layout`.
+        if engine.spatial_snapshot(self.scene.viewport).is_err() {
+            return Vec::new();
+        }
+        let (candidates, clip_sizes, has_modal) = {
+            let reg = self.scene.script.interaction_registry().borrow();
+            let a11y = self.scene.script.a11y_store().borrow();
+            let modal_root = self.active_modal_scope_root(engine, &a11y);
+            let scope_root = modal_root.unwrap_or(self.scene.root);
+            let mut candidates = Vec::new();
+            let mut clip_sizes = std::collections::HashMap::new();
+            let mut stack = vec![scope_root];
+            while let Some(node) = stack.pop() {
+                if !self.is_subtree_visible_for_focus(engine, &a11y, node) {
+                    continue;
+                }
+                if let Ok(vis) = engine.visual(node)
+                    && matches!(
+                        vis.clip,
+                        lim_ui_core::ClipScope::Children | lim_ui_core::ClipScope::ContentAndChildren
+                    )
+                    && let Ok(layout) = engine.layout(node)
+                {
+                    clip_sizes.insert(node, [layout.size.width, layout.size.height]);
+                }
+                let sem = a11y.tree().get_node(node);
+                let disabled = sem.is_some_and(|spec| spec.disabled);
+                let sem_focusable = sem.is_some_and(|spec| {
+                    !spec.disabled
+                        && !spec.hidden
+                        && spec.actions.iter().any(|a| {
+                            matches!(
+                                a,
+                                lim_a11y::accesskit::Action::Click
+                                    | lim_a11y::accesskit::Action::Focus
+                            )
+                        })
+                });
+                let clickable = reg
+                    .node_capabilities(node)
+                    .contains(NodeInteractionCapabilities::CLICK);
+                if !disabled
+                    && (clickable || sem_focusable)
+                    && let Ok(layout) = engine.layout(node)
+                {
+                    let is_backdrop = modal_root.is_some() && self.is_modal_backdrop(engine, node);
+                    candidates.push((node, is_backdrop, [layout.size.width, layout.size.height]));
+                }
+                if let Ok(children) = engine.children(node) {
+                    stack.extend(children.iter().rev().copied());
+                }
+            }
+            (candidates, clip_sizes, modal_root.is_some())
+        };
+        // Phase 2: filter candidates by viewport & ancestor clip visibility via `SpatialSnapshot`.
+        let Ok(snapshot) = engine.spatial_snapshot(self.scene.viewport) else {
+            return Vec::new();
+        };
+        let viewport_rect = Rect::from_wh(self.w, self.h);
+        let mut nodes = Vec::new();
+        let mut backdrop_fallback = Vec::new();
+        for (node, is_backdrop, size) in candidates {
+            if Self::is_candidate_clipped_visible(&snapshot, &clip_sizes, viewport_rect, node, size)
+            {
+                if has_modal && is_backdrop {
+                    backdrop_fallback.push(node);
+                } else {
+                    nodes.push(node);
+                }
+            }
+        }
+        if nodes.is_empty() && !backdrop_fallback.is_empty() {
+            backdrop_fallback
+        } else {
+            nodes
+        }
+    }
+
+    fn is_a11y_target_allowed(
+        &self,
+        engine: &mut UiEngine,
+        node: NodeId,
+        live_focusable: &[NodeId],
+    ) -> bool {
+        if !engine.contains_node(node) {
+            return false;
+        }
+        let modal_root = {
+            let a11y = self.scene.script.a11y_store().borrow();
+            if a11y
+                .tree()
+                .get_node(node)
+                .is_some_and(|spec| spec.disabled || spec.hidden)
+            {
+                return false;
+            }
+            self.active_modal_scope_root(engine, &a11y)
+        };
+        if !live_focusable.is_empty()
+            && !live_focusable.contains(&node)
+            && let Some(modal_root) = modal_root
+        {
+            let in_modal = engine
+                .spatial_snapshot(self.scene.viewport)
+                .ok()
+                .and_then(|snap| snap.visual_path(node).ok())
+                .is_some_and(|path| path.contains(&modal_root));
+            if !in_modal {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn handle_a11y_action(
+        &mut self,
+        engine: &mut UiEngine,
+        request: lim_a11y::accesskit::ActionRequest,
+    ) -> EventResult {
+        use lim_a11y::accesskit::Action as A11yAction;
+
+        let resolved_store = self
+            .scene
+            .script
+            .a11y_store()
+            .borrow()
+            .resolve_action(&request);
+        let live_focusable = self.focusable_nodes(engine);
+        let target_node = match resolved_store.as_ref().and_then(|r| r.node) {
+            Some(node) => Some(node),
+            None if resolved_store.is_none() => live_focusable
+                .iter()
+                .copied()
+                .find(|n| u64::from(n.to_taffy()) == request.target_node.0)
+                .or_else(|| {
+                    self.scene
+                        .order
+                        .iter()
+                        .copied()
+                        .find(|n| {
+                            engine.contains_node(*n)
+                                && u64::from(n.to_taffy()) == request.target_node.0
+                        })
+                }),
+            None => None,
+        };
+
+        match request.action {
+            A11yAction::Focus => {
+                let Some(node) = target_node else {
+                    return EventResult::IGNORED;
+                };
+                if !self.is_a11y_target_allowed(engine, node, &live_focusable) {
+                    return EventResult::IGNORED;
+                }
+                self.focus = Some(node);
+                self.scene
+                    .script
+                    .a11y_store()
+                    .borrow_mut()
+                    .tree_mut()
+                    .set_focus(Some(node));
+                if let Some(ref resolved) = resolved_store {
+                    let _ = self.scene.script.dispatch_a11y_action(engine, resolved);
+                    self.flush_ts_intents(engine);
+                }
+                self.reveal_node_into_view(engine, node);
+                self.dirty = true;
+                EventResult::HANDLED_REDRAW
+            }
+            A11yAction::Blur => {
+                let matches_focus = target_node.is_none() || self.focus == target_node;
+                if !matches_focus {
+                    return EventResult::IGNORED;
+                }
+                self.focus = None;
+                self.scene
+                    .script
+                    .a11y_store()
+                    .borrow_mut()
+                    .tree_mut()
+                    .set_focus(None);
+                if let Some(ref resolved) = resolved_store {
+                    let _ = self.scene.script.dispatch_a11y_action(engine, resolved);
+                    self.flush_ts_intents(engine);
+                }
+                self.dirty = true;
+                EventResult::HANDLED_REDRAW
+            }
+            A11yAction::Click => {
+                let Some(node) = target_node else {
+                    return EventResult::IGNORED;
+                };
+                if !self.is_a11y_target_allowed(engine, node, &live_focusable) {
+                    return EventResult::IGNORED;
+                }
+                self.focus = Some(node);
+                self.scene
+                    .script
+                    .a11y_store()
+                    .borrow_mut()
+                    .tree_mut()
+                    .set_focus(Some(node));
+                if let Some(ref resolved) = resolved_store
+                    && self
+                        .scene
+                        .script
+                        .dispatch_a11y_action(engine, resolved)
+                        .unwrap_or(false)
+                {
+                    self.flush_ts_intents(engine);
+                    self.dirty = true;
+                    return EventResult::HANDLED_REDRAW;
+                }
+                if let Some(action) = self.scene.actions.get(&node).cloned() {
+                    if matches!(action, Action::Run("player.scrub", _)) {
+                        self.dispatch(engine, run("player.toggle"));
+                    } else {
+                        self.dispatch(engine, action);
+                    }
+                    self.dirty = true;
+                    return EventResult::HANDLED_REDRAW;
+                }
+                if self
+                    .scene
+                    .script
+                    .interaction_registry()
+                    .borrow()
+                    .node_capabilities(node)
+                    .contains(NodeInteractionCapabilities::CLICK)
+                    && let Some(rect) = self.scene.bounds(engine, node)
+                {
+                    let center = [rect.center_x(), rect.center_y()];
+                    let visual_path = self.ts_visual_path_for_node(engine, node);
+                    let detail = PointerDetail {
+                        pointer_id: 0,
+                        kind: PointerKind::Mouse,
+                        phase: PointerPhase::Up,
+                        viewport_pos: center,
+                        down_pos: Some(center),
+                        local_pos: self.ts_local_point(engine, node, center[0], center[1]),
+                        timestamp_ns: 0,
+                        shift: false,
+                        secondary: false,
+                    };
+                    self.last_ts_click_node = Some(node);
+                    let handled = self.dispatch_ts_interaction(
+                        engine,
+                        &InteractionIntent::Click {
+                            target: Some(node),
+                            visual_path: &visual_path,
+                            pointer: Some(detail),
+                        },
+                    );
+                    if handled || self.dirty {
+                        return EventResult::HANDLED_REDRAW;
+                    }
+                }
+                EventResult::IGNORED
+            }
+            _ => {
+                if let Some(ref resolved) = resolved_store {
+                    if let Some(node) = resolved.node
+                        && !self.is_a11y_target_allowed(engine, node, &live_focusable)
+                    {
+                        return EventResult::IGNORED;
+                    }
+                    if self
+                        .scene
+                        .script
+                        .dispatch_a11y_action(engine, resolved)
+                        .unwrap_or(false)
+                    {
+                        self.flush_ts_intents(engine);
+                        self.dirty = true;
+                        return EventResult::HANDLED_REDRAW;
+                    }
+                }
+                EventResult::IGNORED
+            }
+        }
     }
 
     pub(super) fn reveal_focus(&mut self, engine: &mut UiEngine, lane: &str) {
-        let Some(id) = self.focus.and_then(|i| self.scene.order.get(i)).copied() else {
+        let Some(id) = self.focus.filter(|&id| engine.contains_node(id)) else {
             return;
         };
         let Some(view) = self.scene.lanes.get(lane).map(|l| l.node) else {
@@ -1026,44 +1446,56 @@ impl App {
                 let nodes = self.focusable_nodes(engine);
                 let n = nodes.len();
                 if n > 0 {
-                    let delta = if key == Key::Tab { 1 } else { n - 1 };
-                    self.focus = Some(
-                        self.focus
-                            .map_or(if key == Key::Tab { 0 } else { n - 1 }, |i| (i + delta) % n),
-                    );
-                    if let Some(id) = self.focus.and_then(|i| nodes.get(i)).copied()
-                        && let Some(rect) = self.scene.bounds(engine, id)
-                    {
-                        let y = rect.center_y();
-                        if y < 62. || y > self.h - 60. {
-                            self.wheel(engine, y - self.h / 2.)
+                    let next_idx = match self.focus.and_then(|cur| nodes.iter().position(|&id| id == cur)) {
+                        Some(idx) => {
+                            let delta = if key == Key::Tab { 1 } else { n - 1 };
+                            (idx + delta) % n
                         }
-                    }
-                    self.dirty = true
+                        None => {
+                            if key == Key::Tab {
+                                0
+                            } else {
+                                n - 1
+                            }
+                        }
+                    };
+                    let id = nodes[next_idx];
+                    self.focus = Some(id);
+                    self.scene
+                        .script
+                        .a11y_store()
+                        .borrow_mut()
+                        .tree_mut()
+                        .set_focus(Some(id));
+                    self.reveal_node_into_view(engine, id);
+                    self.dirty = true;
+                } else if self.focus.take().is_some() {
+                    self.scene
+                        .script
+                        .a11y_store()
+                        .borrow_mut()
+                        .tree_mut()
+                        .set_focus(None);
+                    self.dirty = true;
                 }
             }
             Key::Enter | Key::Space if self.focus.is_some() => {
-                if !self.scene.order.is_empty() {
-                    if let Some(a) = self
-                        .focus
-                        .and_then(|i| self.scene.order.get(i))
-                        .and_then(|id| self.scene.actions.get(id))
-                        .cloned()
-                    {
-                        // Scrubbing needs a pointer coordinate. With the timeline
-                        // focused, arrows seek and the activation key toggles playback.
-                        if matches!(a, Action::Run("player.scrub", _)) {
-                            self.dispatch(engine, run("player.toggle"))
-                        } else {
-                            self.dispatch(engine, a)
+                let nodes = self.focusable_nodes(engine);
+                let focused = self.focus.filter(|id| nodes.contains(id));
+                if let Some(id) = focused {
+                    if !self.scene.order.is_empty() {
+                        if let Some(a) = self.scene.actions.get(&id).cloned() {
+                            // Scrubbing needs a pointer coordinate. With the timeline
+                            // focused, arrows seek and the activation key toggles playback.
+                            if matches!(a, Action::Run("player.scrub", _)) {
+                                self.dispatch(engine, run("player.toggle"))
+                            } else {
+                                self.dispatch(engine, a)
+                            }
                         }
-                    }
-                } else {
-                    let nodes = self.focusable_nodes(engine);
-                    if let Some(id) = self.focus.and_then(|i| nodes.get(i)).copied()
-                        && let Some(rect) = self.scene.bounds(engine, id)
-                    {
+                    } else if let Some(rect) = self.scene.bounds(engine, id) {
                         let center = [rect.center_x(), rect.center_y()];
+                        let visual_path = self.ts_visual_path_for_node(engine, id);
                         let detail = PointerDetail {
                             pointer_id: 0,
                             kind: PointerKind::Mouse,
@@ -1075,15 +1507,24 @@ impl App {
                             shift: false,
                             secondary: false,
                         };
+                        self.last_ts_click_node = Some(id);
                         self.dispatch_ts_interaction(
                             engine,
                             &InteractionIntent::Click {
                                 target: Some(id),
-                                visual_path: &[id],
+                                visual_path: &visual_path,
                                 pointer: Some(detail),
                             },
                         );
                     }
+                } else {
+                    self.focus = None;
+                    self.scene
+                        .script
+                        .a11y_store()
+                        .borrow_mut()
+                        .tree_mut()
+                        .set_focus(None);
                 }
             }
             Key::Enter if self.modal.is_some() => self.submit(engine),
@@ -2511,6 +2952,7 @@ impl App {
                         shift: false,
                         secondary: false,
                     };
+                    self.last_ts_click_node = Some(down_tid);
                     self.dispatch_ts_interaction(
                         engine,
                         &InteractionIntent::Click {

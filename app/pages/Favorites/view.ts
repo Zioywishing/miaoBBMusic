@@ -5,7 +5,6 @@ import {
   computed,
   fixed,
   readProp,
-  signal,
   untrack,
   type Accessor,
   type LimChild,
@@ -60,7 +59,7 @@ import type {
   M4PageFrame,
 } from '../../contracts/m4';
 import type { PageInput } from '../../contracts/sections';
-import { observeNodeLayout } from '../../native/layoutMeasure';
+import { measureAnchorBox } from '../../native/measureAnchor';
 import { createTactileScale } from '../../native/motion';
 import { emitUiIntent, type AnchorBoxTuple } from '../../native/uiIntents';
 import {
@@ -87,7 +86,6 @@ import {
   PgcFollowView,
   PgcTimelineView,
   buildHorizontalDivider,
-  resolveAnchorBoxTuple,
   resolveInnerBorderColor,
 } from './pgcView';
 
@@ -208,7 +206,7 @@ function makeSplitGridTracks(railWidth: number): readonly Track[] {
 }
 
 // ---------------------------------------------------------------------------
-// Shared Small Primitives (all rounded auto-sized boxes measured via observeNodeLayout)
+// Shared Small Primitives (rounded auto-sized boxes using SelfRRect)
 // ---------------------------------------------------------------------------
 
 interface RoundIconButtonProps {
@@ -232,8 +230,10 @@ function RoundIconButton(scope: Scope, props: RoundIconButtonProps): LimChild {
   const interactive = useInteractive(scope, props.interactions, {
     onClick: (handle, pointer) => {
       if (isDisabled()) return;
-      const sz = readProp(props.size);
-      props.onClick(resolveAnchorBoxTuple(handle ?? btnHandle, pointer, sz, sz));
+      const sz = Math.max(1, readProp(props.size));
+      props.onClick(
+        measureAnchorBox(handle ?? btnHandle, pointer, { fallbackWidth: sz, fallbackHeight: sz }),
+      );
     },
     trackPress: true,
     trackHover: true,
@@ -317,19 +317,15 @@ interface SelectPillProps {
 
 function SelectPillButton(scope: Scope, props: SelectPillProps): LimChild {
   const t = taffy();
-  const measured = signal<{ readonly width: number; readonly height: number } | null>(null);
   let pillHandle: NodeHandle | null = null;
 
   const interactive = useInteractive(scope, props.interactions, {
     onClick: (handle, pointer) => {
-      const box = measured();
       props.onClick(
-        resolveAnchorBoxTuple(
-          handle ?? pillHandle,
-          pointer,
-          box?.width ?? 120,
-          box?.height ?? props.height(),
-        ),
+        measureAnchorBox(handle ?? pillHandle, pointer, {
+          fallbackWidth: 120,
+          fallbackHeight: Math.max(1, props.height()),
+        }),
       );
     },
     trackPress: true,
@@ -367,34 +363,23 @@ function SelectPillButton(scope: Scope, props: SelectPillProps): LimChild {
     const p = props.palette();
     const hovered = !props.reduced() && interactive.hovered();
     const pressed = interactive.pressed();
-    const box = measured();
-    const hasBounds = box !== null && box.width > 0 && box.height > 0;
-    const w = hasBounds ? box.width : 0;
-    const h = hasBounds ? box.height : props.height();
-    const radius = h * 0.5;
-    const shape: NodeShape = hasBounds
-      ? { kind: 'RRect', rect: { x: 0, y: 0, width: w, height: h }, radius }
-      : { kind: 'SelfBox' };
     const underlay: DrawOp[] = [
       { op: 'shape', paint: { color: color4f(hovered ? p.hover : p.soft), antiAlias: true } },
-    ];
-    if (hasBounds && w > 1 && h > 1) {
-      underlay.push({
+      {
         op: 'shape',
-        geometry: {
-          kind: 'RRect',
-          rect: { x: 0.5, y: 0.5, width: w - 1, height: h - 1 },
-          radius: Math.max(0, radius - 0.5),
-        },
+        geometry: { kind: 'SelfRRect', radius: 9999, inset: 0.5 },
         paint: { style: 'Stroke', strokeWidth: 1, color: color4f(p.line), antiAlias: true },
-      });
-    }
-    const spec: VisualSpec = { shape, hit: HitMode.Auto, underlay };
+      },
+    ];
+    const spec: VisualSpec = {
+      shape: { kind: 'SelfRRect', radius: 9999 },
+      hit: HitMode.Auto,
+      underlay,
+    };
     if (pressed) spec.layer = { opacity: 0.78 };
     return spec;
   };
 
-  let unobserve: (() => void) | undefined;
   return LimNode(
     {
       style,
@@ -402,23 +387,9 @@ function SelectPillButton(scope: Scope, props: SelectPillProps): LimChild {
       attach: interactive.attach,
       onMountNode: (handle) => {
         pillHandle = handle;
-        unobserve?.();
-        unobserve = observeNodeLayout(handle, (box) => {
-          const prev = measured();
-          if (
-            prev === null ||
-            Math.abs(prev.width - box.width) > 0.25 ||
-            Math.abs(prev.height - box.height) > 0.25
-          ) {
-            measured(box);
-          }
-        });
       },
       onUnmountNode: () => {
         pillHandle = null;
-        unobserve?.();
-        unobserve = undefined;
-        measured(null);
       },
     },
     Text(scope, {
@@ -583,7 +554,6 @@ interface DurationBadgeProps {
 
 function CoverDurationBadge(scope: Scope, props: DurationBadgeProps): LimChild {
   const t = taffy();
-  const measured = signal<{ readonly width: number; readonly height: number } | null>(null);
 
   const style = computed<TaffyStyle>(() => ({
     display: t.Display.Flex,
@@ -603,42 +573,16 @@ function CoverDurationBadge(scope: Scope, props: DurationBadgeProps): LimChild {
     },
   }));
 
-  const visual = (): VisualSpec => {
-    const box = measured();
-    const shape: NodeShape =
-      box !== null && box.width > 0 && box.height > 0
-        ? { kind: 'RRect', rect: { x: 0, y: 0, width: box.width, height: box.height }, radius: 6 }
-        : { kind: 'SelfBox' };
-    return {
-      shape,
-      hit: HitMode.IgnoreSubtree,
-      underlay: [{ op: 'shape', paint: { color: BADGE_BG_COLOR, antiAlias: true } }],
-    };
-  };
+  const visual = fixed<VisualSpec>({
+    shape: { kind: 'SelfRRect', radius: 6 },
+    hit: HitMode.IgnoreSubtree,
+    underlay: [{ op: 'shape', paint: { color: BADGE_BG_COLOR, antiAlias: true } }],
+  });
 
-  let unobserve: (() => void) | undefined;
   return LimNode(
     {
       style,
       visual,
-      onMountNode: (handle) => {
-        unobserve?.();
-        unobserve = observeNodeLayout(handle, (box) => {
-          const prev = measured();
-          if (
-            prev === null ||
-            Math.abs(prev.width - box.width) > 0.25 ||
-            Math.abs(prev.height - box.height) > 0.25
-          ) {
-            measured(box);
-          }
-        });
-      },
-      onUnmountNode: () => {
-        unobserve?.();
-        unobserve = undefined;
-        measured(null);
-      },
     },
     Text(scope, {
       text: props.text,
@@ -657,7 +601,6 @@ interface UnavailablePillProps {
 
 function UnavailableBadge(scope: Scope, props: UnavailablePillProps): LimChild {
   const t = taffy();
-  const measured = signal<{ readonly width: number; readonly height: number } | null>(null);
 
   const style = fixed<TaffyStyle>({
     display: t.Display.Flex,
@@ -673,54 +616,25 @@ function UnavailableBadge(scope: Scope, props: UnavailablePillProps): LimChild {
 
   const visual = (): VisualSpec => {
     const p = props.palette();
-    const box = measured();
-    const hasBounds = box !== null && box.width > 0 && box.height > 0;
-    const w = hasBounds ? box.width : 58.8;
-    const h = hasBounds ? box.height : 26.4;
-    const r = h * 0.5;
-    const shape: NodeShape = hasBounds
-      ? { kind: 'RRect', rect: { x: 0, y: 0, width: w, height: h }, radius: r }
-      : { kind: 'SelfBox' };
     const underlay: DrawOp[] = [
       { op: 'shape', paint: { color: color4f(p.surface), antiAlias: true } },
-    ];
-    if (hasBounds && w > 1 && h > 1) {
-      underlay.push({
+      {
         op: 'shape',
-        geometry: {
-          kind: 'RRect',
-          rect: { x: 0.5, y: 0.5, width: w - 1, height: h - 1 },
-          radius: Math.max(0, r - 0.5),
-        },
+        geometry: { kind: 'SelfRRect', radius: 9999, inset: 0.5 },
         paint: { style: 'Stroke', strokeWidth: 1, color: color4f(p.strong), antiAlias: true },
-      });
-    }
-    return { shape, hit: HitMode.IgnoreSubtree, underlay };
+      },
+    ];
+    return {
+      shape: { kind: 'SelfRRect', radius: 9999 },
+      hit: HitMode.IgnoreSubtree,
+      underlay,
+    };
   };
 
-  let unobserve: (() => void) | undefined;
   return LimNode(
     {
       style,
       visual,
-      onMountNode: (handle) => {
-        unobserve?.();
-        unobserve = observeNodeLayout(handle, (box) => {
-          const prev = measured();
-          if (
-            prev === null ||
-            Math.abs(prev.width - box.width) > 0.25 ||
-            Math.abs(prev.height - box.height) > 0.25
-          ) {
-            measured(box);
-          }
-        });
-      },
-      onUnmountNode: () => {
-        unobserve?.();
-        unobserve = undefined;
-        measured(null);
-      },
     },
     Text(scope, {
       text: fixed('已失效'),
@@ -789,7 +703,10 @@ function LibraryVideoTile(scope: Scope, props: LibraryVideoTileProps): LimChild 
       const cur = props.item();
       if (!cur.unavailable && cur.hasMenu) {
         props.onMenu(
-          resolveAnchorBoxTuple(handle ?? cardHandle, pointer, props.cardWidth(), coverHeight()),
+          measureAnchorBox(handle ?? cardHandle, pointer, {
+            fallbackWidth: Math.max(1, props.cardWidth()),
+            fallbackHeight: Math.max(1, coverHeight()),
+          }),
         );
       }
     },
@@ -807,7 +724,12 @@ function LibraryVideoTile(scope: Scope, props: LibraryVideoTileProps): LimChild 
     onLongPress: (pointer) => {
       const cur = props.item();
       if (cancelledByScroll || cur.unavailable || !cur.hasMenu) return;
-      props.onMenu(resolveAnchorBoxTuple(cardHandle, pointer, props.cardWidth(), coverHeight()));
+      props.onMenu(
+        measureAnchorBox(cardHandle, pointer, {
+          fallbackWidth: Math.max(1, props.cardWidth()),
+          fallbackHeight: Math.max(1, coverHeight()),
+        }),
+      );
     },
     trackPress: true,
     trackHover: true,
@@ -1225,7 +1147,12 @@ function StackedFolderCard(scope: Scope, props: StackedFolderCardProps): LimChil
     onClick: () => props.onSelect(),
     onContextMenu: (handle, pointer) => {
       if (props.folder().hasMenu) {
-        props.onMenu(resolveAnchorBoxTuple(handle, pointer, props.cardWidth(), coverH()));
+        props.onMenu(
+          measureAnchorBox(handle, pointer, {
+            fallbackWidth: Math.max(1, props.cardWidth()),
+            fallbackHeight: Math.max(1, coverH()),
+          }),
+        );
       }
     },
     trackPress: true,
@@ -1557,7 +1484,6 @@ interface PickerRowProps {
 
 function PickerRowView(scope: Scope, props: PickerRowProps): LimChild {
   const t = taffy();
-  const measured = signal<{ readonly width: number; readonly height: number } | null>(null);
   const isDisabled = computed(() => props.row().disabled || props.pending());
   const isChecked = computed(() => props.row().checked);
 
@@ -1597,13 +1523,8 @@ function PickerRowView(scope: Scope, props: PickerRowProps): LimChild {
     const disabled = isDisabled();
     const hovered = !disabled && !props.reduced() && interactive.hovered();
     const pressed = !disabled && interactive.pressed();
-    const box = measured();
-    const hasBounds = box !== null && box.width > 0 && box.height > 0;
-    const shape: NodeShape = hasBounds
-      ? { kind: 'RRect', rect: { x: 0, y: 0, width: box.width, height: box.height }, radius: 10 }
-      : { kind: 'SelfBox' };
     const spec: VisualSpec = {
-      shape,
+      shape: { kind: 'SelfRRect', radius: 10 },
       hit: HitMode.Auto,
       ...(hovered
         ? { underlay: [{ op: 'shape', paint: { color: color4f(p.soft), antiAlias: true } }] }
@@ -1617,8 +1538,6 @@ function PickerRowView(scope: Scope, props: PickerRowProps): LimChild {
     return spec;
   };
 
-  let unobserve: (() => void) | undefined;
-
   return Column(
     scope,
     { width: '100%', shrink: 0 },
@@ -1627,24 +1546,6 @@ function PickerRowView(scope: Scope, props: PickerRowProps): LimChild {
         style: rowStyle,
         visual: rowVisual,
         attach: interactive.attach,
-        onMountNode: (handle) => {
-          unobserve?.();
-          unobserve = observeNodeLayout(handle, (box) => {
-            const prev = measured();
-            if (
-              prev === null ||
-              Math.abs(prev.width - box.width) > 0.25 ||
-              Math.abs(prev.height - box.height) > 0.25
-            ) {
-              measured(box);
-            }
-          });
-        },
-        onUnmountNode: () => {
-          unobserve?.();
-          unobserve = undefined;
-          measured(null);
-        },
       },
       Show({
         when: props.organize,
@@ -2481,7 +2382,10 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
             props.store.openFolderMenu(
               'local',
               folder().id,
-              resolveAnchorBoxTuple(handle, pointer, railW(), 60),
+              measureAnchorBox(handle, pointer, {
+                fallbackWidth: Math.max(1, railW()),
+                fallbackHeight: 60,
+              }),
             );
           }
         },
@@ -3478,7 +3382,10 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
             props.store.openFolderMenu(
               'cloud',
               folder().id,
-              resolveAnchorBoxTuple(handle, pointer, railInnerW, 56),
+              measureAnchorBox(handle, pointer, {
+                fallbackWidth: Math.max(1, railInnerW),
+                fallbackHeight: 56,
+              }),
             );
           }
         },

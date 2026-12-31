@@ -295,14 +295,7 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
 
     if (variant === 'underline') {
       const bw = underlineBarWidth();
-      const shape: NodeShape =
-        bw > 0
-          ? {
-              kind: 'RRect',
-              rect: { x: 0, y: 0, width: bw, height: UNDERLINE_HEIGHT },
-              radius: UNDERLINE_RADIUS,
-            }
-          : { kind: 'SelfBox' };
+      const shape: NodeShape = { kind: 'SelfRRect', radius: UNDERLINE_RADIUS };
       return {
         shape,
         hit: HitMode.IgnoreSubtree,
@@ -315,16 +308,7 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
     }
 
     const cw = capsuleIndicatorWidth();
-    const ch = capsuleIndicatorHeight;
-    const radius = Math.min(cw, ch) * 0.5;
-    const shape: NodeShape =
-      cw > 0 && ch > 0
-        ? {
-            kind: 'RRect',
-            rect: { x: 0, y: 0, width: cw, height: ch },
-            radius,
-          }
-        : { kind: 'SelfBox' };
+    const shape: NodeShape = { kind: 'SelfRRect', radius: 9999 };
     const fillHex = p.dark ? p.surfaceElevated : p.surface;
     const content: DrawOp[] =
       isVisible && cw > 0
@@ -332,14 +316,7 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
             { op: 'shape', paint: { color: color4f(fillHex), antiAlias: true } },
             {
               op: 'shape',
-              geometry:
-                cw > 1 && ch > 1
-                  ? {
-                      kind: 'RRect',
-                      rect: { x: 0.5, y: 0.5, width: cw - 1, height: ch - 1 },
-                      radius: Math.max(0, radius - 0.5),
-                    }
-                  : shape,
+              geometry: { kind: 'SelfRRect', radius: 9999, inset: 0.5 },
               paint: {
                 style: 'Stroke',
                 strokeWidth: 1,
@@ -617,35 +594,21 @@ export function SegmentedControl<T extends string = string>(
 
   const containerVisual = (): VisualSpec => {
     const p = props.palette();
-    const outerW = resolvedOuterWidth();
-    const hasBounds = outerW > 0 && height > 0;
-    const outerRadius = props.pill ? height * 0.5 : SEGMENTED_OUTER_RADIUS;
-    const shape: NodeShape = hasBounds
-      ? {
-          kind: 'RRect',
-          rect: { x: 0, y: 0, width: outerW, height },
-          radius: outerRadius,
-        }
-      : { kind: 'SelfBox' };
+    const outerRadius = props.pill ? 9999 : SEGMENTED_OUTER_RADIUS;
+    const shape: NodeShape = { kind: 'SelfRRect', radius: outerRadius };
     const underlay: DrawOp[] = [
       { op: 'shape', paint: { color: color4f(p.soft), antiAlias: true } },
-    ];
-    if (hasBounds && outerW > 1 && height > 1) {
-      underlay.push({
+      {
         op: 'shape',
-        geometry: {
-          kind: 'RRect',
-          rect: { x: 0.5, y: 0.5, width: outerW - 1, height: height - 1 },
-          radius: Math.max(0, outerRadius - 0.5),
-        },
+        geometry: { kind: 'SelfRRect', radius: outerRadius, inset: 0.5 },
         paint: {
           style: 'Stroke',
           strokeWidth: 1,
           color: color4f(p.line),
           antiAlias: true,
         },
-      });
-    }
+      },
+    ];
     return {
       shape,
       hit: HitMode.PassThroughSelf,
@@ -669,37 +632,21 @@ export function SegmentedControl<T extends string = string>(
     const p = props.palette();
     const cw = cellWidth();
     const isVisible = hasActive() && cw > 0;
-    const radius = props.pill
-      ? Math.min(innerHeight * 0.5, cw * 0.5)
-      : Math.min(SEGMENTED_INNER_RADIUS, innerHeight * 0.5, cw * 0.5);
-    const shape: NodeShape = isVisible
-      ? {
-          kind: 'RRect',
-          rect: { x: 0, y: 0, width: cw, height: innerHeight },
-          radius,
-        }
-      : { kind: 'SelfBox' };
+    const radius = props.pill ? 9999 : SEGMENTED_INNER_RADIUS;
+    const shape: NodeShape = { kind: 'SelfRRect', radius };
     const content: DrawOp[] = isVisible
       ? [
           { op: 'shape', paint: { color: color4f(p.surface), antiAlias: true } },
-          ...(cw > 1 && innerHeight > 1
-            ? [
-                {
-                  op: 'shape' as const,
-                  geometry: {
-                    kind: 'RRect' as const,
-                    rect: { x: 0.5, y: 0.5, width: cw - 1, height: innerHeight - 1 },
-                    radius: Math.max(0, radius - 0.5),
-                  },
-                  paint: {
-                    style: 'Stroke' as const,
-                    strokeWidth: 1,
-                    color: color4f(p.line),
-                    antiAlias: true,
-                  },
-                },
-              ]
-            : []),
+          {
+            op: 'shape',
+            geometry: { kind: 'SelfRRect', radius, inset: 0.5 },
+            paint: {
+              style: 'Stroke',
+              strokeWidth: 1,
+              color: color4f(p.line),
+              antiAlias: true,
+            },
+          },
         ]
       : [];
     return {

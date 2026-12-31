@@ -533,15 +533,16 @@ export function createScrollController(
       },
       destroy() {
         if (destroyed) return;
-        destroyed = true;
-        const hadListeners = scrollStateListeners.delete(rawId);
-        if (hadListeners) {
+        // Destroy native controller first; only mark destroyed and drop local state after success.
+        if (scrollStateListeners.has(rawId)) {
           api.unsubscribe?.(rawId);
         }
+        api.destroy(rawId);
+        destroyed = true;
+        scrollStateListeners.delete(rawId);
         nativeEventSinks.delete(rawId);
         nativeSnapshots.delete(rawId);
         unregisterPrimaryScrollById(rawId);
-        api.destroy(rawId);
       },
     };
 

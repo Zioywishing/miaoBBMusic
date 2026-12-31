@@ -1,7 +1,7 @@
 /**
  * Lightweight TS motion container hosting remaining M6 legacy overlays
- * (`Modal::Drawer` and `EditorPlacement::{Comment, Inline}`) so Rust needs
- * zero popup slots or drawing animations (`src/app/popup.rs` deleted in M1).
+ * (`Modal::Drawer` and `EditorPlacement::{Comment, Inline}`) driven purely by native
+ * `lim-motion` tweens + versioned `onSettled` callbacks (zero per-frame JS re-entry).
  */
 
 import {
@@ -9,16 +9,19 @@ import {
   HitMode,
   SlotKind,
   skia,
-  type Matrix3,
   type NodeHandle,
+  type Vec2,
+  type Vec4,
   type VisualSpec,
 } from '@lim/ui-core';
 import {
   LimNode,
   Show,
+  batch,
   computed,
   createSlot,
   fixed,
+  shallowArrayEqual,
   signal,
   untrack,
   watch,
@@ -26,39 +29,39 @@ import {
   type Scope,
 } from '@lim/signals-runtime';
 import { useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
+import { createMatrixTweenController, createScalarTweenController } from '../native/motion';
 import { emitUiIntent } from '../native/uiIntents';
 import { screen } from '../theme/layout';
-import { DURATION, easeCurve } from '../theme/motion';
+import { DURATION } from '../theme/motion';
 import { color4f, resolvePalette } from '../theme/tokens';
 import type { LegacyOverlayPayload } from './Shell';
 
 type MotionPhase = 'closed' | 'opening' | 'open' | 'closing';
 
-function computeOverlayMatrix(
+const STANDARD_DURATION_SECS = DURATION.standard / 1000;
+const OPEN_MATRIX: Vec4 = [1, 1, 0, 0];
+const IMMEDIATE_CLOSE_MIN_ALPHA = 0.01;
+
+function closedMatrixAndPivot(
   spec: LegacyOverlayPayload,
   vw: number,
   vh: number,
-  progress: number,
-): Matrix3 {
-  const k = 1 - Math.max(0, Math.min(1, progress));
-  if (k <= 0) return skia().Matrix.identity();
+): { readonly closed: Vec4; readonly pivot: Vec2 } {
   switch (spec.variant) {
     case 'bottom-sheet':
-      return skia().Matrix.translate(0, spec.sheetHeight * k);
+      return { closed: [1, 1, 0, spec.sheetHeight], pivot: [0, 0] };
     case 'side-sheet':
-      return skia().Matrix.translate(spec.sheetWidth * k, 0);
-    case 'popover': {
-      const scale = 1 - 0.02 * k;
-      const ax = spec.anchorX ?? vw * 0.5;
-      const ay = spec.anchorY ?? vh * 0.5;
-      return [scale, 0, ax * (1 - scale), 0, scale, ay * (1 - scale) - 4 * k, 0, 0, 1];
-    }
-    case 'dialog': {
-      const scale = 1 - 0.02 * k;
-      const cx = vw * 0.5;
-      const cy = vh * 0.5;
-      return [scale, 0, cx * (1 - scale), 0, scale, cy * (1 - scale) + 8 * k, 0, 0, 1];
-    }
+      return { closed: [1, 1, spec.sheetWidth, 0], pivot: [0, 0] };
+    case 'popover':
+      return {
+        closed: [0.98, 0.98, 0, -4],
+        pivot: [spec.anchorX ?? vw * 0.5, spec.anchorY ?? vh * 0.5],
+      };
+    case 'dialog':
+      return {
+        closed: [0.98, 0.98, 0, 8],
+        pivot: [vw * 0.5, vh * 0.5],
+      };
   }
 }
 
@@ -71,35 +74,45 @@ export function LegacyOverlayHost(
     readonly dark: Accessor<boolean>;
     readonly reduced: Accessor<boolean>;
     readonly interactions: InteractionRegistry;
-    readonly nowMs: () => number;
+    readonly nowMs?: (() => number) | undefined;
   },
 ) {
   const matrixSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
   const opacitySlot = createSlot(scope, SlotKind.Scalar, 0);
+  const matrixTween = createMatrixTweenController(scope, matrixSlot.handle, {
+    pivot: [0, 0],
+    initial: OPEN_MATRIX,
+    curve: 'ease',
+    durationSecs: STANDARD_DURATION_SECS,
+  });
+  const opacityTween = createScalarTweenController(scope, opacitySlot.handle, {
+    initial: 0,
+    curve: 'ease',
+    durationSecs: STANDARD_DURATION_SECS,
+  });
   const palette = computed(() => resolvePalette(props.dark()));
 
   let phase: MotionPhase = 'closed';
-  let currentProgress = 0;
-  let originProgress = 0;
-  let startedAt: number | null = null;
   let mountedNode: NodeHandle | undefined;
 
   const frozen = signal<LegacyOverlayPayload | null>(null);
   const closingSig = signal(false);
 
-  const applySlots = (progress: number, spec: LegacyOverlayPayload | null): void => {
-    const p = Math.max(0, Math.min(1, progress));
-    currentProgress = p;
-    if (!matrixSlot.disposed) {
-      matrixSlot.set(
-        spec
-          ? computeOverlayMatrix(spec, untrack(props.width), untrack(props.height), p)
-          : skia().Matrix.identity(),
-      );
+  const handleOpenSettled = (): void => {
+    if (scope.disposed || scope.closing) return;
+    if (phase === 'opening') {
+      phase = 'open';
     }
-    if (!opacitySlot.disposed) {
-      opacitySlot.set(p);
-    }
+  };
+
+  const handleCloseSettled = (): void => {
+    if (scope.disposed || scope.closing) return;
+    if (phase !== 'closing') return;
+    batch(() => {
+      phase = 'closed';
+      closingSig(false);
+      frozen(null);
+    });
   };
 
   watch(
@@ -109,91 +122,103 @@ export function LegacyOverlayHost(
       if (next !== null) {
         const prev = untrack(frozen);
         frozen(next);
+        const { closed, pivot } = closedMatrixAndPivot(
+          next,
+          untrack(props.width),
+          untrack(props.height),
+        );
+
         if (reduced || next.keepSheet) {
           phase = 'open';
-          originProgress = 1;
-          startedAt = null;
           closingSig(false);
-          applySlots(1, next);
+          matrixTween.snap(OPEN_MATRIX, pivot);
+          opacityTween.snap(1);
           return;
         }
         if (phase === 'closed' || (prev !== null && prev.key !== next.key)) {
           phase = 'opening';
-          originProgress = 0;
-          startedAt = props.nowMs();
           closingSig(false);
-          applySlots(0, next);
+          matrixTween.start(OPEN_MATRIX, {
+            durationSecs: STANDARD_DURATION_SECS,
+            curve: 'ease',
+            pivot,
+            from: closed,
+            reducedMotion: false,
+          });
+          opacityTween.start(
+            1,
+            {
+              durationSecs: STANDARD_DURATION_SECS,
+              curve: 'ease',
+              from: 0,
+              reducedMotion: false,
+            },
+            handleOpenSettled,
+          );
         } else if (phase === 'closing') {
           phase = 'opening';
-          originProgress = currentProgress;
-          startedAt = props.nowMs();
           closingSig(false);
-          applySlots(currentProgress, next);
-        } else if (phase === 'open') {
-          applySlots(1, next);
+          matrixTween.start(OPEN_MATRIX, {
+            durationSecs: STANDARD_DURATION_SECS,
+            curve: 'ease',
+            pivot,
+            reducedMotion: false,
+          });
+          opacityTween.start(
+            1,
+            {
+              durationSecs: STANDARD_DURATION_SECS,
+              curve: 'ease',
+              reducedMotion: false,
+            },
+            handleOpenSettled,
+          );
+        } else {
+          matrixTween.setPivot(pivot);
         }
         return;
       }
 
       if (phase === 'closed') return;
-      if (reduced || currentProgress <= 0) {
+      const spec = untrack(frozen);
+      if (reduced || spec === null) {
         phase = 'closed';
-        originProgress = 0;
-        startedAt = null;
         closingSig(false);
         frozen(null);
-        applySlots(0, null);
+        matrixTween.snap(OPEN_MATRIX, [0, 0]);
+        opacityTween.snap(0);
         return;
       }
       if (phase !== 'closing') {
         phase = 'closing';
-        originProgress = currentProgress;
-        startedAt = props.nowMs();
         closingSig(true);
-        applySlots(currentProgress, untrack(frozen));
+        const { closed, pivot } = closedMatrixAndPivot(
+          spec,
+          untrack(props.width),
+          untrack(props.height),
+        );
+        const curOpacity = opacityTween.current();
+        const fromOpacity = curOpacity <= 1e-4 ? IMMEDIATE_CLOSE_MIN_ALPHA : undefined;
+        matrixTween.start(closed, {
+          durationSecs: STANDARD_DURATION_SECS,
+          curve: 'ease',
+          pivot,
+          reducedMotion: false,
+        });
+        opacityTween.start(
+          0,
+          {
+            durationSecs: STANDARD_DURATION_SECS,
+            curve: 'ease',
+            ...(fromOpacity !== undefined ? { from: fromOpacity } : {}),
+            reducedMotion: false,
+          },
+          handleCloseSettled,
+        );
       }
     },
+    { immediate: true, equals: shallowArrayEqual },
   );
-
-  function sample(nowMs: number): boolean {
-    if (phase !== 'opening' && phase !== 'closing') return false;
-    const spec = untrack(frozen);
-    if (untrack(props.reduced) || spec === null) {
-      const target = phase === 'opening' && spec !== null ? 1 : 0;
-      phase = target === 1 ? 'open' : 'closed';
-      startedAt = null;
-      closingSig(false);
-      if (target === 0) frozen(null);
-      applySlots(target, target === 1 ? spec : null);
-      return false;
-    }
-    if (startedAt === null) {
-      startedAt = nowMs;
-      return true;
-    }
-    const elapsed = Math.max(0, nowMs - startedAt);
-    const done = elapsed >= DURATION.standard;
-    const eased = done ? 1 : easeCurve(elapsed / DURATION.standard);
-    if (phase === 'opening') {
-      applySlots(done ? 1 : originProgress + (1 - originProgress) * eased, spec);
-      if (done) {
-        phase = 'open';
-        startedAt = null;
-        return false;
-      }
-      return true;
-    }
-    applySlots(done ? 0 : originProgress * (1 - eased), spec);
-    if (done) {
-      phase = 'closed';
-      originProgress = 0;
-      startedAt = null;
-      closingSig(false);
-      frozen(null);
-      return false;
-    }
-    return true;
-  }
 
   const node = Show({
     when: () => frozen() !== null,
@@ -289,8 +314,11 @@ export function LegacyOverlayHost(
 
   return {
     node,
-    sample,
-    active: () => phase === 'opening' || phase === 'closing',
+    active: () =>
+      phase === 'opening' ||
+      phase === 'closing' ||
+      opacityTween.isActive() ||
+      matrixTween.isActive(),
     isClosing: () => closingSig(),
     nodeHandle: () => mountedNode,
   };

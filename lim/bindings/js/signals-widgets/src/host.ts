@@ -287,9 +287,24 @@ export interface ParagraphSpec {
   lineHeight?: number | undefined;
   letterSpacing?: number | undefined;
   maxLines?: number | undefined;
+  /**
+   * Native SkParagraph overflow ellipsis string (`ParagraphStyle::set_ellipsis`), e.g. `'\u2026'`
+   * or `'...'`. Takes effect when `maxLines` constrains the paragraph.
+   */
+  ellipsis?: string | undefined;
   align?: ParagraphAlign | undefined;
   maxWidth?: number | undefined;
   singleLine?: boolean | undefined;
+}
+
+export interface TextMetrics {
+  readonly width: number;
+  readonly height: number;
+  readonly maxIntrinsicWidth: number;
+  readonly minIntrinsicWidth: number;
+  readonly alphabeticBaseline: number;
+  readonly lineCount: number;
+  readonly didExceedMaxLines?: boolean | undefined;
 }
 
 export interface BoundParagraphResult {
@@ -344,6 +359,9 @@ export interface LimTextGlobal {
   ): readonly [number, number, number, number];
   wordBoundary?(id: number, offsetUtf16: number): readonly [number, number];
   measureWidth?(id: number): number;
+  measureMetrics?(id: number): TextMetrics;
+  lineCount?(id: number): number;
+  didExceedMaxLines?(id: number): boolean;
 }
 
 export enum TextInputDevice {

@@ -25,7 +25,7 @@ import type {
   PluginTaskProjection,
   PluginsCatalogProjection,
 } from '../../contracts/m2';
-import { emitUiIntent, type UiIntent } from '../../native/uiIntents';
+import { emitUiIntent, type UiIntentEmitter } from '../../native/uiIntents';
 
 export type {
   PluginCatalogItemProjection,
@@ -237,6 +237,12 @@ function samePanelHit(a: PluginPanelHitProjection, b: PluginPanelHitProjection):
   );
 }
 
+function readPanelMount(panel: PluginPanelProjection | null): string | undefined {
+  if (panel === null) return undefined;
+  const raw = (panel as PluginPanelProjection & { readonly mount?: unknown }).mount;
+  return typeof raw === 'string' && raw.length > 0 ? raw : undefined;
+}
+
 function samePanel(a: PluginPanelProjection | null, b: PluginPanelProjection | null): boolean {
   if (a === b) return true;
   if (a === null || b === null) return false;
@@ -244,6 +250,7 @@ function samePanel(a: PluginPanelProjection | null, b: PluginPanelProjection | n
     a.state === b.state &&
     a.error === b.error &&
     a.height === b.height &&
+    readPanelMount(a) === readPanelMount(b) &&
     a.revision === b.revision &&
     sameArray(a.hits, b.hits, samePanelHit)
   );
@@ -372,7 +379,7 @@ export interface PluginsCatalogStore {
 }
 
 export function createPluginsCatalogStore(
-  emitIntent: (intent: UiIntent) => void = emitUiIntent,
+  emitIntent: UiIntentEmitter = emitUiIntent,
   initial?: PluginsCatalogStoreInput | null,
   initialHostLoadFailure?: LoadFailure | null,
 ): PluginsCatalogStore {
@@ -538,10 +545,10 @@ export interface PluginDetailStore {
   reloadPlugin(): void;
   triggerControllerJob(): void;
   runControllerCommand(actionKey: string): void;
-  panelHit(hitIndex: number): void;
-  panelSlider(hitIndex: number, normalizedValue: number): void;
-  setPreset(presetIndex: number): void;
-  setParam(index: number, normalizedValue: number): void;
+  panelHit(hitIndex: number, mount?: string, revision?: number): void;
+  panelSlider(hitIndex: number, value: number, mount?: string, paramIndex?: number): void;
+  setPreset(presetIndex: number, presetLabel?: string): void;
+  setParam(index: number, normalizedValue: number, paramId?: string): void;
   runTask(taskId: string): void;
   selectGraphPreset(preset: string): void;
   openGraphMenu(): void;
@@ -550,7 +557,7 @@ export interface PluginDetailStore {
 }
 
 export function createPluginDetailStore(
-  emitIntent: (intent: UiIntent) => void = emitUiIntent,
+  emitIntent: UiIntentEmitter = emitUiIntent,
   initial?: PluginDetailProjection | null,
 ): PluginDetailStore {
   const pluginId = signal('');
@@ -691,39 +698,101 @@ export function createPluginDetailStore(
     });
   }
 
-  function panelHit(hitIndex: number): void {
+  function panelHit(hitIndex: number, mount?: string, revision?: number): void {
     const cur = untrack(activeItem);
     if (cur === null || !cur.enabled || !cur.connected || !cur.ready) return;
-    emitIntent({ kind: 'extensionAction', op: 'panelHit', id: cur.id, hitIndex });
+    const panel = cur.panel;
+    const resolvedMount = mount !== undefined && mount.length > 0 ? mount : readPanelMount(panel);
+    const resolvedRevision =
+      revision !== undefined && Number.isFinite(revision) && revision >= 0
+        ? Math.floor(revision)
+        : panel !== null &&
+            panel.state === 'ready' &&
+            Number.isFinite(panel.revision) &&
+            panel.revision >= 0
+          ? Math.floor(panel.revision)
+          : undefined;
+    emitIntent({
+      kind: 'extensionAction',
+      op: 'panelHit',
+      id: cur.id,
+      hitIndex,
+      ...(resolvedMount !== undefined ? { mount: resolvedMount } : {}),
+      ...(resolvedRevision !== undefined ? { revision: resolvedRevision } : {}),
+    });
   }
 
-  function panelSlider(hitIndex: number, normalizedValue: number): void {
+  function panelSlider(hitIndex: number, value: number, mount?: string, paramIndex?: number): void {
     const cur = untrack(activeItem);
     if (cur === null || !cur.enabled || !cur.connected || !cur.ready) return;
+    const panel = cur.panel;
+    const resolvedMount = mount !== undefined && mount.length > 0 ? mount : readPanelMount(panel);
+    const matchedHit = panel?.hits.find((h) => h.hitIndex === hitIndex && h.kind === 'slider');
+    const rawParamIndex = paramIndex !== undefined ? paramIndex : matchedHit?.paramIndex;
+    const resolvedParamIndex =
+      rawParamIndex !== undefined && Number.isFinite(rawParamIndex) && rawParamIndex >= 0
+        ? Math.floor(rawParamIndex)
+        : undefined;
     emitIntent({
       kind: 'extensionAction',
       op: 'panelSlider',
       id: cur.id,
       hitIndex,
-      value: clampUnit(normalizedValue),
+      value: clampUnit(value),
+      ...(resolvedMount !== undefined ? { mount: resolvedMount } : {}),
+      ...(resolvedParamIndex !== undefined ? { paramIndex: resolvedParamIndex } : {}),
     });
   }
 
-  function setPreset(presetIndex: number): void {
+  function setPreset(presetIndex: number, presetLabel?: string): void {
     const cur = untrack(activeItem);
     if (cur === null || !cur.enabled || !cur.connected || !cur.ready) return;
-    emitIntent({ kind: 'extensionAction', op: 'setPreset', id: cur.id, presetIndex });
+    const preset =
+      presetLabel !== undefined && presetLabel.length > 0
+        ? (cur.presets.find((p) => p.label === presetLabel) ??
+          cur.presets.find((p) => p.index === presetIndex))
+        : cur.presets.find((p) => p.index === presetIndex);
+    const resolvedLabel =
+      presetLabel !== undefined && presetLabel.length > 0
+        ? presetLabel
+        : preset !== undefined && preset.label.length > 0
+          ? preset.label
+          : undefined;
+    emitIntent({
+      kind: 'extensionAction',
+      op: 'setPreset',
+      id: cur.id,
+      presetIndex: preset?.index ?? presetIndex,
+      ...(resolvedLabel !== undefined ? { presetLabel: resolvedLabel } : {}),
+    });
   }
 
-  function setParam(index: number, normalizedValue: number): void {
+  function setParam(index: number, normalizedValue: number, paramId?: string): void {
     const cur = untrack(activeItem);
     if (cur === null || !cur.enabled || !cur.connected || !cur.ready) return;
-    const param = cur.parameters.find((p) => p.index === index);
+    const param =
+      paramId !== undefined && paramId.length > 0
+        ? (cur.parameters.find((p) => p.id === paramId) ??
+          cur.parameters.find((p) => p.index === index))
+        : cur.parameters.find((p) => p.index === index);
     const value =
       param !== undefined && !param.isBoolean
         ? quantizeParamValue(normalizedValue, param.min, param.max, param.step)
         : clampUnit(normalizedValue);
-    emitIntent({ kind: 'extensionAction', op: 'setParam', id: cur.id, index, value });
+    const resolvedParamId =
+      paramId !== undefined && paramId.length > 0
+        ? paramId
+        : param !== undefined && param.id.length > 0
+          ? param.id
+          : undefined;
+    emitIntent({
+      kind: 'extensionAction',
+      op: 'setParam',
+      id: cur.id,
+      index: param?.index ?? index,
+      value,
+      ...(resolvedParamId !== undefined ? { paramId: resolvedParamId } : {}),
+    });
   }
 
   function runTask(taskId: string): void {

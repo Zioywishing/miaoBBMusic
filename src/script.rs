@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 use anyhow::{Result, anyhow, ensure};
+use lim_a11y::ResolvedA11yAction;
+use lim_a11y_rquickjs::A11yAdapterStore;
 use lim_app_interaction::{InteractionIntent, InteractionRegistry};
 use lim_liquid_glass_rquickjs::LiquidGlassAdapterStore;
 use lim_motion_rquickjs::MotionAdapterStore;
@@ -16,6 +18,7 @@ use serde_json::Value;
 use std::{
     any::Any,
     cell::{Cell, RefCell},
+    collections::HashSet,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     rc::Rc,
     time::Instant,
@@ -38,6 +41,46 @@ pub(crate) struct NavInspect {
     pub position: f32,
     pub lift: f32,
     pub shown: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ShellMotionSnapshot {
+    nav_inspect: NavInspect,
+    nav_active: bool,
+    mini_visible: bool,
+    menu_active: bool,
+    menu_closing: bool,
+    update_active: bool,
+    update_closing: bool,
+    dialog_active: bool,
+    dialog_closing: bool,
+    legacy_overlay_active: bool,
+    legacy_overlay_closing: bool,
+}
+
+impl ShellMotionSnapshot {
+    fn read(obj: &Object<'_>) -> Option<Self> {
+        let nav_obj: Object<'_> = obj.get("navInspect").ok()?;
+        Some(Self {
+            nav_inspect: NavInspect {
+                tracking: nav_obj.get("tracking").ok()?,
+                selection: nav_obj.get("selection").ok()?,
+                position: nav_obj.get("position").ok()?,
+                lift: nav_obj.get("lift").ok()?,
+                shown: nav_obj.get("shown").ok()?,
+            },
+            nav_active: obj.get("navActive").ok()?,
+            mini_visible: obj.get("miniVisible").ok()?,
+            menu_active: obj.get("menuActive").ok()?,
+            menu_closing: obj.get("menuClosing").ok()?,
+            update_active: obj.get("updateActive").ok()?,
+            update_closing: obj.get("updateClosing").ok()?,
+            dialog_active: obj.get("dialogActive").ok()?,
+            dialog_closing: obj.get("dialogClosing").ok()?,
+            legacy_overlay_active: obj.get("legacyOverlayActive").ok()?,
+            legacy_overlay_closing: obj.get("legacyOverlayClosing").ok()?,
+        })
+    }
 }
 #[cfg(test)]
 #[derive(Clone, Copy, Debug)]
@@ -211,6 +254,7 @@ pub struct Script {
     scroll_store: Rc<RefCell<ScrollStore>>,
     primary_scroll_id: Rc<Cell<Option<u32>>>,
     motion_store: Rc<RefCell<MotionAdapterStore>>,
+    a11y_store: Rc<RefCell<A11yAdapterStore>>,
     text_input_store: Rc<RefCell<TextInputAdapterStore>>,
     text_input_bridge: Rc<RefCell<crate::bindings::text_input::ActiveTextFieldBridge>>,
     media_images: Rc<RefCell<crate::bindings::media_image::MediaImageStore>>,
@@ -218,6 +262,8 @@ pub struct Script {
     ui_intents: Rc<RefCell<crate::bindings::ui_intents::UiIntentStore>>,
     clock: Instant,
     animating: bool,
+    #[cfg(test)]
+    update_calls: u64,
     nav_inspect: NavInspect,
     nav_active: bool,
     mini_visible: bool,
@@ -251,6 +297,10 @@ impl Script {
         let scroll_store = Rc::new(RefCell::new(ScrollStore::new()));
         let primary_scroll_id = Rc::new(Cell::new(None));
         let motion_store = Rc::new(RefCell::new(MotionAdapterStore::new()));
+        let a11y_store = Rc::new(RefCell::new(A11yAdapterStore::new(
+            ViewportId(0),
+            "MiaoBili",
+        )));
         let text_input_store = Rc::new(RefCell::new(TextInputAdapterStore::new()));
         let text_input_bridge = Rc::new(RefCell::new(
             crate::bindings::text_input::ActiveTextFieldBridge::new(),
@@ -337,6 +387,9 @@ impl Script {
                 lim_motion_rquickjs::install(&ctx, handle.clone(), Rc::clone(&motion_store))
                     .catch(&ctx)
                     .map_err(|e| anyhow!("install LIM motion: {e}"))?;
+                lim_a11y_rquickjs::install(&ctx, handle.clone(), Rc::clone(&a11y_store))
+                    .catch(&ctx)
+                    .map_err(|e| anyhow!("install LIM a11y: {e}"))?;
                 crate::bindings::media_image::install(
                     &ctx,
                     handle.clone(),
@@ -383,6 +436,7 @@ impl Script {
             scroll_store,
             primary_scroll_id,
             motion_store,
+            a11y_store,
             text_input_store,
             text_input_bridge,
             media_images,
@@ -390,6 +444,8 @@ impl Script {
             ui_intents,
             clock,
             animating: false,
+            #[cfg(test)]
+            update_calls: 0,
             nav_inspect: NavInspect::default(),
             nav_active: false,
             mini_visible: false,
@@ -419,6 +475,152 @@ impl Script {
 
     pub(crate) fn motion_store(&self) -> &Rc<RefCell<MotionAdapterStore>> {
         &self.motion_store
+    }
+
+    pub(crate) fn a11y_store(&self) -> &Rc<RefCell<A11yAdapterStore>> {
+        &self.a11y_store
+    }
+
+    #[cfg(test)]
+    pub(crate) fn update_calls(&self) -> u64 {
+        self.update_calls
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resource_stats(&self) -> lim_rquickjs::EngineResourceStats {
+        self.vm
+            .engine()
+            .resource_stats()
+            .expect("read EngineResourceStats")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn eval_ui_intent_status_for_test(
+        &self,
+        engine: &mut UiEngine,
+        ok_keyword: &str,
+        too_long_keyword: &str,
+    ) -> String {
+        let ok_kw = ok_keyword.to_owned();
+        let long_kw = too_long_keyword.to_owned();
+        self.call(engine, |ctx, _| {
+            let bridge: Object<'_> = ctx.globals().get("__lim_ui_intents")?;
+            let emit: Function<'_> = bridge.get("emit")?;
+            let p1 = Object::new(ctx.clone())?;
+            p1.set("kind", "searchAction")?;
+            p1.set("op", "selectKeyword")?;
+            p1.set("keyword", ok_kw)?;
+            let r1: Object<'_> = emit.call((p1,))?;
+            let ok1: bool = r1.get("ok")?;
+            let p2 = Object::new(ctx.clone())?;
+            p2.set("kind", "searchAction")?;
+            p2.set("op", "selectKeyword")?;
+            p2.set("keyword", long_kw)?;
+            let r2: Object<'_> = emit.call((p2,))?;
+            let ok2: bool = r2.get("ok")?;
+            let code2: String = r2.get("code").unwrap_or_default();
+            Ok(format!(
+                "{}:{}",
+                if ok1 { "ok" } else { "err" },
+                if !ok2 { code2 } else { "unexpected_ok".into() }
+            ))
+        })
+        .expect("eval __lim_ui_intents must not throw")
+    }
+
+    fn apply_shell_motion_snapshot(&mut self, snap: ShellMotionSnapshot) {
+        self.nav_inspect = snap.nav_inspect;
+        self.nav_active = snap.nav_active;
+        self.mini_visible = snap.mini_visible;
+        self.menu_active = snap.menu_active;
+        self.menu_closing = snap.menu_closing;
+        self.update_active = snap.update_active;
+        self.update_closing = snap.update_closing;
+        self.dialog_active = snap.dialog_active;
+        self.dialog_closing = snap.dialog_closing;
+        self.legacy_overlay_active = snap.legacy_overlay_active;
+        self.legacy_overlay_closing = snap.legacy_overlay_closing;
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn read_live_nav_inspect(&self, engine: &mut UiEngine) -> NavInspect {
+        self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok(None);
+            };
+            let nav = bridge
+                .get::<_, Function<'_>>("readNavInspect")
+                .ok()
+                .and_then(|f| f.call::<_, Option<Object<'_>>>(()).ok().flatten())
+                .and_then(|obj| {
+                    Some(NavInspect {
+                        tracking: obj.get("tracking").ok()?,
+                        selection: obj.get("selection").ok()?,
+                        position: obj.get("position").ok()?,
+                        lift: obj.get("lift").ok()?,
+                        shown: obj.get("shown").ok()?,
+                    })
+                });
+            Ok(nav)
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(self.nav_inspect)
+    }
+
+    pub(crate) fn dispatch_motion_settled(&mut self, engine: &mut UiEngine) -> Result<bool> {
+        let events = self.motion_store.borrow_mut().drain_settled();
+        if events.is_empty() {
+            return Ok(false);
+        }
+        let (dispatched, shell) = self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok((false, None));
+            };
+            let dispatched =
+                lim_motion_rquickjs::dispatch_settled_in_ctx(ctx, &bridge, &events)?;
+            let shell = bridge
+                .get::<_, Function<'_>>("readShellMotionState")
+                .ok()
+                .and_then(|f| f.call::<_, Option<Object<'_>>>(()).ok().flatten())
+                .and_then(|obj| ShellMotionSnapshot::read(&obj));
+            Ok((dispatched, shell))
+        })?;
+        if let Some(snap) = shell {
+            self.apply_shell_motion_snapshot(snap);
+        }
+        Ok(dispatched || shell.is_some())
+    }
+
+    pub(crate) fn dispatch_a11y_action(
+        &mut self,
+        engine: &mut UiEngine,
+        resolved: &ResolvedA11yAction,
+    ) -> Result<bool> {
+        let handle = self.vm.engine();
+        let (handled, shell) = self.call(engine, |ctx, _| {
+            let handled = lim_a11y_rquickjs::dispatch_resolved_action_in_ctx(ctx, &handle, resolved)
+                .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
+            let shell = if handled {
+                ctx.globals()
+                    .get::<_, Object<'_>>("__lim_interactions")
+                    .ok()
+                    .and_then(|bridge| {
+                        bridge
+                            .get::<_, Function<'_>>("readShellMotionState")
+                            .ok()
+                            .and_then(|f| f.call::<_, Option<Object<'_>>>(()).ok().flatten())
+                            .and_then(|obj| ShellMotionSnapshot::read(&obj))
+                    })
+            } else {
+                None
+            };
+            Ok((handled, shell))
+        })?;
+        if let Some(snap) = shell {
+            self.apply_shell_motion_snapshot(snap);
+        }
+        Ok(handled)
     }
 
     pub(crate) fn text_input_store(&self) -> &Rc<RefCell<TextInputAdapterStore>> {
@@ -551,52 +753,50 @@ impl Script {
         engine: &mut UiEngine,
         scrollable: bool,
     ) -> Result<()> {
-        let nav_state = self.call(engine, |ctx, _| {
+        let shell = self.call(engine, |ctx, _| {
             let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
                 return Ok(None);
             };
-            let nav_state = bridge
-                .get::<_, Function<'_>>("syncPageScrollable")
-                .ok()
-                .and_then(|f| {
-                    f.call::<_, Option<Object<'_>>>((scrollable,))
-                        .ok()
-                        .flatten()
-                })
-                .and_then(|obj| {
-                    let inspect = NavInspect {
-                        tracking: obj.get("tracking").ok()?,
-                        selection: obj.get("selection").ok()?,
-                        position: obj.get("position").ok()?,
-                        lift: obj.get("lift").ok()?,
-                        shown: obj.get("shown").ok()?,
-                    };
-                    let nav_active: bool = obj.get("navActive").ok()?;
-                    let mini_active: bool = obj.get("miniActive").ok()?;
-                    Some((inspect, nav_active, mini_active))
-                });
-            Ok(nav_state)
-        })?;
-        if let Some((nav, nav_active, mini_active)) = nav_state {
-            self.nav_inspect = nav;
-            self.nav_active = nav_active;
-            if nav_active || mini_active {
-                self.animating = true;
+            if let Ok(f) = bridge.get::<_, Function<'_>>("syncPageScrollable") {
+                let _: rquickjs::Value<'_> = f.call((scrollable,))?;
             }
+            let shell = bridge
+                .get::<_, Function<'_>>("readShellMotionState")
+                .ok()
+                .and_then(|f| f.call::<_, Option<Object<'_>>>(()).ok().flatten())
+                .and_then(|obj| ShellMotionSnapshot::read(&obj));
+            Ok(shell)
+        })?;
+        if let Some(snap) = shell {
+            self.apply_shell_motion_snapshot(snap);
         }
         Ok(())
     }
 
-    pub(crate) fn dispatch_menu_key(&self, engine: &mut UiEngine, key: &str) -> Result<bool> {
-        self.call(engine, |ctx, _| {
+    pub(crate) fn dispatch_menu_key(&mut self, engine: &mut UiEngine, key: &str) -> Result<bool> {
+        let (handled, shell) = self.call(engine, |ctx, _| {
             let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
-                return Ok(false);
+                return Ok((false, None));
             };
             let Ok(handler) = bridge.get::<_, Function<'_>>("dispatchMenuKey") else {
-                return Ok(false);
+                return Ok((false, None));
             };
-            handler.call((key,))
-        })
+            let handled: bool = handler.call((key,))?;
+            let shell = if handled {
+                bridge
+                    .get::<_, Function<'_>>("readShellMotionState")
+                    .ok()
+                    .and_then(|f| f.call::<_, Option<Object<'_>>>(()).ok().flatten())
+                    .and_then(|obj| ShellMotionSnapshot::read(&obj))
+            } else {
+                None
+            };
+            Ok((handled, shell))
+        })?;
+        if let Some(snap) = shell {
+            self.apply_shell_motion_snapshot(snap);
+        }
+        Ok(handled)
     }
 
     pub(crate) fn dispatch_interaction(
@@ -605,7 +805,7 @@ impl Script {
         intent: &InteractionIntent<'_>,
     ) -> Result<bool> {
         let handle = self.vm.engine();
-        let (handled, nav_state) = self.call(engine, |ctx, _| {
+        let (handled, shell) = self.call(engine, |ctx, _| {
             let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
                 return Ok((false, None));
             };
@@ -613,34 +813,19 @@ impl Script {
                 ctx, &bridge, &handle, intent,
             )?;
             let handled = outcome.is_some_and(|o| o.handled);
-            let nav_state = if handled {
+            let shell = if handled {
                 bridge
-                    .get::<_, Function<'_>>("readNavInspect")
+                    .get::<_, Function<'_>>("readShellMotionState")
                     .ok()
                     .and_then(|f| f.call::<_, Option<Object<'_>>>(()).ok().flatten())
-                    .and_then(|obj| {
-                        let inspect = NavInspect {
-                            tracking: obj.get("tracking").ok()?,
-                            selection: obj.get("selection").ok()?,
-                            position: obj.get("position").ok()?,
-                            lift: obj.get("lift").ok()?,
-                            shown: obj.get("shown").ok()?,
-                        };
-                        let nav_active: bool = obj.get("navActive").ok()?;
-                        let mini_active: bool = obj.get("miniActive").ok()?;
-                        Some((inspect, nav_active, mini_active))
-                    })
+                    .and_then(|obj| ShellMotionSnapshot::read(&obj))
             } else {
                 None
             };
-            Ok((handled, nav_state))
+            Ok((handled, shell))
         })?;
-        if let Some((nav, nav_active, mini_active)) = nav_state {
-            self.nav_inspect = nav;
-            self.nav_active = nav_active;
-            if nav_active || mini_active {
-                self.animating = true;
-            }
+        if let Some(snap) = shell {
+            self.apply_shell_motion_snapshot(snap);
         }
         Ok(handled)
     }
@@ -1002,6 +1187,10 @@ impl Script {
                 sheet_slots,
             })
         })?;
+        #[cfg(test)]
+        {
+            self.update_calls = self.update_calls.saturating_add(1);
+        }
         self.animating = sync.animating;
         self.nav_inspect = sync.nav_inspect;
         self.nav_active = sync.nav_active;
@@ -1035,6 +1224,11 @@ impl Script {
         })?;
         self.ui_intents.borrow_mut().clear();
         self.text_input_bridge.borrow_mut().clear();
+        self.media_images
+            .borrow_mut()
+            .retain_lease_scopes(&HashSet::new());
+        self.extension_panel_host.borrow_mut().clear_pictures();
+        self.a11y_store.borrow_mut().tree_mut().set_focus(None);
         self.primary_scroll_id.set(None);
         self.animating = false;
         self.nav_inspect = NavInspect::default();
@@ -1500,11 +1694,15 @@ mod tests {
         state["top"] = json!(0);
         state["bottom"] = json!(0);
         state["mini"] = json!(0);
+        let mut shell_controllers = None;
 
         for width in [390.0_f32, 1024.0, 1360.0] {
             state["w"] = json!(width);
             state["h"] = json!(844);
             let layout = script.update(&mut engine, TEST_VP, root, &state)?;
+            let baseline = *shell_controllers
+                .get_or_insert_with(|| script.motion_store().borrow().total_controllers());
+            assert!(baseline >= 2);
             let frame = json!({
                 "x": layout.x,
                 "y": layout.y,
@@ -1637,14 +1835,17 @@ mod tests {
         assert_eq!(script.media_images().borrow().len(), 0);
         // Settings is also a pure TS Signals native page with its own ScrollView (1 active scroll).
         assert_eq!(script.scroll_store().borrow().len(), 1);
-        // Navigating to a legacy route releases all native-page ScrollViews cleanly.
+        // Navigating to a legacy route releases all native-page ScrollViews and page motion controllers cleanly.
         let mut legacy = away.clone();
         legacy["route"] = json!("following");
         legacy["generation"] = json!("3");
         script.present(&mut engine, &legacy)?;
         assert_eq!(script.scroll_store().borrow().len(), 0);
-        // Only the persistent NavigationBar's 2 lens/lift controllers remain mounted while shell is live.
-        assert_eq!(script.motion_store().borrow().total_controllers(), 2);
+        // Only persistent shell motion controllers remain mounted while shell is live.
+        assert_eq!(
+            script.motion_store().borrow().total_controllers(),
+            shell_controllers.unwrap()
+        );
         assert_eq!(script.glass_store().borrow().live_effects_count(), 0);
 
         script.unmount(&mut engine)?;

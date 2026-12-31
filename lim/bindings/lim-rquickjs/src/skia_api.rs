@@ -1763,19 +1763,157 @@ pub(crate) fn parse_rrect_from_obj(obj: &Object<'_>) -> Result<sk::RRect, Bindin
     Ok(sk::RRect::new_rect_xy(rect, rx, ry))
 }
 
-pub(crate) fn parse_path(val: &Value<'_>) -> Result<sk::Path, BindingError> {
+const MAX_SVG_PATH_BYTES: usize = 65_536;
+const MAX_SVG_PATH_VERBS: usize = 16_384;
+const MAX_SVG_PATH_POINTS: usize = 65_536;
+const MIN_GRADIENT_STOPS: usize = 2;
+const MAX_GRADIENT_STOPS: usize = 64;
+
+fn parse_vec2(val: &Value<'_>, field: &str) -> Result<sk::Point, BindingError> {
+    let Some(arr) = val.as_array() else {
+        return Err(BindingError::type_mismatch(
+            "Vec2 ([x, y])",
+            format!("{:?} for '{field}'", val.type_of()),
+        ));
+    };
+    if arr.len() != 2 {
+        return Err(BindingError::invalid_spec(format!(
+            "'{field}' must be [x, y] (length 2), got length {}",
+            arr.len()
+        )));
+    }
+    let x = require_f32(
+        &arr.get::<Value<'_>>(0)
+            .map_err(|e| BindingError::Js(e.to_string()))?,
+        field,
+    )?;
+    let y = require_f32(
+        &arr.get::<Value<'_>>(1)
+            .map_err(|e| BindingError::Js(e.to_string()))?,
+        field,
+    )?;
+    Ok(sk::Point::new(x, y))
+}
+
+fn parse_gradient_shader(val: &Value<'_>) -> Result<sk::Shader, BindingError> {
     let Some(obj) = val.as_object() else {
         return Err(BindingError::type_mismatch(
-            "Path spec object ({ commands: [...] })",
+            "GradientSpec object",
             format!("{:?}", val.type_of()),
         ));
     };
-    let mut pb = sk::PathBuilder::new();
+    let kind: String = obj.get("kind").map_err(|_| {
+        BindingError::invalid_spec("Paint gradient requires string 'kind' ('linear')")
+    })?;
+    if kind != "linear" {
+        return Err(BindingError::invalid_spec(format!(
+            "unsupported gradient kind '{kind}' (expected 'linear')"
+        )));
+    }
+
+    let start_val: Value<'_> = obj
+        .get("start")
+        .map_err(|e| BindingError::Js(e.to_string()))?;
+    let end_val: Value<'_> = obj
+        .get("end")
+        .map_err(|e| BindingError::Js(e.to_string()))?;
+    let start = parse_vec2(&start_val, "gradient.start")?;
+    let end = parse_vec2(&end_val, "gradient.end")?;
+
+    let colors_val: Value<'_> = obj
+        .get("colors")
+        .map_err(|e| BindingError::Js(e.to_string()))?;
+    let Some(colors_arr) = colors_val.as_array() else {
+        return Err(BindingError::type_mismatch(
+            "gradient.colors array",
+            format!("{:?}", colors_val.type_of()),
+        ));
+    };
+    if !(MIN_GRADIENT_STOPS..=MAX_GRADIENT_STOPS).contains(&colors_arr.len()) {
+        return Err(BindingError::invalid_spec(format!(
+            "gradient.colors must have between {MIN_GRADIENT_STOPS} and {MAX_GRADIENT_STOPS} stops, got {}",
+            colors_arr.len()
+        )));
+    }
+    let mut colors = Vec::with_capacity(colors_arr.len());
+    for item in colors_arr.iter::<Value<'_>>() {
+        let cv = item.map_err(|e| BindingError::Js(e.to_string()))?;
+        colors.push(parse_color4f(&cv)?);
+    }
+
+    let pos_val: Value<'_> = obj
+        .get("positions")
+        .map_err(|e| BindingError::Js(e.to_string()))?;
+    let positions = if pos_val.is_undefined() || pos_val.is_null() {
+        None
+    } else {
+        let Some(pos_arr) = pos_val.as_array() else {
+            return Err(BindingError::type_mismatch(
+                "gradient.positions number[]",
+                format!("{:?}", pos_val.type_of()),
+            ));
+        };
+        if pos_arr.len() != colors.len() {
+            return Err(BindingError::invalid_spec(format!(
+                "gradient.positions length ({}) must match gradient.colors length ({})",
+                pos_arr.len(),
+                colors.len()
+            )));
+        }
+        let mut parsed = Vec::with_capacity(pos_arr.len());
+        let mut prev: Option<f32> = None;
+        for item in pos_arr.iter::<Value<'_>>() {
+            let pv = item.map_err(|e| BindingError::Js(e.to_string()))?;
+            let p = require_f32(&pv, "gradient.positions")?;
+            if !(0.0..=1.0).contains(&p) {
+                return Err(BindingError::invalid_spec(format!(
+                    "gradient.positions value {p} must be within [0, 1]"
+                )));
+            }
+            if let Some(last) = prev
+                && p < last
+            {
+                return Err(BindingError::invalid_spec(
+                    "gradient.positions must be monotonically non-decreasing",
+                ));
+            }
+            prev = Some(p);
+            parsed.push(p);
+        }
+        Some(parsed)
+    };
+
+    let tile_mode = get_opt_tile_mode(obj, "tileMode", sk::TileMode::Clamp)?;
+    let grad_colors = sk::gradient::Colors::new(&colors, positions.as_deref(), tile_mode, None);
+    let gradient = sk::gradient::Gradient::new(grad_colors, sk::gradient::Interpolation::default());
+    sk::gradient::shaders::linear_gradient((start, end), &gradient, None)
+        .ok_or_else(|| BindingError::invalid_spec("failed to construct linear gradient shader"))
+}
+
+pub(crate) fn parse_path(val: &Value<'_>) -> Result<sk::Path, BindingError> {
+    let Some(obj) = val.as_object() else {
+        return Err(BindingError::type_mismatch(
+            "Path spec object ({ commands: [...] } or { svg: string })",
+            format!("{:?}", val.type_of()),
+        ));
+    };
+
     let ft_val: Value<'_> = obj
         .get("fillType")
         .map_err(|e| BindingError::Js(e.to_string()))?;
-    if let Some(s) = ft_val.as_string() {
-        let txt = s.to_string().map_err(|e| BindingError::Js(e.to_string()))?;
+    let fill_type = if ft_val.is_undefined() || ft_val.is_null() {
+        None
+    } else {
+        let txt = ft_val
+            .as_string()
+            .ok_or_else(|| {
+                BindingError::type_mismatch(
+                    "PathFillType string",
+                    format!("{:?}", ft_val.type_of()),
+                )
+            })?
+            .to_string()
+            .map_err(|e| BindingError::Js(e.to_string()))?;
         let ft = match txt.as_str() {
             "winding" => sk::PathFillType::Winding,
             "evenOdd" => sk::PathFillType::EvenOdd,
@@ -1787,72 +1925,163 @@ pub(crate) fn parse_path(val: &Value<'_>) -> Result<sk::Path, BindingError> {
                 )));
             }
         };
-        pb.set_fill_type(ft);
-    }
+        Some(ft)
+    };
 
+    let svg_val: Value<'_> = obj.get("svg").map_err(|e| BindingError::Js(e.to_string()))?;
     let cmds_val: Value<'_> = obj
         .get("commands")
         .map_err(|e| BindingError::Js(e.to_string()))?;
-    let Some(arr) = cmds_val.as_array() else {
-        return Err(BindingError::invalid_spec("Path requires 'commands' array"));
-    };
-    for item in arr.iter::<Value<'_>>() {
-        let cv = item.map_err(|e| BindingError::Js(e.to_string()))?;
-        let Some(cmd) = cv.as_object() else {
-            return Err(BindingError::invalid_spec("Path command must be an object"));
+    let has_svg = !svg_val.is_undefined() && !svg_val.is_null();
+    let has_cmds = !cmds_val.is_undefined() && !cmds_val.is_null();
+    if has_svg && has_cmds {
+        return Err(BindingError::invalid_spec(
+            "Path spec cannot provide both 'svg' and 'commands'",
+        ));
+    }
+
+    let mut path = if has_svg {
+        let svg = svg_val
+            .as_string()
+            .ok_or_else(|| {
+                BindingError::type_mismatch("SVG path string", format!("{:?}", svg_val.type_of()))
+            })?
+            .to_string()
+            .map_err(|e| BindingError::Js(e.to_string()))?;
+        if svg.len() > MAX_SVG_PATH_BYTES {
+            return Err(BindingError::invalid_spec(format!(
+                "Path 'svg' length {} exceeds maximum {MAX_SVG_PATH_BYTES} bytes",
+                svg.len()
+            )));
+        }
+        if svg.trim().is_empty() {
+            return Err(BindingError::invalid_spec("Path 'svg' must not be empty"));
+        }
+        if svg.contains('\0') {
+            return Err(BindingError::invalid_spec(
+                "Path 'svg' must not contain NUL bytes",
+            ));
+        }
+        let lower = svg.to_ascii_lowercase();
+        if lower.contains("nan") || lower.contains("inf") {
+            return Err(BindingError::invalid_spec(
+                "Path 'svg' contains non-finite numeric literal",
+            ));
+        }
+        let parsed = sk::Path::from_svg(&svg)
+            .ok_or_else(|| BindingError::invalid_spec("invalid SVG path string"))?;
+        if parsed.count_verbs() > MAX_SVG_PATH_VERBS || parsed.count_points() > MAX_SVG_PATH_POINTS
+        {
+            return Err(BindingError::invalid_spec(format!(
+                "Path 'svg' exceeds limits (verbs: {}/{MAX_SVG_PATH_VERBS}, points: {}/{MAX_SVG_PATH_POINTS})",
+                parsed.count_verbs(),
+                parsed.count_points()
+            )));
+        }
+        if !parsed.is_finite() || !parsed.bounds().is_finite() {
+            return Err(BindingError::invalid_spec(
+                "Path 'svg' produced non-finite geometry",
+            ));
+        }
+        parsed
+    } else {
+        let Some(arr) = cmds_val.as_array() else {
+            return Err(BindingError::invalid_spec(
+                "Path requires 'commands' array or 'svg' string",
+            ));
         };
-        let op: String = cmd.get("op").map_err(|_| {
-            BindingError::invalid_spec("Path command requires string 'op'")
-        })?;
-        match op.as_str() {
-            "moveTo" => {
-                pb.move_to((get_req_f32(cmd, "x")?, get_req_f32(cmd, "y")?));
-            }
-            "lineTo" => {
-                pb.line_to((get_req_f32(cmd, "x")?, get_req_f32(cmd, "y")?));
-            }
-            "quadTo" => {
-                pb.quad_to(
-                    (get_req_f32(cmd, "cx")?, get_req_f32(cmd, "cy")?),
-                    (get_req_f32(cmd, "x")?, get_req_f32(cmd, "y")?),
-                );
-            }
-            "cubicTo" => {
-                pb.cubic_to(
-                    (get_req_f32(cmd, "c1x")?, get_req_f32(cmd, "c1y")?),
-                    (get_req_f32(cmd, "c2x")?, get_req_f32(cmd, "c2y")?),
-                    (get_req_f32(cmd, "x")?, get_req_f32(cmd, "y")?),
-                );
-            }
-            "close" => {
-                pb.close();
-            }
-            "addRect" => {
-                let rv: Value<'_> = cmd.get("rect").map_err(|e| BindingError::Js(e.to_string()))?;
-                pb.add_rect(parse_rect(&rv, "path.addRect")?, None, None);
-            }
-            "addCircle" => {
-                pb.add_circle(
-                    (get_req_f32(cmd, "cx")?, get_req_f32(cmd, "cy")?),
-                    get_req_f32(cmd, "radius")?,
-                    None,
-                );
-            }
-            "addOval" => {
-                let rv: Value<'_> = cmd.get("rect").map_err(|e| BindingError::Js(e.to_string()))?;
-                pb.add_oval(parse_rect(&rv, "path.addOval")?, None, None);
-            }
-            "addRRect" => {
-                pb.add_rrect(parse_rrect_from_obj(cmd)?, None, None);
-            }
-            other => {
-                return Err(BindingError::invalid_spec(format!(
-                    "unknown Path command '{other}'"
-                )));
+        let mut pb = sk::PathBuilder::new();
+        for item in arr.iter::<Value<'_>>() {
+            let cv = item.map_err(|e| BindingError::Js(e.to_string()))?;
+            let Some(cmd) = cv.as_object() else {
+                return Err(BindingError::invalid_spec("Path command must be an object"));
+            };
+            let op: String = cmd.get("op").map_err(|_| {
+                BindingError::invalid_spec("Path command requires string 'op'")
+            })?;
+            match op.as_str() {
+                "moveTo" => {
+                    pb.move_to((get_req_f32(cmd, "x")?, get_req_f32(cmd, "y")?));
+                }
+                "lineTo" => {
+                    pb.line_to((get_req_f32(cmd, "x")?, get_req_f32(cmd, "y")?));
+                }
+                "quadTo" => {
+                    pb.quad_to(
+                        (get_req_f32(cmd, "cx")?, get_req_f32(cmd, "cy")?),
+                        (get_req_f32(cmd, "x")?, get_req_f32(cmd, "y")?),
+                    );
+                }
+                "cubicTo" => {
+                    pb.cubic_to(
+                        (get_req_f32(cmd, "c1x")?, get_req_f32(cmd, "c1y")?),
+                        (get_req_f32(cmd, "c2x")?, get_req_f32(cmd, "c2y")?),
+                        (get_req_f32(cmd, "x")?, get_req_f32(cmd, "y")?),
+                    );
+                }
+                "close" => {
+                    pb.close();
+                }
+                "addRect" => {
+                    let rv: Value<'_> =
+                        cmd.get("rect").map_err(|e| BindingError::Js(e.to_string()))?;
+                    pb.add_rect(parse_rect(&rv, "path.addRect")?, None, None);
+                }
+                "addCircle" => {
+                    pb.add_circle(
+                        (get_req_f32(cmd, "cx")?, get_req_f32(cmd, "cy")?),
+                        get_req_f32(cmd, "radius")?,
+                        None,
+                    );
+                }
+                "addOval" => {
+                    let rv: Value<'_> =
+                        cmd.get("rect").map_err(|e| BindingError::Js(e.to_string()))?;
+                    pb.add_oval(parse_rect(&rv, "path.addOval")?, None, None);
+                }
+                "addRRect" => {
+                    pb.add_rrect(parse_rrect_from_obj(cmd)?, None, None);
+                }
+                other => {
+                    return Err(BindingError::invalid_spec(format!(
+                        "unknown Path command '{other}'"
+                    )));
+                }
             }
         }
+        pb.detach()
+    };
+
+    let mat_val: Value<'_> = obj
+        .get("matrix")
+        .map_err(|e| BindingError::Js(e.to_string()))?;
+    if !mat_val.is_undefined() && !mat_val.is_null() {
+        let mat = parse_matrix(&mat_val)?;
+        path = path.try_make_transform(&mat).ok_or_else(|| {
+            BindingError::invalid_spec("Path matrix transform produced non-finite geometry")
+        })?;
+        if has_svg
+            && (path.count_verbs() > MAX_SVG_PATH_VERBS
+                || path.count_points() > MAX_SVG_PATH_POINTS)
+        {
+            return Err(BindingError::invalid_spec(format!(
+                "transformed Path 'svg' exceeds limits (verbs: {}/{MAX_SVG_PATH_VERBS}, points: {}/{MAX_SVG_PATH_POINTS})",
+                path.count_verbs(),
+                path.count_points()
+            )));
+        }
+        if !path.is_finite() || !path.bounds().is_finite() {
+            return Err(BindingError::invalid_spec(
+                "Path matrix transform produced non-finite geometry",
+            ));
+        }
     }
-    Ok(pb.detach())
+
+    if let Some(ft) = fill_type {
+        path = path.with_fill_type(ft);
+    }
+
+    Ok(path)
 }
 
 pub(crate) fn parse_tile_mode(val: &Value<'_>, default: sk::TileMode) -> Result<sk::TileMode, BindingError> {
@@ -2084,6 +2313,13 @@ pub(crate) fn parse_static_paint(val: &Value<'_>) -> Result<sk::Paint, BindingEr
             .to_string()
             .map_err(|e| BindingError::Js(e.to_string()))?;
         paint.set_blend_mode(parse_blend_mode(&s)?);
+    }
+
+    let grad_val: Value<'_> = obj
+        .get("gradient")
+        .map_err(|e| BindingError::Js(e.to_string()))?;
+    if !grad_val.is_undefined() && !grad_val.is_null() {
+        paint.set_shader(parse_gradient_shader(&grad_val)?);
     }
 
     Ok(paint)

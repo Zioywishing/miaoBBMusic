@@ -9,6 +9,11 @@ import { batch, flushAll } from '@lim/signals-runtime';
 import { InteractionRegistry } from '@lim/signals-widgets';
 import type { StandardInteractionBridge } from '@lim/signals-widgets';
 import {
+  clearMotionSettledListeners,
+  dispatchMotionSettledEvents,
+  type MotionSettledEvent,
+} from './motion';
+import {
   clearPrimaryScrolls,
   clearScrollStateListeners,
   dispatchScrollStateEvents,
@@ -42,11 +47,33 @@ export interface ShellNavInspect {
   readonly miniActive: boolean;
 }
 
+export interface ShellMotionState {
+  readonly navInspect: {
+    readonly tracking: boolean;
+    readonly selection: number;
+    readonly position: number;
+    readonly lift: number;
+    readonly shown: number;
+  };
+  readonly navActive: boolean;
+  readonly miniVisible: boolean;
+  readonly menuActive: boolean;
+  readonly menuClosing: boolean;
+  readonly updateActive: boolean;
+  readonly updateClosing: boolean;
+  readonly dialogActive: boolean;
+  readonly dialogClosing: boolean;
+  readonly legacyOverlayActive: boolean;
+  readonly legacyOverlayClosing: boolean;
+}
+
 export interface AppInteractionBridge extends StandardInteractionBridge {
   dispatchMenuKey(key: string): boolean;
   readNavInspect(): ShellNavInspect | null;
+  readShellMotionState(): ShellMotionState | null;
   syncPageScrollable(scrollable: boolean): ShellNavInspect | null;
   dispatchScrollEvents(events: readonly ScrollStateEvent[]): void;
+  dispatchMotionSettled(events: readonly MotionSettledEvent[]): number;
   dispatchTextInputHostEvent(event: TextInputHostEvent): boolean;
 }
 
@@ -74,6 +101,7 @@ export interface AppInteractions {
   readonly bridge: AppInteractionBridge;
   setMenuKeyHandler(handler: ((key: ShellMenuKey) => boolean) | null): void;
   setNavInspectReader(reader: (() => ShellNavInspect) | null): void;
+  setShellMotionReader(reader: (() => ShellMotionState) | null): void;
   setPageScrollableHandler(handler: ((scrollable: boolean) => void) | null): void;
   installGlobal(): () => void;
 }
@@ -82,13 +110,14 @@ export function createAppInteractions(): AppInteractions {
   const registry = new InteractionRegistry();
   let menuKeyHandler: ((key: ShellMenuKey) => boolean) | null = null;
   let navInspectReader: (() => ShellNavInspect) | null = null;
+  let shellMotionReader: (() => ShellMotionState) | null = null;
   let pageScrollableHandler: ((scrollable: boolean) => void) | null = null;
   const runBatched = <R>(fn: () => R): R => {
     const result = batch(fn);
     flushAll();
     return result;
   };
-  const baseBridge = registry.bridge(runBatched);
+  const baseBridge = registry.bridge();
   const bridge: AppInteractionBridge = {
     ...baseBridge,
     dispatchMenuKey(key: string): boolean {
@@ -101,6 +130,9 @@ export function createAppInteractions(): AppInteractions {
     readNavInspect(): ShellNavInspect | null {
       return navInspectReader !== null ? navInspectReader() : null;
     },
+    readShellMotionState(): ShellMotionState | null {
+      return shellMotionReader !== null ? shellMotionReader() : null;
+    },
     syncPageScrollable(scrollable: boolean): ShellNavInspect | null {
       if (pageScrollableHandler === null) {
         return null;
@@ -112,6 +144,10 @@ export function createAppInteractions(): AppInteractions {
     dispatchScrollEvents(events: readonly ScrollStateEvent[]): void {
       if (!Array.isArray(events) || events.length === 0) return;
       runBatched(() => dispatchScrollStateEvents(events));
+    },
+    dispatchMotionSettled(events: readonly MotionSettledEvent[]): number {
+      if (!Array.isArray(events) || events.length === 0) return 0;
+      return runBatched(() => dispatchMotionSettledEvents(events));
     },
     dispatchTextInputHostEvent(event: TextInputHostEvent): boolean {
       if (!event || typeof event !== 'object') return false;
@@ -128,6 +164,9 @@ export function createAppInteractions(): AppInteractions {
     setNavInspectReader(reader: (() => ShellNavInspect) | null): void {
       navInspectReader = reader;
     },
+    setShellMotionReader(reader: (() => ShellMotionState) | null): void {
+      shellMotionReader = reader;
+    },
     setPageScrollableHandler(handler: ((scrollable: boolean) => void) | null): void {
       pageScrollableHandler = handler;
     },
@@ -142,6 +181,7 @@ export function createAppInteractions(): AppInteractions {
         uninstalled = true;
         menuKeyHandler = null;
         navInspectReader = null;
+        shellMotionReader = null;
         pageScrollableHandler = null;
         if (g.__lim_interactions === bridge) {
           g.__lim_interactions = undefined;
@@ -150,6 +190,7 @@ export function createAppInteractions(): AppInteractions {
         clearPrimaryScrolls();
         registry.clearAll();
         clearScrollStateListeners();
+        clearMotionSettledListeners();
         clearTextInputHostListeners();
       };
     },

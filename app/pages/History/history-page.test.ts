@@ -49,7 +49,12 @@ import {
   type TextEditingSnapshot,
   type TextInputHostFocusOptions,
 } from '../../native/textInput';
-import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
+import {
+  UI_INTENT_LIMITS,
+  setTestUiIntentSink,
+  type UiIntent,
+  type UiIntentEmitResult,
+} from '../../native/uiIntents';
 import {
   DEFAULT_HISTORY_GROUP_LABELS,
   HISTORY_CLOUD_MAX_WIDTH,
@@ -655,7 +660,7 @@ describe('History store and virtual row slicer', () => {
       { kind: 'historyAction', op: 'openItem', index: 0 },
       { kind: 'historyAction', op: 'openItem', index: 2 },
       { kind: 'historyAction', op: 'openAuthor', mid: '10000' },
-      { kind: 'historyAction', op: 'removeItem', index: 1 },
+      { kind: 'historyAction', op: 'removeItem', index: 1, id: 'BV1hist1' },
       { kind: 'historyAction', op: 'openItemMenu', index: 0, anchor: [10, 20, 30, 40] },
       { kind: 'historyAction', op: 'goLogin' },
     ]);
@@ -736,6 +741,54 @@ describe('History store and virtual row slicer', () => {
     ]);
     store.sync(makeProjection({ cloud: true, hasMore: true, items }), null);
     expect(store.loadFailure()).toBeNull();
+  });
+
+  test('emits stable id on removeItem and handles long CJK history queries & TOO_LONG gracefully', () => {
+    const intents: UiIntent[] = [];
+    const store = createHistoryStore(
+      makeProjection({
+        cloud: true,
+        items: [
+          makeHistoryItem({ index: 0, id: 'BV1NEW', canRemove: true }),
+          makeHistoryItem({ index: 1, id: 'live_8842', canRemove: true }),
+        ],
+      }),
+      (intent) => intents.push(intent),
+    );
+
+    store.removeItem(0, 'live_8842');
+    expect(intents[0]).toEqual({
+      kind: 'historyAction',
+      op: 'removeItem',
+      index: 1,
+      id: 'live_8842',
+    });
+
+    // 120 Chinese chars (360 UTF-8 bytes > 256 bytes) passes intact.
+    const cjk120 = '历'.repeat(120);
+    store.setQuery(cjk120);
+    expect(intents[1]).toEqual({ kind: 'historyAction', op: 'setQuery', query: cjk120 });
+
+    // 600 Chinese chars clamps cleanly to UI_INTENT_LIMITS.historyQuery (512) without throwing.
+    const cjk600 = '史'.repeat(600);
+    expect(() => store.setQuery(cjk600)).not.toThrow();
+    expect(intents[2]).toEqual({
+      kind: 'historyAction',
+      op: 'setQuery',
+      query: '史'.repeat(UI_INTENT_LIMITS.historyQuery),
+    });
+
+    // Structured TOO_LONG response from bridge never throws.
+    const tooLongStore = createHistoryStore(
+      makeProjection({ cloud: true }),
+      (): UiIntentEmitResult => ({
+        ok: false,
+        code: 'TOO_LONG',
+        field: 'query',
+        maxChars: UI_INTENT_LIMITS.historyQuery,
+      }),
+    );
+    expect(() => tooLongStore.setQuery(cjk120)).not.toThrow();
   });
 });
 
@@ -1410,7 +1463,7 @@ describe('HistoryView mounted UI and interactions', () => {
         index: 0,
         anchor: [0, 0, 100, 100],
       },
-      { kind: 'historyAction', op: 'removeItem', index: 3 },
+      { kind: 'historyAction', op: 'removeItem', index: 3, id: 'BV1gone' },
       {
         kind: 'historyAction',
         op: 'openItemMenu',
@@ -1451,7 +1504,7 @@ describe('HistoryView mounted UI and interactions', () => {
         index: 0,
         anchor: [0, 0, 100, 100],
       },
-      { kind: 'historyAction', op: 'removeItem', index: 3 },
+      { kind: 'historyAction', op: 'removeItem', index: 3, id: 'BV1gone' },
     ]);
 
     app.unmount();

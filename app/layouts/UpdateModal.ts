@@ -48,7 +48,6 @@ export interface UpdateModalState {
 
 export interface UpdateModalHandle {
   readonly node: LimChild;
-  readonly sample: (nowMs: number) => boolean;
   readonly active: () => boolean;
   readonly isClosing: () => boolean;
 }
@@ -133,7 +132,7 @@ export function UpdateModal(
     readonly dark: Accessor<boolean>;
     readonly reduced: Accessor<boolean>;
     readonly interactions: InteractionRegistry;
-    readonly nowMs: () => number;
+    readonly nowMs?: (() => number) | undefined;
   },
 ): UpdateModalHandle {
   const t = taffy();
@@ -168,7 +167,7 @@ export function UpdateModal(
     reduced: props.reduced,
     interactions: props.interactions,
     blockDismiss,
-    nowMs: props.nowMs,
+    ...(props.nowMs !== undefined ? { nowMs: props.nowMs } : {}),
     onDismiss: () => {
       emitUiIntent({ kind: 'run', command: 'ui.dismiss' });
     },
@@ -610,7 +609,6 @@ export function UpdateModal(
 
   return {
     node: sheet.node,
-    sample: sheet.sample,
     active: sheet.active,
     isClosing: sheet.isClosing,
   };

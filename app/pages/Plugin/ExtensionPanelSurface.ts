@@ -15,6 +15,7 @@ import {
   HitMode,
   NodeShapeKind,
   SlotKind,
+  engine,
   skia,
   taffy,
   type NodeHandle,
@@ -32,6 +33,7 @@ import {
   deferDisposePicture,
   fixed,
   readProp,
+  shallowArrayEqual,
   signal,
   untrack,
   watch,
@@ -55,17 +57,19 @@ import { hostExtensionPanel } from '../../native/extensionPanel';
 
 export interface ExtensionPanelSurfaceProps {
   readonly pluginId: Prop<string>;
+  readonly mount?: Prop<string | undefined> | undefined;
   readonly width: Prop<number>;
   readonly height: Prop<number>;
   readonly revision: Prop<number>;
   readonly hits: Accessor<readonly PluginPanelHitProjection[]>;
   readonly interactive: Accessor<boolean>;
   readonly interactions: InteractionRegistry;
-  readonly onHit: (hitIndex: number) => void;
-  readonly onSlider: (hitIndex: number, value: number) => void;
+  readonly onHit: (hitIndex: number, mount: string, revision: number) => void;
+  readonly onSlider: (hitIndex: number, value: number, mount: string, paramIndex?: number) => void;
 }
 
 const BOUNDS_EPSILON = 0.01;
+const MAX_EXACT_F32_VERSION = 16_000_000;
 
 function clampUnit(value: number): number {
   if (!Number.isFinite(value) || value <= 0) return 0;
@@ -104,72 +108,124 @@ export function ExtensionPanelSurface(scope: Scope, props: ExtensionPanelSurface
   const versionSlot = createSlot(scope, SlotKind.Scalar, 0);
 
   const pluginIdVal = (): string => readProp(props.pluginId);
+  const mountVal = (): string => {
+    const raw = props.mount !== undefined ? readProp(props.mount) : undefined;
+    return typeof raw === 'string' ? raw : '';
+  };
   const widthVal = (): number => Math.max(0, readProp(props.width));
   const heightVal = (): number => Math.max(0, readProp(props.height));
   const revisionVal = (): number => {
     const rev = readProp(props.revision);
-    return Number.isFinite(rev) ? rev : 0;
+    return Number.isFinite(rev) && rev >= 0 ? Math.trunc(rev) : 0;
   };
 
   const pictureSig = signal<ReactivePictureHandle | null>(null);
   let bindingId: number | null = null;
   let boundPicture: ReactivePictureHandle | null = null;
+  let localVersionCounter = 0;
+
+  const bumpLocalVersion = (): void => {
+    if (versionSlot.disposed) return;
+    let current = 0;
+    try {
+      const raw = engine().getSlot(versionSlot.handle);
+      if (typeof raw === 'number' && Number.isFinite(raw)) {
+        current = raw;
+      }
+    } catch {
+      // Ignore if slot read is unavailable in a minimal test environment.
+    }
+    if (current >= localVersionCounter && current < MAX_EXACT_F32_VERSION) {
+      localVersionCounter = Math.floor(current) + 1;
+    } else {
+      localVersionCounter =
+        localVersionCounter >= MAX_EXACT_F32_VERSION ? 1 : localVersionCounter + 1;
+      if (Math.abs(localVersionCounter - current) < 0.5) {
+        localVersionCounter =
+          localVersionCounter >= MAX_EXACT_F32_VERSION ? 1 : localVersionCounter + 1;
+      }
+    }
+    versionSlot.set(localVersionCounter);
+  };
 
   const releaseBinding = (): void => {
     if (bindingId !== null) {
       const id = bindingId;
-      bindingId = null;
+      // Preserve bindingId on failure so subsequent disposal retries cleanly.
       hostExtensionPanel()?.unbind(id);
+      bindingId = null;
     }
   };
 
-  // Phase 2 (`Picture`): destroy the reactive picture strictly AFTER `removeNode` (Phase 1b)
-  // and strictly BEFORE `destroySlot` (Phase 3) so `PictureInUse` / `SlotInUse` cannot trigger.
-  scope.onResourceDispose(NativeResourcePhase.Picture, () => {
+  const releasePicture = (): void => {
     if (boundPicture !== null) {
       const pic = boundPicture;
-      boundPicture = null;
+      // Preserve boundPicture on failure so subsequent disposal retries cleanly.
       skia().destroyPicture(pic);
+      boundPicture = null;
+      pictureSig(null);
     }
-  });
+  };
 
+  // Phase 1a: unbind host panel BEFORE `removeNode` (Phase 1b) in the normal path.
   scope.onCleanup(() => {
     releaseBinding();
   });
 
+  // Phase 2 (`Reactive`): independent retryable disposer for `bindingId` if Phase 1a unbind threw.
+  scope.onResourceDispose(NativeResourcePhase.Reactive, () => {
+    releaseBinding();
+  });
+
+  // Phase 2 (`Picture`): independent retryable disposer for `boundPicture`, running strictly
+  // AFTER `removeNode` (Phase 1b) and strictly BEFORE `destroySlot` (Phase 3) so
+  // `PictureInUse` / `SlotInUse` cannot trigger.
+  scope.onResourceDispose(NativeResourcePhase.Picture, () => {
+    releasePicture();
+  });
+
   const attachPanel: NodeAttachment = (handle: NodeHandle) => {
     const panelApi = hostExtensionPanel();
+    const initialPluginId = untrack(pluginIdVal);
+    const initialMount = untrack(mountVal);
+    const initialRev = untrack(revisionVal);
     if (panelApi !== null) {
-      const res = panelApi.bind(handle, untrack(pluginIdVal), versionSlot.handle);
+      const res = panelApi.bind(
+        handle,
+        initialPluginId,
+        versionSlot.handle,
+        initialMount,
+        initialRev,
+      );
       bindingId = res.id;
       boundPicture = res.picture;
       pictureSig(res.picture);
     }
-    const initialRev = untrack(revisionVal);
-    if (initialRev !== 0 && !versionSlot.disposed) {
-      versionSlot.set(initialRev);
-    }
+    bumpLocalVersion();
 
     return () => {
-      releaseBinding();
-      if (boundPicture !== null && !scope.closing && !scope.disposed) {
+      if (scope.closing || scope.disposed) return;
+      if (boundPicture !== null) {
         const pic = boundPicture;
         boundPicture = null;
         pictureSig(null);
         deferDisposePicture(pic);
       }
+      releaseBinding();
     };
   };
 
-  watch(scope, pluginIdVal, (nextPluginId) => {
-    if (bindingId === null) return;
-    hostExtensionPanel()?.update(bindingId, nextPluginId);
-  });
-
-  watch(scope, revisionVal, (nextRevision) => {
-    if (versionSlot.disposed) return;
-    versionSlot.set(nextRevision);
-  });
+  watch(
+    scope,
+    () => [pluginIdVal(), mountVal(), revisionVal()] as const,
+    ([nextPluginId, nextMount, nextRevision]) => {
+      if (bindingId !== null) {
+        hostExtensionPanel()?.update(bindingId, nextPluginId, nextMount, nextRevision);
+      }
+      bumpLocalVersion();
+    },
+    { equals: shallowArrayEqual },
+  );
 
   const containerStyle = computed<TaffyStyleFull>(() => {
     const t = taffy();
@@ -212,7 +268,10 @@ export function ExtensionPanelSurface(scope: Scope, props: ExtensionPanelSurface
     children: () =>
       For({
         each: validHits,
-        key: (hit) => `${hit.kind}:${hit.hitIndex}`,
+        key: (hit) =>
+          hit.kind === 'slider'
+            ? `slider:${hit.paramIndex ?? hit.hitIndex}`
+            : `${hit.kind}:${hit.hitIndex}`,
         children: (hitScope, hit) => {
           const hitKind = untrack(hit).kind;
 
@@ -231,9 +290,9 @@ export function ExtensionPanelSurface(scope: Scope, props: ExtensionPanelSurface
           if (hitKind === 'slider') {
             const emitFromLocalX = (localX: number | undefined): void => {
               if (localX === undefined || !Number.isFinite(localX)) return;
-              const cur = hit();
+              const cur = untrack(hit);
               const ratio = computePanelSliderRatio(localX, cur.rect[2]);
-              props.onSlider(cur.hitIndex, ratio);
+              props.onSlider(cur.hitIndex, ratio, untrack(mountVal), cur.paramIndex);
             };
 
             const sliderInteractive = useInteractive(hitScope, props.interactions, {
@@ -265,7 +324,8 @@ export function ExtensionPanelSurface(scope: Scope, props: ExtensionPanelSurface
 
           const clickInteractive = useInteractive(hitScope, props.interactions, {
             onClick: () => {
-              props.onHit(hit().hitIndex);
+              const cur = untrack(hit);
+              props.onHit(cur.hitIndex, untrack(mountVal), untrack(revisionVal));
             },
             trackPress: true,
             trackHover: false,

@@ -667,7 +667,7 @@ describe('WatchLaterStore domain state, playableCount, and pure row builder', ()
       { kind: 'watchLaterAction', op: 'openItem', index: 0 },
       { kind: 'watchLaterAction', op: 'openAuthor', mid: '10000' },
       { kind: 'watchLaterAction', op: 'openItemMenu', index: 0, anchor: [100, 200, 36, 36] },
-      { kind: 'watchLaterAction', op: 'removeItem', index: 1 },
+      { kind: 'watchLaterAction', op: 'removeItem', index: 1, id: 'BV1DEAD0001' },
       { kind: 'watchLaterAction', op: 'goLogin' },
     ]);
 
@@ -724,6 +724,29 @@ describe('WatchLaterStore domain state, playableCount, and pure row builder', ()
     ]);
     store.sync(makeProjection({ items: [] }), null);
     expect(store.loadFailure()).toBeNull();
+  });
+
+  test('emits stable id on removeItem even when locating by explicit id after index shift', () => {
+    const intents: UiIntent[] = [];
+    const store = createWatchLaterStore(
+      makeProjection({
+        items: [
+          makeVideoItem({ index: 0, id: 'BV1SHIFT_A', canRemove: true }),
+          makeVideoItem({ index: 1, id: 'BV1SHIFT_B', canRemove: true }),
+        ],
+      }),
+      (intent) => intents.push(intent),
+    );
+
+    store.removeItem(0, 'BV1SHIFT_B');
+    expect(intents).toEqual([
+      { kind: 'watchLaterAction', op: 'removeItem', index: 1, id: 'BV1SHIFT_B' },
+    ]);
+
+    // Missing explicit id emits nothing.
+    intents.length = 0;
+    store.removeItem(0, 'BV1MISSING');
+    expect(intents).toEqual([]);
   });
 });
 
@@ -1254,7 +1277,9 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
     expect(intents).toEqual([]);
 
     expect(harness.interactions.dispatchClick(removeBtn)).toBeTrue();
-    expect(intents).toEqual([{ kind: 'watchLaterAction', op: 'removeItem', index: 1 }]);
+    expect(intents).toEqual([
+      { kind: 'watchLaterAction', op: 'removeItem', index: 1, id: 'BV1GONE0002' },
+    ]);
 
     activeApp.unmount();
     activeApp = null;

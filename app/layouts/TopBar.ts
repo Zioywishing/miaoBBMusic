@@ -2,27 +2,16 @@
  * Fixed page TopBar and status-bar fade scrim aligned 1:1 with `src/chrome.rs::fixed_header`
  * and `src/chrome.rs::fade_mask`.
  *
- * Uses a single SkSL vertical gradient shader (`DrawOp::Shape`, zero offscreen `SaveLayer`)
- * with stops `[1, 1, 0.70, 0.26, 0.04, 0]` to blend scrolling content cleanly under the fixed
- * header or status bar.
+ * Uses native `PaintSpec.gradient` (`LinearGradient`, zero SkSL compilation and zero offscreen
+ * `SaveLayer`) with stops `[1, 0.70, 0.26, 0.04, 0]` to blend scrolling content cleanly under the
+ * fixed header or status bar.
  */
 
-import {
-  HitMode,
-  SlotKind,
-  taffy,
-  type Color4f,
-  type ReactivePaintHandle,
-  type TaffyStyle,
-  type VisualSpec,
-} from '@lim/ui-core';
+import { HitMode, taffy, type Color4f, type TaffyStyle, type VisualSpec } from '@lim/ui-core';
 import {
   LimNode,
   Show,
   computed,
-  createDerivedSlot,
-  createRuntimeShader,
-  createShaderPaint,
   fixed,
   type Accessor,
   type LimChild,
@@ -60,37 +49,6 @@ const BAR_HEIGHT_DP = 52;
 const FADE_TAIL_DP = 6;
 const BACK_BUTTON_SIZE_DP = 44;
 const BACK_ICON_SIZE_DP = 20;
-
-// Exact 6-stop vertical fade matching `src/chrome.rs::fade_mask`:
-// alpha stops [1, 1, 0.70, 0.26, 0.04, 0] at fade fractions [0, 0.26, 0.58, 0.84, 1].
-const TOP_FADE_MASK_SKSL = `
-uniform float4 u_color; // (r, g, b, a) page background color
-uniform float4 u_dims;  // (solid_h, fade_h, total_h, 0)
-
-half4 main(float2 coord) {
-    float solid_h = u_dims.x;
-    float fade_h = u_dims.y;
-    float total_h = u_dims.z;
-    if (total_h <= 0.0 || coord.y > total_h) {
-        return half4(0.0);
-    }
-    float a = 1.0;
-    if (fade_h > 0.01 && coord.y > solid_h) {
-        float u = clamp((coord.y - solid_h) / fade_h, 0.0, 1.0);
-        if (u <= 0.26) {
-            a = mix(1.0, 0.70, u / 0.26);
-        } else if (u <= 0.58) {
-            a = mix(0.70, 0.26, (u - 0.26) / 0.32);
-        } else if (u <= 0.84) {
-            a = mix(0.26, 0.04, (u - 0.58) / 0.26);
-        } else {
-            a = mix(0.04, 0.0, (u - 0.84) / 0.16);
-        }
-    }
-    float out_a = clamp(u_color.a * a, 0.0, 1.0);
-    return half4(half3(u_color.rgb * out_a), half(out_a));
-}
-`;
 
 type TopBarMode = 'bar' | 'statusFade' | 'hidden';
 
@@ -177,32 +135,6 @@ export function TopBar(scope: Scope, props: TopBarProps): LimChild {
     };
   });
 
-  // Lazily allocate the Scope-owned fade shader & paint only when TopBar is actually visible,
-  // avoiding SkSL compilation on routes where TopBar is hidden (e.g. Home startup).
-  let fadePaintHandle: ReactivePaintHandle | null = null;
-  function ensureFadePaint(): ReactivePaintHandle {
-    if (fadePaintHandle !== null) {
-      return fadePaintHandle;
-    }
-    const fadeEffect = createRuntimeShader(scope, TOP_FADE_MASK_SKSL);
-    const fadeColorSlot = createDerivedSlot(scope, SlotKind.Vec4, () => {
-      const c = color4f(palette().bg);
-      return [c[0], c[1], c[2], c[3]] as const;
-    });
-    const fadeDimsSlot = createDerivedSlot(scope, SlotKind.Vec4, () => {
-      const m = metrics();
-      return [m.solidH, m.fadeH, m.totalH, 0] as const;
-    });
-    fadePaintHandle = createShaderPaint(scope, {
-      effect: fadeEffect.handle,
-      uniforms: {
-        u_color: fadeColorSlot.handle,
-        u_dims: fadeDimsSlot.handle,
-      },
-    }).handle;
-    return fadePaintHandle;
-  }
-
   const rootStyle = computed<TaffyStyle>(() => {
     const m = metrics();
     return {
@@ -243,11 +175,12 @@ export function TopBar(scope: Scope, props: TopBarProps): LimChild {
     if (m.mode === 'hidden' || m.width <= 0 || m.totalH <= 0) {
       return { hit: HitMode.IgnoreSubtree };
     }
+    const bg = palette().bg;
     const content = [];
     if (m.solidH > 0) {
       content.push(
         shapeOp(
-          { color: color4f(palette().bg) },
+          { color: color4f(bg) },
           {
             geometry: rectShape(0, 0, m.width, m.solidH),
             bounds: envelopeBounds([0, 0, m.width, m.solidH]),
@@ -257,10 +190,28 @@ export function TopBar(scope: Scope, props: TopBarProps): LimChild {
     }
     if (m.fadeH > 0) {
       content.push(
-        shapeOp(ensureFadePaint(), {
-          geometry: rectShape(0, m.solidH, m.width, m.fadeH),
-          bounds: envelopeBounds([0, m.solidH, m.width, m.totalH]),
-        }),
+        shapeOp(
+          {
+            gradient: {
+              kind: 'linear',
+              start: [0, m.solidH],
+              end: [0, m.totalH],
+              colors: [
+                color4f(bg, 1),
+                color4f(bg, 0.7),
+                color4f(bg, 0.26),
+                color4f(bg, 0.04),
+                color4f(bg, 0),
+              ],
+              positions: [0, 0.26, 0.58, 0.84, 1],
+              tileMode: 'clamp',
+            },
+          },
+          {
+            geometry: rectShape(0, m.solidH, m.width, m.fadeH),
+            bounds: envelopeBounds([0, m.solidH, m.width, m.totalH]),
+          },
+        ),
       );
     }
     return {
@@ -340,17 +291,11 @@ export function TopBar(scope: Scope, props: TopBarProps): LimChild {
         const p = palette();
         const pressed = backInteractive.pressed();
         const hovered = !props.reduced() && backInteractive.hovered();
-        const w = metrics().backWidth;
-        const r = Math.min(w, BACK_BUTTON_SIZE_DP) * 0.5;
         const spec: VisualSpec = {
           hit: HitMode.Auto,
-          ...(hovered && w > 0
+          ...(hovered
             ? {
-                shape: {
-                  kind: 'RRect',
-                  rect: { x: 0, y: 0, width: w, height: BACK_BUTTON_SIZE_DP },
-                  radius: r,
-                },
+                shape: { kind: 'SelfRRect', radius: 9999 },
                 underlay: [{ op: 'shape', paint: { color: color4f(p.hover), antiAlias: true } }],
               }
             : {}),

@@ -1089,7 +1089,11 @@ impl App {
         if new.route.name == "detail" {
             let id = s(&new.route.params["videoId"]);
             let viewport = self.page_viewport();
-            if let Some(hit) = self.scene.visible_media(engine, id, viewport) {
+            let preferred = self.last_ts_click_node.take();
+            if let Some(hit) = self
+                .scene
+                .visible_media_with_preference(engine, id, viewport, preferred)
+            {
                 let anchor = hit.anchor;
                 let mut hero = hit.card;
                 hero.action = Action::Play {

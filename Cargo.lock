@@ -1698,6 +1698,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lim-a11y-rquickjs"
+version = "0.1.0"
+dependencies = [
+ "lim-a11y",
+ "lim-rquickjs",
+]
+
+[[package]]
 name = "lim-app-interaction"
 version = "0.1.0"
 dependencies = [
@@ -2094,6 +2102,8 @@ dependencies = [
  "image",
  "jni 0.21.1",
  "libloading",
+ "lim-a11y",
+ "lim-a11y-rquickjs",
  "lim-app-interaction",
  "lim-app-interaction-rquickjs",
  "lim-clipboard",

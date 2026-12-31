@@ -38,7 +38,6 @@ export interface GlobalMenuState {
 
 export interface GlobalMenuHandle {
   readonly node: LimChild;
-  readonly sample: (nowMs: number) => boolean;
   readonly active: () => boolean;
   readonly isClosing: () => boolean;
   readonly handleKey: (key: MenuKey) => boolean;
@@ -210,7 +209,7 @@ export function GlobalMenu(
     readonly dark: Accessor<boolean>;
     readonly reduced: Accessor<boolean>;
     readonly interactions: InteractionRegistry;
-    readonly nowMs: () => number;
+    readonly nowMs?: (() => number) | undefined;
   },
 ): GlobalMenuHandle {
   const palette = computed(() => resolvePalette(props.dark()));
@@ -243,7 +242,7 @@ export function GlobalMenu(
     palette,
     reduced: props.reduced,
     interactions: props.interactions,
-    nowMs: props.nowMs,
+    ...(props.nowMs !== undefined ? { nowMs: props.nowMs } : {}),
     onSelect: (displayIndex) => {
       const rawIndex = projected().rawIndices[displayIndex];
       if (rawIndex !== undefined) {
@@ -257,7 +256,6 @@ export function GlobalMenu(
 
   return {
     node: menu.node,
-    sample: menu.sample,
     active: menu.active,
     isClosing: menu.isClosing,
     handleKey: menu.handleKey,

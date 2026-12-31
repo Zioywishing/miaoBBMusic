@@ -3,7 +3,6 @@ import {
   Show,
   computed,
   fixed,
-  signal,
   type Accessor,
   type LimChild,
   type Scope,
@@ -13,14 +12,12 @@ import {
   taffy,
   type Color4f,
   type DrawOp,
-  type NodeHandle,
   type NodeShape,
   type TaffyStyle,
   type TaffyStyleFull,
   type VisualSpec,
 } from '@lim/ui-core';
 import { A11yRole, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
-import { observeNodeLayout } from '../native/layoutMeasure';
 import { HIT_TARGET_MIN, TYPOGRAPHY, color4f, type ThemePalette } from '../theme/tokens';
 import { mergeTaffyStyle, resolveMaybeProp, type MaybeProp } from './Flex';
 import { Icon } from './Icon';
@@ -53,7 +50,6 @@ export interface ButtonProps {
 export function Button(scope: Scope, props: ButtonProps): LimChild {
   const t = taffy();
   const minHitHeight = Math.max(0, props.minHitHeight ?? HIT_TARGET_MIN);
-  const measured = signal<{ readonly width: number; readonly height: number } | null>(null);
 
   const isDisabled = (): boolean => resolveMaybeProp(props.disabled) ?? false;
 
@@ -139,18 +135,9 @@ export function Button(scope: Scope, props: ButtonProps): LimChild {
     const pressed = !disabled && interactive.pressed();
     const hovered = !disabled && !props.reduced() && interactive.hovered();
 
-    const box = measured();
-    const hasBounds = box !== null && box.width > 0 && box.height > 0;
-    const radius =
-      props.radius ?? (hasBounds ? Math.min(box.width, box.height) * 0.5 : minHitHeight * 0.5);
-
     const shape: NodeShape =
-      props.variant !== 'ghost' && hasBounds && radius > 0
-        ? {
-            kind: 'RRect',
-            rect: { x: 0, y: 0, width: box.width, height: box.height },
-            radius,
-          }
+      props.variant !== 'ghost'
+        ? { kind: 'SelfRRect', radius: Math.max(0, props.radius ?? 9999) }
         : { kind: 'SelfBox' };
 
     const underlay: DrawOp[] = [];
@@ -181,33 +168,11 @@ export function Button(scope: Scope, props: ButtonProps): LimChild {
     return spec;
   };
 
-  let unobserveLayout: (() => void) | undefined;
-  const onMountNode = (handle: NodeHandle): void => {
-    if (props.variant === 'ghost') return;
-    unobserveLayout?.();
-    unobserveLayout = observeNodeLayout(handle, (box) => {
-      const prev = measured();
-      if (
-        prev === null ||
-        Math.abs(prev.width - box.width) > 0.25 ||
-        Math.abs(prev.height - box.height) > 0.25
-      ) {
-        measured(box);
-      }
-    });
-  };
-
   return LimNode(
     {
       style,
       visual,
       attach: interactive.attach,
-      onMountNode,
-      onUnmountNode: () => {
-        unobserveLayout?.();
-        unobserveLayout = undefined;
-        measured(null);
-      },
     },
     Show({
       when: () => resolveMaybeProp(props.icon) ?? null,

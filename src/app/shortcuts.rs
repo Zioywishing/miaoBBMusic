@@ -22,6 +22,7 @@ pub mod vendor_keys {
 #[derive(Default)]
 pub(crate) struct Shortcuts {
     pub(crate) palette: Option<u64>,
+    pub(crate) palette_focus: Option<usize>,
     pub(crate) right_held: bool,
     pub(crate) restore_speed: Option<f64>,
 }
@@ -167,13 +168,14 @@ impl Shortcuts {
                 // A mouse/touch command may have closed the palette without
                 // going through the keyboard activation path.
                 self.palette = None;
+                self.palette_focus = None;
                 if app.editor.active && !matches!(app.modal, Some(Modal::Input(..))) {
                     app.editor = Editor::from_route(&app.screen.route);
                     app.focus = None;
                     app.invalidate();
                 }
-            } else {
-                app.update_commands(engine);
+            } else if app.update_commands(engine) {
+                self.palette_focus = Some(1);
             }
         }
     }
@@ -299,18 +301,22 @@ impl Shortcuts {
         };
         let row = app
             .focus
-            .and_then(|i| app.scene.order.get(i))
-            .and_then(|id| app.scene.actions.get(id))
+            .and_then(|id| app.scene.actions.get(&id))
             .and_then(|a| match a {
                 Action::Run("queue.play", row) => {
                     row["index"].as_u64().and_then(|v| u32::try_from(v).ok())
                 }
                 _ => None,
             });
+        let focus_hint = if self.palette.is_some() {
+            self.palette_focus
+        } else {
+            app.focus.map(|_| 0usize)
+        };
         let status = &app.player.status;
         let event = json!({
             "op":"press","binding":binding,"repeat":repeat,"palette":self.palette.is_some(),
-            "menuCount":menu_count,"focus":app.focus,"queueRow":row,"overlay":overlay,
+            "menuCount":menu_count,"focus":focus_hint,"queueRow":row,"overlay":overlay,
             "split":app.modal.as_ref().is_some_and(|m|m.split(app.fullscreen()||app.pip(),app.w,status.live)),
             "held":self.right_held,"boosting":self.restore_speed.is_some(),"canBack":app.can_back(),
             "canNext":app.queue.can_next(),"canPrev":app.queue.can_prev(),
@@ -364,17 +370,20 @@ impl Shortcuts {
             }
             Effect::ClosePalette => {
                 self.palette = None;
+                self.palette_focus = None;
                 return app.key(engine, Key::Escape);
             }
             Effect::Execute(i) => {
                 self.palette = None;
+                self.palette_focus = None;
                 return app.execute_command(engine, i);
             }
             Effect::Focus(i) => {
                 if i == 0 || i >= menu_count {
                     return false;
                 }
-                app.focus = Some(i);
+                self.palette_focus = Some(i);
+                app.focus = app.scene.order.get(i).copied();
                 app.reveal_focus(engine, "action.menu");
                 app.dirty = true;
             }
@@ -400,6 +409,7 @@ impl Shortcuts {
             Effect::Palette => {
                 app.open_commands(engine);
                 self.palette = Some(app.menu_id);
+                self.palette_focus = Some(1);
             }
             Effect::Help => {
                 app.set_pip(false);
@@ -456,16 +466,13 @@ impl App {
     }
 
     fn move_focused_row(&mut self, engine: &mut UiEngine, to: u64, lane: &str) -> bool {
-        let action = |i: usize| {
-            self.scene
-                .order
-                .get(i)
-                .and_then(|id| self.scene.actions.get(id))
-        };
-        let Some(Action::Run("queue.play", row)) = self.focus.and_then(action) else {
+        let Some(focus_node) = self.focus else {
             return false;
         };
-        let Some(next) = self.scene.order.iter().position(|id| {
+        let Some(Action::Run("queue.play", row)) = self.scene.actions.get(&focus_node) else {
+            return false;
+        };
+        let Some(&next) = self.scene.order.iter().find(|id| {
             matches!(self.scene.actions.get(id),
             Some(Action::Run("queue.play", other)) if other["index"] == to)
         }) else {
@@ -495,8 +502,8 @@ impl App {
         let buttons = self.command_buttons();
         self.open_shortcut_menu(engine, buttons);
         // The first retained action is the dismiss region. The heading is
-        // read-only, so menu item indices and focus indices start at one.
-        self.focus = Some(1);
+        // read-only, so menu item indices start at one in `Shortcuts::palette_focus`.
+        self.focus = self.scene.order.get(1).copied();
     }
 
     fn command_heading(&self) -> String {
@@ -511,26 +518,27 @@ impl App {
         format!("快捷命令　{left}{}│{right}", edit.preedit)
     }
 
-    fn update_commands(&mut self, engine: &mut UiEngine) {
+    fn update_commands(&mut self, engine: &mut UiEngine) -> bool {
         let Some(Modal::Menu(items, _)) = &self.modal else {
-            return;
+            return false;
         };
         if items
             .first()
             .is_some_and(|title| title.label == self.command_heading())
         {
-            return;
+            return false;
         }
         let buttons = self.command_buttons();
         if let Some(Modal::Menu(items, _)) = &mut self.modal {
             *items = buttons;
         }
-        self.focus = Some(1);
+        self.focus = self.scene.order.get(1).copied();
         self.scene.scroll(engine, "action.menu", |state| {
             state.jump_to([0., 0.])?;
             Ok(())
         });
         self.invalidate();
+        true
     }
 
     fn execute_command(&mut self, engine: &mut UiEngine, index: usize) -> bool {
@@ -1002,9 +1010,9 @@ mod tests {
         );
         app.replace_text("测试音乐");
         keys.sync(&mut app, &mut engine);
-        assert_eq!(app.focus, Some(1));
+        assert_eq!(keys.palette_focus, Some(1));
         keys.press(&mut app, &mut engine, S::Key(Key::Up), false);
-        assert_eq!(app.focus, Some(3));
+        assert_eq!(keys.palette_focus, Some(3));
         keys.press(&mut app, &mut engine, S::Key(Key::Enter), false);
         assert_eq!(app.screen.route.name, "search");
         assert_eq!(app.screen.route.params["tab"], "live");
@@ -1044,18 +1052,20 @@ mod tests {
             false,
         );
         let page = app.queue.panel();
+        let mut nodes = Vec::new();
         for index in 0..page.extra["items"].as_array().unwrap().len() {
             let action = page.row("queue.play", index);
             let node = app.scene.layer(&mut engine, app.scene.root, 100., 40.);
             app.scene.actions.insert(node, action);
             app.scene.order.push(node);
+            nodes.push(node);
         }
         app.modal = Some(Modal::Drawer("queue".into()));
         assert!(!keys.press(&mut app, &mut engine, S::MoveQueue(1), false));
-        app.focus = Some(0);
+        app.focus = Some(nodes[0]);
         assert!(!keys.press(&mut app, &mut engine, S::MoveQueue(-1), false));
         assert!(keys.press(&mut app, &mut engine, S::MoveQueue(1), false));
-        assert_eq!(app.focus, Some(1));
+        assert_eq!(app.focus, Some(nodes[1]));
         let queue = app.queue.extra();
         assert_eq!(queue["items"][1]["videoId"], "BV1FIXTURE001");
         assert_eq!(queue["currentIndex"], 1);

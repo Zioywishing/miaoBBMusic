@@ -527,6 +527,106 @@ fn cloud_entries(page: &Page) -> Vec<Video<'_>> {
         .collect()
 }
 
+fn video_business_id(v: &Video<'_>) -> Option<String> {
+    let route_vid = v.row.route().map_or("", |r| s(&r.params["videoId"]));
+    if !route_vid.is_empty() {
+        return Some(route_vid.to_owned());
+    }
+    let vid = video_id(v.item);
+    if !vid.is_empty() {
+        return Some(vid.to_owned());
+    }
+    let kid = s(&v.item["kid"]);
+    if !kid.is_empty() {
+        return Some(kid.to_owned());
+    }
+    let aid = n(&v.item["aid"]);
+    if aid > 0 {
+        return Some(format!("av{aid}"));
+    }
+    let room = v
+        .row
+        .route()
+        .filter(|r| r.name == "live")
+        .map(|r| n(&r.params["roomId"]))
+        .filter(|id| *id > 0)
+        .or_else(|| {
+            let r = n(&v.item["roomId"]);
+            (r > 0).then_some(r)
+        });
+    room.map(|room_id| format!("live:{room_id}"))
+}
+
+fn find_video_by_id_or_index<'a>(
+    entries: &[Video<'a>],
+    index: usize,
+    id: Option<&str>,
+) -> Option<Video<'a>> {
+    if let Some(target_id) = id.filter(|v| !v.is_empty()) {
+        entries
+            .iter()
+            .copied()
+            .find(|v| video_business_id(v).as_deref() == Some(target_id))
+    } else {
+        entries.get(index).copied()
+    }
+}
+
+fn picker_row_business_id(row: &FolderHit, page: &Page) -> Option<String> {
+    if let Some(fid) = RowRef::from_folder(row)
+        .route()
+        .map(|r| s(&r.params["folderId"]))
+        .filter(|v| !v.is_empty())
+    {
+        return Some(fid.to_owned());
+    }
+    for btn in &row.buttons {
+        let inner = match &btn.action {
+            Action::Confirm(_, inner) => inner.as_ref(),
+            other => other,
+        };
+        match inner {
+            Action::Run("favorite.addVideo" | "favorite.removeVideo", body) => {
+                let fid = s(&body["folderId"]);
+                if !fid.is_empty() {
+                    return Some(fid.to_owned());
+                }
+            }
+            Action::Run("cloudFavorites.deal", body) => {
+                let fid = list(&body["addFolderIds"])
+                    .first()
+                    .or_else(|| list(&body["delFolderIds"]).first())
+                    .map(n)
+                    .unwrap_or(0);
+                if fid > 0 {
+                    return Some(fid.to_string());
+                }
+            }
+            Action::Run(
+                "cloudFavorites.copyResources" | "cloudFavorites.moveResources",
+                body,
+            ) => {
+                let fid = n(&body["targetFolderId"]);
+                if fid > 0 {
+                    return Some(fid.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(folder) = list(&page.extra["folders"]).get(row.source) {
+        let fid_str = s(&folder["id"]);
+        if !fid_str.is_empty() {
+            return Some(fid_str.to_owned());
+        }
+        let fid_num = n(&folder["id"]);
+        if fid_num > 0 {
+            return Some(fid_num.to_string());
+        }
+    }
+    None
+}
+
 fn project_video_item(
     index: usize,
     v: Video<'_>,
@@ -642,11 +742,7 @@ fn project_video_item(
     };
 
     let route_vid = v.row.route().map_or("", |r| s(&r.params["videoId"]));
-    let raw_id = if !route_vid.is_empty() {
-        route_vid
-    } else {
-        video_id(item)
-    };
+    let item_id = video_business_id(&v).unwrap_or_else(|| format!("row-{index}"));
     let media_key = if !invalid && v.row.route().is_some_and(|r| r.name == "detail") {
         route_vid.to_owned()
     } else {
@@ -672,7 +768,7 @@ fn project_video_item(
 
     json!({
         "index": index,
-        "id": if raw_id.is_empty() { format!("row-{index}") } else { raw_id.to_owned() },
+        "id": item_id,
         "mediaKey": media_key,
         "coverAsset": cover_asset,
         "title": v.row.title,
@@ -895,11 +991,8 @@ pub(crate) fn favorites_projection(
                             .unwrap_or((false, Action::None));
                         (sel, act != Action::None)
                     };
-                    let fid = RowRef::from_folder(row)
-                        .route()
-                        .map(|r| s(&r.params["folderId"]).to_owned())
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or_else(|| index.to_string());
+                    let fid =
+                        picker_row_business_id(row, page).unwrap_or_else(|| index.to_string());
                     json!({
                         "index": index,
                         "id": fid,
@@ -2110,15 +2203,14 @@ pub(crate) fn resolve_favorites_action(
                 .map_or(Action::None, |v| v.row.open.clone());
             (action, None)
         }
-        FavoritesActionOp::RemoveVideo { index } => {
+        FavoritesActionOp::RemoveVideo { index, id } => {
             let entries = if tab == "cloud" {
                 cloud_entries(page)
             } else {
                 filtered_local_entries(route, page)
             };
-            let action = entries
-                .get(*index)
-                .map_or(Action::None, |&v| resolve_video_remove(v));
+            let action = find_video_by_id_or_index(&entries, *index, id.as_deref())
+                .map_or(Action::None, resolve_video_remove);
             (action, None)
         }
         FavoritesActionOp::OpenVideoAuthor { mid } => {
@@ -2135,16 +2227,26 @@ pub(crate) fn resolve_favorites_action(
             });
             (action, *anchor)
         }
-        FavoritesActionOp::PickerToggle { index } => {
+        FavoritesActionOp::PickerToggle { index, id } => {
             if pending {
                 return (Action::None, None);
             }
+            let resolved_index = if let Some(target_id) = id.as_deref().filter(|v| !v.is_empty()) {
+                let Some(pos) = page.folders.nodes.iter().position(|row| {
+                    picker_row_business_id(row, page).as_deref() == Some(target_id)
+                }) else {
+                    return (Action::None, None);
+                };
+                pos
+            } else {
+                *index
+            };
             if organize {
                 let kind = s(&route.params["mode"]);
                 let action = page
                     .folders
                     .nodes
-                    .get(*index)
+                    .get(resolved_index)
                     .map(|row| match kind {
                         "move" => row
                             .buttons
@@ -2185,7 +2287,7 @@ pub(crate) fn resolve_favorites_action(
                 let draft = read_picker(vm, route, page, pending, false);
                 let action = draft
                     .choices
-                    .get(*index)
+                    .get(resolved_index)
                     .map_or(Action::None, |(_, act)| act.clone());
                 (action, None)
             }
@@ -2404,11 +2506,10 @@ pub(crate) fn resolve_history_action(
         HistoryActionOp::OpenAuthor { mid } => {
             (Action::Go(Route::new("space", json!({ "mid": mid }))), None)
         }
-        HistoryActionOp::RemoveItem { index } => {
+        HistoryActionOp::RemoveItem { index, id } => {
             let entries = sorted_history_entries(page);
-            let action = entries
-                .get(*index)
-                .map_or(Action::None, |&v| resolve_video_remove(v));
+            let action = find_video_by_id_or_index(&entries, *index, id.as_deref())
+                .map_or(Action::None, resolve_video_remove);
             (action, None)
         }
         HistoryActionOp::OpenItemMenu { index, anchor } => {
@@ -2481,11 +2582,10 @@ pub(crate) fn resolve_watch_later_action(
         WatchLaterActionOp::OpenAuthor { mid } => {
             (Action::Go(Route::new("space", json!({ "mid": mid }))), None)
         }
-        WatchLaterActionOp::RemoveItem { index } => {
+        WatchLaterActionOp::RemoveItem { index, id } => {
             let entries = activity_entries(page);
-            let action = entries
-                .get(*index)
-                .map_or(Action::None, |&v| resolve_video_remove(v));
+            let action = find_video_by_id_or_index(&entries, *index, id.as_deref())
+                .map_or(Action::None, resolve_video_remove);
             (action, None)
         }
         WatchLaterActionOp::OpenItemMenu { index, anchor } => {
@@ -2668,5 +2768,352 @@ mod tests {
             }
             other => panic!("expected ui.playAll with 1 playable item, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn favorites_remove_video_and_picker_toggle_resolve_by_stable_id_after_index_drift() {
+        let vm = test_program();
+        let mut media = MediaImageStore::new();
+        let mut menus = CardMenus::default();
+
+        // Local favorites: originally [BV1ALPHA (0), BV1BETA (1)]; after reorder/insert it becomes
+        // [BV1GAMMA (0), BV1BETA (1), BV1ALPHA (2)].
+        let mut page = Page::default();
+        page.folders.nodes.push(FolderHit {
+            title: "默认收藏夹".into(),
+            meta: "3 个视频".into(),
+            image: String::new(),
+            open: Action::Go(Route::new("favorites", json!({ "folderId": "root" }))),
+            buttons: vec![],
+            source: 0,
+            private: false,
+        });
+        for (source, vid) in ["BV1GAMMA", "BV1BETA", "BV1ALPHA"].into_iter().enumerate() {
+            page.folders.videos.push(FolderHit {
+                title: format!("视频 {vid}"),
+                meta: String::new(),
+                image: String::new(),
+                open: Action::Go(Route::new("detail", json!({ "videoId": vid }))),
+                buttons: vec![Button::new(
+                    "移除",
+                    Action::Run(
+                        "favorite.removeVideo",
+                        json!({ "folderId": "root", "videoId": vid }),
+                    ),
+                )],
+                source,
+                private: false,
+            });
+        }
+        page.extra = json!({
+            "folderId": "root",
+            "favorites": { "id": "root", "name": "默认收藏夹", "children": [] },
+            "favoriteVideos": [
+                { "videoId": "BV1GAMMA", "title": "视频 BV1GAMMA", "durationMs": 1000 },
+                { "videoId": "BV1BETA", "title": "视频 BV1BETA", "durationMs": 1000 },
+                { "videoId": "BV1ALPHA", "title": "视频 BV1ALPHA", "durationMs": 1000 },
+            ]
+        });
+        let local_route = Route::new("favorites", json!({ "folderId": "root" }));
+
+        // Stale index=0 carrying stable id="BV1ALPHA" must remove BV1ALPHA (now at index 2),
+        // NOT BV1GAMMA (which drifted into index 0)!
+        let (act, _) = resolve_favorites_action(
+            &FavoritesActionOp::RemoveVideo {
+                index: 0,
+                id: Some("BV1ALPHA".into()),
+            },
+            &vm,
+            &mut menus,
+            &local_route,
+            &page,
+            false,
+            true,
+        );
+        assert_eq!(
+            act,
+            Action::Run(
+                "favorite.removeVideo",
+                json!({ "folderId": "root", "videoId": "BV1ALPHA" }),
+            )
+        );
+
+        // Non-existent stable id MUST return Action::None and never delete BV1GAMMA at index 0.
+        let (missing, _) = resolve_favorites_action(
+            &FavoritesActionOp::RemoveVideo {
+                index: 0,
+                id: Some("BV1DELETED".into()),
+            },
+            &vm,
+            &mut menus,
+            &local_route,
+            &page,
+            false,
+            true,
+        );
+        assert_eq!(missing, Action::None);
+
+        // Cloud organize picker: target folder "2002" shifted from index 0 -> index 1.
+        let mut picker_page = Page::default();
+        picker_page.folders.nodes = vec![
+            FolderHit {
+                title: "新收藏夹".into(),
+                meta: "1 个视频".into(),
+                image: String::new(),
+                open: Action::None,
+                buttons: vec![Button::new(
+                    "复制",
+                    Action::Run(
+                        "cloudFavorites.copyResources",
+                        json!({ "srcFolderId": 1000, "targetFolderId": 2001, "aids": [77] }),
+                    ),
+                )],
+                source: 0,
+                private: false,
+            },
+            FolderHit {
+                title: "目标收藏夹".into(),
+                meta: "5 个视频".into(),
+                image: String::new(),
+                open: Action::None,
+                buttons: vec![Button::new(
+                    "复制",
+                    Action::Run(
+                        "cloudFavorites.copyResources",
+                        json!({ "srcFolderId": 1000, "targetFolderId": 2002, "aids": [77] }),
+                    ),
+                )],
+                source: 1,
+                private: false,
+            },
+        ];
+        picker_page.extra = json!({
+            "folders": [
+                { "id": 2001, "title": "新收藏夹" },
+                { "id": 2002, "title": "目标收藏夹" },
+            ]
+        });
+        let picker_route = Route::new(
+            "favorites",
+            json!({ "tab": "cloud", "srcFolderId": 1000, "mode": "copy", "aid": 77 }),
+        );
+        let proj = favorites_projection(
+            &vm,
+            &picker_route,
+            &picker_page,
+            false,
+            false,
+            true,
+            false,
+            0.0,
+            &mut media,
+        );
+        assert_eq!(proj["picker"]["rows"][0]["id"], "2001");
+        assert_eq!(proj["picker"]["rows"][1]["id"], "2002");
+
+        let (copy_target, _) = resolve_favorites_action(
+            &FavoritesActionOp::PickerToggle {
+                index: 0,
+                id: Some("2002".into()),
+            },
+            &vm,
+            &mut menus,
+            &picker_route,
+            &picker_page,
+            false,
+            true,
+        );
+        assert_eq!(
+            copy_target,
+            Action::Run(
+                "cloudFavorites.copyResources",
+                json!({ "srcFolderId": 1000, "targetFolderId": 2002, "aids": [77] }),
+            )
+        );
+        let (missing_folder, _) = resolve_favorites_action(
+            &FavoritesActionOp::PickerToggle {
+                index: 0,
+                id: Some("9999".into()),
+            },
+            &vm,
+            &mut menus,
+            &picker_route,
+            &picker_page,
+            false,
+            true,
+        );
+        assert_eq!(missing_folder, Action::None);
+    }
+
+    #[test]
+    fn history_and_watch_later_remove_item_match_projected_id_across_index_drift() {
+        let vm = test_program();
+        let mut media = MediaImageStore::new();
+        let mut menus = CardMenus::default();
+        let now_sec = chrono::Utc::now().timestamp() as u64;
+
+        // History cloud list with a regular video + a live entry identified by `kid`.
+        let mut hist_page = Page::default();
+        hist_page.activity = vec![
+            crate::library::ActivityBinding {
+                open: Action::Go(Route::new("detail", json!({ "videoId": "BV1NEW0001" }))),
+                remove: [Button::new(
+                    "删除",
+                    Action::Run("history.cloudRemove", json!({ "kid": "archive_new" })),
+                )],
+            },
+            crate::library::ActivityBinding {
+                open: Action::Go(Route::new("live", json!({ "roomId": 8842 }))),
+                remove: [Button::new(
+                    "删除",
+                    Action::Run("history.cloudRemove", json!({ "kid": "live_8842" })),
+                )],
+            },
+            crate::library::ActivityBinding {
+                open: Action::Go(Route::new("detail", json!({ "videoId": "BV1OLD0002" }))),
+                remove: [Button::new(
+                    "删除",
+                    Action::Run("history.cloudRemove", json!({ "kid": "archive_old" })),
+                )],
+            },
+        ];
+        hist_page.extra = json!({
+            "items": [
+                {
+                    "bvid": "BV1NEW0001",
+                    "videoId": "BV1NEW0001",
+                    "title": "新历史",
+                    "watchedAt": now_sec,
+                    "_library": { "order": 30, "visible": true }
+                },
+                {
+                    "business": "live",
+                    "kid": "live_8842",
+                    "roomId": 8842,
+                    "title": "直播间历史",
+                    "watchedAt": now_sec - 10,
+                    "_library": { "order": 20, "visible": true }
+                },
+                {
+                    "bvid": "BV1OLD0002",
+                    "videoId": "BV1OLD0002",
+                    "title": "旧历史",
+                    "watchedAt": now_sec - 20,
+                    "_library": { "order": 10, "visible": true }
+                }
+            ]
+        });
+        let hist_route = Route::new("history", json!({ "tab": "cloud" }));
+        let hist_proj =
+            history_projection(&vm, &hist_route, &hist_page, false, false, false, 0.0, &mut media);
+        let projected_ids: Vec<&str> = hist_proj["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(projected_ids, vec!["BV1NEW0001", "live_8842", "BV1OLD0002"]);
+
+        // Stale index=0 with id="BV1OLD0002" removes archive_old (index 2), NOT archive_new!
+        let (rm_old, _) = resolve_history_action(
+            &HistoryActionOp::RemoveItem {
+                index: 0,
+                id: Some("BV1OLD0002".into()),
+            },
+            &vm,
+            &mut menus,
+            &hist_route,
+            &hist_page,
+            true,
+        );
+        assert_eq!(
+            rm_old,
+            Action::Run("history.cloudRemove", json!({ "kid": "archive_old" }))
+        );
+
+        // Live history entry removes cleanly by its projected `live_8842` id.
+        let (rm_live, _) = resolve_history_action(
+            &HistoryActionOp::RemoveItem {
+                index: 0,
+                id: Some("live_8842".into()),
+            },
+            &vm,
+            &mut menus,
+            &hist_route,
+            &hist_page,
+            true,
+        );
+        assert_eq!(
+            rm_live,
+            Action::Run("history.cloudRemove", json!({ "kid": "live_8842" }))
+        );
+
+        // Missing id returns Action::None without touching index 0.
+        let (rm_missing, _) = resolve_history_action(
+            &HistoryActionOp::RemoveItem {
+                index: 0,
+                id: Some("BV1GONE".into()),
+            },
+            &vm,
+            &mut menus,
+            &hist_route,
+            &hist_page,
+            true,
+        );
+        assert_eq!(rm_missing, Action::None);
+
+        // WatchLater: stale index=0 with id="BV1LATER_B" hits item B after A was inserted at 0.
+        let mut later_page = Page::default();
+        later_page.activity = vec![
+            crate::library::ActivityBinding {
+                open: Action::Go(Route::new("detail", json!({ "videoId": "BV1LATER_A" }))),
+                remove: [Button::new(
+                    "移除",
+                    Action::Run("watchLater.remove", json!({ "videoId": "BV1LATER_A" })),
+                )],
+            },
+            crate::library::ActivityBinding {
+                open: Action::Go(Route::new("detail", json!({ "videoId": "BV1LATER_B" }))),
+                remove: [Button::new(
+                    "移除",
+                    Action::Run("watchLater.remove", json!({ "videoId": "BV1LATER_B" })),
+                )],
+            },
+        ];
+        later_page.extra = json!({
+            "_library": { "count": 2 },
+            "items": [
+                { "videoId": "BV1LATER_A", "bvid": "BV1LATER_A", "title": "A", "_library": { "visible": true } },
+                { "videoId": "BV1LATER_B", "bvid": "BV1LATER_B", "title": "B", "_library": { "visible": true } },
+            ]
+        });
+        let later_route = Route::root("later");
+        let (rm_b, _) = resolve_watch_later_action(
+            &WatchLaterActionOp::RemoveItem {
+                index: 0,
+                id: Some("BV1LATER_B".into()),
+            },
+            &vm,
+            &mut menus,
+            &later_route,
+            &later_page,
+            true,
+        );
+        assert_eq!(
+            rm_b,
+            Action::Run("watchLater.remove", json!({ "videoId": "BV1LATER_B" }))
+        );
+        let (rm_none, _) = resolve_watch_later_action(
+            &WatchLaterActionOp::RemoveItem {
+                index: 0,
+                id: Some("BV1LATER_MISSING".into()),
+            },
+            &vm,
+            &mut menus,
+            &later_route,
+            &later_page,
+            true,
+        );
+        assert_eq!(rm_none, Action::None);
     }
 }

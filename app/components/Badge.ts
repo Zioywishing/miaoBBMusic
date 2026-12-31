@@ -12,7 +12,6 @@ import {
   Show,
   computed,
   fixed,
-  signal,
   type Accessor,
   type LimChild,
   type Scope,
@@ -22,14 +21,12 @@ import {
   taffy,
   type Color4f,
   type DrawOp,
-  type NodeHandle,
   type NodeShape,
   type TaffyStyle,
   type TaffyStyleFull,
   type VisualSpec,
 } from '@lim/ui-core';
 import { A11yRole, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
-import { observeNodeLayout } from '../native/layoutMeasure';
 import { createTactileScale } from '../native/motion';
 import { SCALE } from '../theme/motion';
 import { HIT_TARGET_MIN, TYPOGRAPHY, color4f, type ThemePalette } from '../theme/tokens';
@@ -91,7 +88,6 @@ function resolveBadgeColors(
 
 export function Badge(scope: Scope, props: BadgeProps): LimChild {
   const t = taffy();
-  const measured = signal<{ readonly width: number; readonly height: number } | null>(null);
 
   const isDot = computed<boolean>(() => resolveMaybeProp(props.dot) === true);
   const resolvedTone = computed<BadgeTone>(() => {
@@ -163,30 +159,16 @@ export function Badge(scope: Scope, props: BadgeProps): LimChild {
     const dot = isDot();
     const tone = resolvedTone();
 
-    let shape: NodeShape;
-    if (dot) {
-      shape = {
-        kind: 'RRect',
-        rect: { x: 0, y: 0, width: DOT_SIZE, height: DOT_SIZE },
-        radius: DOT_SIZE * 0.5,
-      };
-    } else {
-      const box = measured();
-      const hasBounds = box !== null && box.width > 0 && box.height > 0;
-      if (hasBounds) {
-        const radius =
-          tone === 'overlay'
-            ? Math.min(OVERLAY_RADIUS, box.height * 0.5)
-            : Math.min(box.width, box.height) * 0.5;
-        shape = {
+    const shape: NodeShape = dot
+      ? {
           kind: 'RRect',
-          rect: { x: 0, y: 0, width: box.width, height: box.height },
-          radius,
+          rect: { x: 0, y: 0, width: DOT_SIZE, height: DOT_SIZE },
+          radius: DOT_SIZE * 0.5,
+        }
+      : {
+          kind: 'SelfRRect',
+          radius: tone === 'overlay' ? OVERLAY_RADIUS : 9999,
         };
-      } else {
-        shape = { kind: 'SelfBox' };
-      }
-    }
 
     return {
       shape,
@@ -200,32 +182,10 @@ export function Badge(scope: Scope, props: BadgeProps): LimChild {
     };
   };
 
-  let unobserveBadge: (() => void) | undefined;
-  const onMountNode = (handle: NodeHandle): void => {
-    if (isDot()) return;
-    unobserveBadge?.();
-    unobserveBadge = observeNodeLayout(handle, (box) => {
-      const prev = measured();
-      if (
-        prev === null ||
-        Math.abs(prev.width - box.width) > 0.25 ||
-        Math.abs(prev.height - box.height) > 0.25
-      ) {
-        measured(box);
-      }
-    });
-  };
-
   return LimNode(
     {
       style,
       visual,
-      onMountNode,
-      onUnmountNode: () => {
-        unobserveBadge?.();
-        unobserveBadge = undefined;
-        measured(null);
-      },
     },
     Show({
       when: () => (isDot() ? null : (resolveMaybeProp(props.icon) ?? null)),
@@ -256,7 +216,6 @@ export function Chip(scope: Scope, props: ChipProps): LimChild {
   const minHitHeight = Math.max(0, props.minHitHeight ?? HIT_TARGET_MIN);
   const pillHeight =
     minHitHeight > 0 ? Math.min(CHIP_VISUAL_HEIGHT, minHitHeight) : CHIP_VISUAL_HEIGHT;
-  const measuredPill = signal<{ readonly width: number; readonly height: number } | null>(null);
 
   const isSelected = computed<boolean>(() => resolveMaybeProp(props.selected) === true);
   const isDisabled = computed<boolean>(() => resolveMaybeProp(props.disabled) === true);
@@ -279,12 +238,9 @@ export function Chip(scope: Scope, props: ChipProps): LimChild {
     }),
   });
 
-  const tactileWidth = computed<number>(() => measuredPill()?.width ?? CHIP_DEFAULT_MEASURED_WIDTH);
-  const tactileHeight = computed<number>(() => measuredPill()?.height ?? pillHeight);
-
   const tactileScale = createTactileScale(scope, {
-    width: tactileWidth,
-    height: tactileHeight,
+    width: () => CHIP_DEFAULT_MEASURED_WIDTH,
+    height: () => pillHeight,
     pressed: () => !isDisabled() && interactive.pressed(),
     hovered: () => !isDisabled() && interactive.hovered(),
     reduced: props.reduced,
@@ -351,18 +307,8 @@ export function Chip(scope: Scope, props: ChipProps): LimChild {
     const selected = isSelected();
     const disabled = isDisabled();
     const hovered = !disabled && !props.reduced() && interactive.hovered();
-    const box = measuredPill();
-    const hasBounds = box !== null && box.width > 0 && box.height > 0;
-    const radius = hasBounds ? Math.min(box.width, box.height) * 0.5 : pillHeight * 0.5;
 
-    const shape: NodeShape = hasBounds
-      ? {
-          kind: 'RRect',
-          rect: { x: 0, y: 0, width: box.width, height: box.height },
-          radius,
-        }
-      : { kind: 'SelfBox' };
-
+    const shape: NodeShape = { kind: 'SelfRRect', radius: 9999 };
     const bgHex = selected ? p.cta : hovered ? p.hover : p.soft;
     const underlay: DrawOp[] = [
       {
@@ -371,13 +317,13 @@ export function Chip(scope: Scope, props: ChipProps): LimChild {
       },
     ];
 
-    if (!selected && hasBounds && box.width > 1 && box.height > 1) {
+    if (!selected) {
       underlay.push({
         op: 'shape',
         geometry: {
-          kind: 'RRect',
-          rect: { x: 0.5, y: 0.5, width: box.width - 1, height: box.height - 1 },
-          radius: Math.max(0, radius - 0.5),
+          kind: 'SelfRRect',
+          radius: 9999,
+          inset: 0.5,
         },
         paint: {
           style: 'Stroke',
@@ -396,21 +342,6 @@ export function Chip(scope: Scope, props: ChipProps): LimChild {
     };
   };
 
-  let unobservePill: (() => void) | undefined;
-  const onMountPill = (handle: NodeHandle): void => {
-    unobservePill?.();
-    unobservePill = observeNodeLayout(handle, (box) => {
-      const prev = measuredPill();
-      if (
-        prev === null ||
-        Math.abs(prev.width - box.width) > 0.25 ||
-        Math.abs(prev.height - box.height) > 0.25
-      ) {
-        measuredPill(box);
-      }
-    });
-  };
-
   return LimNode(
     {
       style: outerStyle,
@@ -421,12 +352,6 @@ export function Chip(scope: Scope, props: ChipProps): LimChild {
       {
         style: pillStyle,
         visual: pillVisual,
-        onMountNode: onMountPill,
-        onUnmountNode: () => {
-          unobservePill?.();
-          unobservePill = undefined;
-          measuredPill(null);
-        },
       },
       Show({
         when: () => resolveMaybeProp(props.icon) ?? null,

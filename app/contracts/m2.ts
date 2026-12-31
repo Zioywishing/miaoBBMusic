@@ -279,6 +279,7 @@ export interface PluginPanelProjection {
   readonly state: 'loading' | 'ready' | 'error';
   readonly error: string;
   readonly height: number;
+  readonly mount: string;
   readonly revision: number;
   readonly hits: readonly PluginPanelHitProjection[];
 }

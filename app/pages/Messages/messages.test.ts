@@ -631,7 +631,9 @@ describe('MessagesStore domain state, optimistic like, and semantic intents', ()
 
     // 1. Optimistic like flip: 赞 -> 已赞
     store.triggerControl(0, 0);
-    expect(intents).toEqual([{ kind: 'messageAction', op: 'control', index: 0, controlIndex: 0 }]);
+    expect(intents).toEqual([
+      { kind: 'messageAction', op: 'control', index: 0, controlIndex: 0, itemId: 'msg-0' },
+    ]);
     expect(store.items()[0]!.controls[0]).toMatchObject({
       kind: 'like',
       active: true,
@@ -673,6 +675,7 @@ describe('MessagesStore domain state, optimistic like, and semantic intents', ()
       op: 'control',
       index: 0,
       controlIndex: 1,
+      itemId: 'msg-0',
     });
     expect(store.items()[0]!.controls[0]!.active).toBeFalse();
 
@@ -686,6 +689,32 @@ describe('MessagesStore domain state, optimistic like, and semantic intents', ()
     );
     store.triggerControl(0, 0);
     store.triggerControl(0, 1);
+    expect(intents).toEqual([]);
+    expect(store.items()[0]!.controls[0]!.active).toBeFalse();
+  });
+
+  test('triggerControl attaches stable itemId and resolves explicit itemId after list shift', () => {
+    const intents: UiIntent[] = [];
+    const store = createMessagesStore(
+      (intent) => intents.push(intent),
+      makeProjection({
+        items: [
+          makeMessageItem({ index: 0, id: '2002', controls: makeControls(false) }),
+          makeMessageItem({ index: 1, id: '1001', controls: makeControls(false) }),
+        ],
+      }),
+    );
+
+    store.triggerControl(0, 0, '1001');
+    expect(intents).toEqual([
+      { kind: 'messageAction', op: 'control', index: 1, controlIndex: 0, itemId: '1001' },
+    ]);
+    expect(store.items()[0]!.controls[0]!.active).toBeFalse();
+    expect(store.items()[1]!.controls[0]!.active).toBeTrue();
+
+    // Missing explicit itemId emits nothing and mutates nothing.
+    intents.length = 0;
+    store.triggerControl(0, 0, '9999');
     expect(intents).toEqual([]);
     expect(store.items()[0]!.controls[0]!.active).toBeFalse();
   });
@@ -1336,7 +1365,7 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     expect(intents).toEqual([
       { kind: 'messageAction', op: 'actor', index: 0 },
       { kind: 'messageAction', op: 'cover', index: 0 },
-      { kind: 'messageAction', op: 'control', index: 0, controlIndex: 1 },
+      { kind: 'messageAction', op: 'control', index: 0, controlIndex: 1, itemId: 'm-0' },
       { kind: 'messageAction', op: 'body', index: 0 },
       { kind: 'messageAction', op: 'body', index: 1 },
     ]);
@@ -1345,7 +1374,9 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     intents.length = 0;
     const likeBtn = clickButton('赞');
     flushAll();
-    expect(intents).toEqual([{ kind: 'messageAction', op: 'control', index: 0, controlIndex: 0 }]);
+    expect(intents).toEqual([
+      { kind: 'messageAction', op: 'control', index: 0, controlIndex: 0, itemId: 'm-0' },
+    ]);
     expect(harness.a11yNodes.get(likeBtn)?.label).toBe('已赞');
 
     const likeIconColor = (btnNode: NodeHandle): readonly number[] | undefined => {

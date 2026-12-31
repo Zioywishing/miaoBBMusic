@@ -1,8 +1,7 @@
 // MiaoBili's 24-unit native vector icons compiled to `@lim/ui-core` `NativePictureCmd[]`.
 // 1:1 parity with `src/icons.rs` (MiaoBili brand mark + Lucide @lucide/vue 1.41.0, license below).
 
-import type { Color4f, NativePictureCmd, PaintSpec, PathCommand } from '@lim/ui-core';
-import { parseSvgPath } from './svgPath';
+import type { Color4f, Matrix3, NativePictureCmd, PaintSpec } from '@lim/ui-core';
 
 export const ICON_NAMES = [
   'brand',
@@ -675,61 +674,6 @@ const ICON_DEFS: Readonly<Record<IconName, IconDef>> = {
   },
 };
 
-const parsedUnitCache = new Map<string, readonly PathCommand[]>();
-
-function getUnitPathCommands(d: string, flipX: boolean): readonly PathCommand[] {
-  const cacheKey = flipX ? `F:${d}` : d;
-  const cached = parsedUnitCache.get(cacheKey);
-  if (cached !== undefined) {
-    return cached;
-  }
-  const parsed = parseSvgPath(d, 1, flipX);
-  parsedUnitCache.set(cacheKey, parsed);
-  return parsed;
-}
-
-function scalePathCommands(commands: readonly PathCommand[], scale: number): PathCommand[] {
-  const out: PathCommand[] = [];
-  for (let i = 0; i < commands.length; i++) {
-    const cmd = commands[i]!;
-    switch (cmd.op) {
-      case 'moveTo':
-        out.push({ op: 'moveTo', x: cmd.x * scale, y: cmd.y * scale });
-        break;
-      case 'lineTo':
-        out.push({ op: 'lineTo', x: cmd.x * scale, y: cmd.y * scale });
-        break;
-      case 'quadTo':
-        out.push({
-          op: 'quadTo',
-          cx: cmd.cx * scale,
-          cy: cmd.cy * scale,
-          x: cmd.x * scale,
-          y: cmd.y * scale,
-        });
-        break;
-      case 'cubicTo':
-        out.push({
-          op: 'cubicTo',
-          c1x: cmd.c1x * scale,
-          c1y: cmd.c1y * scale,
-          c2x: cmd.c2x * scale,
-          c2y: cmd.c2y * scale,
-          x: cmd.x * scale,
-          y: cmd.y * scale,
-        });
-        break;
-      case 'close':
-        out.push({ op: 'close' });
-        break;
-      default:
-        out.push(cmd);
-        break;
-    }
-  }
-  return out;
-}
-
 export function buildIconCommands(
   name: IconName,
   size: number,
@@ -741,6 +685,8 @@ export function buildIconCommands(
 
   const def = ICON_DEFS[name];
   const scale = size / 24;
+  const normalMatrix: Matrix3 = [scale, 0, 0, 0, scale, 0, 0, 0, 1];
+  const flipXMatrix: Matrix3 = [-scale, 0, size, 0, scale, 0, 0, 0, 1];
   const strokePaint: PaintSpec = {
     color,
     style: 'stroke',
@@ -760,10 +706,12 @@ export function buildIconCommands(
     const shape = def.shapes[i]!;
     switch (shape.kind) {
       case 'path': {
-        const unit = getUnitPathCommands(shape.d, shape.flipX === true);
         cmds.push({
           op: 'drawPath',
-          path: { commands: scalePathCommands(unit, scale) },
+          path: {
+            svg: shape.d,
+            matrix: shape.flipX === true ? flipXMatrix : normalMatrix,
+          },
           paint: shape.fill ? fillPaint : strokePaint,
         });
         break;

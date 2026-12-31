@@ -374,7 +374,6 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
   const snapshot = signal<TextEditingSnapshot>(controller.value());
   const internalFocused = signal(false);
   const caretBlinkVisible = signal(true);
-  const containerBox = signal<{ readonly width: number; readonly height: number } | null>(null);
   const viewportBox = signal<{ readonly width: number; readonly height: number } | null>(null);
 
   const scrollMatrixSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
@@ -826,22 +825,10 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     const palette = props.palette();
     const disabled = isDisabled();
     const focused = isFocused();
-    const radius = props.radius ?? (variant === 'ghost' ? 0 : DEFAULT_RADIUS);
-
-    const box = containerBox();
-    const explicitW = resolveMaybeProp(props.width);
-    const resolvedW = typeof explicitW === 'number' ? explicitW : (box?.width ?? 0);
-    const resolvedH = resolveMaybeProp(props.height) ?? box?.height ?? 0;
-    const hasBounds = resolvedW > 0 && resolvedH > 0;
+    const radius = Math.max(0, props.radius ?? (variant === 'ghost' ? 0 : DEFAULT_RADIUS));
 
     const shape: NodeShape =
-      variant !== 'ghost' && radius > 0 && hasBounds
-        ? {
-            kind: 'RRect',
-            rect: { x: 0, y: 0, width: resolvedW, height: resolvedH },
-            radius,
-          }
-        : { kind: 'SelfBox' };
+      variant !== 'ghost' && radius > 0 ? { kind: 'SelfRRect', radius } : { kind: 'SelfBox' };
 
     const underlay: DrawOp[] = [];
     if (variant === 'filled') {
@@ -859,46 +846,20 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     if (variant !== 'ghost') {
       const strokeWidth = focused ? 1.5 : 1;
       const strokeColor = color4f(focused ? palette.accent : palette.strong);
-      const strokePaint = {
-        style: 'Stroke' as const,
-        strokeWidth,
-        color: strokeColor,
-        antiAlias: true,
-      };
-      const inset = strokeWidth * 0.5;
-      if (hasBounds && resolvedW > strokeWidth && resolvedH > strokeWidth) {
-        const strokeGeometry: NodeShape =
-          radius > 0
-            ? {
-                kind: 'RRect',
-                rect: {
-                  x: inset,
-                  y: inset,
-                  width: resolvedW - strokeWidth,
-                  height: resolvedH - strokeWidth,
-                },
-                radius: Math.max(0, radius - inset),
-              }
-            : {
-                kind: 'Rect',
-                rect: {
-                  x: inset,
-                  y: inset,
-                  width: resolvedW - strokeWidth,
-                  height: resolvedH - strokeWidth,
-                },
-              };
-        underlay.push({
-          op: 'shape',
-          geometry: strokeGeometry,
-          paint: strokePaint,
-        });
-      } else {
-        underlay.push({
-          op: 'shape',
-          paint: strokePaint,
-        });
-      }
+      underlay.push({
+        op: 'shape',
+        geometry: {
+          kind: 'SelfRRect',
+          radius,
+          inset: strokeWidth * 0.5,
+        },
+        paint: {
+          style: 'Stroke',
+          strokeWidth,
+          color: strokeColor,
+          antiAlias: true,
+        },
+      });
     }
 
     const spec: VisualSpec = {
@@ -1100,21 +1061,6 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     })(),
   );
 
-  let unobserveContainer: (() => void) | undefined;
-  const onMountContainer = (handle: NodeHandle): void => {
-    unobserveContainer?.();
-    unobserveContainer = observeNodeLayout(handle, (box) => {
-      const prev = containerBox();
-      if (
-        prev === null ||
-        Math.abs(prev.width - box.width) > 0.25 ||
-        Math.abs(prev.height - box.height) > 0.25
-      ) {
-        containerBox(box);
-      }
-    });
-  };
-
   let unobserveViewport: (() => void) | undefined;
   const onMountViewport = (handle: NodeHandle): void => {
     viewportHandle = handle;
@@ -1140,12 +1086,6 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
       style: containerStyle,
       visual: containerVisual,
       attach: containerInteractive.attach,
-      onMountNode: onMountContainer,
-      onUnmountNode: () => {
-        unobserveContainer?.();
-        unobserveContainer = undefined;
-        containerBox(null);
-      },
     },
     Show({
       when: () => resolveMaybeProp(props.leadingIcon) ?? null,

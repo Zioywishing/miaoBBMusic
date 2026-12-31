@@ -254,6 +254,63 @@ impl TextAdapterStore {
         Ok(inner.content_width())
     }
 
+    fn measure_metrics_and_overflow(
+        &self,
+        id: u32,
+    ) -> Result<(lim_text::TextMetrics, bool), String> {
+        let entry = self
+            .paragraphs
+            .get(&id)
+            .ok_or_else(|| format!("InvalidHandle: unknown paragraph id {id}"))?;
+        let mut inner = entry
+            .layout
+            .try_borrow_mut()
+            .map_err(|_| "ReentrantBorrow: ParagraphLayout".to_string())?;
+        if inner.committed_width().is_none() && inner.paragraph().max_width() <= 0.0 {
+            let _ = inner.measure(entry.spec.max_width);
+        }
+        let metrics = inner.metrics();
+        let exceeded = inner.did_exceed_max_lines();
+        Ok((metrics, exceeded))
+    }
+
+    /// Returns measured [`lim_text::TextMetrics`] for paragraph `id`.
+    pub fn measure_metrics(&self, id: u32) -> Result<lim_text::TextMetrics, String> {
+        self.measure_metrics_and_overflow(id).map(|(m, _)| m)
+    }
+
+    /// Returns the laid-out visual line count for paragraph `id`.
+    pub fn line_count(&self, id: u32) -> Result<usize, String> {
+        let entry = self
+            .paragraphs
+            .get(&id)
+            .ok_or_else(|| format!("InvalidHandle: unknown paragraph id {id}"))?;
+        let mut inner = entry
+            .layout
+            .try_borrow_mut()
+            .map_err(|_| "ReentrantBorrow: ParagraphLayout".to_string())?;
+        if inner.committed_width().is_none() && inner.paragraph().max_width() <= 0.0 {
+            let _ = inner.measure(entry.spec.max_width);
+        }
+        Ok(inner.line_count())
+    }
+
+    /// Returns `true` when paragraph `id` exceeded its configured `max_lines` limit.
+    pub fn did_exceed_max_lines(&self, id: u32) -> Result<bool, String> {
+        let entry = self
+            .paragraphs
+            .get(&id)
+            .ok_or_else(|| format!("InvalidHandle: unknown paragraph id {id}"))?;
+        let mut inner = entry
+            .layout
+            .try_borrow_mut()
+            .map_err(|_| "ReentrantBorrow: ParagraphLayout".to_string())?;
+        if inner.committed_width().is_none() && inner.paragraph().max_width() <= 0.0 {
+            let _ = inner.measure(entry.spec.max_width);
+        }
+        Ok(inner.did_exceed_max_lines())
+    }
+
     /// Returns the number of currently registered paragraphs.
     #[inline]
     #[must_use]
@@ -282,6 +339,9 @@ impl TextAdapterStore {
         p_style.set_text_align(spec.align);
         if let Some(max_lines) = spec.max_lines {
             p_style.set_max_lines(Some(max_lines));
+        }
+        if let Some(ref ellipsis) = spec.ellipsis {
+            p_style.set_ellipsis(ellipsis.as_str());
         }
 
         let mut t_style = sk::textlayout::TextStyle::new();
@@ -363,6 +423,9 @@ impl TextAdapterStore {
     }
 }
 
+/// Maximum UTF-8 byte length accepted for a custom `ellipsis` string in `ParagraphSpec`.
+const MAX_ELLIPSIS_BYTES: usize = 32;
+
 struct ParagraphSpec {
     text: String,
     font_size: f32,
@@ -372,6 +435,7 @@ struct ParagraphSpec {
     weight: Option<i32>,
     letter_spacing: Option<f32>,
     max_lines: Option<usize>,
+    ellipsis: Option<String>,
     align: sk::textlayout::TextAlign,
     max_width: f32,
     single_line: bool,
@@ -527,6 +591,30 @@ fn parse_paragraph_spec(val: &Value<'_>) -> Result<ParagraphSpec, String> {
         Some(n)
     };
 
+    let ellipsis_val: Value<'_> = obj.get("ellipsis").map_err(|e| format!("JsError: {e}"))?;
+    let ellipsis = if ellipsis_val.is_undefined() || ellipsis_val.is_null() {
+        None
+    } else if let Some(b) = ellipsis_val.as_bool() {
+        b.then(|| "\u{2026}".to_string())
+    } else if let Some(s) = ellipsis_val.as_string() {
+        let raw = s.to_string().map_err(|e| format!("JsError: {e}"))?;
+        if raw.is_empty() {
+            None
+        } else if raw.len() > MAX_ELLIPSIS_BYTES {
+            return Err(format!(
+                "InvalidSpec: 'ellipsis' must be at most {MAX_ELLIPSIS_BYTES} bytes, got {}",
+                raw.len()
+            ));
+        } else {
+            Some(raw)
+        }
+    } else {
+        return Err(format!(
+            "TypeMismatch: expected boolean or string for 'ellipsis', got {:?}",
+            ellipsis_val.type_of()
+        ));
+    };
+
     let align_val: Value<'_> = obj.get("align").map_err(|e| format!("JsError: {e}"))?;
     let align = if align_val.is_undefined() || align_val.is_null() {
         sk::textlayout::TextAlign::Left
@@ -584,6 +672,7 @@ fn parse_paragraph_spec(val: &Value<'_>) -> Result<ParagraphSpec, String> {
         weight,
         letter_spacing,
         max_lines,
+        ellipsis,
         align,
         max_width,
         single_line,
@@ -1210,7 +1299,7 @@ pub fn install<'js>(
 
     // measureWidth(id) -> number
     {
-        let st = store;
+        let st = Rc::clone(&store);
         ns.set(
             "measureWidth",
             Function::new(
@@ -1229,6 +1318,287 @@ pub fn install<'js>(
         )?;
     }
 
+    // measureMetrics(id) -> { width, height, maxIntrinsicWidth, minIntrinsicWidth, alphabeticBaseline, lineCount, didExceedMaxLines }
+    {
+        let st = Rc::clone(&store);
+        ns.set(
+            "measureMetrics",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id_val: Value<'js>|
+                      -> lim_rquickjs::rquickjs::Result<Object<'js>> {
+                    let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
+                    let (metrics, exceeded) = {
+                        let guard = st
+                            .try_borrow()
+                            .map_err(|_| throw_js(&ctx, "ReentrantBorrow: TextAdapterStore"))?;
+                        guard
+                            .measure_metrics_and_overflow(id)
+                            .map_err(|m| throw_js(&ctx, m))?
+                    };
+                    let out = Object::new(ctx.clone())?;
+                    out.set("width", f64::from(metrics.width))?;
+                    out.set("height", f64::from(metrics.height))?;
+                    out.set("maxIntrinsicWidth", f64::from(metrics.max_intrinsic_width))?;
+                    out.set("minIntrinsicWidth", f64::from(metrics.min_intrinsic_width))?;
+                    out.set("alphabeticBaseline", f64::from(metrics.alphabetic_baseline))?;
+                    out.set(
+                        "lineCount",
+                        u32::try_from(metrics.line_count).unwrap_or(u32::MAX),
+                    )?;
+                    out.set("didExceedMaxLines", exceeded)?;
+                    Ok(out)
+                },
+            )?,
+        )?;
+    }
+
+    // lineCount(id) -> number
+    {
+        let st = Rc::clone(&store);
+        ns.set(
+            "lineCount",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id_val: Value<'js>| -> lim_rquickjs::rquickjs::Result<u32> {
+                    let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
+                    let guard = st
+                        .try_borrow()
+                        .map_err(|_| throw_js(&ctx, "ReentrantBorrow: TextAdapterStore"))?;
+                    let count = guard.line_count(id).map_err(|m| throw_js(&ctx, m))?;
+                    Ok(u32::try_from(count).unwrap_or(u32::MAX))
+                },
+            )?,
+        )?;
+    }
+
+    // didExceedMaxLines(id) -> boolean
+    {
+        let st = store;
+        ns.set(
+            "didExceedMaxLines",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id_val: Value<'js>| -> lim_rquickjs::rquickjs::Result<bool> {
+                    let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
+                    let guard = st
+                        .try_borrow()
+                        .map_err(|_| throw_js(&ctx, "ReentrantBorrow: TextAdapterStore"))?;
+                    guard
+                        .did_exceed_max_lines(id)
+                        .map_err(|m| throw_js(&ctx, m))
+                },
+            )?,
+        )?;
+    }
+
     ctx.globals().set("__lim_text", ns)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use lim_rquickjs::lim_ui_core::{UiEngine, ViewportId};
+    use lim_rquickjs::{EngineHandle, LimJsRuntime};
+
+    use super::{TextAdapterStore, install};
+
+    #[test]
+    fn native_ellipsis_single_multiline_cjk_latin_metrics_and_validation() {
+        let engine = EngineHandle::new(UiEngine::new());
+        let rt = LimJsRuntime::new(engine.clone()).expect("init LimJsRuntime");
+        let store = Rc::new(RefCell::new(TextAdapterStore::new()));
+
+        rt.with_ctx(|ctx| install(&ctx, engine.clone(), Rc::clone(&store)))
+            .expect("install __lim_text");
+
+        let ok: bool = rt
+            .eval(
+                r#"
+                const { engine, skia, taffy } = __lim_core;
+
+                const rootStyle = taffy.Style.default();
+                rootStyle.display = taffy.Display.Flex;
+                rootStyle.flexDirection = taffy.FlexDirection.Column;
+                rootStyle.size.width = taffy.Dimension.length(120);
+                rootStyle.size.height = taffy.Dimension.length(240);
+                const root = engine.createViewport(1, { width: 120, height: 240 }, 1.0, rootStyle);
+
+                const nodeStyle = taffy.Style.default();
+                nodeStyle.size.width = taffy.Dimension.length(120);
+                const node = engine.createNode(1, nodeStyle);
+                engine.appendChild(root, node);
+                const rev = engine.createSlot("scalar", 0);
+
+                // 1. Single-line English with ellipsis: true -> U+2026
+                const longLatin = "Native paragraph ellipsis truncation for long multi-word English sentences";
+                const p1 = __lim_text.bindParagraph(
+                    node,
+                    {
+                        text: longLatin,
+                        fontSize: 18,
+                        color: [1, 1, 1, 1],
+                        maxLines: 1,
+                        maxWidth: 120,
+                        ellipsis: true,
+                    },
+                    rev
+                );
+                engine.setVisual(node, {
+                    content: [{ op: "picture", handle: p1.picture }],
+                });
+                engine.withSpatial(1, () => {});
+
+                const m1 = __lim_text.measureMetrics(p1.id);
+                if (m1.lineCount !== 1 || __lim_text.lineCount(p1.id) !== 1) {
+                    throw new Error("expected lineCount === 1 for single-line ellipsis, got " + JSON.stringify(m1));
+                }
+                if (m1.didExceedMaxLines !== true || __lim_text.didExceedMaxLines(p1.id) !== true) {
+                    throw new Error("expected didExceedMaxLines === true for overflowing single-line Latin");
+                }
+                if (!(m1.width > 0 && m1.height > 0 && m1.maxIntrinsicWidth > 120 && m1.minIntrinsicWidth > 0 && m1.alphabeticBaseline > 0)) {
+                    throw new Error("unexpected metrics values: " + JSON.stringify(m1));
+                }
+
+                const sel1 = __lim_text.selectionRects(p1.id, 0, 6);
+                if (!Array.isArray(sel1) || sel1.length === 0 || !(sel1[0][2] > sel1[0][0] && sel1[0][3] > sel1[0][1])) {
+                    throw new Error("expected valid selectionRects for ellipsized Latin paragraph");
+                }
+                const hit1 = __lim_text.hitTestPosition(p1.id, 24, m1.height * 0.5);
+                if (typeof hit1.offset !== "number" || hit1.offset < 0 || hit1.offset > longLatin.length) {
+                    throw new Error("unexpected hitTestPosition offset: " + JSON.stringify(hit1));
+                }
+                if (hit1.affinity !== "upstream" && hit1.affinity !== "downstream") {
+                    throw new Error("unexpected hitTestPosition affinity: " + JSON.stringify(hit1));
+                }
+
+                // 2. Multi-line CJK with custom string ellipsis: "..."
+                const longCjk = "这是一段用于验证原生多行省略号截断排版指标与命中的超长中文段落示例文本";
+                const u2 = __lim_text.updateParagraph(
+                    p1.id,
+                    node,
+                    {
+                        text: longCjk,
+                        fontSize: 18,
+                        color: [1, 1, 1, 1],
+                        maxLines: 2,
+                        maxWidth: 120,
+                        ellipsis: "...",
+                    },
+                    rev
+                );
+                skia.destroyPicture(u2.picture);
+                engine.withSpatial(1, () => {});
+
+                const m2 = __lim_text.measureMetrics(p1.id);
+                if (m2.lineCount !== 2 || __lim_text.lineCount(p1.id) !== 2) {
+                    throw new Error("expected lineCount === 2 for 2-line CJK ellipsis, got " + JSON.stringify(m2));
+                }
+                if (m2.didExceedMaxLines !== true || __lim_text.didExceedMaxLines(p1.id) !== true) {
+                    throw new Error("expected didExceedMaxLines === true for overflowing 2-line CJK");
+                }
+                if (!(m2.height > m1.height)) {
+                    throw new Error("expected 2-line height > 1-line height");
+                }
+                const sel2 = __lim_text.selectionRects(p1.id, 0, 8);
+                if (!Array.isArray(sel2) || sel2.length === 0) {
+                    throw new Error("expected non-empty selectionRects for 2-line CJK paragraph");
+                }
+                const hit2 = __lim_text.hitTestPosition(p1.id, 20, m2.height * 0.75);
+                if (typeof hit2.offset !== "number" || hit2.offset <= 0 || hit2.offset > longCjk.length) {
+                    throw new Error("unexpected CJK line-2 hitTestPosition: " + JSON.stringify(hit2));
+                }
+
+                // 3. Disabled ellipsis values (false / "" / null / undefined) and non-overflowing text
+                for (const disabledVal of [false, "", null, undefined]) {
+                    const upd = __lim_text.updateParagraph(
+                        p1.id,
+                        node,
+                        {
+                            text: "Short",
+                            fontSize: 18,
+                            color: [1, 1, 1, 1],
+                            maxLines: 2,
+                            maxWidth: 120,
+                            ellipsis: disabledVal,
+                        },
+                        rev
+                    );
+                    skia.destroyPicture(upd.picture);
+                }
+                engine.withSpatial(1, () => {});
+                if (__lim_text.lineCount(p1.id) !== 1 || __lim_text.didExceedMaxLines(p1.id) !== false) {
+                    throw new Error("expected short non-overflowing paragraph to have lineCount=1 and didExceedMaxLines=false");
+                }
+
+                // 4. Reject invalid ellipsis types and oversized strings
+                let typeErr = "";
+                try {
+                    __lim_text.updateParagraph(p1.id, node, {
+                        text: "bad type",
+                        fontSize: 16,
+                        color: [1, 1, 1, 1],
+                        ellipsis: 42,
+                    });
+                } catch (e) {
+                    typeErr = String(e.message || e);
+                }
+                if (!typeErr.includes("TypeMismatch")) {
+                    throw new Error("expected TypeMismatch for numeric ellipsis, got: " + typeErr);
+                }
+
+                let objErr = "";
+                try {
+                    __lim_text.updateParagraph(p1.id, node, {
+                        text: "bad obj",
+                        fontSize: 16,
+                        color: [1, 1, 1, 1],
+                        ellipsis: {},
+                    });
+                } catch (e) {
+                    objErr = String(e.message || e);
+                }
+                if (!objErr.includes("TypeMismatch")) {
+                    throw new Error("expected TypeMismatch for object ellipsis, got: " + objErr);
+                }
+
+                let lenErr = "";
+                try {
+                    __lim_text.updateParagraph(p1.id, node, {
+                        text: "too long ellipsis",
+                        fontSize: 16,
+                        color: [1, 1, 1, 1],
+                        ellipsis: ".".repeat(33),
+                    });
+                } catch (e) {
+                    lenErr = String(e.message || e);
+                }
+                if (!lenErr.includes("InvalidSpec")) {
+                    throw new Error("expected InvalidSpec for >32-byte ellipsis, got: " + lenErr);
+                }
+
+                __lim_text.destroyParagraph(p1.id, node);
+                engine.removeNode(node);
+                skia.destroyPicture(p1.picture);
+                engine.destroySlot(rev);
+                true;
+                "#,
+            )
+            .expect("eval native ellipsis adapter test");
+
+        assert!(ok);
+        assert!(store.borrow().is_empty());
+
+        engine
+            .with_engine(|e| {
+                let prepared = e.prepare_frame(ViewportId(1))?;
+                prepared.commit_frame();
+                Ok(())
+            })
+            .expect("prepare_frame after native ellipsis test");
+    }
 }

@@ -27,10 +27,13 @@ import type {
   LibraryVideoItemProjection,
 } from '../../contracts/m4';
 import {
+  UI_INTENT_LIMITS,
+  clampUnicodeChars,
   emitUiIntent,
+  isUiIntentEmitResult,
   type AnchorBoxTuple,
   type FavoritesActionIntent,
-  type UiIntent,
+  type UiIntentEmitter,
 } from '../../native/uiIntents';
 
 export type {
@@ -163,10 +166,10 @@ export interface FavoritesStore {
   playAll(): void;
   enqueueAll(): void;
   openVideo(index: number): void;
-  removeVideo(index: number): void;
+  removeVideo(index: number, id?: string): void;
   openVideoAuthor(mid: string): void;
   openVideoMenu(index: number, anchor?: AnchorBoxTuple): void;
-  pickerToggle(index: number): void;
+  pickerToggle(index: number, id?: string): void;
   pickerSubmit(): void;
   pickerCancel(): void;
   pickerRetry(): void;
@@ -634,7 +637,7 @@ function applyOptimisticPickerRows(
 
 export function createFavoritesStore(
   initial?: FavoritesProjection | null,
-  emitIntent: (intent: UiIntent) => void = emitUiIntent,
+  emitIntent: UiIntentEmitter = emitUiIntent,
   initialLoadFailure?: LoadFailure | null,
 ): FavoritesStore {
   const modeSig = signal<FavoritesMode>('local');
@@ -663,8 +666,8 @@ export function createFavoritesStore(
 
   let appendInFlight = false;
 
-  function emitFavorites(intent: FavoritesActionIntent): void {
-    emitIntent(intent);
+  function emitFavorites(intent: FavoritesActionIntent): unknown {
+    return emitIntent(intent);
   }
 
   // Read-only computed accessors (strict unidirectional data flow).
@@ -938,11 +941,16 @@ export function createFavoritesStore(
   }
 
   function setLocalQuery(query: string): void {
-    if (query === untrack(localQuery)) {
+    const bounded = clampUnicodeChars(query, UI_INTENT_LIMITS.localQuery);
+    if (bounded === untrack(localQuery)) {
       return;
     }
-    localQueryOverrideSig(query);
-    emitFavorites({ kind: 'favoritesAction', op: 'setLocalQuery', query });
+    const prevOverride = untrack(localQueryOverrideSig);
+    localQueryOverrideSig(bounded);
+    const res = emitFavorites({ kind: 'favoritesAction', op: 'setLocalQuery', query: bounded });
+    if (isUiIntentEmitResult(res) && !res.ok) {
+      localQueryOverrideSig(prevOverride);
+    }
   }
 
   function setLocalSort(sort: LocalSortId): void {
@@ -968,11 +976,20 @@ export function createFavoritesStore(
   }
 
   function setCloudKeyword(keyword: string): void {
-    if (keyword === untrack(cloudKeyword)) {
+    const bounded = clampUnicodeChars(keyword, UI_INTENT_LIMITS.cloudKeyword);
+    if (bounded === untrack(cloudKeyword)) {
       return;
     }
-    cloudKeywordOverrideSig(keyword);
-    emitFavorites({ kind: 'favoritesAction', op: 'setCloudKeyword', keyword });
+    const prevOverride = untrack(cloudKeywordOverrideSig);
+    cloudKeywordOverrideSig(bounded);
+    const res = emitFavorites({
+      kind: 'favoritesAction',
+      op: 'setCloudKeyword',
+      keyword: bounded,
+    });
+    if (isUiIntentEmitResult(res) && !res.ok) {
+      cloudKeywordOverrideSig(prevOverride);
+    }
   }
 
   function promptCloudKeyword(): void {
@@ -1011,7 +1028,7 @@ export function createFavoritesStore(
     emitFavorites({ kind: 'favoritesAction', op: 'enqueueAll' });
   }
 
-  function findActiveVideo(index: number): LibraryVideoItemProjection | undefined {
+  function findActiveVideo(index: number, id?: string): LibraryVideoItemProjection | undefined {
     const curMode = untrack(modeSig);
     const list =
       curMode === 'cloud'
@@ -1020,6 +1037,9 @@ export function createFavoritesStore(
           ? untrack(rawLocalSig)?.videos
           : undefined;
     if (list === undefined) return undefined;
+    if (id !== undefined && id.length > 0) {
+      return list.find((item) => item.id === id);
+    }
     return list.find((item) => item.index === index);
   }
 
@@ -1031,13 +1051,19 @@ export function createFavoritesStore(
     emitFavorites({ kind: 'favoritesAction', op: 'openVideo', index: video.index });
   }
 
-  function removeVideo(index: number): void {
+  function removeVideo(index: number, id?: string): void {
     if (untrack(pendingSig)) return;
-    const video = findActiveVideo(index);
+    const video = findActiveVideo(index, id);
     if (video === undefined || !video.canRemove) {
       return;
     }
-    emitFavorites({ kind: 'favoritesAction', op: 'removeVideo', index: video.index });
+    const stableId = id !== undefined && id.length > 0 ? id : video.id;
+    emitFavorites({
+      kind: 'favoritesAction',
+      op: 'removeVideo',
+      index: video.index,
+      ...(stableId.length > 0 ? { id: stableId } : {}),
+    });
   }
 
   function openVideoAuthor(mid: string): void {
@@ -1059,12 +1085,15 @@ export function createFavoritesStore(
     });
   }
 
-  function pickerToggle(index: number): void {
+  function pickerToggle(index: number, id?: string): void {
     const curPicker = untrack(picker);
     if (curPicker === null || curPicker.pending || untrack(pendingSig)) {
       return;
     }
-    const row = curPicker.rows.find((r) => r.index === index);
+    const row =
+      id !== undefined && id.length > 0
+        ? curPicker.rows.find((r) => r.id === id)
+        : curPicker.rows.find((r) => r.index === index);
     if (row === undefined || row.disabled) {
       return;
     }
@@ -1073,7 +1102,13 @@ export function createFavoritesStore(
       next.set(row.index, !row.checked);
       optimisticPickerChecksSig(next);
     }
-    emitFavorites({ kind: 'favoritesAction', op: 'pickerToggle', index: row.index });
+    const stableId = id !== undefined && id.length > 0 ? id : row.id;
+    emitFavorites({
+      kind: 'favoritesAction',
+      op: 'pickerToggle',
+      index: row.index,
+      ...(stableId.length > 0 ? { id: stableId } : {}),
+    });
   }
 
   function pickerSubmit(): void {

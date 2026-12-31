@@ -4,7 +4,6 @@ import {
   Show,
   computed,
   fixed,
-  signal,
   untrack,
   type Accessor,
   type LimChild,
@@ -13,7 +12,6 @@ import {
 import {
   ClipScope,
   HitMode,
-  engine,
   taffy,
   type DrawOp,
   type NodeHandle,
@@ -54,9 +52,9 @@ import type {
   WatchLaterProjection,
 } from '../../contracts/m4';
 import type { PageInput } from '../../contracts/sections';
-import { observeNodeLayout } from '../../native/layoutMeasure';
+import { measureAnchorBox } from '../../native/measureAnchor';
 import { createTactileScale } from '../../native/motion';
-import { emitUiIntent, type AnchorBoxTuple } from '../../native/uiIntents';
+import { emitUiIntent } from '../../native/uiIntents';
 import {
   DEFAULT_WATCH_LATER_TOP_TABS,
   WATCH_LATER_GRID_COL_GAP,
@@ -132,40 +130,6 @@ const PROGRESS_TRACK_COLOR = color4f('#0e0f1294');
 const PROGRESS_HEIGHT = 3;
 const DESKTOP_CARD_CAPTION_HEIGHT = 78;
 const MOBILE_ROW_MIN_HEIGHT = 72;
-
-function resolveAnchorTuple(
-  handle: NodeHandle | null,
-  pointer: PointerDetail | null | undefined,
-  fallbackWidth: number,
-  fallbackHeight: number,
-): AnchorBoxTuple {
-  if (handle !== null) {
-    const eng = engine();
-    try {
-      const vp = eng.nodeViewport(handle);
-      const world = eng.withSpatial(vp, (snap) =>
-        snap.contains(handle) ? snap.worldRect(handle) : null,
-      );
-      if (world !== null && (world.width > 0 || world.height > 0)) {
-        return [world.x, world.y, world.width, world.height];
-      }
-    } catch {
-      // Fallback below when spatial snapshot is unavailable.
-    }
-    try {
-      const rect = eng.layout(handle);
-      if (rect.width > 0 || rect.height > 0) {
-        return [rect.x, rect.y, rect.width, rect.height];
-      }
-    } catch {
-      // Fallback to pointer coordinates below.
-    }
-  }
-  if (pointer?.viewportPos !== undefined) {
-    return [pointer.viewportPos[0], pointer.viewportPos[1], 1, 1];
-  }
-  return [0, 0, fallbackWidth, fallbackHeight];
-}
 
 export function resolveWatchLaterCoverWidth(
   viewportWidth: number,
@@ -243,8 +207,6 @@ interface UnavailableCoverBadgeProps {
 
 function UnavailableCoverBadge(scope: Scope, props: UnavailableCoverBadgeProps): LimChild {
   const t = taffy();
-  const measured = signal<{ readonly width: number; readonly height: number } | null>(null);
-  let unobserve: (() => void) | undefined;
 
   return LimNode(
     {
@@ -263,57 +225,27 @@ function UnavailableCoverBadge(scope: Scope, props: UnavailableCoverBadgeProps):
       }),
       visual: (): VisualSpec => {
         const p = props.palette();
-        const box = measured();
-        const hasBounds = box !== null && box.width > 0 && box.height > 0;
-        const radius = hasBounds ? Math.min(box.width, box.height) * 0.5 : 12;
-        const shape: NodeShape = hasBounds
-          ? { kind: 'RRect', rect: { x: 0, y: 0, width: box.width, height: box.height }, radius }
-          : { kind: 'SelfBox' };
         const underlay: DrawOp[] = [
           {
             op: 'shape',
             paint: { color: color4f(p.surface), antiAlias: true },
           },
-        ];
-        if (hasBounds && box.width > 1 && box.height > 1) {
-          underlay.push({
+          {
             op: 'shape',
-            geometry: {
-              kind: 'RRect',
-              rect: { x: 0.5, y: 0.5, width: box.width - 1, height: box.height - 1 },
-              radius: Math.max(0, radius - 0.5),
-            },
+            geometry: { kind: 'SelfRRect', radius: 9999, inset: 0.5 },
             paint: {
               style: 'Stroke',
               strokeWidth: 1,
               color: color4f(p.line),
               antiAlias: true,
             },
-          });
-        }
+          },
+        ];
         return {
-          shape,
+          shape: { kind: 'SelfRRect', radius: 9999 },
           hit: HitMode.IgnoreSubtree,
           underlay,
         };
-      },
-      onMountNode: (handle) => {
-        unobserve?.();
-        unobserve = observeNodeLayout(handle, (box) => {
-          const prev = measured();
-          if (
-            prev === null ||
-            Math.abs(prev.width - box.width) > 0.25 ||
-            Math.abs(prev.height - box.height) > 0.25
-          ) {
-            measured(box);
-          }
-        });
-      },
-      onUnmountNode: () => {
-        unobserve?.();
-        unobserve = undefined;
-        measured(null);
       },
     },
     Text(scope, {
@@ -402,7 +334,10 @@ function WatchLaterCard(scope: Scope, props: WatchLaterCardProps): LimChild {
       }
       props.store.openItemMenu(
         cur.index,
-        resolveAnchorTuple(handle, pointer, props.cardWidth(), props.rowHeight()),
+        measureAnchorBox(handle, pointer, {
+          fallbackWidth: props.cardWidth(),
+          fallbackHeight: props.rowHeight(),
+        }),
       );
     },
     onPressChange: (pressed, detail) => {
@@ -422,7 +357,10 @@ function WatchLaterCard(scope: Scope, props: WatchLaterCardProps): LimChild {
       if (cur.unavailable || !cur.hasMenu) return;
       props.store.openItemMenu(
         cur.index,
-        resolveAnchorTuple(cardHandle, pointer, props.cardWidth(), props.rowHeight()),
+        measureAnchorBox(cardHandle, pointer, {
+          fallbackWidth: props.cardWidth(),
+          fallbackHeight: props.rowHeight(),
+        }),
       );
     },
     trackPress: true,
@@ -745,7 +683,10 @@ function WatchLaterCard(scope: Scope, props: WatchLaterCardProps): LimChild {
       const menuInteractive = useInteractive(btnScope, props.interactions, {
         onClick: (handle, pointer) => {
           const s = actionButtonSize();
-          props.store.openItemMenu(props.item().index, resolveAnchorTuple(handle, pointer, s, s));
+          props.store.openItemMenu(
+            props.item().index,
+            measureAnchorBox(handle, pointer, { fallbackWidth: s, fallbackHeight: s }),
+          );
         },
         trackPress: true,
         trackHover: true,
@@ -1206,7 +1147,10 @@ export function WatchLaterView(scope: Scope, props: WatchLaterViewProps): LimChi
     const cleanInteractive = useInteractive(btnScope, props.interactions, {
       onClick: (handle, pointer) => {
         props.store.openCleanMenu(
-          resolveAnchorTuple(handle, pointer, HIT_TARGET_MIN, HIT_TARGET_MIN),
+          measureAnchorBox(handle, pointer, {
+            fallbackWidth: HIT_TARGET_MIN,
+            fallbackHeight: HIT_TARGET_MIN,
+          }),
         );
       },
       trackPress: true,

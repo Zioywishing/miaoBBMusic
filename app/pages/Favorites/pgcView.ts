@@ -4,7 +4,6 @@ import {
   Show,
   computed,
   fixed,
-  signal,
   untrack,
   type Accessor,
   type LimChild,
@@ -12,7 +11,6 @@ import {
 } from '@lim/signals-runtime';
 import {
   HitMode,
-  engine,
   taffy,
   type Color4f,
   type DrawOp,
@@ -21,12 +19,7 @@ import {
   type TaffyStyle,
   type VisualSpec,
 } from '@lim/ui-core';
-import {
-  A11yRole,
-  useInteractive,
-  type InteractionRegistry,
-  type PointerDetail,
-} from '@lim/signals-widgets';
+import { A11yRole, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
 import {
   Card,
   Column,
@@ -54,7 +47,7 @@ import type {
   FavoritesPgcTabOption,
   FavoritesTimelineEpisodeItem,
 } from '../../contracts/m4';
-import { observeNodeLayout } from '../../native/layoutMeasure';
+import { measureAnchorBox } from '../../native/measureAnchor';
 import { createTactileScale } from '../../native/motion';
 import type { AnchorBoxTuple } from '../../native/uiIntents';
 import type { FavoritesStore } from '../../stores/favorites';
@@ -139,40 +132,6 @@ export function computePgcTimelineCardMetrics(viewportWidth: number): PgcCardMet
 
 export function resolveInnerBorderColor(palette: ThemePalette): Color4f {
   return palette.dark ? color4f('#ffffff', 20 / 255) : color4f('#0f172a', 20 / 255);
-}
-
-export function resolveAnchorBoxTuple(
-  handle: NodeHandle | null,
-  pointer: PointerDetail | null | undefined,
-  fallbackW: number,
-  fallbackH: number,
-): AnchorBoxTuple {
-  if (handle !== null) {
-    const eng = engine();
-    try {
-      const vp = eng.nodeViewport(handle);
-      const world = eng.withSpatial(vp, (snap) =>
-        snap.contains(handle) ? snap.worldRect(handle) : null,
-      );
-      if (world !== null && (world.width > 0 || world.height > 0)) {
-        return [world.x, world.y, world.width, world.height];
-      }
-    } catch {
-      // Fallback below when spatial snapshot is unavailable.
-    }
-    try {
-      const rect = eng.layout(handle);
-      if (rect.width > 0 || rect.height > 0) {
-        return [rect.x, rect.y, rect.width, rect.height];
-      }
-    } catch {
-      // Fallback to pointer coordinates below.
-    }
-  }
-  if (pointer?.viewportPos !== undefined) {
-    return [pointer.viewportPos[0], pointer.viewportPos[1], 1, 1];
-  }
-  return [0, 0, Math.max(1, fallbackW), Math.max(1, fallbackH)];
 }
 
 export function buildHorizontalDivider(palette: Accessor<ThemePalette>): LimChild {
@@ -324,8 +283,10 @@ function SeasonMoreButton(scope: Scope, props: IconMenuTriggerProps): LimChild {
 
   const interactive = useInteractive(scope, props.interactions, {
     onClick: (handle, pointer) => {
-      const sz = props.size();
-      props.onTrigger(resolveAnchorBoxTuple(handle ?? btnHandle, pointer, sz, sz));
+      const sz = Math.max(1, props.size());
+      props.onTrigger(
+        measureAnchorBox(handle ?? btnHandle, pointer, { fallbackWidth: sz, fallbackHeight: sz }),
+      );
     },
     trackPress: true,
     trackHover: true,
@@ -406,7 +367,6 @@ interface DayPillProps {
 
 function DayPillButton(scope: Scope, props: DayPillProps): LimChild {
   const t = taffy();
-  const measured = signal<{ readonly width: number; readonly height: number } | null>(null);
   const isActive = computed(() => props.option().active);
   const isToday = computed(() => props.option().label.startsWith('今天'));
 
@@ -443,24 +403,12 @@ function DayPillButton(scope: Scope, props: DayPillProps): LimChild {
     const today = isToday();
     const hovered = !props.reduced() && interactive.hovered();
     const pressed = interactive.pressed();
-    const box = measured();
-    const hasBounds = box !== null && box.width > 0 && box.height > 0;
-    const w = hasBounds ? box.width : 0;
-    const h = hasBounds ? box.height : TIMELINE_DAY_STRIP_HEIGHT;
-    const radius = h * 0.5;
-    const shape: NodeShape = hasBounds
-      ? { kind: 'RRect', rect: { x: 0, y: 0, width: w, height: h }, radius }
-      : { kind: 'SelfBox' };
     const bgHex = active ? p.cta : hovered ? p.hover : p.surface;
     const underlay: DrawOp[] = [{ op: 'shape', paint: { color: color4f(bgHex), antiAlias: true } }];
-    if (!active && hasBounds && w > 1 && h > 1) {
+    if (!active) {
       underlay.push({
         op: 'shape',
-        geometry: {
-          kind: 'RRect',
-          rect: { x: 0.5, y: 0.5, width: w - 1, height: h - 1 },
-          radius: Math.max(0, radius - 0.5),
-        },
+        geometry: { kind: 'SelfRRect', radius: 9999, inset: 0.5 },
         paint: {
           style: 'Stroke',
           strokeWidth: 1,
@@ -470,7 +418,7 @@ function DayPillButton(scope: Scope, props: DayPillProps): LimChild {
       });
     }
     const spec: VisualSpec = {
-      shape,
+      shape: { kind: 'SelfRRect', radius: 9999 },
       hit: HitMode.Auto,
       underlay,
     };
@@ -480,30 +428,11 @@ function DayPillButton(scope: Scope, props: DayPillProps): LimChild {
     return spec;
   };
 
-  let unobserve: (() => void) | undefined;
   return LimNode(
     {
       style,
       visual,
       attach: interactive.attach,
-      onMountNode: (handle) => {
-        unobserve?.();
-        unobserve = observeNodeLayout(handle, (box) => {
-          const prev = measured();
-          if (
-            prev === null ||
-            Math.abs(prev.width - box.width) > 0.25 ||
-            Math.abs(prev.height - box.height) > 0.25
-          ) {
-            measured(box);
-          }
-        });
-      },
-      onUnmountNode: () => {
-        unobserve?.();
-        unobserve = undefined;
-        measured(null);
-      },
     },
     Show({
       when: () => isToday() && !isActive(),
@@ -688,8 +617,11 @@ export function PgcFollowView(scope: Scope, props: PgcViewProps): LimChild {
     const pw = computed(() => metrics().posterWidth);
     const ph = computed(() => metrics().posterHeight);
     const cardH = computed(() => metrics().cardHeight);
+    const cardW = computed(() => {
+      const cols = columns();
+      return Math.max(1, (props.contentWidth() - 16 * (cols - 1)) / cols);
+    });
     const menuSize = computed(() => (touchControls() ? 40 : 32));
-    const measured = signal<{ readonly width: number; readonly height: number } | null>(null);
     let cardHandle: NodeHandle | null = null;
     let cancelledByScroll = false;
 
@@ -698,15 +630,12 @@ export function PgcFollowView(scope: Scope, props: PgcViewProps): LimChild {
         props.store.openSeason(item().index);
       },
       onContextMenu: (handle, pointer) => {
-        const box = measured();
         props.store.openSeasonMenu(
           item().index,
-          resolveAnchorBoxTuple(
-            handle ?? cardHandle,
-            pointer,
-            box?.width ?? 300,
-            box?.height ?? cardH(),
-          ),
+          measureAnchorBox(handle ?? cardHandle, pointer, {
+            fallbackWidth: cardW(),
+            fallbackHeight: cardH(),
+          }),
         );
       },
       onPressChange: (pressed, detail) => {
@@ -722,10 +651,12 @@ export function PgcFollowView(scope: Scope, props: PgcViewProps): LimChild {
       },
       onLongPress: (pointer) => {
         if (cancelledByScroll) return;
-        const box = measured();
         props.store.openSeasonMenu(
           item().index,
-          resolveAnchorBoxTuple(cardHandle, pointer, box?.width ?? 300, box?.height ?? cardH()),
+          measureAnchorBox(cardHandle, pointer, {
+            fallbackWidth: cardW(),
+            fallbackHeight: cardH(),
+          }),
         );
       },
       trackPress: true,
@@ -739,7 +670,7 @@ export function PgcFollowView(scope: Scope, props: PgcViewProps): LimChild {
     });
 
     const tactileScale = createTactileScale(cardScope, {
-      width: () => measured()?.width ?? 300,
+      width: cardW,
       height: cardH,
       pressed: () => !props.reduced() && interactive.pressed(),
       hovered: () => !props.reduced() && !props.store.coarse() && interactive.hovered(),
@@ -765,27 +696,17 @@ export function PgcFollowView(scope: Scope, props: PgcViewProps): LimChild {
       };
     });
 
-    const cardVisual = (): VisualSpec => {
-      const box = measured();
-      const h = cardH();
-      const hasBounds = box !== null && box.width > 0;
-      const shape: NodeShape = hasBounds
-        ? { kind: 'RRect', rect: { x: 0, y: 0, width: box.width, height: h }, radius: 12 }
-        : { kind: 'SelfBox' };
-      return {
-        shape,
-        hit: HitMode.Auto,
-        transform: tactileScale.handle,
-        underlay: [
-          {
-            op: 'shape',
-            paint: { color: color4f(props.palette().surface), antiAlias: true },
-          },
-        ],
-      };
-    };
-
-    let unobserve: (() => void) | undefined;
+    const cardVisual = (): VisualSpec => ({
+      shape: { kind: 'SelfRRect', radius: 12 },
+      hit: HitMode.Auto,
+      transform: tactileScale.handle,
+      underlay: [
+        {
+          op: 'shape',
+          paint: { color: color4f(props.palette().surface), antiAlias: true },
+        },
+      ],
+    });
 
     const hasWatchedProgress = computed(() => {
       const cur = item();
@@ -799,23 +720,9 @@ export function PgcFollowView(scope: Scope, props: PgcViewProps): LimChild {
         attach: interactive.attach,
         onMountNode: (handle) => {
           cardHandle = handle;
-          unobserve?.();
-          unobserve = observeNodeLayout(handle, (box) => {
-            const prev = measured();
-            if (
-              prev === null ||
-              Math.abs(prev.width - box.width) > 0.25 ||
-              Math.abs(prev.height - box.height) > 0.25
-            ) {
-              measured(box);
-            }
-          });
         },
         onUnmountNode: () => {
           cardHandle = null;
-          unobserve?.();
-          unobserve = undefined;
-          measured(null);
         },
       },
       PosterFrame(cardScope, {
@@ -1365,7 +1272,10 @@ export function PgcTimelineView(scope: Scope, props: PgcViewProps): LimChild {
     const pw = computed(() => metrics().posterWidth);
     const ph = computed(() => metrics().posterHeight);
     const cardH = computed(() => metrics().cardHeight);
-    const measured = signal<{ readonly width: number; readonly height: number } | null>(null);
+    const cardW = computed(() => {
+      const cols = columns();
+      return Math.max(1, (props.contentWidth() - 13.6 * (cols - 1)) / cols);
+    });
 
     const interactive = useInteractive(cardScope, props.interactions, {
       onClick: () => props.store.openEpisode(item().index),
@@ -1380,7 +1290,7 @@ export function PgcTimelineView(scope: Scope, props: PgcViewProps): LimChild {
     });
 
     const tactileScale = createTactileScale(cardScope, {
-      width: () => measured()?.width ?? 320,
+      width: cardW,
       height: cardH,
       pressed: () => !props.reduced() && interactive.pressed(),
       hovered: () => !props.reduced() && !props.store.coarse() && interactive.hovered(),
@@ -1406,51 +1316,23 @@ export function PgcTimelineView(scope: Scope, props: PgcViewProps): LimChild {
       };
     });
 
-    const cardVisual = (): VisualSpec => {
-      const box = measured();
-      const h = cardH();
-      const hasBounds = box !== null && box.width > 0;
-      const shape: NodeShape = hasBounds
-        ? { kind: 'RRect', rect: { x: 0, y: 0, width: box.width, height: h }, radius: 12 }
-        : { kind: 'SelfBox' };
-      return {
-        shape,
-        hit: HitMode.Auto,
-        transform: tactileScale.handle,
-        underlay: [
-          {
-            op: 'shape',
-            paint: { color: color4f(props.palette().surface), antiAlias: true },
-          },
-        ],
-      };
-    };
-
-    let unobserve: (() => void) | undefined;
+    const cardVisual = (): VisualSpec => ({
+      shape: { kind: 'SelfRRect', radius: 12 },
+      hit: HitMode.Auto,
+      transform: tactileScale.handle,
+      underlay: [
+        {
+          op: 'shape',
+          paint: { color: color4f(props.palette().surface), antiAlias: true },
+        },
+      ],
+    });
 
     return LimNode(
       {
         style: cardStyle,
         visual: cardVisual,
         attach: interactive.attach,
-        onMountNode: (handle) => {
-          unobserve?.();
-          unobserve = observeNodeLayout(handle, (box) => {
-            const prev = measured();
-            if (
-              prev === null ||
-              Math.abs(prev.width - box.width) > 0.25 ||
-              Math.abs(prev.height - box.height) > 0.25
-            ) {
-              measured(box);
-            }
-          });
-        },
-        onUnmountNode: () => {
-          unobserve?.();
-          unobserve = undefined;
-          measured(null);
-        },
       },
       PosterFrame(cardScope, {
         assetKey: () => item().coverAsset,

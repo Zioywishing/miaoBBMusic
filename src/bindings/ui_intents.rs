@@ -14,9 +14,17 @@ use crate::model::{Action, Route};
 const MAX_PENDING_INTENTS: usize = 64;
 const MAX_PARAMS_FIELDS: usize = 16;
 const MAX_PARAM_KEY_LEN: usize = 32;
-const MAX_PARAM_STRING_BYTES: usize = 1024;
+const MAX_PARAM_STRING_CHARS: usize = 512;
+const MAX_PARAM_STRING_BYTES: usize = MAX_PARAM_STRING_CHARS * 4;
 const MAX_SHORT_ID_LEN: usize = 128;
 const MAX_BATCH_IDS: usize = 128;
+const MAX_JS_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+// User-editable text field limits measured in Unicode scalar values (`chars().count()`),
+// paired with a UTF-8 byte ceiling (`max_chars * 4`) to guard against pathological payloads.
+const MAX_EDIT_DRAFT_CHARS: usize = 1024;
+const MAX_QUERY_TEXT_CHARS: usize = 512;
+const MAX_BLOCK_KEYWORD_CHARS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SettingsActionOp {
@@ -44,7 +52,11 @@ pub(crate) enum MessageActionOp {
     Body { index: usize },
     Actor { index: usize },
     Cover { index: usize },
-    Control { index: usize, control_index: usize },
+    Control {
+        index: usize,
+        control_index: usize,
+        item_id: Option<String>,
+    },
     DismissNotice,
 }
 
@@ -81,14 +93,34 @@ pub(crate) enum ExtensionActionOp {
     ModelRemove { id: String, model: String },
     ModelImport { id: String, model: String },
     Move { id: String, delta: i32 },
-    SetParam { id: String, index: usize, value: f32 },
-    SetPreset { id: String, preset_index: usize },
+    SetParam {
+        id: String,
+        index: usize,
+        param_id: Option<String>,
+        value: f32,
+    },
+    SetPreset {
+        id: String,
+        preset_index: usize,
+        preset_label: Option<String>,
+    },
     RunTask { id: String, task_id: String },
     ControllerAction { id: String, action_key: String },
     ControllerJob { id: String, cancel: bool },
     GraphPreset { id: String, preset: String },
-    PanelHit { id: String, hit_index: usize },
-    PanelSlider { id: String, hit_index: usize, value: f32 },
+    PanelHit {
+        id: String,
+        hit_index: usize,
+        mount: Option<String>,
+        revision: Option<u64>,
+    },
+    PanelSlider {
+        id: String,
+        hit_index: usize,
+        value: f32,
+        mount: Option<String>,
+        param_index: Option<usize>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -181,6 +213,7 @@ pub(crate) enum FavoritesActionOp {
     },
     RemoveVideo {
         index: usize,
+        id: Option<String>,
     },
     OpenVideoAuthor {
         mid: String,
@@ -191,6 +224,7 @@ pub(crate) enum FavoritesActionOp {
     },
     PickerToggle {
         index: usize,
+        id: Option<String>,
     },
     PickerSubmit,
     PickerCancel,
@@ -232,7 +266,10 @@ pub(crate) enum HistoryActionOp {
     RetryCloudShadow,
     OpenItem { index: usize },
     OpenAuthor { mid: String },
-    RemoveItem { index: usize },
+    RemoveItem {
+        index: usize,
+        id: Option<String>,
+    },
     OpenItemMenu { index: usize, anchor: Option<[f32; 4]> },
     LoadMore,
     GoLogin,
@@ -247,7 +284,10 @@ pub(crate) enum WatchLaterActionOp {
     OpenCleanMenu { anchor: Option<[f32; 4]> },
     OpenItem { index: usize },
     OpenAuthor { mid: String },
-    RemoveItem { index: usize },
+    RemoveItem {
+        index: usize,
+        id: Option<String>,
+    },
     OpenItemMenu { index: usize, anchor: Option<[f32; 4]> },
     GoLogin,
 }
@@ -501,6 +541,23 @@ fn validate_param_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
+enum ParseError {
+    /// Security or protocol violation: throws a JS exception to preserve hard guardrails.
+    Fatal(String),
+    /// User-entered text exceeded its Unicode character ceiling: returns structured
+    /// `{ ok: false, code: 'TOO_LONG', field, maxChars }` without throwing or enqueuing.
+    TooLong {
+        field: &'static str,
+        max_chars: usize,
+    },
+}
+
+impl From<String> for ParseError {
+    fn from(msg: String) -> Self {
+        Self::Fatal(msg)
+    }
+}
+
 fn req_str_val(val: &JsValue<'_>, field: &str, max_bytes: usize) -> Result<String, String> {
     let Some(s) = val.as_string() else {
         return Err(format!(
@@ -524,6 +581,84 @@ fn req_nonempty_str(obj: &Object<'_>, field: &str, max_bytes: usize) -> Result<S
         return Err(format!("InvalidParams: '{field}' must not be empty"));
     }
     Ok(text)
+}
+
+fn req_user_text_val(
+    val: &JsValue<'_>,
+    field: &'static str,
+    max_chars: usize,
+) -> Result<String, ParseError> {
+    let Some(s) = val.as_string() else {
+        return Err(ParseError::Fatal(format!(
+            "TypeMismatch: '{field}' must be a string, got {:?}",
+            val.type_of()
+        )));
+    };
+    let text = s
+        .to_string()
+        .map_err(|e| ParseError::Fatal(format!("JsError: {e}")))?;
+    let max_bytes = max_chars.saturating_mul(4);
+    if text.len() > max_bytes || text.chars().count() > max_chars {
+        return Err(ParseError::TooLong { field, max_chars });
+    }
+    Ok(text)
+}
+
+fn req_nonempty_user_text(
+    obj: &Object<'_>,
+    field: &'static str,
+    max_chars: usize,
+) -> Result<String, ParseError> {
+    let val: JsValue<'_> = obj
+        .get(field)
+        .map_err(|e| ParseError::Fatal(format!("JsError: {e}")))?;
+    let text = req_user_text_val(&val, field, max_chars)?;
+    if text.is_empty() {
+        return Err(ParseError::Fatal(format!(
+            "InvalidParams: '{field}' must not be empty"
+        )));
+    }
+    Ok(text)
+}
+
+fn opt_nonempty_unicode_str(
+    obj: &Object<'_>,
+    field: &str,
+    max_chars: usize,
+) -> Result<Option<String>, String> {
+    let val: JsValue<'_> = obj.get(field).map_err(|e| format!("JsError: {e}"))?;
+    if val.is_undefined() || val.is_null() {
+        return Ok(None);
+    }
+    let Some(s) = val.as_string() else {
+        return Err(format!(
+            "TypeMismatch: '{field}' must be a string, got {:?}",
+            val.type_of()
+        ));
+    };
+    let text = s.to_string().map_err(|e| format!("JsError: {e}"))?;
+    if text.trim().is_empty() {
+        return Err(format!("InvalidParams: '{field}' must not be empty"));
+    }
+    let max_bytes = max_chars.saturating_mul(4);
+    if text.len() > max_bytes || text.chars().count() > max_chars {
+        return Err(format!(
+            "InvalidParams: '{field}' exceeds {max_chars} characters"
+        ));
+    }
+    Ok(Some(text))
+}
+
+fn opt_u64(obj: &Object<'_>, field: &str, max_val: u64) -> Result<Option<u64>, String> {
+    let val: JsValue<'_> = obj.get(field).map_err(|e| format!("JsError: {e}"))?;
+    if val.is_undefined() || val.is_null() {
+        return Ok(None);
+    }
+    parse_nonneg_u64(&val, field, max_val).map(Some)
+}
+
+fn opt_usize(obj: &Object<'_>, field: &str, max_val: usize) -> Result<Option<usize>, String> {
+    opt_u64(obj, field, max_val as u64).map(|opt| opt.map(|n| n as usize))
 }
 
 fn parse_nonneg_u64(val: &JsValue<'_>, field: &str, max_val: u64) -> Result<u64, String> {
@@ -627,7 +762,7 @@ fn req_token_str(obj: &Object<'_>, field: &str, max_bytes: usize) -> Result<Stri
     Ok(text)
 }
 
-fn parse_feed_action(obj: &Object<'_>) -> Result<UiIntent, String> {
+fn parse_feed_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
     let op = req_nonempty_str(obj, "op", 32)?;
     match op.as_str() {
         "openVideo" => {
@@ -639,7 +774,7 @@ fn parse_feed_action(obj: &Object<'_>) -> Result<UiIntent, String> {
             check_allowed_keys(obj, "feedAction.openAuthor", &["kind", "op", "mid"])?;
             let mid = req_nonempty_str(obj, "mid", 32)?;
             if !mid.trim().bytes().all(|b| b.is_ascii_digit()) {
-                return Err("InvalidParams: mid must be decimal digits".into());
+                return Err("InvalidParams: mid must be decimal digits".to_string().into());
             }
             Ok(UiIntent::FeedAction(FeedActionOp::OpenAuthor { mid }))
         }
@@ -698,7 +833,7 @@ fn parse_feed_action(obj: &Object<'_>) -> Result<UiIntent, String> {
             let name_val: JsValue<'_> = obj
                 .get("weeklyName")
                 .map_err(|e| format!("JsError: {e}"))?;
-            let weekly_name = req_str_val(&name_val, "weeklyName", 256)?;
+            let weekly_name = req_user_text_val(&name_val, "weeklyName", MAX_QUERY_TEXT_CHARS)?;
             Ok(UiIntent::FeedAction(FeedActionOp::SelectWeeklyIssue {
                 weekly_number,
                 weekly_name,
@@ -716,11 +851,11 @@ fn parse_feed_action(obj: &Object<'_>) -> Result<UiIntent, String> {
             check_allowed_keys(obj, "feedAction.refresh", &["kind", "op"])?;
             Ok(UiIntent::FeedAction(FeedActionOp::Refresh))
         }
-        other => Err(format!("InvalidIntent: unsupported feedAction op '{other}'")),
+        other => Err(format!("InvalidIntent: unsupported feedAction op '{other}'").into()),
     }
 }
 
-fn parse_search_action(obj: &Object<'_>) -> Result<UiIntent, String> {
+fn parse_search_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
     let op = req_nonempty_str(obj, "op", 32)?;
     match op.as_str() {
         "focus" | "blur" | "cancel" | "submit" | "clearInput" | "resetFilters"
@@ -747,7 +882,7 @@ fn parse_search_action(obj: &Object<'_>) -> Result<UiIntent, String> {
         "editDraft" => {
             check_allowed_keys(obj, "searchAction.editDraft", &["kind", "op", "text"])?;
             let text_val: JsValue<'_> = obj.get("text").map_err(|e| format!("JsError: {e}"))?;
-            let text = req_str_val(&text_val, "text", 2048)?;
+            let text = req_user_text_val(&text_val, "text", MAX_EDIT_DRAFT_CHARS)?;
             Ok(UiIntent::SearchAction(SearchActionOp::EditDraft { text }))
         }
         "selectTab" => {
@@ -759,7 +894,9 @@ fn parse_search_action(obj: &Object<'_>) -> Result<UiIntent, String> {
                 "ft" => "ft",
                 "live" => "live",
                 "user" => "user",
-                other => return Err(format!("InvalidParams: unsupported search tab '{other}'")),
+                other => {
+                    return Err(format!("InvalidParams: unsupported search tab '{other}'").into());
+                }
             };
             Ok(UiIntent::SearchAction(SearchActionOp::SelectTab { tab }))
         }
@@ -786,14 +923,14 @@ fn parse_search_action(obj: &Object<'_>) -> Result<UiIntent, String> {
                 "order" => {
                     let s = req_str_val(&val, "value", 32)?;
                     if !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                        return Err("InvalidParams: invalid order value".into());
+                        return Err("InvalidParams: invalid order value".to_string().into());
                     }
                     ("order", JsonValue::String(s))
                 }
                 "pubtimeRange" => {
                     let s = req_str_val(&val, "value", 32)?;
                     if !matches!(s.as_str(), "all" | "1d" | "7d" | "180d") {
-                        return Err(format!("InvalidParams: invalid pubtimeRange '{s}'"));
+                        return Err(format!("InvalidParams: invalid pubtimeRange '{s}'").into());
                     }
                     ("pubtimeRange", JsonValue::String(s))
                 }
@@ -813,14 +950,15 @@ fn parse_search_action(obj: &Object<'_>) -> Result<UiIntent, String> {
                         parse_nonneg_u64(&val, "value", 10_000)?
                     };
                     if n > 10_000 {
-                        return Err(format!("InvalidParams: '{canonical}' out of range"));
+                        return Err(format!("InvalidParams: '{canonical}' out of range").into());
                     }
                     (canonical, JsonValue::Number(Number::from(n)))
                 }
                 other => {
                     return Err(format!(
                         "InvalidParams: search filter key '{other}' is not whitelisted"
-                    ));
+                    )
+                    .into());
                 }
             };
             Ok(UiIntent::SearchAction(SearchActionOp::ApplyFilter {
@@ -834,7 +972,7 @@ fn parse_search_action(obj: &Object<'_>) -> Result<UiIntent, String> {
                 "searchAction.keyword",
                 &["kind", "op", "keyword"],
             )?;
-            let keyword = req_nonempty_str(obj, "keyword", 512)?;
+            let keyword = req_nonempty_user_text(obj, "keyword", MAX_QUERY_TEXT_CHARS)?;
             if op == "selectKeyword" {
                 Ok(UiIntent::SearchAction(SearchActionOp::SelectKeyword {
                     keyword,
@@ -858,7 +996,7 @@ fn parse_search_action(obj: &Object<'_>) -> Result<UiIntent, String> {
             )?;
             let mid = req_nonempty_str(obj, "mid", 32)?;
             if !mid.trim().bytes().all(|b| b.is_ascii_digit()) {
-                return Err("InvalidParams: mid must be decimal digits".into());
+                return Err("InvalidParams: mid must be decimal digits".to_string().into());
             }
             Ok(UiIntent::SearchAction(SearchActionOp::OpenResultAuthor {
                 mid,
@@ -888,7 +1026,7 @@ fn parse_search_action(obj: &Object<'_>) -> Result<UiIntent, String> {
             let index = req_usize(obj, "index", 20_000)?;
             let mid = req_nonempty_str(obj, "mid", 32)?;
             if !mid.trim().bytes().all(|b| b.is_ascii_digit()) {
-                return Err("InvalidParams: mid must be decimal digits".into());
+                return Err("InvalidParams: mid must be decimal digits".to_string().into());
             }
             let follow = req_bool(obj, "follow")?;
             Ok(UiIntent::SearchAction(SearchActionOp::ToggleFollowUser {
@@ -897,7 +1035,7 @@ fn parse_search_action(obj: &Object<'_>) -> Result<UiIntent, String> {
                 follow,
             }))
         }
-        other => Err(format!("InvalidIntent: unsupported searchAction op '{other}'")),
+        other => Err(format!("InvalidIntent: unsupported searchAction op '{other}'").into()),
     }
 }
 
@@ -943,9 +1081,9 @@ fn parse_param_scalar(val: &JsValue<'_>, key: &str) -> Result<JsonValue, String>
     }
     if let Some(s) = val.as_string() {
         let text = s.to_string().map_err(|e| format!("JsError: {e}"))?;
-        if text.len() > MAX_PARAM_STRING_BYTES {
+        if text.len() > MAX_PARAM_STRING_BYTES || text.chars().count() > MAX_PARAM_STRING_CHARS {
             return Err(format!(
-                "InvalidParams: string param '{key}' exceeds {MAX_PARAM_STRING_BYTES} bytes"
+                "InvalidParams: string param '{key}' exceeds {MAX_PARAM_STRING_CHARS} characters"
             ));
         }
         return Ok(JsonValue::String(text));
@@ -991,7 +1129,7 @@ fn parse_route_params(val: &JsValue<'_>) -> Result<JsonValue, String> {
     Ok(JsonValue::Object(map))
 }
 
-fn parse_settings_action(obj: &Object<'_>) -> Result<UiIntent, String> {
+fn parse_settings_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
     let op = req_nonempty_str(obj, "op", 32)?;
     match op.as_str() {
         "logout" => {
@@ -1023,7 +1161,7 @@ fn parse_settings_action(obj: &Object<'_>) -> Result<UiIntent, String> {
                 let text = req_str_val(&mid_val, "mid", 32)?;
                 let trimmed = text.trim();
                 if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err("InvalidParams: mid must be decimal digits".into());
+                    return Err("InvalidParams: mid must be decimal digits".to_string().into());
                 }
                 Some(trimmed.to_owned())
             };
@@ -1037,8 +1175,8 @@ fn parse_settings_action(obj: &Object<'_>) -> Result<UiIntent, String> {
                 "settingsAction.addBlockKeyword",
                 &["kind", "op", "pattern", "isRegex"],
             )?;
-            let pattern = req_nonempty_str(obj, "pattern", 512)?;
             let is_regex = req_bool(obj, "isRegex")?;
+            let pattern = req_nonempty_user_text(obj, "pattern", MAX_BLOCK_KEYWORD_CHARS)?;
             Ok(UiIntent::SettingsAction(
                 SettingsActionOp::AddBlockKeyword { pattern, is_regex },
             ))
@@ -1067,13 +1205,14 @@ fn parse_settings_action(obj: &Object<'_>) -> Result<UiIntent, String> {
             let Some(key) = allowed_select_setting_key(&raw_key) else {
                 return Err(format!(
                     "InvalidParams: select key '{raw_key}' is not whitelisted"
-                ));
+                )
+                .into());
             };
             Ok(UiIntent::SettingsAction(SettingsActionOp::OpenSelectMenu {
                 key,
             }))
         }
-        other => Err(format!("InvalidIntent: unsupported settingsAction op '{other}'")),
+        other => Err(format!("InvalidIntent: unsupported settingsAction op '{other}'").into()),
     }
 }
 
@@ -1110,13 +1249,15 @@ fn parse_message_action(obj: &Object<'_>) -> Result<UiIntent, String> {
             check_allowed_keys(
                 obj,
                 "messageAction.control",
-                &["kind", "op", "index", "controlIndex"],
+                &["kind", "op", "index", "controlIndex", "itemId"],
             )?;
             let index = req_usize(obj, "index", 10_000)?;
             let control_index = req_usize(obj, "controlIndex", 16)?;
+            let item_id = opt_nonempty_unicode_str(obj, "itemId", MAX_SHORT_ID_LEN)?;
             Ok(UiIntent::MessageAction(MessageActionOp::Control {
                 index,
                 control_index,
+                item_id,
             }))
         }
         "dismissNotice" => {
@@ -1273,14 +1414,16 @@ fn parse_extension_action(obj: &Object<'_>) -> Result<UiIntent, String> {
             check_allowed_keys(
                 obj,
                 "extensionAction.setParam",
-                &["kind", "op", "id", "index", "value"],
+                &["kind", "op", "id", "index", "paramId", "value"],
             )?;
             let id = req_nonempty_str(obj, "id", MAX_SHORT_ID_LEN)?;
             let index = req_usize(obj, "index", 256)?;
+            let param_id = opt_nonempty_unicode_str(obj, "paramId", MAX_SHORT_ID_LEN)?;
             let value = req_unit_f32(obj, "value")?;
             Ok(UiIntent::ExtensionAction(ExtensionActionOp::SetParam {
                 id,
                 index,
+                param_id,
                 value,
             }))
         }
@@ -1288,13 +1431,15 @@ fn parse_extension_action(obj: &Object<'_>) -> Result<UiIntent, String> {
             check_allowed_keys(
                 obj,
                 "extensionAction.setPreset",
-                &["kind", "op", "id", "presetIndex"],
+                &["kind", "op", "id", "presetIndex", "presetLabel"],
             )?;
             let id = req_nonempty_str(obj, "id", MAX_SHORT_ID_LEN)?;
             let preset_index = req_usize(obj, "presetIndex", 128)?;
+            let preset_label = opt_nonempty_unicode_str(obj, "presetLabel", MAX_SHORT_ID_LEN)?;
             Ok(UiIntent::ExtensionAction(ExtensionActionOp::SetPreset {
                 id,
                 preset_index,
+                preset_label,
             }))
         }
         "runTask" => {
@@ -1351,28 +1496,36 @@ fn parse_extension_action(obj: &Object<'_>) -> Result<UiIntent, String> {
             check_allowed_keys(
                 obj,
                 "extensionAction.panelHit",
-                &["kind", "op", "id", "hitIndex"],
+                &["kind", "op", "id", "hitIndex", "mount", "revision"],
             )?;
             let id = req_nonempty_str(obj, "id", MAX_SHORT_ID_LEN)?;
             let hit_index = req_usize(obj, "hitIndex", 64)?;
+            let mount = opt_nonempty_unicode_str(obj, "mount", 64)?;
+            let revision = opt_u64(obj, "revision", MAX_JS_SAFE_INTEGER)?;
             Ok(UiIntent::ExtensionAction(ExtensionActionOp::PanelHit {
                 id,
                 hit_index,
+                mount,
+                revision,
             }))
         }
         "panelSlider" => {
             check_allowed_keys(
                 obj,
                 "extensionAction.panelSlider",
-                &["kind", "op", "id", "hitIndex", "value"],
+                &["kind", "op", "id", "hitIndex", "value", "mount", "paramIndex"],
             )?;
             let id = req_nonempty_str(obj, "id", MAX_SHORT_ID_LEN)?;
             let hit_index = req_usize(obj, "hitIndex", 64)?;
             let value = req_unit_f32(obj, "value")?;
+            let mount = opt_nonempty_unicode_str(obj, "mount", 64)?;
+            let param_index = opt_usize(obj, "paramIndex", 256)?;
             Ok(UiIntent::ExtensionAction(ExtensionActionOp::PanelSlider {
                 id,
                 hit_index,
                 value,
+                mount,
+                param_index,
             }))
         }
         other => Err(format!(
@@ -1381,18 +1534,20 @@ fn parse_extension_action(obj: &Object<'_>) -> Result<UiIntent, String> {
     }
 }
 
-fn parse_intent(val: &JsValue<'_>) -> Result<UiIntent, String> {
+fn parse_intent(val: &JsValue<'_>) -> Result<UiIntent, ParseError> {
     if val.is_null() || val.is_undefined() || val.is_array() || val.is_function() {
         return Err(format!(
             "TypeMismatch: intent must be an object, got {:?}",
             val.type_of()
-        ));
+        )
+        .into());
     }
     let Some(obj) = val.as_object() else {
         return Err(format!(
             "TypeMismatch: intent must be an object, got {:?}",
             val.type_of()
-        ));
+        )
+        .into());
     };
 
     let kind_val: JsValue<'_> = obj.get("kind").map_err(|e| format!("JsError: {e}"))?;
@@ -1400,7 +1555,8 @@ fn parse_intent(val: &JsValue<'_>) -> Result<UiIntent, String> {
         return Err(format!(
             "TypeMismatch: intent.kind must be a string, got {:?}",
             kind_val.type_of()
-        ));
+        )
+        .into());
     };
     let kind = kind_js.to_string().map_err(|e| format!("JsError: {e}"))?;
 
@@ -1412,7 +1568,8 @@ fn parse_intent(val: &JsValue<'_>) -> Result<UiIntent, String> {
                 return Err(format!(
                     "TypeMismatch: intent.route must be a string, got {:?}",
                     route_val.type_of()
-                ));
+                )
+                .into());
             };
             let route_str = route_js.to_string().map_err(|e| format!("JsError: {e}"))?;
             let dest = crate::bindings::routes::route_name(&route_str)
@@ -1448,7 +1605,8 @@ fn parse_intent(val: &JsValue<'_>) -> Result<UiIntent, String> {
                     other => {
                         return Err(format!(
                             "InvalidParams: unsupported retry phase '{other}'"
-                        ));
+                        )
+                        .into());
                     }
                 }
             };
@@ -1461,13 +1619,15 @@ fn parse_intent(val: &JsValue<'_>) -> Result<UiIntent, String> {
                 return Err(format!(
                     "TypeMismatch: intent.command must be a string, got {:?}",
                     cmd_val.type_of()
-                ));
+                )
+                .into());
             };
             let cmd_str = cmd_js.to_string().map_err(|e| format!("JsError: {e}"))?;
             let Some(whitelisted) = allowed_command(&cmd_str) else {
                 return Err(format!(
                     "InvalidCommand: command '{cmd_str}' is not whitelisted"
-                ));
+                )
+                .into());
             };
             Ok(UiIntent::Action(Action::Run(whitelisted, JsonValue::Null)))
         }
@@ -1491,16 +1651,16 @@ fn parse_intent(val: &JsValue<'_>) -> Result<UiIntent, String> {
             )))
         }
         "settingsAction" => parse_settings_action(obj),
-        "loginAction" => parse_login_action(obj),
-        "messageAction" => parse_message_action(obj),
-        "downloadAction" => parse_download_action(obj),
-        "extensionAction" => parse_extension_action(obj),
+        "loginAction" => parse_login_action(obj).map_err(ParseError::from),
+        "messageAction" => parse_message_action(obj).map_err(ParseError::from),
+        "downloadAction" => parse_download_action(obj).map_err(ParseError::from),
+        "extensionAction" => parse_extension_action(obj).map_err(ParseError::from),
         "feedAction" => parse_feed_action(obj),
         "searchAction" => parse_search_action(obj),
         "favoritesAction" => parse_favorites_action(obj),
         "historyAction" => parse_history_action(obj),
-        "watchLaterAction" => parse_watch_later_action(obj),
-        _ => Err(format!("InvalidIntent: unsupported intent kind '{kind}'")),
+        "watchLaterAction" => parse_watch_later_action(obj).map_err(ParseError::from),
+        _ => Err(format!("InvalidIntent: unsupported intent kind '{kind}'").into()),
     }
 }
 
@@ -1532,7 +1692,7 @@ fn parse_decimal_mid(obj: &Object<'_>) -> Result<String, String> {
     Ok(mid)
 }
 
-fn parse_favorites_action(obj: &Object<'_>) -> Result<UiIntent, String> {
+fn parse_favorites_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
     let op = req_nonempty_str(obj, "op", 32)?;
     match op.as_str() {
         "switchTopTab" => {
@@ -1612,7 +1772,7 @@ fn parse_favorites_action(obj: &Object<'_>) -> Result<UiIntent, String> {
                 &["kind", "op", "query"],
             )?;
             let val: JsValue<'_> = obj.get("query").map_err(|e| format!("JsError: {e}"))?;
-            let query = req_str_val(&val, "query", 256)?;
+            let query = req_user_text_val(&val, "query", MAX_QUERY_TEXT_CHARS)?;
             Ok(UiIntent::FavoritesAction(
                 FavoritesActionOp::SetLocalQuery { query },
             ))
@@ -1625,7 +1785,9 @@ fn parse_favorites_action(obj: &Object<'_>) -> Result<UiIntent, String> {
                 "title" => "title",
                 "author" => "author",
                 "duration" => "duration",
-                other => return Err(format!("InvalidParams: invalid local sort '{other}'")),
+                other => {
+                    return Err(format!("InvalidParams: invalid local sort '{other}'").into());
+                }
             };
             Ok(UiIntent::FavoritesAction(FavoritesActionOp::SetLocalSort {
                 sort,
@@ -1642,7 +1804,9 @@ fn parse_favorites_action(obj: &Object<'_>) -> Result<UiIntent, String> {
                 "mtime" => "mtime",
                 "view" => "view",
                 "pubtime" => "pubtime",
-                other => return Err(format!("InvalidParams: invalid cloud order '{other}'")),
+                other => {
+                    return Err(format!("InvalidParams: invalid cloud order '{other}'").into());
+                }
             };
             Ok(UiIntent::FavoritesAction(
                 FavoritesActionOp::SetCloudOrder { order },
@@ -1655,7 +1819,7 @@ fn parse_favorites_action(obj: &Object<'_>) -> Result<UiIntent, String> {
                 &["kind", "op", "keyword"],
             )?;
             let val: JsValue<'_> = obj.get("keyword").map_err(|e| format!("JsError: {e}"))?;
-            let keyword = req_str_val(&val, "keyword", 256)?;
+            let keyword = req_user_text_val(&val, "keyword", MAX_QUERY_TEXT_CHARS)?;
             Ok(UiIntent::FavoritesAction(
                 FavoritesActionOp::SetCloudKeyword { keyword },
             ))
@@ -1696,16 +1860,29 @@ fn parse_favorites_action(obj: &Object<'_>) -> Result<UiIntent, String> {
             };
             Ok(UiIntent::FavoritesAction(action))
         }
-        "openVideo" | "removeVideo" | "pickerToggle" | "openSeason" | "openEpisode" => {
+        "openVideo" | "openSeason" | "openEpisode" => {
             check_allowed_keys(obj, "favoritesAction.index", &["kind", "op", "index"])?;
             let index = req_usize(obj, "index", 20_000)?;
             let action = match op.as_str() {
                 "openVideo" => FavoritesActionOp::OpenVideo { index },
-                "removeVideo" => FavoritesActionOp::RemoveVideo { index },
-                "pickerToggle" => FavoritesActionOp::PickerToggle { index },
                 "openSeason" => FavoritesActionOp::OpenSeason { index },
                 "openEpisode" => FavoritesActionOp::OpenEpisode { index },
                 _ => unreachable!(),
+            };
+            Ok(UiIntent::FavoritesAction(action))
+        }
+        "removeVideo" | "pickerToggle" => {
+            check_allowed_keys(
+                obj,
+                "favoritesAction.identifiedIndex",
+                &["kind", "op", "index", "id"],
+            )?;
+            let index = req_usize(obj, "index", 20_000)?;
+            let id = opt_nonempty_unicode_str(obj, "id", MAX_SHORT_ID_LEN)?;
+            let action = if op == "removeVideo" {
+                FavoritesActionOp::RemoveVideo { index, id }
+            } else {
+                FavoritesActionOp::PickerToggle { index, id }
             };
             Ok(UiIntent::FavoritesAction(action))
         }
@@ -1753,7 +1930,9 @@ fn parse_favorites_action(obj: &Object<'_>) -> Result<UiIntent, String> {
             let tab = match raw_tab.as_str() {
                 "pgc" => "pgc",
                 "timeline" => "timeline",
-                other => return Err(format!("InvalidParams: invalid pgc target tab '{other}'")),
+                other => {
+                    return Err(format!("InvalidParams: invalid pgc target tab '{other}'").into());
+                }
             };
             let opt_u8 = |field: &str, max: u64| -> Result<Option<u8>, String> {
                 let v: JsValue<'_> = obj.get(field).map_err(|e| format!("JsError: {e}"))?;
@@ -1783,11 +1962,12 @@ fn parse_favorites_action(obj: &Object<'_>) -> Result<UiIntent, String> {
         }
         other => Err(format!(
             "InvalidIntent: unsupported favoritesAction op '{other}'"
-        )),
+        )
+        .into()),
     }
 }
 
-fn parse_history_action(obj: &Object<'_>) -> Result<UiIntent, String> {
+fn parse_history_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
     let op = req_nonempty_str(obj, "op", 32)?;
     match op.as_str() {
         "switchTab" => {
@@ -1796,7 +1976,9 @@ fn parse_history_action(obj: &Object<'_>) -> Result<UiIntent, String> {
             let tab = match raw.as_str() {
                 "local" => "local",
                 "cloud" => "cloud",
-                other => return Err(format!("InvalidParams: invalid history tab '{other}'")),
+                other => {
+                    return Err(format!("InvalidParams: invalid history tab '{other}'").into());
+                }
             };
             Ok(UiIntent::HistoryAction(HistoryActionOp::SwitchTab { tab }))
         }
@@ -1812,7 +1994,11 @@ fn parse_history_action(obj: &Object<'_>) -> Result<UiIntent, String> {
                 "archive" => "archive",
                 "pgc" => "pgc",
                 "live" => "live",
-                other => return Err(format!("InvalidParams: invalid history business '{other}'")),
+                other => {
+                    return Err(
+                        format!("InvalidParams: invalid history business '{other}'").into(),
+                    );
+                }
             };
             Ok(UiIntent::HistoryAction(HistoryActionOp::SelectBusiness {
                 business,
@@ -1821,7 +2007,7 @@ fn parse_history_action(obj: &Object<'_>) -> Result<UiIntent, String> {
         "setQuery" => {
             check_allowed_keys(obj, "historyAction.setQuery", &["kind", "op", "query"])?;
             let val: JsValue<'_> = obj.get("query").map_err(|e| format!("JsError: {e}"))?;
-            let query = req_str_val(&val, "query", 256)?;
+            let query = req_user_text_val(&val, "query", MAX_QUERY_TEXT_CHARS)?;
             Ok(UiIntent::HistoryAction(HistoryActionOp::SetQuery { query }))
         }
         "promptSearch" | "clearSearch" | "clearLocalHistory" | "resumeCloudHistory"
@@ -1850,15 +2036,23 @@ fn parse_history_action(obj: &Object<'_>) -> Result<UiIntent, String> {
                 anchor,
             }))
         }
-        "openItem" | "removeItem" => {
+        "openItem" => {
             check_allowed_keys(obj, "historyAction.index", &["kind", "op", "index"])?;
             let index = req_usize(obj, "index", 20_000)?;
-            let action = if op == "openItem" {
-                HistoryActionOp::OpenItem { index }
-            } else {
-                HistoryActionOp::RemoveItem { index }
-            };
-            Ok(UiIntent::HistoryAction(action))
+            Ok(UiIntent::HistoryAction(HistoryActionOp::OpenItem { index }))
+        }
+        "removeItem" => {
+            check_allowed_keys(
+                obj,
+                "historyAction.removeItem",
+                &["kind", "op", "index", "id"],
+            )?;
+            let index = req_usize(obj, "index", 20_000)?;
+            let id = opt_nonempty_unicode_str(obj, "id", MAX_SHORT_ID_LEN)?;
+            Ok(UiIntent::HistoryAction(HistoryActionOp::RemoveItem {
+                index,
+                id,
+            }))
         }
         "openAuthor" => {
             check_allowed_keys(obj, "historyAction.openAuthor", &["kind", "op", "mid"])?;
@@ -1880,7 +2074,8 @@ fn parse_history_action(obj: &Object<'_>) -> Result<UiIntent, String> {
         }
         other => Err(format!(
             "InvalidIntent: unsupported historyAction op '{other}'"
-        )),
+        )
+        .into()),
     }
 }
 
@@ -1929,15 +2124,25 @@ fn parse_watch_later_action(obj: &Object<'_>) -> Result<UiIntent, String> {
                 WatchLaterActionOp::OpenCleanMenu { anchor },
             ))
         }
-        "openItem" | "removeItem" => {
+        "openItem" => {
             check_allowed_keys(obj, "watchLaterAction.index", &["kind", "op", "index"])?;
             let index = req_usize(obj, "index", 20_000)?;
-            let action = if op == "openItem" {
-                WatchLaterActionOp::OpenItem { index }
-            } else {
-                WatchLaterActionOp::RemoveItem { index }
-            };
-            Ok(UiIntent::WatchLaterAction(action))
+            Ok(UiIntent::WatchLaterAction(WatchLaterActionOp::OpenItem {
+                index,
+            }))
+        }
+        "removeItem" => {
+            check_allowed_keys(
+                obj,
+                "watchLaterAction.removeItem",
+                &["kind", "op", "index", "id"],
+            )?;
+            let index = req_usize(obj, "index", 20_000)?;
+            let id = opt_nonempty_unicode_str(obj, "id", MAX_SHORT_ID_LEN)?;
+            Ok(UiIntent::WatchLaterAction(WatchLaterActionOp::RemoveItem {
+                index,
+                id,
+            }))
         }
         "openAuthor" => {
             check_allowed_keys(obj, "watchLaterAction.openAuthor", &["kind", "op", "mid"])?;
@@ -1976,12 +2181,27 @@ pub(crate) fn install<'js>(
         "emit",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, intent_val: JsValue<'js>| -> rquickjs::Result<()> {
-                let intent = parse_intent(&intent_val).map_err(|m| throw_js(&ctx, m))?;
-                let mut guard = store
-                    .try_borrow_mut()
-                    .map_err(|_| throw_js(&ctx, "ReentrantBorrow: UiIntentStore"))?;
-                guard.push(intent).map_err(|m| throw_js(&ctx, m))
+            move |ctx: Ctx<'js>, intent_val: JsValue<'js>| -> rquickjs::Result<Object<'js>> {
+                match parse_intent(&intent_val) {
+                    Ok(intent) => {
+                        let mut guard = store
+                            .try_borrow_mut()
+                            .map_err(|_| throw_js(&ctx, "ReentrantBorrow: UiIntentStore"))?;
+                        guard.push(intent).map_err(|m| throw_js(&ctx, m))?;
+                        let res = Object::new(ctx.clone())?;
+                        res.set("ok", true)?;
+                        Ok(res)
+                    }
+                    Err(ParseError::TooLong { field, max_chars }) => {
+                        let res = Object::new(ctx.clone())?;
+                        res.set("ok", false)?;
+                        res.set("code", "TOO_LONG")?;
+                        res.set("field", field)?;
+                        res.set("maxChars", max_chars as u32)?;
+                        Ok(res)
+                    }
+                    Err(ParseError::Fatal(msg)) => Err(throw_js(&ctx, msg)),
+                }
             },
         )?,
     )?;
@@ -2097,6 +2317,7 @@ mod tests {
                 UiIntent::MessageAction(MessageActionOp::Control {
                     index: 0,
                     control_index: 1,
+                    item_id: None,
                 }),
                 UiIntent::DownloadAction(DownloadActionOp::SetQuota { quota_gb: 5 }),
                 UiIntent::DownloadAction(DownloadActionOp::RemoveBatch {
@@ -2106,6 +2327,8 @@ mod tests {
                     id: "demo.fx".into(),
                     hit_index: 2,
                     value: 0.75,
+                    mount: None,
+                    param_index: None,
                 }),
             ]
         );
@@ -2367,6 +2590,262 @@ mod tests {
             assert!(vm.eval::<()>(bad).is_err(), "must reject: {bad}");
         }
         assert_eq!(store.borrow().len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn unicode_char_limits_accept_120_cjk_chars_and_gracefully_return_too_long_without_throwing()
+    -> Result<()> {
+        let (vm, store) = setup_runtime()?;
+
+        // 120 Chinese chars = 360 UTF-8 bytes (> legacy 256-byte cap), must succeed with { ok: true }.
+        let ok_results: String = vm.eval(
+            r#"
+            const q120 = '喵'.repeat(120);
+            const results = [
+                __lim_ui_intents.emit({ kind: 'searchAction', op: 'editDraft', text: q120 }),
+                __lim_ui_intents.emit({ kind: 'searchAction', op: 'selectKeyword', keyword: q120 }),
+                __lim_ui_intents.emit({ kind: 'searchAction', op: 'removeHistory', keyword: q120 }),
+                __lim_ui_intents.emit({ kind: 'favoritesAction', op: 'setLocalQuery', query: q120 }),
+                __lim_ui_intents.emit({ kind: 'favoritesAction', op: 'setCloudKeyword', keyword: q120 }),
+                __lim_ui_intents.emit({ kind: 'historyAction', op: 'setQuery', query: q120 }),
+                __lim_ui_intents.emit({ kind: 'feedAction', op: 'selectWeeklyIssue', weeklyNumber: 42, weeklyName: q120 }),
+                __lim_ui_intents.emit({ kind: 'settingsAction', op: 'addBlockKeyword', pattern: q120, isRegex: false }),
+            ];
+            JSON.stringify(results);
+            "#,
+        )?;
+        let parsed: Vec<JsonValue> = serde_json::from_str(&ok_results)?;
+        assert_eq!(parsed.len(), 8);
+        assert!(parsed.iter().all(|r| r == &json!({ "ok": true })));
+
+        let expected = "喵".repeat(120);
+        assert_eq!(expected.len(), 360);
+        let drained = store.borrow_mut().take_all();
+        assert_eq!(drained.len(), 8);
+        assert_eq!(
+            drained[0],
+            UiIntent::SearchAction(SearchActionOp::EditDraft {
+                text: expected.clone(),
+            })
+        );
+        assert_eq!(
+            drained[3],
+            UiIntent::FavoritesAction(FavoritesActionOp::SetLocalQuery {
+                query: expected.clone(),
+            })
+        );
+        assert_eq!(
+            drained[4],
+            UiIntent::FavoritesAction(FavoritesActionOp::SetCloudKeyword {
+                keyword: expected.clone(),
+            })
+        );
+        assert_eq!(
+            drained[5],
+            UiIntent::HistoryAction(HistoryActionOp::SetQuery {
+                query: expected.clone(),
+            })
+        );
+        assert_eq!(
+            drained[7],
+            UiIntent::SettingsAction(SettingsActionOp::AddBlockKeyword {
+                pattern: expected,
+                is_regex: false,
+            })
+        );
+
+        // Overlong queries must NOT throw JS exceptions and must NOT enqueue; they return
+        // structured `{ ok: false, code: 'TOO_LONG', field, maxChars }`.
+        let err_results: String = vm.eval(
+            r#"
+            const q600 = '音'.repeat(600);
+            const q1100 = '乐'.repeat(1100);
+            const q300 = '屏'.repeat(300);
+            JSON.stringify([
+                __lim_ui_intents.emit({ kind: 'searchAction', op: 'selectKeyword', keyword: q600 }),
+                __lim_ui_intents.emit({ kind: 'searchAction', op: 'removeHistory', keyword: q600 }),
+                __lim_ui_intents.emit({ kind: 'searchAction', op: 'editDraft', text: q1100 }),
+                __lim_ui_intents.emit({ kind: 'favoritesAction', op: 'setLocalQuery', query: q600 }),
+                __lim_ui_intents.emit({ kind: 'favoritesAction', op: 'setCloudKeyword', keyword: q600 }),
+                __lim_ui_intents.emit({ kind: 'historyAction', op: 'setQuery', query: q600 }),
+                __lim_ui_intents.emit({ kind: 'feedAction', op: 'selectWeeklyIssue', weeklyNumber: 9, weeklyName: q600 }),
+                __lim_ui_intents.emit({ kind: 'settingsAction', op: 'addBlockKeyword', pattern: q300, isRegex: false }),
+            ]);
+            "#,
+        )?;
+        let too_long: Vec<JsonValue> = serde_json::from_str(&err_results)?;
+        assert_eq!(
+            too_long,
+            vec![
+                json!({ "ok": false, "code": "TOO_LONG", "field": "keyword", "maxChars": 512 }),
+                json!({ "ok": false, "code": "TOO_LONG", "field": "keyword", "maxChars": 512 }),
+                json!({ "ok": false, "code": "TOO_LONG", "field": "text", "maxChars": 1024 }),
+                json!({ "ok": false, "code": "TOO_LONG", "field": "query", "maxChars": 512 }),
+                json!({ "ok": false, "code": "TOO_LONG", "field": "keyword", "maxChars": 512 }),
+                json!({ "ok": false, "code": "TOO_LONG", "field": "query", "maxChars": 512 }),
+                json!({ "ok": false, "code": "TOO_LONG", "field": "weeklyName", "maxChars": 512 }),
+                json!({ "ok": false, "code": "TOO_LONG", "field": "pattern", "maxChars": 256 }),
+            ]
+        );
+        assert!(store.borrow().is_empty());
+
+        // Exact boundary (1024 chars for editDraft, 512 chars for query, 256 chars for block keyword)
+        // succeeds cleanly.
+        let boundary_ok: String = vm.eval(
+            r#"
+            JSON.stringify([
+                __lim_ui_intents.emit({ kind: 'searchAction', op: 'editDraft', text: '汉'.repeat(1024) }),
+                __lim_ui_intents.emit({ kind: 'historyAction', op: 'setQuery', query: '汉'.repeat(512) }),
+                __lim_ui_intents.emit({ kind: 'settingsAction', op: 'addBlockKeyword', pattern: '汉'.repeat(256), isRegex: true }),
+            ]);
+            "#,
+        )?;
+        let boundary_parsed: Vec<JsonValue> = serde_json::from_str(&boundary_ok)?;
+        assert!(boundary_parsed.iter().all(|r| r == &json!({ "ok": true })));
+        assert_eq!(store.borrow_mut().take_all().len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn parses_stable_identity_fields_and_still_rejects_bad_types_and_forbidden_keys() -> Result<()> {
+        let (vm, store) = setup_runtime()?;
+
+        vm.eval::<()>(
+            r#"
+            __lim_ui_intents.emit({ kind: 'favoritesAction', op: 'removeVideo', index: 2, id: 'BV1FAV0002' });
+            __lim_ui_intents.emit({ kind: 'favoritesAction', op: 'pickerToggle', index: 1, id: 'folder-99' });
+            __lim_ui_intents.emit({ kind: 'historyAction', op: 'removeItem', index: 0, id: 'BV1HIST001' });
+            __lim_ui_intents.emit({ kind: 'watchLaterAction', op: 'removeItem', index: 3, id: 'BV1LATER03' });
+            __lim_ui_intents.emit({ kind: 'messageAction', op: 'control', index: 1, controlIndex: 0, itemId: 'msg-8842' });
+            __lim_ui_intents.emit({ kind: 'extensionAction', op: 'setParam', id: 'demo.eq', index: 1, paramId: 'gain', value: 0.5 });
+            __lim_ui_intents.emit({ kind: 'extensionAction', op: 'setPreset', id: 'demo.eq', presetIndex: 0, presetLabel: '人声增强' });
+            __lim_ui_intents.emit({ kind: 'extensionAction', op: 'panelHit', id: 'demo.eq', hitIndex: 0, mount: '7', revision: 12 });
+            __lim_ui_intents.emit({ kind: 'extensionAction', op: 'panelSlider', id: 'demo.eq', hitIndex: 1, value: 0.6, mount: '7', paramIndex: 2 });
+            "#,
+        )?;
+
+        let drained = store.borrow_mut().take_all();
+        assert_eq!(
+            drained,
+            vec![
+                UiIntent::FavoritesAction(FavoritesActionOp::RemoveVideo {
+                    index: 2,
+                    id: Some("BV1FAV0002".into()),
+                }),
+                UiIntent::FavoritesAction(FavoritesActionOp::PickerToggle {
+                    index: 1,
+                    id: Some("folder-99".into()),
+                }),
+                UiIntent::HistoryAction(HistoryActionOp::RemoveItem {
+                    index: 0,
+                    id: Some("BV1HIST001".into()),
+                }),
+                UiIntent::WatchLaterAction(WatchLaterActionOp::RemoveItem {
+                    index: 3,
+                    id: Some("BV1LATER03".into()),
+                }),
+                UiIntent::MessageAction(MessageActionOp::Control {
+                    index: 1,
+                    control_index: 0,
+                    item_id: Some("msg-8842".into()),
+                }),
+                UiIntent::ExtensionAction(ExtensionActionOp::SetParam {
+                    id: "demo.eq".into(),
+                    index: 1,
+                    param_id: Some("gain".into()),
+                    value: 0.5,
+                }),
+                UiIntent::ExtensionAction(ExtensionActionOp::SetPreset {
+                    id: "demo.eq".into(),
+                    preset_index: 0,
+                    preset_label: Some("人声增强".into()),
+                }),
+                UiIntent::ExtensionAction(ExtensionActionOp::PanelHit {
+                    id: "demo.eq".into(),
+                    hit_index: 0,
+                    mount: Some("7".into()),
+                    revision: Some(12),
+                }),
+                UiIntent::ExtensionAction(ExtensionActionOp::PanelSlider {
+                    id: "demo.eq".into(),
+                    hit_index: 1,
+                    value: 0.6,
+                    mount: Some("7".into()),
+                    param_index: Some(2),
+                }),
+            ]
+        );
+
+        let rejected = [
+            (
+                "__lim_ui_intents.emit({ kind: 'favoritesAction', op: 'removeVideo', index: 0, id: 123 })",
+                "TypeMismatch",
+            ),
+            (
+                "__lim_ui_intents.emit({ kind: 'favoritesAction', op: 'removeVideo', index: 0, id: '' })",
+                "InvalidParams",
+            ),
+            (
+                "__lim_ui_intents.emit({ kind: 'favoritesAction', op: 'pickerToggle', index: 0, id: '   ' })",
+                "InvalidParams",
+            ),
+            (
+                "__lim_ui_intents.emit({ kind: 'historyAction', op: 'removeItem', index: 0, id: {} })",
+                "TypeMismatch",
+            ),
+            (
+                "__lim_ui_intents.emit({ kind: 'watchLaterAction', op: 'removeItem', index: 0, id: [] })",
+                "TypeMismatch",
+            ),
+            (
+                "__lim_ui_intents.emit({ kind: 'messageAction', op: 'control', index: 0, controlIndex: 0, itemId: 99 })",
+                "TypeMismatch",
+            ),
+            (
+                "__lim_ui_intents.emit({ kind: 'extensionAction', op: 'setParam', id: 'a', index: 0, paramId: '', value: 0.5 })",
+                "InvalidParams",
+            ),
+            (
+                "__lim_ui_intents.emit({ kind: 'extensionAction', op: 'setPreset', id: 'a', presetIndex: 0, presetLabel: 42 })",
+                "TypeMismatch",
+            ),
+            (
+                "__lim_ui_intents.emit({ kind: 'extensionAction', op: 'panelHit', id: 'a', hitIndex: 0, mount: 1 })",
+                "TypeMismatch",
+            ),
+            (
+                "__lim_ui_intents.emit({ kind: 'extensionAction', op: 'panelHit', id: 'a', hitIndex: 0, revision: -1 })",
+                "InvalidParams",
+            ),
+            (
+                "__lim_ui_intents.emit({ kind: 'extensionAction', op: 'panelSlider', id: 'a', hitIndex: 0, value: 0.5, paramIndex: '0' })",
+                "TypeMismatch",
+            ),
+            (
+                "__lim_ui_intents.emit({ kind: 'searchAction', op: 'editDraft', text: '汉'.repeat(2000), cookie: 'SESSDATA=1' })",
+                "InvalidIntent",
+            ),
+            (
+                "__lim_ui_intents.emit({ kind: 'favoritesAction', op: 'removeVideo', index: 0, token: 'secret' })",
+                "InvalidIntent",
+            ),
+            (
+                "__lim_ui_intents.emit({ kind: 'settingsAction', op: 'addBlockKeyword', pattern: '汉'.repeat(300), isRegex: 'bad' })",
+                "TypeMismatch",
+            ),
+        ];
+        for (script, expected_err) in rejected {
+            let err = vm
+                .eval::<()>(script)
+                .expect_err(&format!("expected rejection for: {script}"))
+                .to_string();
+            assert!(
+                err.contains(expected_err),
+                "unexpected error for {script}: {err} (expected {expected_err})"
+            );
+        }
+        assert!(store.borrow().is_empty());
         Ok(())
     }
 }

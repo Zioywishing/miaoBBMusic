@@ -1168,13 +1168,18 @@ impl App {
                     )
                 };
             let cover_asset = if cover_raw.is_empty() {
-                String::new()
-            } else {
                 self.scene
                     .script
                     .media_images()
                     .borrow_mut()
-                    .register_asset(&cover_raw)
+                    .clear_lease_scope("chrome");
+                String::new()
+            } else {
+                let mut store = self.scene.script.media_images().borrow_mut();
+                store.begin_lease_scope("chrome");
+                let key = store.register_asset(&cover_raw);
+                store.end_lease_scope();
+                key
             };
             Some(json!({
                 "visible": true,
@@ -1197,6 +1202,11 @@ impl App {
                 "coarse": self.coarse,
             }))
         } else {
+            self.scene
+                .script
+                .media_images()
+                .borrow_mut()
+                .clear_lease_scope("chrome");
             None
         };
         let chrome_payload = json!({
@@ -1398,6 +1408,11 @@ impl App {
             } else {
                 Value::Null
             };
+            ui.scene
+                .script
+                .media_images()
+                .borrow_mut()
+                .begin_lease_scope("page");
             let me = (route.name == "me").then(|| {
                 let mut store = ui.scene.script.media_images().borrow_mut();
                 me_facts(ui.auth, &page, &mut store)
@@ -1477,18 +1492,25 @@ impl App {
                     self.extensions
                         .catalog_projection(playing && !self.player.status.ended)
                 });
-            let plugin_detail_data = (route.name == "plugin" && has_plugin_id).then(|| {
+            let plugin_detail_data = if route.name == "plugin" && has_plugin_id {
                 let mut panel_host = ui.scene.script.extension_panel_host().borrow_mut();
                 let panel_width = layout.w.min(640.0);
-                self.extensions.detail_projection(
+                Some(self.extensions.detail_projection(
                     s(&route.params["id"]),
                     panel_width,
                     self.dpr,
                     layout.dark,
                     playing && !self.player.status.paused && !self.player.status.ended,
                     &mut panel_host,
-                )
-            });
+                ))
+            } else {
+                ui.scene
+                    .script
+                    .extension_panel_host()
+                    .borrow_mut()
+                    .clear_pictures();
+                None
+            };
             let initial_scroll_y = ui.offsets.get("page").map_or(0.0, |o| o[1]);
             let home_data = (route.name == "home").then(|| {
                 let mut store = ui.scene.script.media_images().borrow_mut();
@@ -1580,6 +1602,7 @@ impl App {
                     &mut store,
                 )
             });
+            ui.scene.script.media_images().borrow_mut().end_lease_scope();
             let view = json!({
                 "loading":ui.loading,"forceDark":self.override_dark,
                 "video":video,"safeLeft":sl,"safeRight":sr,"generation":self.generation.to_string(),"failed":self.error.is_some()&&self.retry.is_some(),
@@ -2468,6 +2491,13 @@ impl App {
             }
             self.flush_ts_scroll_events(engine);
         }
+        if !self.scene.script.extension_panel_host().borrow().is_empty() {
+            self.scene
+                .script
+                .extension_panel_host()
+                .borrow_mut()
+                .sync_bindings(engine)?;
+        }
         if self.scan {
             let legacy_scan = self
                 .scene
@@ -2506,10 +2536,7 @@ impl App {
                 engine.invalidate_node_visual(node, false)?;
             }
         } else {
-            let focused = self
-                .focus
-                .and_then(|index| self.scene.order.get(index))
-                .and_then(|id| self.scene.actions.get(id));
+            let focused = self.focus.and_then(|id| self.scene.actions.get(&id));
             let hover = self.hover.as_ref().and_then(|h| self.scene.bound(h));
             let card = hover.filter(|_| {
                 !self.reduced && self.modal.is_none() && (!self.coarse || self.pointer.is_some())
@@ -2574,11 +2601,11 @@ impl App {
             None
         };
         let focus_id = if !is_composite {
-            self.focus.and_then(|i| {
+            self.focus.filter(|id| {
                 if !self.scene.order.is_empty() {
-                    self.scene.order.get(i).copied()
+                    engine.contains_node(*id) && self.scene.order.contains(id)
                 } else {
-                    self.focusable_nodes(engine).get(i).copied()
+                    self.focusable_nodes(engine).contains(id)
                 }
             })
         } else {

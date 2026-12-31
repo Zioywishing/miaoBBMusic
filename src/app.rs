@@ -432,13 +432,49 @@ impl HostApp for MiaoBiliHostApp {
                 app.on_gpu_context_lost();
                 EventResult::REDRAW
             }
+            HostEvent::A11yAction(request) => app.handle_a11y_action(engine, request),
             HostEvent::TextMenu(_)
             | HostEvent::PredictiveBack(_)
-            | HostEvent::A11yAction(_)
             | HostEvent::CloseRequested => EventResult::IGNORED,
         };
         app.sync_host_outputs(engine);
         Ok(result)
+    }
+
+    fn on_a11y_activate(
+        &mut self,
+        engine: &mut UiEngine,
+        _view: ViewToken,
+    ) -> std::result::Result<Option<lim_a11y::accesskit::TreeUpdate>, HostError> {
+        let Some(app) = self.app.as_mut() else {
+            return Ok(None);
+        };
+        let update = app
+            .scene
+            .script
+            .a11y_store()
+            .borrow_mut()
+            .build_initial_tree(engine, app.dpr)
+            .map_err(|e| HostError::Window(e.to_string()))?;
+        Ok(Some(update))
+    }
+
+    fn take_a11y_update(
+        &mut self,
+        engine: &mut UiEngine,
+        _view: ViewToken,
+    ) -> std::result::Result<Option<lim_a11y::accesskit::TreeUpdate>, HostError> {
+        let Some(app) = self.app.as_mut() else {
+            return Ok(None);
+        };
+        let update = app
+            .scene
+            .script
+            .a11y_store()
+            .borrow_mut()
+            .take_update_at(engine, app.dpr, app.last_clock_ns)
+            .map_err(|e| HostError::Window(e.to_string()))?;
+        Ok(update)
     }
 
     fn on_async_tick(
@@ -657,9 +693,10 @@ pub struct App {
     mouse: (f32, f32),
     hover: Option<Target>,
     ts_hover: Option<NodeId>,
+    last_ts_click_node: Option<NodeId>,
     ts_scroll_animating: bool,
     scroll_reset_token: u64,
-    focus: Option<usize>,
+    focus: Option<NodeId>,
     editor: Editor,
     pending_ts_text_host_sync: Option<u32>,
     pending_ts_text_blur: Option<u32>,
@@ -866,6 +903,7 @@ impl App {
             mouse: (-1., -1.),
             hover: None,
             ts_hover: None,
+            last_ts_click_node: None,
             ts_scroll_animating: false,
             scroll_reset_token: 0,
             focus: None,
@@ -1323,6 +1361,8 @@ impl App {
         self.pending_external_video = None;
         self.search_bg_draw.set(None);
         self.outgoing_draw.set(None);
+        self.extensions
+            .clear_panel_host(&mut self.scene.script.extension_panel_host().borrow_mut());
         let _ = self.scene.teardown(engine);
         let _ = self.following.teardown(engine);
         let _ = self.discussion.teardown(engine);
@@ -1503,7 +1543,7 @@ impl App {
                 .script
                 .motion_store()
                 .borrow()
-                .has_active_animations()
+                .wants_next_frame()
             && !self.scene.script.media_images().borrow().animating()
             && self.media.transition.is_none()
             && !self.images.pending()
@@ -1592,7 +1632,7 @@ impl App {
                 .script
                 .motion_store()
                 .borrow()
-                .has_active_animations()
+                .wants_next_frame()
             || self.scene.script.media_images().borrow().animating()
             || self.scene.lanes.values().any(|l| l.state.is_animating())
             || self.scene.images_animating()
@@ -1802,6 +1842,40 @@ impl App {
         } else if self.overlays.active() {
             self.dirty = true;
         }
+        let motion_step = self
+            .scene
+            .script
+            .motion_store()
+            .borrow_mut()
+            .step_all_detailed(engine, dt);
+        let has_settled = match motion_step {
+            Ok(report) => {
+                if report.changed || report.wants_next_frame() {
+                    self.dirty = true;
+                }
+                report.has_settled_events
+                    || self
+                        .scene
+                        .script
+                        .motion_store()
+                        .borrow()
+                        .has_pending_settled()
+            }
+            Err(e) => {
+                self.scene.error = Some(e.into());
+                false
+            }
+        };
+        if has_settled {
+            match self.scene.script.dispatch_motion_settled(engine) {
+                Ok(true) => {
+                    self.dirty = true;
+                    self.flush_ts_intents(engine);
+                }
+                Ok(false) => {}
+                Err(e) => self.scene.error = Some(e),
+            }
+        }
         if self
             .closing_modal
             .clear_if_done(self.scene.script.overlay_closing())
@@ -1836,17 +1910,6 @@ impl App {
             self.moved();
         }
         self.flush_ts_scroll_events(engine);
-        match self
-            .scene
-            .script
-            .motion_store()
-            .borrow_mut()
-            .step_all_detailed(engine, dt)
-        {
-            Ok(report) if report.wants_next_frame() => self.dirty = true,
-            Ok(_) => {}
-            Err(e) => self.scene.error = Some(e.into()),
-        }
         if self.scene.animate_images(engine, sample) {
             self.dirty = true;
         }

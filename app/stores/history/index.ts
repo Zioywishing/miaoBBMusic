@@ -11,7 +11,13 @@ import type {
   LibraryGateProjection,
   LibraryVideoItemProjection,
 } from '../../contracts/m4';
-import { emitUiIntent, type AnchorBoxTuple, type UiIntent } from '../../native/uiIntents';
+import {
+  UI_INTENT_LIMITS,
+  clampUnicodeChars,
+  emitUiIntent,
+  type AnchorBoxTuple,
+  type UiIntentEmitter,
+} from '../../native/uiIntents';
 
 export type {
   HistoryBusinessId,
@@ -164,7 +170,7 @@ export interface HistoryStore {
   retryCloudShadow(): void;
   openItem(index: number): void;
   openAuthor(mid: string): void;
-  removeItem(index: number): void;
+  removeItem(index: number, id?: string): void;
   openItemMenu(index: number, anchor?: AnchorBoxTuple): void;
   loadMore(): void;
   goLogin(): void;
@@ -436,7 +442,7 @@ function sameVideoItems(
 
 export function createHistoryStore(
   initial?: HistoryProjection | null,
-  emitIntent: (intent: UiIntent) => void = emitUiIntent,
+  emitIntent: UiIntentEmitter = emitUiIntent,
   initialLoadFailure?: LoadFailure | null,
 ): HistoryStore {
   const cloudSig = signal<boolean>(DEFAULT_HISTORY_PROJECTION.cloud);
@@ -632,7 +638,8 @@ export function createHistoryStore(
   }
 
   function setQuery(nextQuery: string): void {
-    emitIntent({ kind: 'historyAction', op: 'setQuery', query: nextQuery });
+    const bounded = clampUnicodeChars(nextQuery, UI_INTENT_LIMITS.historyQuery);
+    emitIntent({ kind: 'historyAction', op: 'setQuery', query: bounded });
   }
 
   function promptSearch(): void {
@@ -691,15 +698,24 @@ export function createHistoryStore(
     emitIntent({ kind: 'historyAction', op: 'openAuthor', mid: normalized });
   }
 
-  function removeItem(index: number): void {
+  function removeItem(index: number, id?: string): void {
     if (untrack(pendingSig)) {
       return;
     }
-    const item = findItem(index);
+    const item =
+      id !== undefined && id.length > 0
+        ? untrack(itemsSig).find((entry) => entry.id === id)
+        : findItem(index);
     if (item === undefined || !item.canRemove) {
       return;
     }
-    emitIntent({ kind: 'historyAction', op: 'removeItem', index: item.index });
+    const stableId = id !== undefined && id.length > 0 ? id : item.id;
+    emitIntent({
+      kind: 'historyAction',
+      op: 'removeItem',
+      index: item.index,
+      ...(stableId.length > 0 ? { id: stableId } : {}),
+    });
   }
 
   function openItemMenu(index: number, anchor?: AnchorBoxTuple): void {

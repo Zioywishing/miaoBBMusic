@@ -12,7 +12,7 @@ import type {
   MessagesProjection,
   MessageUnreadCounts,
 } from '../../contracts/m2';
-import { emitUiIntent, type UiIntent } from '../../native/uiIntents';
+import { emitUiIntent, type UiIntentEmitter } from '../../native/uiIntents';
 import { channel, channels } from '../inbox';
 
 export type {
@@ -60,7 +60,7 @@ export interface MessagesStore {
   openBody(index: number): void;
   openActor(index: number): void;
   openCover(index: number): void;
-  triggerControl(index: number, controlIndex: number): void;
+  triggerControl(index: number, controlIndex: number, itemId?: string): void;
   loadMore(): void;
 }
 
@@ -153,8 +153,12 @@ function sameItemList(
   return true;
 }
 
-function optimisticLikeKey(itemIndex: number, controlIndex: number): string {
-  return `${itemIndex}:${controlIndex}`;
+function optimisticLikeKey(
+  item: Pick<MessageItemProjection, 'id' | 'index'>,
+  controlIndex: number,
+): string {
+  const key = item.id.length > 0 ? item.id : String(item.index);
+  return `${key}:${controlIndex}`;
 }
 
 function resolveOptimisticLikeLabel(currentLabel: string, nextActive: boolean): string {
@@ -178,7 +182,7 @@ function applyOptimisticLikes(
     let itemChanged = false;
     const nextControls = item.controls.map((ctrl) => {
       if (ctrl.kind !== 'like') return ctrl;
-      const override = overrides.get(optimisticLikeKey(item.index, ctrl.controlIndex));
+      const override = overrides.get(optimisticLikeKey(item, ctrl.controlIndex));
       if (override === undefined || override === ctrl.active) return ctrl;
       itemChanged = true;
       return {
@@ -199,7 +203,7 @@ function applyOptimisticLikes(
 }
 
 export function createMessagesStore(
-  emitIntent: (intent: UiIntent) => void = emitUiIntent,
+  emitIntent: UiIntentEmitter = emitUiIntent,
   initial?: MessagesStoreInput,
   initialLoadFailure?: LoadFailure | null,
 ): MessagesStore {
@@ -343,11 +347,14 @@ export function createMessagesStore(
     emitIntent({ kind: 'messageAction', op: 'cover', index: item.index });
   }
 
-  function triggerControl(index: number, controlIndex: number): void {
+  function triggerControl(index: number, controlIndex: number, itemId?: string): void {
     if (untrack(pending)) {
       return;
     }
-    const item = findItem(index);
+    const item =
+      itemId !== undefined && itemId.length > 0
+        ? untrack(items).find((entry) => entry.id === itemId)
+        : findItem(index);
     if (item === undefined) {
       return;
     }
@@ -355,15 +362,17 @@ export function createMessagesStore(
     if (control === undefined) {
       return;
     }
+    const stableId = itemId !== undefined && itemId.length > 0 ? itemId : item.id;
     emitIntent({
       kind: 'messageAction',
       op: 'control',
       index: item.index,
       controlIndex: control.controlIndex,
+      ...(stableId.length > 0 ? { itemId: stableId } : {}),
     });
     if (control.kind === 'like') {
       const nextOverrides = new Map(untrack(optimisticLikes));
-      nextOverrides.set(optimisticLikeKey(item.index, control.controlIndex), !control.active);
+      nextOverrides.set(optimisticLikeKey(item, control.controlIndex), !control.active);
       optimisticLikes(nextOverrides);
     }
   }

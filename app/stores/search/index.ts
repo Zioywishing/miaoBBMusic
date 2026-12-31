@@ -22,7 +22,14 @@ import type {
   SearchTabProjection,
   SearchUserItemProjection,
 } from '../../contracts/m3';
-import { emitUiIntent, type AnchorBoxTuple, type UiIntent } from '../../native/uiIntents';
+import {
+  UI_INTENT_LIMITS,
+  clampUnicodeChars,
+  emitUiIntent,
+  isUiIntentEmitResult,
+  type AnchorBoxTuple,
+  type UiIntentEmitter,
+} from '../../native/uiIntents';
 import { DURATION } from '../../theme/motion';
 
 export type {
@@ -559,7 +566,7 @@ function applyOptimisticFollow(
 
 export function createSearchStore(
   initial?: SearchProjection | null,
-  emitIntent: (intent: UiIntent) => void = emitUiIntent,
+  emitIntent: UiIntentEmitter = emitUiIntent,
   initialLoadFailure?: LoadFailure | null,
 ): SearchStore {
   const rawIdle = signal<boolean>(DEFAULT_SEARCH_PROJECTION.idle);
@@ -814,13 +821,28 @@ export function createSearchStore(
   }
 
   function editDraft(text: string): void {
+    const bounded = clampUnicodeChars(text, UI_INTENT_LIMITS.editDraft);
+    const prevDraft = untrack(draftOverride);
+    const prevDismissed = untrack(suggestionsDismissed);
     batch(() => {
-      draftOverride(text);
-      if (untrack(suggestionsDismissed)) {
+      draftOverride(bounded);
+      if (prevDismissed) {
         suggestionsDismissed(false);
       }
     });
-    emitIntent({ kind: 'searchAction', op: 'editDraft', text });
+    const res = emitIntent({ kind: 'searchAction', op: 'editDraft', text: bounded });
+    if (isUiIntentEmitResult(res) && !res.ok) {
+      const retryText = clampUnicodeChars(bounded, res.maxChars);
+      if (retryText !== bounded) {
+        draftOverride(retryText);
+        const retryRes = emitIntent({ kind: 'searchAction', op: 'editDraft', text: retryText });
+        if (isUiIntentEmitResult(retryRes) && !retryRes.ok) {
+          draftOverride(prevDraft);
+        }
+      } else {
+        draftOverride(prevDraft);
+      }
+    }
   }
 
   function focus(): void {
@@ -875,15 +897,19 @@ export function createSearchStore(
   }
 
   function selectKeyword(keyword: string): void {
-    const trimmed = keyword.trim();
+    const trimmed = clampUnicodeChars(keyword.trim(), UI_INTENT_LIMITS.searchKeyword);
     if (trimmed.length === 0) return;
+    const prevDismissed = untrack(suggestionsDismissed);
     suggestionsDismissed(true);
-    emitIntent({ kind: 'searchAction', op: 'selectKeyword', keyword: trimmed });
+    const res = emitIntent({ kind: 'searchAction', op: 'selectKeyword', keyword: trimmed });
+    if (isUiIntentEmitResult(res) && !res.ok) {
+      suggestionsDismissed(prevDismissed);
+    }
   }
 
   function removeHistory(keyword: string): void {
     if (untrack(pending)) return;
-    const trimmed = keyword.trim();
+    const trimmed = clampUnicodeChars(keyword.trim(), UI_INTENT_LIMITS.searchKeyword);
     if (trimmed.length === 0) return;
     emitIntent({ kind: 'searchAction', op: 'removeHistory', keyword: trimmed });
   }

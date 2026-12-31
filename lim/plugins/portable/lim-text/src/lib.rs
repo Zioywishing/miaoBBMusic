@@ -289,6 +289,34 @@ impl ParagraphLayout {
             .max(0.0)
     }
 
+    /// Returns the laid-out visual line count of this paragraph (`SkParagraph::line_number`).
+    ///
+    /// Uses [`Self::committed_width`] if laid out (or the last committed / measured width),
+    /// lazily laying out at an unbounded finite width if the paragraph has never been laid out.
+    pub fn line_count(&mut self) -> usize {
+        self.ensure_laid_out();
+        self.paragraph.line_number()
+    }
+
+    /// Returns the current [`TextMetrics`] snapshot for this paragraph.
+    ///
+    /// Uses [`Self::committed_width`] if laid out (or the last committed / measured width),
+    /// lazily laying out at an unbounded finite width if the paragraph has never been laid out.
+    pub fn metrics(&mut self) -> TextMetrics {
+        self.ensure_laid_out();
+        self.snapshot_metrics()
+    }
+
+    /// Returns `true` when the laid-out paragraph exceeded its configured `max_lines` limit
+    /// (`SkParagraph::did_exceed_max_lines`).
+    ///
+    /// Uses [`Self::committed_width`] if laid out (or the last committed / measured width),
+    /// lazily laying out at an unbounded finite width if the paragraph has never been laid out.
+    pub fn did_exceed_max_lines(&mut self) -> bool {
+        self.ensure_laid_out();
+        self.paragraph.did_exceed_max_lines()
+    }
+
     /// Hit-tests paragraph-local coordinates `(x, y)` and returns the nearest valid UTF-16
     /// code-unit scalar boundary in `0..=utf16_len(text)` together with native SkParagraph
     /// [`TextAffinity`].
@@ -964,4 +992,140 @@ fn fallback_word_boundary_utf16(text: &str, query_utf16: u32) -> [u32; 2] {
         end_idx += 1;
     }
     [chars[start_idx].0, chars[end_idx - 1].1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::textlayout::{FontCollection, ParagraphBuilder, ParagraphStyle, TextStyle};
+
+    fn test_font_collection() -> FontCollection {
+        let mut collection = FontCollection::new();
+        collection.set_default_font_manager(sk::FontMgr::new(), None);
+        collection
+    }
+
+    fn build_styled_paragraph(
+        text: &str,
+        font_size: f32,
+        max_lines: Option<usize>,
+        ellipsis: Option<&str>,
+    ) -> sk::textlayout::Paragraph {
+        let fonts = test_font_collection();
+        let mut p_style = ParagraphStyle::new();
+        if let Some(lines) = max_lines {
+            p_style.set_max_lines(Some(lines));
+        }
+        if let Some(ell) = ellipsis {
+            p_style.set_ellipsis(ell);
+        }
+        let mut builder = ParagraphBuilder::new(&p_style, fonts);
+        let mut t_style = TextStyle::new();
+        t_style.set_font_size(font_size);
+        let mut paint = sk::Paint::default();
+        paint.set_color(sk::Color::BLACK);
+        paint.set_anti_alias(true);
+        t_style.set_foreground_paint(&paint);
+        builder.push_style(&t_style);
+        builder.add_text(text);
+        builder.build()
+    }
+
+    #[test]
+    fn native_ellipsis_layout_paint_metrics_and_geometry_queries() {
+        let text = "Native paragraph ellipsis truncation for long text lines with mixed 中文内容排版测试";
+        let total_u16 = utf16_len(text);
+
+        // 1. Single-line truncation with U+2026 ellipsis under a narrow constraint.
+        let mut single = ParagraphLayout::new(build_styled_paragraph(
+            text,
+            18.0,
+            Some(1),
+            Some("\u{2026}"),
+        ));
+        let pic1 = single
+            .layout_and_record(120.0)
+            .expect("record single-line ellipsized paragraph");
+        assert_eq!(single.line_count(), 1);
+        assert!(single.did_exceed_max_lines());
+
+        let m1 = single.metrics();
+        assert_eq!(m1.line_count, 1);
+        assert!(m1.width > 0.0 && m1.height > 0.0);
+        assert!(m1.max_intrinsic_width > 120.0);
+        assert!(m1.alphabetic_baseline > 0.0);
+
+        // Paint the recorded Picture onto a raster surface and confirm visible glyph pixels.
+        let mut surface = sk::surfaces::raster_n32_premul((160, 60)).expect("raster surface");
+        surface.canvas().clear(sk::Color4f::new(1.0, 1.0, 1.0, 1.0));
+        surface.canvas().draw_picture(&pic1, None, None);
+        let img = surface.image_snapshot();
+        let info = sk::ImageInfo::new(
+            (160, 60),
+            sk::ColorType::RGBA8888,
+            sk::AlphaType::Premul,
+            sk::ColorSpace::new_srgb(),
+        );
+        let mut pixels = vec![0u8; 160 * 60 * 4];
+        assert!(img.read_pixels(
+            &info,
+            &mut pixels,
+            160 * 4,
+            (0, 0),
+            sk::image::CachingHint::Disallow,
+        ));
+        assert!(
+            pixels
+                .chunks_exact(4)
+                .any(|px| px[0] < 200 || px[1] < 200 || px[2] < 200),
+            "ellipsized paragraph picture must paint visible glyph pixels"
+        );
+
+        let rects1 = single.selection_rects_utf16(text, 0, 6);
+        assert!(!rects1.is_empty(), "selection rects for visible prefix must be non-empty");
+        assert!(
+            rects1.iter().all(|r| r[2] > r[0] && r[3] > r[1]),
+            "selection rects must have positive dimensions: {rects1:?}"
+        );
+        let hit_start = single.hit_test_position_utf16(text, 0.0, m1.height * 0.5);
+        assert_eq!(hit_start.offset, 0);
+        let hit_mid = single.hit_test_position_utf16(text, 48.0, m1.height * 0.5);
+        assert!(hit_mid.offset > 0 && hit_mid.offset <= total_u16);
+
+        // 2. Two-line truncation with U+2026 ellipsis under the same narrow constraint.
+        let mut two_line = ParagraphLayout::new(build_styled_paragraph(
+            text,
+            18.0,
+            Some(2),
+            Some("\u{2026}"),
+        ));
+        let m2 = two_line
+            .commit_layout(120.0)
+            .expect("commit two-line ellipsized paragraph");
+        assert_eq!(two_line.line_count(), 2);
+        assert_eq!(m2.line_count, 2);
+        assert!(two_line.did_exceed_max_lines());
+        assert!(m2.height > m1.height);
+        let pic2 = two_line
+            .layout_and_record(120.0)
+            .expect("record two-line ellipsized paragraph");
+        assert_ne!(pic1.unique_id(), pic2.unique_id());
+
+        let rects2 = two_line.selection_rects_utf16(text, 0, 12);
+        assert!(!rects2.is_empty());
+        let hit_line2 = two_line.hit_test_position_utf16(text, 24.0, m2.height * 0.75);
+        assert!(hit_line2.offset > 0 && hit_line2.offset <= total_u16);
+
+        // 3. Short text under max_lines does not exceed max_lines.
+        let mut short = ParagraphLayout::new(build_styled_paragraph(
+            "Short title",
+            18.0,
+            Some(2),
+            Some("\u{2026}"),
+        ));
+        let m_short = short.commit_layout(400.0).expect("commit short paragraph");
+        assert_eq!(short.line_count(), 1);
+        assert_eq!(m_short.line_count, 1);
+        assert!(!short.did_exceed_max_lines());
+    }
 }

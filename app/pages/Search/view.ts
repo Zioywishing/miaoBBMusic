@@ -22,7 +22,6 @@ import {
   createSlot,
   fixed,
   shallowArrayEqual,
-  signal,
   untrack,
   watch,
   type Accessor,
@@ -36,8 +35,6 @@ import {
   skia,
   taffy,
   type DrawOp,
-  type NodeHandle,
-  type NodeShape,
   type TaffyStyle,
   type VisualSpec,
 } from '@lim/ui-core';
@@ -84,7 +81,6 @@ import type {
   SearchUserItemProjection,
 } from '../../contracts/m3';
 import type { PageInput } from '../../contracts/sections';
-import { observeNodeLayout } from '../../native/layoutMeasure';
 import { createElasticController, createSpringController } from '../../native/motion';
 import { emitUiIntent } from '../../native/uiIntents';
 import {
@@ -380,8 +376,6 @@ function IssueCard(
   palette: Accessor<ThemePalette>,
 ): LimChild {
   const t = taffy();
-  const measured = signal<{ readonly width: number; readonly height: number } | null>(null);
-  let unobserve: (() => void) | undefined;
 
   return LimNode(
     {
@@ -400,15 +394,6 @@ function IssueCard(
       }),
       visual: (): VisualSpec => {
         const p = palette();
-        const box = measured();
-        const hasBounds = box !== null && box.width > 0 && box.height > 0;
-        const shape: NodeShape = hasBounds
-          ? {
-              kind: 'RRect',
-              rect: { x: 0, y: 0, width: box.width, height: box.height },
-              radius: 10,
-            }
-          : { kind: 'SelfBox' };
         const underlay: DrawOp[] = [
           {
             op: 'shape',
@@ -416,15 +401,7 @@ function IssueCard(
           },
           {
             op: 'shape',
-            ...(hasBounds && box.width > 1 && box.height > 1
-              ? {
-                  geometry: {
-                    kind: 'RRect' as const,
-                    rect: { x: 0.5, y: 0.5, width: box.width - 1, height: box.height - 1 },
-                    radius: 9.5,
-                  },
-                }
-              : {}),
+            geometry: { kind: 'SelfRRect', radius: 10, inset: 0.5 },
             paint: {
               style: 'Stroke',
               strokeWidth: 1,
@@ -433,25 +410,11 @@ function IssueCard(
             },
           },
         ];
-        return { shape, hit: HitMode.IgnoreSubtree, underlay };
-      },
-      onMountNode: (handle: NodeHandle) => {
-        unobserve?.();
-        unobserve = observeNodeLayout(handle, (box) => {
-          const prev = measured();
-          if (
-            prev === null ||
-            Math.abs(prev.width - box.width) > 0.25 ||
-            Math.abs(prev.height - box.height) > 0.25
-          ) {
-            measured(box);
-          }
-        });
-      },
-      onUnmountNode: () => {
-        unobserve?.();
-        unobserve = undefined;
-        measured(null);
+        return {
+          shape: { kind: 'SelfRRect', radius: 10 },
+          hit: HitMode.IgnoreSubtree,
+          underlay,
+        };
       },
     },
     Show({
@@ -830,10 +793,6 @@ function SuggestionsCard(
                   selected: isActive(),
                 }),
               });
-              const rowMeasure = signal<{ readonly width: number; readonly height: number } | null>(
-                null,
-              );
-              let unobs: (() => void) | undefined;
 
               return LimNode(
                 {
@@ -856,17 +815,8 @@ function SuggestionsCard(
                     const p = props.palette();
                     const highlighted =
                       isActive() || (!props.reduced() && rowInteractive.hovered());
-                    const box = rowMeasure();
-                    const hasBounds = box !== null && box.width > 0 && box.height > 0;
-                    const shape: NodeShape = hasBounds
-                      ? {
-                          kind: 'RRect',
-                          rect: { x: 0, y: 0, width: box.width, height: box.height },
-                          radius: 10,
-                        }
-                      : { kind: 'SelfBox' };
                     return {
-                      shape,
+                      shape: { kind: 'SelfRRect', radius: 10 },
                       hit: HitMode.Auto,
                       ...(highlighted
                         ? {
@@ -882,24 +832,6 @@ function SuggestionsCard(
                     };
                   },
                   attach: rowInteractive.attach,
-                  onMountNode: (handle) => {
-                    unobs?.();
-                    unobs = observeNodeLayout(handle, (box) => {
-                      const prev = rowMeasure();
-                      if (
-                        prev === null ||
-                        Math.abs(prev.width - box.width) > 0.25 ||
-                        Math.abs(prev.height - box.height) > 0.25
-                      ) {
-                        rowMeasure(box);
-                      }
-                    });
-                  },
-                  onUnmountNode: () => {
-                    unobs?.();
-                    unobs = undefined;
-                    rowMeasure(null);
-                  },
                 },
                 Icon(rowScope, {
                   name: fixed('search'),
@@ -1327,10 +1259,6 @@ function TrendingHotCard(
                 };
               },
             });
-            const rowMeasure = signal<{ readonly width: number; readonly height: number } | null>(
-              null,
-            );
-            let unobs: (() => void) | undefined;
 
             return LimNode(
               {
@@ -1351,17 +1279,8 @@ function TrendingHotCard(
                 visual: (): VisualSpec => {
                   const p = props.palette();
                   const hovered = !props.reduced() && interactive.hovered();
-                  const box = rowMeasure();
-                  const hasBounds = box !== null && box.width > 0 && box.height > 0;
-                  const shape: NodeShape = hasBounds
-                    ? {
-                        kind: 'RRect',
-                        rect: { x: 0, y: 0, width: box.width, height: box.height },
-                        radius: 10,
-                      }
-                    : { kind: 'SelfBox' };
                   return {
-                    shape,
+                    shape: { kind: 'SelfRRect', radius: 10 },
                     hit: HitMode.Auto,
                     ...(hovered
                       ? {
@@ -1377,24 +1296,6 @@ function TrendingHotCard(
                   };
                 },
                 attach: interactive.attach,
-                onMountNode: (handle) => {
-                  unobs?.();
-                  unobs = observeNodeLayout(handle, (box) => {
-                    const prev = rowMeasure();
-                    if (
-                      prev === null ||
-                      Math.abs(prev.width - box.width) > 0.25 ||
-                      Math.abs(prev.height - box.height) > 0.25
-                    ) {
-                      rowMeasure(box);
-                    }
-                  });
-                },
-                onUnmountNode: () => {
-                  unobs?.();
-                  unobs = undefined;
-                  rowMeasure(null);
-                },
               },
               Text(itemScope, {
                 text: () => String(item().rank),

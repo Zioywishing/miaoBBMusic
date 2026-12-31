@@ -1266,14 +1266,17 @@ export function PluginDetailView(scope: Scope, props: PluginDetailViewProps): Li
                   children: (readyPanelScope) =>
                     ExtensionPanelSurface(readyPanelScope, {
                       pluginId: () => item().id,
+                      mount: () => item().panel?.mount,
                       width: contentWidth,
                       height: () => item().panel?.height ?? 0,
                       revision: () => item().panel?.revision ?? 0,
                       hits: props.store.panelHits,
                       interactive: controlsReady,
                       interactions: props.interactions,
-                      onHit: (hitIndex) => props.store.panelHit(hitIndex),
-                      onSlider: (hitIndex, value) => props.store.panelSlider(hitIndex, value),
+                      onHit: (hitIndex, mount, revision) =>
+                        props.store.panelHit(hitIndex, mount, revision),
+                      onSlider: (hitIndex, value, mount, paramIndex) =>
+                        props.store.panelSlider(hitIndex, value, mount, paramIndex),
                     }),
                   fallback: () =>
                     Show({

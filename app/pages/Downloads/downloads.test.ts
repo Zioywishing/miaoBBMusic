@@ -1218,7 +1218,7 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
         const vis = harness.mock.getNodeVisual(n);
         return (
           vis?.shape !== undefined &&
-          vis.shape.kind === 'RRect' &&
+          vis.shape.kind === 'SelfRRect' &&
           'radius' in vis.shape &&
           vis.shape.radius === DOWNLOADS_CARD_RADIUS &&
           (vis.underlay?.length ?? 0) === 2

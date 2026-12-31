@@ -27,6 +27,7 @@ import type { ThemePalette } from '../theme/tokens';
 import { createGlassEffects } from '../native/glass';
 import type { GlassBackdropSlots, GlassBackdropSpec, LimLiquidGlassGlobal } from '../native/glass';
 import { createAppInteractions } from '../native/interactions';
+import { observedLayoutCount } from '../native/layoutMeasure';
 import type {
   LimMediaImageGlobal,
   MediaImageBindOptions,
@@ -43,6 +44,8 @@ import type { LimScrollGlobal, ScrollControllerHandle, ScrollCreateConfig } from
 import { emitUiIntent, setTestUiIntentSink } from '../native/uiIntents';
 import type { LimUiIntentsGlobal, UiIntent } from '../native/uiIntents';
 import { Avatar } from './Avatar';
+import { Button } from './Button';
+import { Card } from './Card';
 import { Column, Flex, Row, Spacer } from './Flex';
 import { GlassSurface } from './GlassSurface';
 import type { GlassSurfaceMode } from './GlassSurface';
@@ -51,6 +54,7 @@ import { Image } from './Image';
 import { ScrollView } from './ScrollView';
 import { Skeleton } from './Skeleton';
 import { Text } from './Text';
+import { VideoCard } from './VideoCard';
 
 interface TestGlobals {
   __lim_core?: LimCoreGlobal | undefined;
@@ -930,5 +934,133 @@ describe('layout and surface UI primitives', () => {
     expect(emptyFx.id).toBeNull();
     emptyFx.dispose();
     emptyScope.dispose();
+  });
+
+  test('Button, Card, and VideoCard badges use native SelfRRect with zero observeNodeLayout observers', () => {
+    const { mock, root } = setupMockCore();
+    const interactions = createAppInteractions();
+    const paletteSig = signal<ThemePalette>(LIGHT_PALETTE);
+    const reducedSig = signal(false);
+    const cardRadius = signal(20);
+    const contextAnchors: Array<{ x: number; y: number; width: number; height: number }> = [];
+
+    const app = mountLimApp(
+      (s) =>
+        Column(
+          s,
+          { gap: 12 },
+          Button(s, {
+            variant: 'primary',
+            label: '立即登录',
+            palette: paletteSig,
+            interactions: interactions.registry,
+            reduced: reducedSig,
+            onClick: () => {},
+          }),
+          Button(s, {
+            variant: 'secondary',
+            label: '设置',
+            radius: 12,
+            palette: paletteSig,
+            interactions: interactions.registry,
+            reduced: reducedSig,
+            onClick: () => {},
+          }),
+          Button(s, {
+            variant: 'ghost',
+            label: '更多',
+            palette: paletteSig,
+            interactions: interactions.registry,
+            reduced: reducedSig,
+            onClick: () => {},
+          }),
+          Card(s, {
+            palette: paletteSig,
+            radius: cardRadius,
+            outlined: true,
+          }),
+          VideoCard(s, {
+            width: () => 240,
+            coverAsset: () => 'cover:1',
+            title: () => '测试视频',
+            author: () => '测试UP主',
+            playCount: () => 12345,
+            duration: () => 185,
+            badgeText: () => '合集',
+            palette: paletteSig,
+            interactions: interactions.registry,
+            reduced: reducedSig,
+            onClick: () => {},
+            onContextMenu: (anchor) => contextAnchors.push(anchor),
+          }),
+        ),
+      { viewport: 0, root },
+    );
+
+    expect(observedLayoutCount()).toBe(0);
+
+    const col = mock.core.engine.children(root)[0]!;
+    const [primaryBtn, secondaryBtn, ghostBtn, cardNode, videoCardNode] =
+      mock.core.engine.children(col);
+
+    expect(mock.getNodeVisual(primaryBtn!)?.shape).toEqual({
+      kind: NodeShapeKind.SelfRRect,
+      radius: 9999,
+    });
+    expect(mock.getNodeVisual(secondaryBtn!)?.shape).toEqual({
+      kind: NodeShapeKind.SelfRRect,
+      radius: 12,
+    });
+    expect(mock.getNodeVisual(ghostBtn!)?.shape).toEqual({
+      kind: NodeShapeKind.SelfBox,
+    });
+
+    const cardVis = mock.getNodeVisual(cardNode!)!;
+    expect(cardVis.shape).toEqual({ kind: NodeShapeKind.SelfRRect, radius: 20 });
+    expect(cardVis.underlay?.[1]).toMatchObject({
+      op: 'shape',
+      geometry: { kind: NodeShapeKind.SelfRRect, radius: 20, inset: 0.5 },
+    });
+
+    // Card radius = 0 uses SelfBox body + SelfRRect(radius: 0, inset: 0.5) stroke
+    cardRadius(0);
+    flushAll();
+    const zeroCardVis = mock.getNodeVisual(cardNode!)!;
+    expect(zeroCardVis.shape).toEqual({ kind: NodeShapeKind.SelfBox });
+    expect(zeroCardVis.underlay?.[1]).toMatchObject({
+      op: 'shape',
+      geometry: { kind: NodeShapeKind.SelfRRect, radius: 0, inset: 0.5 },
+    });
+
+    // VideoCard cover badges all use SelfRRect(6) with zero observeNodeLayout
+    const coverContainer = mock.core.engine.children(videoCardNode!)[0]!;
+    const coverChildren = mock.core.engine.children(coverContainer);
+    const badgeNodes = coverChildren.filter((n) => {
+      const s = mock.getNodeVisual(n)?.shape;
+      return s?.kind === NodeShapeKind.SelfRRect && 'radius' in s && s.radius === 6;
+    });
+    expect(badgeNodes).toHaveLength(3);
+
+    // VideoCard context menu resolves anchor via shared measureAnchorRect
+    expect(
+      interactions.bridge.dispatchNodeClick(videoCardNode!, {
+        pointerId: 1,
+        device: 'mouse',
+        phase: 'up',
+        viewportPos: [120, 80],
+        downPos: [120, 80],
+        localPos: [10, 10],
+        timestampSecs: 1,
+        shift: false,
+        secondary: true,
+      }),
+    ).toBe(true);
+    expect(contextAnchors).toHaveLength(1);
+    expect(contextAnchors[0]).toEqual({ x: 0, y: 0, width: 100, height: 100 });
+
+    app.unmount();
+    flushDeferredDisposals();
+    expect(observedLayoutCount()).toBe(0);
+    assertZeroLeaks(mock);
   });
 });

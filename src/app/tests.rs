@@ -1758,6 +1758,14 @@ fn me_pure_ts_interactions_scroll_reduced_motion_and_scope_cleanup() {
     assert_eq!(b.app.screen.route.name, "me");
     // Fresh fixture DB has empty watch history, so only the outer vertical Me ScrollView is mounted.
     assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 1);
+    let shell_controllers = b
+        .app
+        .scene
+        .script
+        .motion_store()
+        .borrow()
+        .total_controllers();
+    assert!(shell_controllers >= 2);
     assert!(
         b.app
             .scene
@@ -1794,7 +1802,7 @@ fn me_pure_ts_interactions_scroll_reduced_motion_and_scope_cleanup() {
                 .motion_store()
                 .borrow()
                 .total_controllers(),
-            2
+            shell_controllers
         );
     }
 
@@ -3632,7 +3640,7 @@ fn mini_shift_syncs_continuously_with_phone_navigation_bar_visibility() {
         let _f = crate::motion::Frame::at(t);
         b.app.tick_frame(&mut b.engine, t);
         b.app.prepare_scene(&mut b.engine, true).unwrap();
-        let vis = b.app.scene.script.nav_inspect().shown;
+        let vis = b.app.scene.script.read_live_nav_inspect(&mut b.engine).shown;
         let dy = b.engine.get_slot(mini_shift_slot).unwrap().translate_y();
         let expected = -lift * vis;
         assert!(
@@ -4882,6 +4890,7 @@ fn optimistic_message_like_updates_immediately_without_reload_and_rolls_back_on_
             crate::m2_projection::resolve_message_action(
                 &crate::bindings::ui_intents::MessageActionOp::Control {
                     index: 0,
+                    item_id: None,
                     control_index,
                 },
                 &b.app.screen.page,
@@ -5009,6 +5018,7 @@ fn messages_reply_jump_locates_thread_and_auto_opens_unified_composer() {
             crate::m2_projection::resolve_message_action(
                 &crate::bindings::ui_intents::MessageActionOp::Control {
                     index: 0,
+                    item_id: None,
                     control_index,
                 },
                 &b.app.screen.page,
@@ -7665,5 +7675,681 @@ fn w31a_p04_load_failure_initial_search_append_and_retry_recovery() {
     assert!(
         b3.app.screen.page.cards().len() > before_cards,
         "append retry must load next page cards"
+    );
+}
+
+#[test]
+fn w31b_spinner_clock_keeps_scheduling_and_idles_on_unmount() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    // Part 1: Pure Clock-only active state (MiniPlayer buffering pulse Clock with zero
+    // finite animations and `script.animating() == false`) must keep scheduling awake
+    // with 0 JS update() calls and immediately return to idle when stopped.
+    let item = Action::Play {
+        video_id: "BV1FIXTURE001".into(),
+        part_id: "1000".into(),
+        title: "Clock Scheduling Check".into(),
+        cover: String::new(),
+        start_ms: 0,
+    };
+    b.app.media.current = Some(item);
+    b.app.media.title = "Clock Scheduling Check".into();
+    b.app.player.status.paused = false;
+    b.app.player.status.audio_only = true;
+    b.app.player.status.loading = false;
+    b.app.player.status.duration_ms = 60_000;
+    b.app.player.status.position_ms = 10_000;
+    b.app.invalidate();
+    b.draw();
+    b.settled();
+    assert!(!b.app.animated());
+    assert!(b.app.settled());
+    assert!(!b.app.scene.script.motion_store().borrow().has_active_clocks());
+
+    // Enable buffering so ONLY MiniPlayer's Clock runs.
+    b.app.player.status.loading = true;
+    b.app.invalidate();
+    b.draw();
+    {
+        let store = b.app.scene.script.motion_store().borrow();
+        assert!(
+            store.has_active_clocks(),
+            "buffering pulse must start a continuous Clock controller"
+        );
+        assert!(
+            !store.has_active_animations(),
+            "only the Clock controller should be active during pure-Clock test"
+        );
+        assert!(store.wants_next_frame());
+    }
+    assert!(!b.app.scene.script.animating());
+    assert!(
+        b.app.animated(),
+        "App::animated() must remain true while ONLY a Clock controller runs"
+    );
+    assert!(
+        b.app.schedule_hint().continuous_redraw,
+        "schedule_hint().continuous_redraw must stay true while ONLY a Clock runs"
+    );
+    assert!(
+        !b.app.settled(),
+        "App::settled() must be false while a Clock controller runs"
+    );
+    let updates_before = b.app.scene.script.update_calls();
+    let mut clock = b.app.last_tick;
+    for _ in 0..4 {
+        clock += Duration::from_millis(16);
+        let _frame = crate::motion::Frame::at(clock);
+        assert!(
+            b.app.tick_frame(&mut b.engine, clock),
+            "Clock tick must keep frame scheduling active"
+        );
+        b.draw_at(clock);
+    }
+    assert_eq!(
+        b.app.scene.script.update_calls(),
+        updates_before,
+        "pure Clock animation must run with 0 per-frame JS script.update() calls"
+    );
+
+    // Stopping buffering immediately stops the Clock and returns to idle/settled.
+    b.app.player.status.loading = false;
+    b.app.media.current = None;
+    b.app.media.dormant_dismissed = true;
+    b.app.invalidate();
+    b.draw();
+    b.settled();
+    assert!(!b.app.scene.script.motion_store().borrow().has_active_clocks());
+    assert!(!b.app.animated());
+    assert!(b.app.settled());
+    assert!(!b.app.schedule_hint().continuous_redraw);
+
+    // Part 2: Login BusySpinner mounts and unmounts its Clock cleanly.
+    b.app.navigate(&mut b.engine, Route::root("login"), false);
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "login");
+    assert!(!b.app.scene.script.motion_store().borrow().has_active_clocks());
+
+    b.app.auth["status"] = json!("waiting");
+    b.app.screen.edit().extra["auth"]["status"] = json!("waiting");
+    b.app.mutation = Some(("auth.pollQr", Value::Null));
+    b.app.loading = false;
+    b.app.invalidate();
+    b.draw();
+    assert!(
+        b.app
+            .scene
+            .script
+            .motion_store()
+            .borrow()
+            .has_active_clocks(),
+        "Login BusySpinner must start a continuous Clock controller"
+    );
+    assert!(b.app.animated());
+    assert!(b.app.schedule_hint().continuous_redraw);
+    assert!(!b.app.settled());
+
+    b.app.mutation = None;
+    b.app.invalidate();
+    b.draw();
+    assert!(
+        !b.app
+            .scene
+            .script
+            .motion_store()
+            .borrow()
+            .has_active_clocks(),
+        "unmounted BusySpinner must immediately stop/destroy its Clock"
+    );
+    b.settled();
+    assert!(!b.app.animated());
+    assert!(b.app.settled());
+    assert!(!b.app.schedule_hint().continuous_redraw);
+}
+
+#[test]
+fn w31b_shell_overlay_animations_zero_js_update_zero_picture_rerecord_zero_plan_compile() {
+    let mut b = Bench::new();
+    b.app.set_coarse(true);
+    b.resize(390., 844., 1.);
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "home");
+
+    // 1. GlobalMenu enter + exit animations: 0 per-frame JS update, 0 SkPicture re-records, 0 plan compiles.
+    b.app.dispatch(
+        &mut b.engine,
+        Action::Menu(vec![
+            Button::new("选项一", Action::Run("test.capture", json!({"m": 1}))),
+            Button::new("选项二", Action::Run("test.capture", json!({"m": 2}))),
+        ]),
+    );
+    b.draw();
+    assert!(
+        b.app
+            .scene
+            .script
+            .motion_store()
+            .borrow()
+            .has_active_animations(),
+        "GlobalMenu enter must run on native lim-motion Tween"
+    );
+    assert!(!b.app.scene.script.animating());
+
+    let updates0 = b.app.scene.script.update_calls();
+    let compiles0 = b.engine.viewport_stats(VP).unwrap().total_plan_compiles;
+    let pics0 = b.app.scene.script.resource_stats().pictures;
+    let mut clock = b.app.last_tick;
+    for _ in 0..5 {
+        clock += Duration::from_millis(16);
+        let _f = crate::motion::Frame::at(clock);
+        b.app.tick_frame(&mut b.engine, clock);
+        b.draw_at(clock);
+    }
+    assert_eq!(
+        b.app.scene.script.update_calls(),
+        updates0,
+        "GlobalMenu enter intermediate frames must incur 0 JS update() calls"
+    );
+    assert_eq!(
+        b.engine.viewport_stats(VP).unwrap().total_plan_compiles,
+        compiles0,
+        "GlobalMenu enter intermediate frames must incur 0 plan recompiles"
+    );
+    assert_eq!(
+        b.app.scene.script.resource_stats().pictures,
+        pics0,
+        "GlobalMenu enter intermediate frames must incur 0 SkPicture re-records"
+    );
+    // Finish enter animation via drainSettled().
+    for _ in 0..10 {
+        clock += Duration::from_millis(24);
+        let _f = crate::motion::Frame::at(clock);
+        b.app.tick_frame(&mut b.engine, clock);
+        b.draw_at(clock);
+    }
+    assert!(!b.app.scene.script.overlay_active());
+
+    // Close GlobalMenu: exit animation runs natively with 0 JS update / 0 plan compiles / 0 SkPicture re-records.
+    assert!(b.app.key(&mut b.engine, Key::Escape));
+    b.draw_at(clock);
+    assert!(b.app.scene.script.menu_closing());
+    let updates1 = b.app.scene.script.update_calls();
+    let compiles1 = b.engine.viewport_stats(VP).unwrap().total_plan_compiles;
+    let pics1 = b.app.scene.script.resource_stats().pictures;
+    for _ in 0..5 {
+        clock += Duration::from_millis(16);
+        let _f = crate::motion::Frame::at(clock);
+        b.app.tick_frame(&mut b.engine, clock);
+        b.draw_at(clock);
+    }
+    assert_eq!(
+        b.app.scene.script.update_calls(),
+        updates1,
+        "GlobalMenu exit intermediate frames must incur 0 JS update() calls"
+    );
+    assert_eq!(
+        b.engine.viewport_stats(VP).unwrap().total_plan_compiles,
+        compiles1,
+        "GlobalMenu exit intermediate frames must incur 0 plan recompiles"
+    );
+    assert_eq!(
+        b.app.scene.script.resource_stats().pictures,
+        pics1,
+        "GlobalMenu exit intermediate frames must incur 0 SkPicture re-records"
+    );
+    for _ in 0..10 {
+        clock += Duration::from_millis(24);
+        let _f = crate::motion::Frame::at(clock);
+        b.app.tick_frame(&mut b.engine, clock);
+        b.draw_at(clock);
+    }
+    assert!(
+        !b.app.scene.script.menu_closing(),
+        "drainSettled() must cleanly unmount frozen GlobalMenu"
+    );
+    assert_eq!(
+        b.app.scene.script.update_calls(),
+        updates1,
+        "GlobalMenu settle cleanup must run through drainSettled() with 0 JS update() calls"
+    );
+
+    // 2. NavigationBar drag + release spring/tween animation: 0 JS update, 0 SkPicture re-records, 0 plan compiles.
+    let dock = crate::chrome_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true);
+    let home_pt = dock.button(0).center();
+    let msg_pt = dock.button(2).center();
+    let nav_updates0 = b.app.scene.script.update_calls();
+    let nav_compiles0 = b.engine.viewport_stats(VP).unwrap().total_plan_compiles;
+    let nav_pics0 = b.app.scene.script.resource_stats().pictures;
+    b.app.pointer_down(&mut b.engine, home_pt.x, home_pt.y);
+    b.app.pointer_move(&mut b.engine, msg_pt.x, msg_pt.y);
+    b.draw_at(clock);
+    // Cancel drag so lens springs back cleanly on Home without page transition.
+    b.app.pointer_cancel(&mut b.engine);
+    b.draw_at(clock);
+    assert!(
+        b.app
+            .scene
+            .script
+            .motion_store()
+            .borrow()
+            .has_active_animations(),
+        "NavigationBar drag-cancel return must run on native lim-motion controllers"
+    );
+    for _ in 0..12 {
+        clock += Duration::from_millis(20);
+        let _f = crate::motion::Frame::at(clock);
+        b.app.tick_frame(&mut b.engine, clock);
+        b.draw_at(clock);
+    }
+    assert_eq!(
+        b.app.scene.script.update_calls(),
+        nav_updates0,
+        "NavigationBar drag + return animation must incur 0 JS update() calls"
+    );
+    assert_eq!(
+        b.engine.viewport_stats(VP).unwrap().total_plan_compiles,
+        nav_compiles0,
+        "NavigationBar drag + return animation must incur 0 plan recompiles"
+    );
+    assert_eq!(
+        b.app.scene.script.resource_stats().pictures,
+        nav_pics0,
+        "NavigationBar drag + return animation must incur 0 SkPicture re-records"
+    );
+    b.settled();
+
+    // 3. MiniPlayer enter + exit animations: 0 JS update, 0 SkPicture re-records, 0 plan compiles.
+    let item = Action::Play {
+        video_id: "BV1FIXTURE001".into(),
+        part_id: "1000".into(),
+        title: "MiniPlayer Native Tween".into(),
+        cover: String::new(),
+        start_ms: 0,
+    };
+    b.app.media.current = Some(item.clone());
+    b.app.media.title = "MiniPlayer Native Tween".into();
+    b.app.player.status.paused = true;
+    b.app.player.status.duration_ms = 60_000;
+    b.app.player.status.position_ms = 12_000;
+    b.app.invalidate();
+    clock = b.app.last_tick;
+    b.draw_at(clock);
+    assert!(b.app.scene.script.mini_visible());
+    assert!(
+        b.app
+            .scene
+            .script
+            .motion_store()
+            .borrow()
+            .has_active_animations(),
+        "MiniPlayer enter must run on native lim-motion Tween"
+    );
+    let mini_updates0 = b.app.scene.script.update_calls();
+    let mini_compiles0 = b.engine.viewport_stats(VP).unwrap().total_plan_compiles;
+    let mini_pics0 = b.app.scene.script.resource_stats().pictures;
+    for _ in 0..5 {
+        clock += Duration::from_millis(16);
+        let _f = crate::motion::Frame::at(clock);
+        b.app.tick_frame(&mut b.engine, clock);
+        b.draw_at(clock);
+    }
+    assert_eq!(
+        b.app.scene.script.update_calls(),
+        mini_updates0,
+        "MiniPlayer enter intermediate frames must incur 0 JS update() calls"
+    );
+    assert_eq!(
+        b.engine.viewport_stats(VP).unwrap().total_plan_compiles,
+        mini_compiles0,
+        "MiniPlayer enter intermediate frames must incur 0 plan recompiles"
+    );
+    assert_eq!(
+        b.app.scene.script.resource_stats().pictures,
+        mini_pics0,
+        "MiniPlayer enter intermediate frames must incur 0 SkPicture re-records"
+    );
+    for _ in 0..10 {
+        clock += Duration::from_millis(24);
+        let _f = crate::motion::Frame::at(clock);
+        b.app.tick_frame(&mut b.engine, clock);
+        b.draw_at(clock);
+    }
+
+    // Hide MiniPlayer and verify exit animation runs natively with 0 JS update / 0 plan compiles / 0 SkPicture re-records.
+    b.app.media.current = None;
+    b.app.media.dormant_dismissed = true;
+    b.app.invalidate();
+    b.draw_at(clock);
+    let mini_updates1 = b.app.scene.script.update_calls();
+    let mini_compiles1 = b.engine.viewport_stats(VP).unwrap().total_plan_compiles;
+    let mini_pics1 = b.app.scene.script.resource_stats().pictures;
+    for _ in 0..5 {
+        clock += Duration::from_millis(16);
+        let _f = crate::motion::Frame::at(clock);
+        b.app.tick_frame(&mut b.engine, clock);
+        b.draw_at(clock);
+    }
+    assert_eq!(
+        b.app.scene.script.update_calls(),
+        mini_updates1,
+        "MiniPlayer exit intermediate frames must incur 0 JS update() calls"
+    );
+    assert_eq!(
+        b.engine.viewport_stats(VP).unwrap().total_plan_compiles,
+        mini_compiles1,
+        "MiniPlayer exit intermediate frames must incur 0 plan recompiles"
+    );
+    assert_eq!(
+        b.app.scene.script.resource_stats().pictures,
+        mini_pics1,
+        "MiniPlayer exit intermediate frames must incur 0 SkPicture re-records"
+    );
+    for _ in 0..10 {
+        clock += Duration::from_millis(24);
+        let _f = crate::motion::Frame::at(clock);
+        b.app.tick_frame(&mut b.engine, clock);
+        b.draw_at(clock);
+    }
+    assert!(
+        !b.app.scene.script.mini_visible(),
+        "MiniPlayer exit must settle cleanly via drainSettled()"
+    );
+    assert_eq!(
+        b.app.scene.script.update_calls(),
+        mini_updates1,
+        "MiniPlayer exit settle cleanup must incur 0 JS update() calls"
+    );
+}
+
+#[test]
+fn w31b_tween_stale_settled_never_unmounts_reopened_menu() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    // Open Menu A and let it finish opening.
+    b.app.dispatch(
+        &mut b.engine,
+        Action::Menu(vec![Button::new(
+            "菜单A",
+            Action::Run("test.capture", json!({"menu": "A"})),
+        )]),
+    );
+    b.draw();
+    let mut clock = b.app.last_tick;
+    for _ in 0..12 {
+        clock += Duration::from_millis(20);
+        let _f = crate::motion::Frame::at(clock);
+        b.app.tick_frame(&mut b.engine, clock);
+        b.draw_at(clock);
+    }
+    assert!(b.app.modal.is_some());
+
+    // Start closing Menu A (exit Tween A begins).
+    assert!(b.app.key(&mut b.engine, Key::Escape));
+    b.draw_at(clock);
+    assert!(b.app.scene.script.menu_closing());
+
+    // Advance partway through close A (80ms < 160ms), then immediately reopen Menu B.
+    for _ in 0..4 {
+        clock += Duration::from_millis(20);
+        let _f = crate::motion::Frame::at(clock);
+        b.app.tick_frame(&mut b.engine, clock);
+        b.draw_at(clock);
+    }
+    b.app.dispatch(
+        &mut b.engine,
+        Action::Menu(vec![Button::new(
+            "菜单B",
+            Action::Run("test.capture", json!({"menu": "B"})),
+        )]),
+    );
+    b.draw_at(clock);
+    assert!(b.app.modal.is_some());
+    assert!(!b.app.scene.script.menu_closing());
+
+    // Advance well past both A's old duration and B's enter duration: Menu B MUST remain mounted and clickable.
+    for _ in 0..15 {
+        clock += Duration::from_millis(20);
+        let _f = crate::motion::Frame::at(clock);
+        b.app.tick_frame(&mut b.engine, clock);
+        b.draw_at(clock);
+    }
+    assert!(b.app.modal.is_some(), "stale close event must not clear modal B");
+    assert!(!b.app.scene.script.menu_closing());
+    assert!(b.app.key(&mut b.engine, Key::Down));
+    assert!(b.app.key(&mut b.engine, Key::Enter));
+    assert_eq!(
+        b.app.screen.projection().params["menu"],
+        "B",
+        "reopened Menu B must remain live and interactive after old animation A expires"
+    );
+}
+
+#[test]
+fn w31b_media_image_projection_lease_survives_4096_and_dpr_upgrades() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "home");
+
+    // Capture a live assetKey registered by Home's projection under the "page" lease scope.
+    let first_cover = b.app.screen.page.cards()[0].cover.clone();
+    assert!(!first_cover.is_empty());
+    let home_asset_key = {
+        let mut store = b.app.scene.script.media_images().borrow_mut();
+        store.register_asset(&first_cover)
+    };
+    assert!(!home_asset_key.is_empty());
+    assert!(
+        b.app
+            .scene
+            .script
+            .media_images()
+            .borrow()
+            .resolve_asset(&home_asset_key)
+            .is_some()
+    );
+
+    // Register >4,096 unrelated assets outside the page lease scope: Home's leased key must survive.
+    {
+        let mut store = b.app.scene.script.media_images().borrow_mut();
+        for i in 0..4_250usize {
+            let _ = store.register_asset(&format!("https://example.invalid/evict-test-{i}.jpg"));
+        }
+        assert!(
+            store.resolve_asset(&home_asset_key).is_some(),
+            "live page projection assetKey must survive >4,096 unrelated asset registrations"
+        );
+    }
+
+    // Resize DPR from 1.0 -> 2.0 and verify MediaImageStore upgrades clarity without dropping bindings.
+    b.resize(1280., 800., 2.0);
+    b.settled();
+    assert!(
+        b.app
+            .scene
+            .script
+            .media_images()
+            .borrow()
+            .resolve_asset(&home_asset_key)
+            .is_some(),
+        "live Home assetKey must remain resolvable after DPR upgrade"
+    );
+}
+
+#[test]
+fn w31b_extension_panel_switch_cleans_cache_and_rejects_stale_hit() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    // Seed ExtensionPanelHostStore with a panel picture and verify navigating outside plugin clears it.
+    {
+        let mut recorder = sk::PictureRecorder::new();
+        let canvas = recorder.begin_recording(Rect::from_wh(100., 40.), false);
+        canvas.clear(sk::Color::BLUE);
+        let pic = recorder.finish_recording_as_picture(None).unwrap();
+        let mut host = b.app.scene.script.extension_panel_host().borrow_mut();
+        host.set_frame("demo.plugin", "m1", 1, Some(pic));
+        assert_eq!(host.cached_picture_count(), 1);
+    }
+
+    // Rebuilding a non-plugin page (`home`) must prune stale panel pictures immediately.
+    b.app.invalidate();
+    b.draw();
+    assert_eq!(
+        b.app
+            .scene
+            .script
+            .extension_panel_host()
+            .borrow()
+            .cached_picture_count(),
+        0,
+        "leaving plugin detail must prune ExtensionPanelHostStore pictures cache to 0"
+    );
+
+    // Stale panelHit with wrong mount / revision is rejected cleanly (Action::None).
+    let stale_hit = crate::bindings::ui_intents::ExtensionActionOp::PanelHit {
+        id: "demo.plugin".into(),
+        hit_index: 0,
+        mount: Some("stale-mount".into()),
+        revision: Some(1),
+    };
+    assert_eq!(b.app.extensions.resolve_intent(&stale_hit), Action::None);
+}
+
+#[test]
+fn w31b_stable_node_focus_modal_scope_a11y_action_and_long_cjk_search() {
+    use lim_a11y::accesskit::{Action as A11yAction, ActionRequest, NodeId as AkNodeId, TreeId};
+    use lim_host::EventResult;
+
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(390., 844., 1.);
+    b.settled();
+
+    // 1. Stable NodeId focus survives virtual list shrink without drifting to another node.
+    assert_eq!(b.app.screen.route.name, "home");
+    let initial_nodes = b.app.focusable_nodes(&mut b.engine);
+    assert!(initial_nodes.len() >= 2);
+    assert!(b.app.key(&mut b.engine, Key::Tab));
+    let focused_node = b.app.focus.expect("Tab must set stable NodeId focus");
+    assert_eq!(focused_node, initial_nodes[0]);
+    assert_eq!(
+        b.app.scene.script.a11y_store().borrow().tree().focus(),
+        Some(focused_node)
+    );
+    // Shrink Home's card list to 1 item: focused persistent chrome/header node stays identical.
+    if let Some(clips) = b.app.screen.edit().clips.as_mut() {
+        clips.truncate(1);
+    }
+    b.app.invalidate();
+    b.draw();
+    if b.engine.contains_node(focused_node) {
+        assert_eq!(
+            b.app.focus,
+            Some(focused_node),
+            "stable NodeId focus must not drift when virtual list shrinks"
+        );
+    }
+
+    // 2. Opening a modal restricts focusable_nodes to modal scope and rejects background A11yAction.
+    let bg_node = focused_node;
+    b.app.dispatch(
+        &mut b.engine,
+        Action::Confirm(
+            "确认弹窗焦点隔离？".into(),
+            Box::new(Action::Run("test.capture", json!({"confirmed": true}))),
+        ),
+    );
+    b.draw();
+    let modal_nodes = b.app.focusable_nodes(&mut b.engine);
+    assert!(
+        !modal_nodes.is_empty(),
+        "open Dialog modal must expose focusable controls"
+    );
+    assert!(
+        !modal_nodes.contains(&bg_node),
+        "background node behind open modal must be excluded from focusable_nodes"
+    );
+    let bg_req = ActionRequest {
+        action: A11yAction::Click,
+        target_tree: TreeId::ROOT,
+        target_node: AkNodeId(u64::from(bg_node.to_taffy())),
+        data: None,
+    };
+    assert_eq!(
+        b.app.handle_a11y_action(&mut b.engine, bg_req),
+        EventResult::IGNORED,
+        "A11yAction targeting a background node behind an open modal must be rejected"
+    );
+
+    // 3. A11yAction Focus & Click route cleanly to real live controls (no longer IGNORED).
+    // Click the modal submit button (last button in Dialog: [cancel, submit]) via A11yAction::Click.
+    let submit_node = *modal_nodes.last().unwrap();
+    let focus_req = ActionRequest {
+        action: A11yAction::Focus,
+        target_tree: TreeId::ROOT,
+        target_node: AkNodeId(u64::from(submit_node.to_taffy())),
+        data: None,
+    };
+    assert_eq!(
+        b.app.handle_a11y_action(&mut b.engine, focus_req),
+        EventResult::HANDLED_REDRAW
+    );
+    assert_eq!(b.app.focus, Some(submit_node));
+    let click_req = ActionRequest {
+        action: A11yAction::Click,
+        target_tree: TreeId::ROOT,
+        target_node: AkNodeId(u64::from(submit_node.to_taffy())),
+        data: None,
+    };
+    assert_eq!(
+        b.app.handle_a11y_action(&mut b.engine, click_req),
+        EventResult::HANDLED_REDRAW
+    );
+    assert!(
+        b.app.modal.is_none(),
+        "A11yAction::Click on Dialog submit must dismiss modal and dispatch action"
+    );
+    assert_eq!(b.app.screen.projection().params["confirmed"], true);
+
+    // 4. Long CJK search input (120 chars = 360 UTF-8 bytes, and 600 chars > 512 char cap)
+    //    must NEVER throw an uncaught QuickJS bridge exception.
+    b.app
+        .navigate(&mut b.engine, Route::root("search"), false);
+    b.settled();
+    let cjk_120: String = "音乐测试".repeat(30); // 120 Unicode chars, 360 UTF-8 bytes (> old 256-byte throw!)
+    assert_eq!(cjk_120.chars().count(), 120);
+    assert!(cjk_120.len() > 256);
+    b.app.focus_search();
+    b.app.replace_text(&cjk_120);
+    b.draw();
+    assert!(
+        b.app.scene.error.is_none(),
+        "120-char CJK search input must never throw bridge error: {:?}",
+        b.app.scene.error
+    );
+    assert_eq!(b.app.editor.text, cjk_120);
+
+    // Submitting a 600-CJK-char query via QuickJS __lim_ui_intents returns structured non-throwing rejection.
+    let cjk_600: String = "长中文搜索测试词".repeat(75); // 600 chars > 512 char cap
+    let result_code: String = b
+        .app
+        .scene
+        .script
+        .eval_ui_intent_status_for_test(&mut b.engine, &cjk_120, &cjk_600);
+    assert_eq!(
+        result_code, "ok:TOO_LONG",
+        "120-char CJK must succeed and 600-char CJK must return non-throwing TOO_LONG"
+    );
+    assert!(
+        b.app.scene.error.is_none(),
+        "oversized CJK input must never leave uncaught JS bridge error"
     );
 }

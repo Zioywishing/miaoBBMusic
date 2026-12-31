@@ -13,7 +13,6 @@ import type {
 import {
   batch,
   createScope,
-  fixed,
   flushAll,
   flushDeferredDisposals,
   mountLimApp,
@@ -37,7 +36,7 @@ import { EmptyState } from './EmptyState';
 import { SectionHeader } from './SectionHeader';
 import { Switch } from './Switch';
 import { SegmentedControl, Tabs, createTabContentFade, type TabItem } from './Tabs';
-import { Text, truncateTextWithEllipsis } from './Text';
+import { Text } from './Text';
 
 interface TestGlobals {
   __lim_core?: LimCoreGlobal | undefined;
@@ -192,20 +191,6 @@ function installMockMotion(mock: ReturnType<typeof createStrictMockLimCore>) {
   return { calls, liveSprings, liveElastics };
 }
 
-function hasLoneSurrogate(str: string): boolean {
-  for (let i = 0; i < str.length; i++) {
-    const code = str.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff) {
-      const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
-      if (next < 0xdc00 || next > 0xdfff) return true;
-      i++;
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function collectSubtree(
   mock: ReturnType<typeof createStrictMockLimCore>,
   node: NodeHandle,
@@ -231,92 +216,37 @@ afterEach(() => {
   g.__lim_core = undefined;
 });
 
-describe('Text ellipsis & truncateTextWithEllipsis', () => {
-  test('truncateTextWithEllipsis handles CJK, ASCII, Emoji/surrogates, multiline, custom ellipsis, and ultra-narrow bounds', () => {
-    // 1. Exact fit returns untouched
-    expect(truncateTextWithEllipsis('', { maxWidth: 100, fontSize: 14 })).toBe('');
-    expect(truncateTextWithEllipsis('Hello', { maxWidth: 100, fontSize: 14 })).toBe('Hello');
-    expect(truncateTextWithEllipsis('你好世界欢', { maxWidth: 70, fontSize: 14 })).toBe(
-      '你好世界欢',
-    );
-    expect(
-      truncateTextWithEllipsis('Unbounded', { maxWidth: Number.POSITIVE_INFINITY, fontSize: 14 }),
-    ).toBe('Unbounded');
-
-    // 2. Single-line CJK truncation (~1.0 * fontSize)
-    const cjkTrunc = truncateTextWithEllipsis('你好世界欢迎来到MiaoBili', {
-      maxWidth: 70,
-      fontSize: 14,
-    });
-    expect(cjkTrunc).toBe('你好世界…');
-    expect(Array.from(cjkTrunc).length).toBe(5); // 4 CJK + '…' = 70 <= 70
-
-    // 3. Single-line ASCII truncation (~0.56 * fontSize) with custom ellipsis
-    const asciiTrunc = truncateTextWithEllipsis('HelloWorldLongTitle', {
-      maxWidth: 60,
-      fontSize: 14,
-      ellipsis: '...',
-    });
-    expect(asciiTrunc.endsWith('...')).toBe(true);
-    expect(asciiTrunc.length).toBeLessThan('HelloWorldLongTitle'.length);
-    // 4 ASCII chars + '...' = 7 * 0.56 * 14 = 54.88 <= 60
-    expect(asciiTrunc).toBe('Hell...');
-
-    // 4. Emoji / surrogate pair safety across every narrow width
-    const emojiText = '🎵🎬🔥🚀🎉✨🌟';
-    for (let w = 0; w <= 120; w += 7) {
-      const res = truncateTextWithEllipsis(emojiText, { maxWidth: w, fontSize: 14 });
-      expect(hasLoneSurrogate(res)).toBe(false);
-    }
-    expect(truncateTextWithEllipsis(emojiText, { maxWidth: 42, fontSize: 14 })).toBe('🎵🎬…');
-
-    // ZWJ emoji sequence never leaves dangling ZWJ before ellipsis
-    const zwjText = '👨‍👩‍👧‍👦🚀🎉';
-    const zwjRes = truncateTextWithEllipsis(zwjText, { maxWidth: 28, fontSize: 14 });
-    expect(hasLoneSurrogate(zwjRes)).toBe(false);
-    expect(zwjRes.endsWith('\u200D…')).toBe(false);
-    expect(zwjRes.endsWith('…')).toBe(true);
-
-    // 5. Explicit newline + maxLines
-    expect(
-      truncateTextWithEllipsis('第一行\n第二行\n第三行', {
-        maxWidth: 200,
-        fontSize: 14,
-        maxLines: 2,
-      }),
-    ).toBe('第一行\n第二行…');
-
-    expect(
-      truncateTextWithEllipsis('第一行\n第二行非常长的内容会被截断', {
-        maxWidth: 70,
-        fontSize: 14,
-        maxLines: 2,
-      }),
-    ).toBe('第一行\n第二行非…');
-
-    // 6. Soft wrap across maxLines does not inject synthetic '\n'
-    const softWrapped = truncateTextWithEllipsis('一二三四五六七八九十', {
-      maxWidth: 56,
-      fontSize: 14,
-      maxLines: 2,
-    });
-    expect(softWrapped).not.toContain('\n');
-    expect(softWrapped).toBe('一二三四五六七…');
-
-    // 7. Extremely narrow width returns ellipsis (if ellipsis fits) or empty string
-    expect(truncateTextWithEllipsis('你好世界', { maxWidth: 14, fontSize: 14 })).toBe('…');
-    expect(truncateTextWithEllipsis('你好世界', { maxWidth: 5, fontSize: 14 })).toBe('');
-    expect(truncateTextWithEllipsis('你好世界', { maxWidth: 0, fontSize: 14 })).toBe('');
-    expect(truncateTextWithEllipsis('你好世界', { maxWidth: 100, fontSize: 14, maxLines: 0 })).toBe(
-      '',
-    );
-  });
-
-  test('Text applies reactive ellipsis truncation and clipping while preserving LimText props and zero leaks', () => {
+describe('Text native LimText ellipsis', () => {
+  test('forwards native ellipsis to __lim_text, defaults maxLines to 1 when omitted, preserves explicit maxLines, and keeps raw text untruncated', () => {
     const { mock, root } = setupMockCore();
     const { boundSpecs, updatedSpecs, destroyedIds } = installMockText(mock);
 
-    const textSig = signal('这是一段非常长的测试标题用于验证截断');
+    // 1. Static `ellipsis: true` with `maxLines` omitted defaults `maxLines` to 1.
+    const appDefaultMaxLines = mountLimApp(
+      (s) =>
+        Text(s, {
+          text: '你好世界欢迎来到MiaoBili',
+          color: color4f('#14161a'),
+          fontSize: 14,
+          maxWidth: 70,
+          ellipsis: true,
+        }),
+      { viewport: 0, root },
+    );
+
+    expect(boundSpecs).toHaveLength(1);
+    expect(boundSpecs[0]!.text).toBe('你好世界欢迎来到MiaoBili');
+    expect(boundSpecs[0]!.ellipsis).toBe('…');
+    expect(boundSpecs[0]!.maxLines).toBe(1);
+    expect(boundSpecs[0]!.maxWidth).toBe(70);
+
+    appDefaultMaxLines.unmount();
+    flushDeferredDisposals();
+    expect(destroyedIds).toEqual([1]);
+    assertZeroLeaks(mock);
+
+    // 2. Reactive ellipsis with omitted maxLines toggles `ellipsis`, default `maxLines`, and clip wrapper.
+    const textSig = signal('这是一段非常长的测试标题用于验证原生省略');
     const maxWidthSig = signal(70);
     const ellipsisSig = signal<boolean | string | undefined>(true);
 
@@ -327,7 +257,6 @@ describe('Text ellipsis & truncateTextWithEllipsis', () => {
           color: color4f('#14161a'),
           fontSize: 14,
           maxWidth: maxWidthSig,
-          maxLines: fixed(1),
           ellipsis: ellipsisSig,
         }),
       { viewport: 0, root },
@@ -339,35 +268,39 @@ describe('Text ellipsis & truncateTextWithEllipsis', () => {
     const wrapperStyle = mock.getNodeStyle(wrapperNode) as TaffyStyleFull;
     expect(wrapperStyle.overflow.x).toBe(mock.core.taffy.Overflow.Clip);
 
-    // LimText receives truncated text while native maxWidth and maxLines pass through unchanged.
-    expect(boundSpecs).toHaveLength(1);
-    expect(boundSpecs[0]!.text).toBe('这是一段…');
-    expect(boundSpecs[0]!.maxWidth).toBe(70);
-    expect(boundSpecs[0]!.maxLines).toBe(1);
+    // LimText receives untouched raw text + native ellipsis + default maxLines = 1.
+    const bound = boundSpecs[boundSpecs.length - 1]!;
+    expect(bound.text).toBe('这是一段非常长的测试标题用于验证原生省略');
+    expect(bound.ellipsis).toBe('…');
+    expect(bound.maxLines).toBe(1);
+    expect(bound.maxWidth).toBe(70);
 
-    // Reactive width & custom ellipsis updates
+    // Reactive width & custom ellipsis string updates
     batch(() => {
       maxWidthSig(112);
       ellipsisSig('...');
     });
     expect(updatedSpecs).toHaveLength(1);
-    expect(updatedSpecs[0]!.text.endsWith('...')).toBe(true);
+    expect(updatedSpecs[0]!.text).toBe('这是一段非常长的测试标题用于验证原生省略');
+    expect(updatedSpecs[0]!.ellipsis).toBe('...');
+    expect(updatedSpecs[0]!.maxLines).toBe(1);
     expect(updatedSpecs[0]!.maxWidth).toBe(112);
 
-    // Disabling ellipsis restores raw text and disables clip
+    // Disabling ellipsis clears native ellipsis + default maxLines and disables clip
     ellipsisSig(false);
     flushAll();
-    expect(updatedSpecs[updatedSpecs.length - 1]!.text).toBe(
-      '这是一段非常长的测试标题用于验证截断',
-    );
+    const afterDisable = updatedSpecs[updatedSpecs.length - 1]!;
+    expect(afterDisable.text).toBe('这是一段非常长的测试标题用于验证原生省略');
+    expect(afterDisable.ellipsis).toBeUndefined();
+    expect(afterDisable.maxLines).toBeUndefined();
     expect(mock.getNodeVisual(wrapperNode)?.clip).toBe(ClipScope.None);
 
     app.unmount();
     flushDeferredDisposals();
-    expect(destroyedIds).toEqual([1]);
+    expect(destroyedIds).toEqual([1, 2]);
     assertZeroLeaks(mock);
 
-    // Explicit `clip: false` with `ellipsis: true` avoids wrapper node altogether
+    // 3. Explicit `maxLines: 2` and `clip: false` with `ellipsis: true` avoids wrapper node and forwards `maxLines: 2` faithfully.
     const appNoClip = mountLimApp(
       (s) =>
         Text(s, {
@@ -379,7 +312,10 @@ describe('Text ellipsis & truncateTextWithEllipsis', () => {
         }),
       { viewport: 0, root },
     );
-    expect(boundSpecs[boundSpecs.length - 1]!.text).toBe('一二三\n四五六…');
+    const lastSpec = boundSpecs[boundSpecs.length - 1]!;
+    expect(lastSpec.text).toBe('一二三\n四五六\n七八九');
+    expect(lastSpec.ellipsis).toBe('…');
+    expect(lastSpec.maxLines).toBe(2);
     expect(mock.core.engine.children(mock.core.engine.children(root)[0]!)).toHaveLength(0);
     appNoClip.unmount();
     flushDeferredDisposals();
@@ -683,13 +619,23 @@ describe('Tabs, SegmentedControl, and createTabContentFade', () => {
     expect(containerStyle.size.height).toEqual(mock.core.taffy.Dimension.length(40));
 
     const containerVis = mock.getNodeVisual(container)!;
-    expect(containerVis.shape?.kind).toBe(NodeShapeKind.RRect);
+    expect(containerVis.shape).toEqual({ kind: NodeShapeKind.SelfRRect, radius: 12 });
     expect(firstShapeColor(containerVis.underlay)).toEqual(color4f(LIGHT_PALETTE.soft));
+    expect((containerVis.underlay?.[1] as ShapeDrawOp | undefined)?.geometry).toEqual({
+      kind: NodeShapeKind.SelfRRect,
+      radius: 12,
+      inset: 0.5,
+    });
 
     const [indicator, seg0, seg1, seg2] = mock.core.engine.children(container);
     const indVis = mock.getNodeVisual(indicator!)!;
-    expect(indVis.shape?.kind).toBe(NodeShapeKind.RRect);
+    expect(indVis.shape).toEqual({ kind: NodeShapeKind.SelfRRect, radius: 9 });
     expect(firstShapeColor(indVis.content)).toEqual(color4f(LIGHT_PALETTE.surface));
+    expect((indVis.content?.[1] as ShapeDrawOp | undefined)?.geometry).toEqual({
+      kind: NodeShapeKind.SelfRRect,
+      radius: 9,
+      inset: 0.5,
+    });
 
     // Click third segment -> slides to tx = 200 with zero style reflow
     const indStyleCallsBefore = mock.setStyleCalls.get(indicator!)?.length ?? 0;
@@ -776,16 +722,24 @@ describe('Badge and Chip primitives', () => {
     );
 
     const badgeNode = mock.core.engine.children(root)[0]!;
-    // Overlay tone uses #0e0f12b8 bg + #ffffff text, and renders numeric `0`
+    // Overlay tone uses #0e0f12b8 bg + #ffffff text, SelfRRect(6), and renders numeric `0`
+    expect(mock.getNodeVisual(badgeNode)?.shape).toEqual({
+      kind: NodeShapeKind.SelfRRect,
+      radius: 6,
+    });
     expect(firstShapeColor(mock.getNodeVisual(badgeNode)?.underlay)).toEqual(color4f('#0e0f12b8'));
     expect(boundSpecs[0]!.text).toBe('0');
     expect(boundSpecs[0]!.color).toEqual(color4f('#ffffff'));
 
-    // Switch to accent tone & dark palette
+    // Switch to accent tone & dark palette -> capsule SelfRRect(9999)
     batch(() => {
       toneSig('accent');
       textSig('99+');
       paletteSig(DARK_PALETTE);
+    });
+    expect(mock.getNodeVisual(badgeNode)?.shape).toEqual({
+      kind: NodeShapeKind.SelfRRect,
+      radius: 9999,
     });
     expect(firstShapeColor(mock.getNodeVisual(badgeNode)?.underlay)).toEqual(
       color4f(DARK_PALETTE.cta),
@@ -846,9 +800,14 @@ describe('Badge and Chip primitives', () => {
     expect(outerStyle.minSize.height).toEqual(mock.core.taffy.Dimension.length(44));
 
     const pillNode = mock.core.engine.children(outerNode)[0]!;
-    expect(firstShapeColor(mock.getNodeVisual(pillNode)?.underlay)).toEqual(
-      color4f(LIGHT_PALETTE.soft),
-    );
+    const pillVis = mock.getNodeVisual(pillNode)!;
+    expect(pillVis.shape).toEqual({ kind: NodeShapeKind.SelfRRect, radius: 9999 });
+    expect((pillVis.underlay?.[1] as ShapeDrawOp | undefined)?.geometry).toEqual({
+      kind: NodeShapeKind.SelfRRect,
+      radius: 9999,
+      inset: 0.5,
+    });
+    expect(firstShapeColor(pillVis.underlay)).toEqual(color4f(LIGHT_PALETTE.soft));
     expect(a11yNodes.get(outerNode)).toMatchObject({
       role: A11yRole.Button,
       label: '热门',

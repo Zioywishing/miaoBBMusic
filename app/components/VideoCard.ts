@@ -13,8 +13,6 @@ import {
   Show,
   computed,
   fixed,
-  signal,
-  watch,
   type Accessor,
   type LimChild,
   type Scope,
@@ -22,7 +20,6 @@ import {
 import {
   ClipScope,
   HitMode,
-  engine,
   taffy,
   type DrawOp,
   type NodeHandle,
@@ -37,7 +34,7 @@ import {
   type InteractionRegistry,
   type PointerDetail,
 } from '@lim/signals-widgets';
-import { observeNodeLayout } from '../native/layoutMeasure';
+import { measureAnchorRect } from '../native/measureAnchor';
 import { createTactileScale } from '../native/motion';
 import { SCALE } from '../theme/motion';
 import { RADIUS, TYPOGRAPHY, color4f, type ThemePalette } from '../theme/tokens';
@@ -178,60 +175,6 @@ export function computeVideoCardHeight(
   return safeWidth * COVER_ASPECT_RATIO + VIDEO_CARD_CAPTION_HEIGHT + extra;
 }
 
-function resolveAnchorRect(
-  handle: NodeHandle | null,
-  pointer: PointerDetail | null | undefined,
-  fallbackWidth: number,
-  fallbackHeight: number,
-): VideoCardAnchorRect {
-  if (handle !== null) {
-    const eng = engine();
-    try {
-      const vp = eng.nodeViewport(handle);
-      const world = eng.withSpatial(vp, (snap) =>
-        snap.contains(handle) ? snap.worldRect(handle) : null,
-      );
-      if (world !== null && (world.width > 0 || world.height > 0)) {
-        return {
-          x: world.x,
-          y: world.y,
-          width: world.width,
-          height: world.height,
-        };
-      }
-    } catch {
-      // Fallback below when spatial snapshot is unavailable.
-    }
-    try {
-      const rect = eng.layout(handle);
-      if (rect.width > 0 || rect.height > 0) {
-        return {
-          x: rect.x,
-          y: rect.y,
-          width: rect.width,
-          height: rect.height,
-        };
-      }
-    } catch {
-      // Fallback to pointer coordinates below.
-    }
-  }
-  if (pointer?.viewportPos !== undefined) {
-    return {
-      x: pointer.viewportPos[0],
-      y: pointer.viewportPos[1],
-      width: 1,
-      height: 1,
-    };
-  }
-  return {
-    x: 0,
-    y: 0,
-    width: fallbackWidth,
-    height: fallbackHeight,
-  };
-}
-
 interface CoverBadgeOptions {
   readonly inset: Accessor<TaffyStyle['inset']>;
   readonly padding: SpacingInput;
@@ -240,31 +183,22 @@ interface CoverBadgeOptions {
   readonly fontWeight?: number | undefined;
 }
 
+const COVER_BADGE_VISUAL = fixed<VisualSpec>({
+  shape: { kind: 'SelfRRect', radius: BADGE_RADIUS },
+  hit: HitMode.IgnoreSubtree,
+  underlay: [
+    {
+      op: 'shape',
+      paint: {
+        color: BADGE_SHADE,
+        antiAlias: true,
+      },
+    },
+  ],
+});
+
 function CoverBadge(scope: Scope, opts: CoverBadgeOptions): LimChild {
   const t = taffy();
-  const measured = signal<{ readonly width: number; readonly height: number } | null>(null);
-  let mountedHandle: NodeHandle | null = null;
-
-  let unobserveBadge: (() => void) | undefined;
-  const measureNode = (handle: NodeHandle): void => {
-    unobserveBadge?.();
-    unobserveBadge = observeNodeLayout(handle, (box) => {
-      const prev = measured();
-      if (
-        prev === null ||
-        Math.abs(prev.width - box.width) > 0.25 ||
-        Math.abs(prev.height - box.height) > 0.25
-      ) {
-        measured(box);
-      }
-    });
-  };
-
-  watch(scope, opts.text, () => {
-    if (mountedHandle !== null) {
-      measureNode(mountedHandle);
-    }
-  });
 
   const badgeStyle = computed<TaffyStyleFull>(() => {
     const st = t.Style.default();
@@ -287,45 +221,10 @@ function CoverBadge(scope: Scope, opts: CoverBadgeOptions): LimChild {
     return st;
   });
 
-  const badgeVisual = computed<VisualSpec>(() => {
-    const box = measured();
-    const shape: NodeShape =
-      box !== null && box.width > 0 && box.height > 0
-        ? {
-            kind: 'RRect',
-            rect: { x: 0, y: 0, width: box.width, height: box.height },
-            radius: BADGE_RADIUS,
-          }
-        : { kind: 'SelfBox' };
-    return {
-      shape,
-      hit: HitMode.IgnoreSubtree,
-      underlay: [
-        {
-          op: 'shape',
-          paint: {
-            color: BADGE_SHADE,
-            antiAlias: true,
-          },
-        },
-      ],
-    };
-  });
-
   return LimNode(
     {
       style: badgeStyle,
-      visual: badgeVisual,
-      onMountNode: (handle) => {
-        mountedHandle = handle;
-        measureNode(handle);
-      },
-      onUnmountNode: () => {
-        unobserveBadge?.();
-        unobserveBadge = undefined;
-        mountedHandle = null;
-        measured(null);
-      },
+      visual: COVER_BADGE_VISUAL,
     },
     ...(opts.icon !== undefined
       ? [
@@ -419,12 +318,20 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
     ...(props.onContextMenu !== undefined
       ? {
           onContextMenu: (handle: NodeHandle, pointer: PointerDetail) => {
-            props.onContextMenu?.(resolveAnchorRect(handle, pointer, cardWidth(), totalHeight()));
+            props.onContextMenu?.(
+              measureAnchorRect(handle, pointer, {
+                fallbackWidth: cardWidth(),
+                fallbackHeight: totalHeight(),
+              }),
+            );
           },
           onLongPress: (pointer: PointerDetail) => {
             if (cancelledByScroll) return;
             props.onContextMenu?.(
-              resolveAnchorRect(cardHandle, pointer, cardWidth(), totalHeight()),
+              measureAnchorRect(cardHandle, pointer, {
+                fallbackWidth: cardWidth(),
+                fallbackHeight: totalHeight(),
+              }),
             );
           },
         }
@@ -663,7 +570,10 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
           const moreInteractive = useInteractive(moreScope, props.interactions, {
             onClick: (btnHandle, pointer) => {
               props.onContextMenu?.(
-                resolveAnchorRect(btnHandle, pointer, MORE_BUTTON_SIZE, MORE_BUTTON_SIZE),
+                measureAnchorRect(btnHandle, pointer, {
+                  fallbackWidth: MORE_BUTTON_SIZE,
+                  fallbackHeight: MORE_BUTTON_SIZE,
+                }),
               );
             },
             trackPress: true,

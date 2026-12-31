@@ -188,12 +188,14 @@ export function GlassSurface(
   };
 
   // Phase 2 (`Reactive`): strictly runs AFTER `removeNode` (Phase 1b) and strictly BEFORE
-  // `destroyEffects` (`Effect`) and `destroySlot` (`Slot`).
+  // `destroyEffects` (`Effect`) and `destroySlot` (`Slot`). Preserve `activeLiquidFilter` on
+  // failure so subsequent retries via `scope.dispose()` / `flushDeferredDisposals()` succeed.
   scope.onResourceDispose(NativeResourcePhase.Reactive, () => {
     if (activeLiquidFilter !== null) {
       const prev = activeLiquidFilter;
-      activeLiquidFilter = null;
       skia().destroyReactive(prev);
+      activeLiquidFilter = null;
+      liquidFilterSig(null);
     }
   });
 
@@ -259,9 +261,9 @@ export function GlassSurface(
       const retireActive = (): void => {
         if (activeLiquidFilter !== null) {
           const prev = activeLiquidFilter;
-          activeLiquidFilter = null;
           liquidFilterSig(null);
           deferDisposeReactive(prev);
+          activeLiquidFilter = null;
         }
       };
 

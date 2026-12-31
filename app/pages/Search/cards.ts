@@ -1,7 +1,7 @@
 /**
  * Pure TS Signals result cards, direct-jump preview, and jump-free skeletons for the Search page.
  *
- * All layouts strictly use Taffy Flex/Grid + `observeNodeLayout` auto-radius (zero manual
+ * All layouts strictly use Taffy Flex/Grid + `NodeShape::SelfRRect` auto-radius (zero manual
  * document-flow coordinate math) and forward `mediaKey` to `<Image>` / `<VideoCard>` for
  * shared cover hero transitions.
  */
@@ -16,7 +16,6 @@ import {
   createShaderPaint,
   createSlot,
   fixed,
-  signal,
   untrack,
   watch,
   type Accessor,
@@ -30,7 +29,6 @@ import {
   taffy,
   type Color4f,
   type DrawOp,
-  type NodeHandle,
   type NodeShape,
   type TaffyStyle,
   type VisualSpec,
@@ -61,7 +59,6 @@ import type {
   SearchTabId,
   SearchUserItemProjection,
 } from '../../contracts/m3';
-import { observeNodeLayout } from '../../native/layoutMeasure';
 import { createClockController, createTactileScale } from '../../native/motion';
 import { SCALE } from '../../theme/motion';
 import {
@@ -280,7 +277,6 @@ function liveIndicatorHex(dark: boolean): string {
 }
 
 function buildRoundedPanelVisual(opts: {
-  readonly box: { readonly width: number; readonly height: number } | null;
   readonly radius: number;
   readonly fillColor: Color4f;
   readonly borderColor?: Color4f | undefined;
@@ -289,16 +285,8 @@ function buildRoundedPanelVisual(opts: {
   readonly transform?: VisualSpec['transform'];
   readonly clip?: VisualSpec['clip'];
 }): VisualSpec {
-  const hasBounds = opts.box !== null && opts.box.width > 0 && opts.box.height > 0;
-  const r = hasBounds ? Math.min(opts.radius, opts.box!.width * 0.5, opts.box!.height * 0.5) : 0;
   const shape: NodeShape =
-    hasBounds && r > 0
-      ? {
-          kind: 'RRect',
-          rect: { x: 0, y: 0, width: opts.box!.width, height: opts.box!.height },
-          radius: r,
-        }
-      : { kind: 'SelfBox' };
+    opts.radius > 0 ? { kind: 'SelfRRect', radius: opts.radius } : { kind: 'SelfBox' };
 
   const underlay: DrawOp[] = [
     {
@@ -308,38 +296,16 @@ function buildRoundedPanelVisual(opts: {
   ];
 
   if (opts.borderColor !== undefined) {
-    const strokePaint = {
-      style: 'Stroke' as const,
-      strokeWidth: 1,
-      color: opts.borderColor,
-      antiAlias: true,
-    };
-    if (hasBounds && opts.box!.width > 1 && opts.box!.height > 1) {
-      const strokeGeom: NodeShape =
-        r > 0
-          ? {
-              kind: 'RRect',
-              rect: {
-                x: 0.5,
-                y: 0.5,
-                width: opts.box!.width - 1,
-                height: opts.box!.height - 1,
-              },
-              radius: Math.max(0, r - 0.5),
-            }
-          : {
-              kind: 'Rect',
-              rect: {
-                x: 0.5,
-                y: 0.5,
-                width: opts.box!.width - 1,
-                height: opts.box!.height - 1,
-              },
-            };
-      underlay.push({ op: 'shape', geometry: strokeGeom, paint: strokePaint });
-    } else {
-      underlay.push({ op: 'shape', paint: strokePaint });
-    }
+    underlay.push({
+      op: 'shape',
+      geometry: { kind: 'SelfRRect', radius: Math.max(0, opts.radius), inset: 0.5 },
+      paint: {
+        style: 'Stroke',
+        strokeWidth: 1,
+        color: opts.borderColor,
+        antiAlias: true,
+      },
+    });
   }
 
   return {
@@ -349,33 +315,6 @@ function buildRoundedPanelVisual(opts: {
     ...(opts.transform !== undefined ? { transform: opts.transform } : {}),
     underlay,
     ...(opts.pressed ? { layer: { opacity: 0.88 } } : {}),
-  };
-}
-
-function useMeasuredBox() {
-  const box = signal<{ readonly width: number; readonly height: number } | null>(null);
-  let unobserve: (() => void) | undefined;
-
-  return {
-    box,
-    onMountNode(handle: NodeHandle): void {
-      unobserve?.();
-      unobserve = observeNodeLayout(handle, (next) => {
-        const prev = box();
-        if (
-          prev === null ||
-          Math.abs(prev.width - next.width) > 0.25 ||
-          Math.abs(prev.height - next.height) > 0.25
-        ) {
-          box(next);
-        }
-      });
-    },
-    onUnmountNode(): void {
-      unobserve?.();
-      unobserve = undefined;
-      box(null);
-    },
   };
 }
 
@@ -453,8 +392,6 @@ export interface DirectJumpCardProps {
 
 export function DirectJumpCard(scope: Scope, props: DirectJumpCardProps): LimChild {
   const t = taffy();
-  const barMeasure = useMeasuredBox();
-  const hintMeasure = useMeasuredBox();
 
   const resolvedLabel = computed<string>(() => {
     const cur = props.jump();
@@ -524,7 +461,6 @@ export function DirectJumpCard(scope: Scope, props: DirectJumpCardProps): LimChi
         const hovered = !busy && !props.reduced() && barInteractive.hovered();
         const pressed = !busy && barInteractive.pressed();
         return buildRoundedPanelVisual({
-          box: barMeasure.box(),
           radius: 12,
           fillColor: color4f(hovered ? p.hover : p.surface),
           borderColor: color4f(hovered ? p.strong : p.line),
@@ -533,8 +469,6 @@ export function DirectJumpCard(scope: Scope, props: DirectJumpCardProps): LimChi
         });
       },
       attach: barInteractive.attach,
-      onMountNode: barMeasure.onMountNode,
-      onUnmountNode: barMeasure.onUnmountNode,
     },
     Show({
       when: leadingKind,
@@ -599,17 +533,12 @@ export function DirectJumpCard(scope: Scope, props: DirectJumpCardProps): LimChi
         }),
         visual: (): VisualSpec => {
           const p = props.palette();
-          const box = hintMeasure.box();
-          const r = box !== null && box.height > 0 ? box.height * 0.5 : 11;
           return buildRoundedPanelVisual({
-            box,
-            radius: r,
+            radius: 9999,
             fillColor: color4f(p.soft),
             hit: HitMode.IgnoreSubtree,
           });
         },
-        onMountNode: hintMeasure.onMountNode,
-        onUnmountNode: hintMeasure.onUnmountNode,
       },
       Text(scope, {
         text: resolvedHint,
@@ -624,9 +553,6 @@ export function DirectJumpCard(scope: Scope, props: DirectJumpCardProps): LimChi
   const errorBanner = Show({
     when: errorText,
     children: (errScope, message) => {
-      const errMeasure = useMeasuredBox();
-      const retryMeasure = useMeasuredBox();
-
       const retryInteractive = useInteractive(errScope, props.interactions, {
         onClick: () => {
           if (props.onRetry !== undefined) {
@@ -659,15 +585,12 @@ export function DirectJumpCard(scope: Scope, props: DirectJumpCardProps): LimChi
           visual: (): VisualSpec => {
             const p = props.palette();
             return buildRoundedPanelVisual({
-              box: errMeasure.box(),
               radius: 10,
               fillColor: color4f(p.danger, p.dark ? 33 / 255 : 23 / 255),
               borderColor: color4f(p.danger, 61 / 255),
               hit: HitMode.PassThroughSelf,
             });
           },
-          onMountNode: errMeasure.onMountNode,
-          onUnmountNode: errMeasure.onUnmountNode,
         },
         Text(errScope, {
           text: message,
@@ -697,12 +620,9 @@ export function DirectJumpCard(scope: Scope, props: DirectJumpCardProps): LimChi
             }),
             visual: (): VisualSpec => {
               const p = props.palette();
-              const box = retryMeasure.box();
-              const r = box !== null && box.height > 0 ? box.height * 0.5 : 16;
               const hovered = !props.reduced() && retryInteractive.hovered();
               return buildRoundedPanelVisual({
-                box,
-                radius: r,
+                radius: 9999,
                 fillColor: color4f(p.danger, hovered ? 36 / 255 : 0),
                 borderColor: color4f(p.danger, 71 / 255),
                 hit: HitMode.Auto,
@@ -710,8 +630,6 @@ export function DirectJumpCard(scope: Scope, props: DirectJumpCardProps): LimChi
               });
             },
             attach: retryInteractive.attach,
-            onMountNode: retryMeasure.onMountNode,
-            onUnmountNode: retryMeasure.onUnmountNode,
           },
           Text(errScope, {
             text: fixed('重试'),
@@ -762,9 +680,6 @@ function formatUserStats(user: SearchUserItemProjection): string {
 
 export function SearchUserCard(scope: Scope, props: SearchUserCardProps): LimChild {
   const t = taffy();
-  const cardMeasure = useMeasuredBox();
-  const followMeasure = useMeasuredBox();
-  const liveBadgeMeasure = useMeasuredBox();
 
   const isSmall = computed(() => props.viewportWidth() <= 420);
   const isMobile = computed(() => props.viewportWidth() <= SEARCH_LIVE_MOBILE_BREAKPOINT);
@@ -845,7 +760,6 @@ export function SearchUserCard(scope: Scope, props: SearchUserCardProps): LimChi
         const p = props.palette();
         const hovered = !props.reduced() && cardInteractive.hovered();
         return buildRoundedPanelVisual({
-          box: cardMeasure.box(),
           radius: 12,
           fillColor: color4f(hovered ? p.hover : p.surface),
           borderColor: color4f(hovered ? p.strong : p.line),
@@ -854,8 +768,6 @@ export function SearchUserCard(scope: Scope, props: SearchUserCardProps): LimChi
         });
       },
       attach: cardInteractive.attach,
-      onMountNode: cardMeasure.onMountNode,
-      onUnmountNode: cardMeasure.onUnmountNode,
     },
     Avatar(scope, {
       size: avatarSize,
@@ -912,18 +824,12 @@ export function SearchUserCard(scope: Scope, props: SearchUserCardProps): LimChi
                     bottom: t.LengthPercentage.length(1.5),
                   },
                 }),
-                visual: (): VisualSpec => {
-                  const box = liveBadgeMeasure.box();
-                  const r = box !== null && box.height > 0 ? box.height * 0.5 : 10;
-                  return buildRoundedPanelVisual({
-                    box,
-                    radius: r,
+                visual: (): VisualSpec =>
+                  buildRoundedPanelVisual({
+                    radius: 9999,
                     fillColor: color4f(props.palette().soft),
                     hit: HitMode.IgnoreSubtree,
-                  });
-                },
-                onMountNode: liveBadgeMeasure.onMountNode,
-                onUnmountNode: liveBadgeMeasure.onUnmountNode,
+                  }),
               },
               LimNode({
                 style: fixed<TaffyStyle>({
@@ -1003,9 +909,6 @@ export function SearchUserCard(scope: Scope, props: SearchUserCardProps): LimChi
         visual: (): VisualSpec => {
           const p = props.palette();
           const u = props.user();
-          const box = followMeasure.box();
-          const h = followButtonHeight();
-          const r = box !== null && box.height > 0 ? box.height * 0.5 : h * 0.5;
           const hovered = !u.followPending && !props.reduced() && followInteractive.hovered();
           const bgHex = u.following
             ? hovered
@@ -1017,8 +920,7 @@ export function SearchUserCard(scope: Scope, props: SearchUserCardProps): LimChi
                 : '#2a2d35'
               : p.cta;
           return buildRoundedPanelVisual({
-            box,
-            radius: r,
+            radius: 9999,
             fillColor: color4f(bgHex),
             borderColor: u.following ? color4f(hovered ? p.strong : p.line) : undefined,
             hit: HitMode.Auto,
@@ -1026,8 +928,6 @@ export function SearchUserCard(scope: Scope, props: SearchUserCardProps): LimChi
           });
         },
         attach: followInteractive.attach,
-        onMountNode: followMeasure.onMountNode,
-        onUnmountNode: followMeasure.onUnmountNode,
       },
       Show({
         when: () => props.user().followPending,
@@ -1070,9 +970,6 @@ export interface SearchPgcCardProps {
 
 export function SearchPgcCard(scope: Scope, props: SearchPgcCardProps): LimChild {
   const t = taffy();
-  const cardMeasure = useMeasuredBox();
-  const scoreMeasure = useMeasuredBox();
-  const badgeMeasure = useMeasuredBox();
 
   const isCompact = computed(() => props.viewportWidth() <= 420);
   const dims = computed(() => posterDims(props.viewportWidth()));
@@ -1123,7 +1020,6 @@ export function SearchPgcCard(scope: Scope, props: SearchPgcCardProps): LimChild
         const p = props.palette();
         const hovered = !props.reduced() && interactive.hovered();
         return buildRoundedPanelVisual({
-          box: cardMeasure.box(),
           radius: 12,
           fillColor: color4f(hovered ? p.hover : p.surface),
           borderColor: color4f(hovered ? p.strong : p.line),
@@ -1132,8 +1028,6 @@ export function SearchPgcCard(scope: Scope, props: SearchPgcCardProps): LimChild
         });
       },
       attach: interactive.attach,
-      onMountNode: cardMeasure.onMountNode,
-      onUnmountNode: cardMeasure.onUnmountNode,
     },
     // 3:4 Vertical Poster with `film` fallback and `mediaKey` forwarded to `<Image>`
     LimNode(
@@ -1149,11 +1043,8 @@ export function SearchPgcCard(scope: Scope, props: SearchPgcCardProps): LimChild
           },
         }),
         visual: (): VisualSpec => {
-          const w = posterW();
-          const h = posterH();
           const p = props.palette();
           return buildRoundedPanelVisual({
-            box: { width: w, height: h },
             radius: 10,
             fillColor: color4f(p.soft),
             borderColor: color4f(p.line, 20 / 255),
@@ -1240,15 +1131,12 @@ export function SearchPgcCard(scope: Scope, props: SearchPgcCardProps): LimChild
                 visual: (): VisualSpec => {
                   const p = props.palette();
                   return buildRoundedPanelVisual({
-                    box: scoreMeasure.box(),
                     radius: 6,
                     fillColor: color4f(p.soft),
                     borderColor: color4f(p.line),
                     hit: HitMode.IgnoreSubtree,
                   });
                 },
-                onMountNode: scoreMeasure.onMountNode,
-                onUnmountNode: scoreMeasure.onUnmountNode,
               },
               Text(scoreScope, {
                 text: scoreStr,
@@ -1334,15 +1222,12 @@ export function SearchPgcCard(scope: Scope, props: SearchPgcCardProps): LimChild
                     visual: (): VisualSpec => {
                       const p = props.palette();
                       return buildRoundedPanelVisual({
-                        box: badgeMeasure.box(),
                         radius: 6,
                         fillColor: color4f(p.soft),
                         borderColor: color4f(p.line),
                         hit: HitMode.IgnoreSubtree,
                       });
                     },
-                    onMountNode: badgeMeasure.onMountNode,
-                    onUnmountNode: badgeMeasure.onUnmountNode,
                   },
                   Text(badgeScope, {
                     text: badgeText,
@@ -1514,12 +1399,9 @@ export function SearchLiveCard(scope: Scope, props: SearchLiveCardProps): LimChi
           },
         }),
         visual: (): VisualSpec => {
-          const w = coverW();
-          const h = coverH();
           const r = coverRadius();
           const p = props.palette();
           return buildRoundedPanelVisual({
-            box: { width: w, height: h },
             radius: r,
             fillColor: color4f(p.soft),
             borderColor: color4f(p.line, 20 / 255),
@@ -1789,7 +1671,6 @@ function UserSkeletonCard(
   palette: Accessor<ThemePalette>,
 ): LimChild {
   const t = taffy();
-  const cardMeasure = useMeasuredBox();
   const fill = () => color4f(palette().soft);
   const isSmall = computed(() => viewportWidth() <= 420);
   const avatar = computed(() => (isSmall() ? 42 : 48));
@@ -1821,15 +1702,12 @@ function UserSkeletonCard(
       visual: (): VisualSpec => {
         const p = propsPalette(palette);
         return buildRoundedPanelVisual({
-          box: cardMeasure.box(),
           radius: 12,
           fillColor: color4f(p.surface),
           borderColor: color4f(p.line),
           hit: HitMode.IgnoreSubtree,
         });
       },
-      onMountNode: cardMeasure.onMountNode,
-      onUnmountNode: cardMeasure.onUnmountNode,
     },
     Skeleton(scope, {
       width: avatar,
@@ -1869,7 +1747,6 @@ function PgcSkeletonCard(
   palette: Accessor<ThemePalette>,
 ): LimChild {
   const t = taffy();
-  const cardMeasure = useMeasuredBox();
   const fill = () => color4f(palette().soft);
   const dims = computed(() => posterDims(viewportWidth()));
 
@@ -1895,15 +1772,12 @@ function PgcSkeletonCard(
       visual: (): VisualSpec => {
         const p = palette();
         return buildRoundedPanelVisual({
-          box: cardMeasure.box(),
           radius: 12,
           fillColor: color4f(p.surface),
           borderColor: color4f(p.line),
           hit: HitMode.IgnoreSubtree,
         });
       },
-      onMountNode: cardMeasure.onMountNode,
-      onUnmountNode: cardMeasure.onUnmountNode,
     },
     Skeleton(scope, {
       width: () => dims().posterWidth,

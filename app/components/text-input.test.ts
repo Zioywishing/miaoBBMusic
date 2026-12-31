@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { ClipScope, DrawOpKind, PictureCmdOp } from '@lim/ui-core';
+import { ClipScope, DrawOpKind, NodeShapeKind, PictureCmdOp } from '@lim/ui-core';
 import type {
   LimCoreGlobal,
   Matrix3,
@@ -17,6 +17,7 @@ import {
 } from '@lim/signals-runtime';
 import { createStrictMockLimCore } from '../../lim/bindings/js/signals-runtime/tests/mockLimCore';
 import { createAppInteractions } from '../native/interactions';
+import { observedLayoutCount } from '../native/layoutMeasure';
 import {
   EMPTY_TEXT_EDIT_EFFECTS,
   clearTextInputHostListeners,
@@ -538,16 +539,31 @@ describe('<TextInput>', () => {
     const caretOpacitySlot = mock.getNodeVisual(caretLayer)?.layer?.opacity as SlotHandle<'scalar'>;
     expect(caretOpacitySlot).toBeDefined();
 
-    // Unfocused: caret opacity slot = 0, border strokeWidth = 1
+    // Unfocused: container uses SelfRRect + 0.5px inset stroke, only viewport observes layout
+    expect(observedLayoutCount()).toBe(1);
+    expect(mock.getNodeVisual(container)?.shape).toEqual({
+      kind: NodeShapeKind.SelfRRect,
+      radius: 10,
+    });
     expect(mock.core.engine.getSlot(caretOpacitySlot)).toBe(0);
     const unfocusedBorder = mock.getNodeVisual(container)?.underlay?.[1] as ShapeDrawOp | undefined;
+    expect(unfocusedBorder?.geometry).toEqual({
+      kind: NodeShapeKind.SelfRRect,
+      radius: 10,
+      inset: 0.5,
+    });
     expect(unfocusedBorder?.paint).toMatchObject({ style: 'Stroke', strokeWidth: 1 });
 
-    // Click container -> focuses input, border highlights to 1.5dp, caret opacity slot = 1
+    // Click container -> focuses input, border highlights to 1.5dp with 0.75px inset, caret opacity slot = 1
     interactions.bridge.dispatchNodeClick(container);
     expect(focusCount).toBe(1);
     expect(mock.core.engine.getSlot(caretOpacitySlot)).toBe(1);
     const focusedBorder = mock.getNodeVisual(container)?.underlay?.[1] as ShapeDrawOp | undefined;
+    expect(focusedBorder?.geometry).toEqual({
+      kind: NodeShapeKind.SelfRRect,
+      radius: 10,
+      inset: 0.75,
+    });
     expect(focusedBorder?.paint).toMatchObject({
       style: 'Stroke',
       strokeWidth: 1.5,

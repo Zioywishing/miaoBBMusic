@@ -59,7 +59,12 @@ import {
   type TextEditingSnapshot,
   type TextInputHostFocusOptions,
 } from '../../native/textInput';
-import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
+import {
+  UI_INTENT_LIMITS,
+  setTestUiIntentSink,
+  type UiIntent,
+  type UiIntentEmitResult,
+} from '../../native/uiIntents';
 import { DEFAULT_FAVORITES_TOP_TABS, createFavoritesStore } from '../../stores/favorites';
 import { DARK_PALETTE, LIGHT_PALETTE, color4f, edgeMargin } from '../../theme/tokens';
 import {
@@ -869,7 +874,12 @@ describe('createFavoritesStore', () => {
     // Optimistic toggle
     store.pickerToggle(1);
     expect(store.pickerRows()[1]?.checked).toBe(true);
-    expect(emitted[0]).toEqual({ kind: 'favoritesAction', op: 'pickerToggle', index: 1 });
+    expect(emitted[0]).toEqual({
+      kind: 'favoritesAction',
+      op: 'pickerToggle',
+      index: 1,
+      id: 'pick-2',
+    });
 
     // Disabled row ignores toggle
     store.pickerToggle(2);
@@ -920,7 +930,12 @@ describe('createFavoritesStore', () => {
     expect(emitted.length).toBe(0);
 
     store.removeVideo(0);
-    expect(emitted[0]).toEqual({ kind: 'favoritesAction', op: 'removeVideo', index: 0 });
+    expect(emitted[0]).toEqual({
+      kind: 'favoritesAction',
+      op: 'removeVideo',
+      index: 0,
+      id: 'BV1fav0',
+    });
 
     store.sync(
       makeProjection({
@@ -969,6 +984,64 @@ describe('createFavoritesStore', () => {
     ]);
     store.sync(makeProjection({ mode: 'cloud' }), null);
     expect(store.loadFailure()).toBeNull();
+  });
+
+  test('emits stable id for removeVideo/pickerToggle and handles long CJK queries & TOO_LONG without throwing', () => {
+    const emitted: UiIntent[] = [];
+    const store = createFavoritesStore(
+      makeProjection({
+        mode: 'local',
+        local: makeLocalProjection({
+          videos: [
+            makeVideo(0, { id: 'BV1NEW', canRemove: true }),
+            makeVideo(1, { id: 'BV1TARGET', canRemove: true }),
+          ],
+        }),
+      }),
+      (i) => emitted.push(i),
+    );
+
+    // Explicit stable id lookup resolves item even when index drifted.
+    store.removeVideo(0, 'BV1TARGET');
+    expect(emitted[0]).toEqual({
+      kind: 'favoritesAction',
+      op: 'removeVideo',
+      index: 1,
+      id: 'BV1TARGET',
+    });
+
+    // 120 Chinese chars (360 UTF-8 bytes > legacy 256-byte limit) emits intact.
+    const cjk120 = '收'.repeat(120);
+    store.setLocalQuery(cjk120);
+    expect(store.localQuery()).toBe(cjk120);
+    expect(emitted[1]).toEqual({
+      kind: 'favoritesAction',
+      op: 'setLocalQuery',
+      query: cjk120,
+    });
+
+    // 600 Chinese chars (> 512 Unicode char cap) clamps cleanly without throwing.
+    const cjk600 = '藏'.repeat(600);
+    store.setLocalQuery(cjk600);
+    expect(store.localQuery()).toBe('藏'.repeat(UI_INTENT_LIMITS.localQuery));
+    expect(emitted[2]).toEqual({
+      kind: 'favoritesAction',
+      op: 'setLocalQuery',
+      query: '藏'.repeat(UI_INTENT_LIMITS.localQuery),
+    });
+
+    // Cloud keyword + simulated TOO_LONG bridge response rolls back optimistic override gracefully.
+    const cloudStore = createFavoritesStore(
+      makeProjection({ mode: 'cloud', cloud: makeCloudProjection({ keyword: '原始' }) }),
+      (): UiIntentEmitResult => ({
+        ok: false,
+        code: 'TOO_LONG',
+        field: 'keyword',
+        maxChars: UI_INTENT_LIMITS.cloudKeyword,
+      }),
+    );
+    expect(() => cloudStore.setCloudKeyword(cjk120)).not.toThrow();
+    expect(cloudStore.cloudKeyword()).toBe('原始');
   });
 });
 
@@ -1148,7 +1221,12 @@ describe('FavoritesView — Local mode', () => {
     expect(h.intents).toContainEqual(
       expect.objectContaining({ kind: 'favoritesAction', op: 'openVideoMenu', index: 0 }),
     );
-    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'removeVideo', index: 2 });
+    expect(h.intents).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'removeVideo',
+      index: 2,
+      id: 'BV1fav2',
+    });
 
     // Empty filtered state renders 清除筛选 button
     store.sync(
@@ -1458,7 +1536,12 @@ describe('FavoritesView — Picker mode', () => {
     // Toggle unchecked row -> optimistic selected becomes true
     const rowNode = h.clickA11y('私密收藏夹');
     expect(h.a11yNodes.get(rowNode)?.selected).toBe(true);
-    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'pickerToggle', index: 1 });
+    expect(h.intents).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'pickerToggle',
+      index: 1,
+      id: 'pick-2',
+    });
 
     h.clickA11y('完成');
     h.clickA11y('取消');
@@ -1482,7 +1565,12 @@ describe('FavoritesView — Picker mode', () => {
     expect(h.findA11yNodes((spec) => spec.role === A11yRole.Tab).length).toBe(0);
     expect(h.findA11yNodes((spec) => spec.label === '取消').length).toBe(0);
     h.clickA11y('默认收藏夹');
-    expect(h.intents).toContainEqual({ kind: 'favoritesAction', op: 'pickerToggle', index: 0 });
+    expect(h.intents).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'pickerToggle',
+      index: 0,
+      id: 'pick-1',
+    });
 
     // Error state with 重试 button
     store.sync(

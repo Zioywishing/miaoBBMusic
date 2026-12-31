@@ -5,7 +5,6 @@ import {
   createSlot,
   fixed,
   readProp,
-  signal,
   untrack,
   watch,
   type Accessor,
@@ -21,7 +20,6 @@ import {
   taffy,
   type Color4f,
   type DrawOp,
-  type NodeHandle,
   type NodeShape,
   type TaffyStyle,
   type VisualSpec,
@@ -50,7 +48,6 @@ import {
 import { normalizeLoadFailure, type LoadFailure } from '../../contracts/loadFailure';
 import type { DownloadItemProjection, DownloadsProjection, M2PageFrame } from '../../contracts/m2';
 import type { PageInput } from '../../contracts/sections';
-import { observeNodeLayout } from '../../native/layoutMeasure';
 import { createElasticController, createSpringController } from '../../native/motion';
 import { emitUiIntent } from '../../native/uiIntents';
 import {
@@ -277,7 +274,6 @@ interface CapsulePillProps {
 
 function CapsulePillButton(scope: Scope, props: CapsulePillProps): LimChild {
   const t = taffy();
-  const measured = signal<{ readonly width: number; readonly height: number } | null>(null);
   const isDisabled = (): boolean => props.disabled?.() === true;
 
   const interactive = useInteractive(scope, props.interactions, {
@@ -321,22 +317,9 @@ function CapsulePillButton(scope: Scope, props: CapsulePillProps): LimChild {
 
   const visual = (): VisualSpec => {
     const p = props.palette();
-    const h = props.height();
     const disabled = isDisabled();
     const pressed = !disabled && interactive.pressed();
     const hovered = !disabled && !props.reduced() && interactive.hovered();
-    const box = measured();
-    const hasBounds = box !== null && box.width > 0 && box.height > 0;
-    const w = hasBounds ? box.width : 0;
-    const resolvedH = hasBounds ? box.height : h;
-    const radius = resolvedH * 0.5;
-    const shape: NodeShape = hasBounds
-      ? {
-          kind: 'RRect',
-          rect: { x: 0, y: 0, width: w, height: resolvedH },
-          radius,
-        }
-      : { kind: 'SelfBox' };
 
     const bgColor: Color4f =
       props.tone === 'dangerSoft'
@@ -353,14 +336,10 @@ function CapsulePillButton(scope: Scope, props: CapsulePillProps): LimChild {
         : color4f(hovered ? p.hover : p.soft);
 
     const underlay: DrawOp[] = [{ op: 'shape', paint: { color: bgColor, antiAlias: true } }];
-    if (props.tone === 'soft' && hasBounds && w > 1 && resolvedH > 1) {
+    if (props.tone === 'soft') {
       underlay.push({
         op: 'shape',
-        geometry: {
-          kind: 'RRect',
-          rect: { x: 0.5, y: 0.5, width: w - 1, height: resolvedH - 1 },
-          radius: Math.max(0, radius - 0.5),
-        },
+        geometry: { kind: 'SelfRRect', radius: 9999, inset: 0.5 },
         paint: {
           style: 'Stroke',
           strokeWidth: 1,
@@ -371,7 +350,7 @@ function CapsulePillButton(scope: Scope, props: CapsulePillProps): LimChild {
     }
 
     const spec: VisualSpec = {
-      shape,
+      shape: { kind: 'SelfRRect', radius: 9999 },
       hit: HitMode.Auto,
       underlay,
     };
@@ -383,32 +362,11 @@ function CapsulePillButton(scope: Scope, props: CapsulePillProps): LimChild {
     return spec;
   };
 
-  let unobservePill: (() => void) | undefined;
-  const onMountNode = (handle: NodeHandle): void => {
-    unobservePill?.();
-    unobservePill = observeNodeLayout(handle, (box) => {
-      const prev = measured();
-      if (
-        prev === null ||
-        Math.abs(prev.width - box.width) > 0.25 ||
-        Math.abs(prev.height - box.height) > 0.25
-      ) {
-        measured(box);
-      }
-    });
-  };
-
   return LimNode(
     {
       style,
       visual,
       attach: interactive.attach,
-      onMountNode,
-      onUnmountNode: () => {
-        unobservePill?.();
-        unobservePill = undefined;
-        measured(null);
-      },
     },
     Text(scope, {
       text: props.label,

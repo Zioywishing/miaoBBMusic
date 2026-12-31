@@ -6,6 +6,8 @@ import {
   type Matrix3,
   type NodeHandle,
   type TaffyStyleFull,
+  type Vec2,
+  type Vec4,
 } from '@lim/ui-core';
 import {
   batch,
@@ -18,10 +20,18 @@ import {
 import type { LimTextGlobal, StandardInteractionBridge } from '@lim/signals-widgets';
 import { createStrictMockLimCore } from '../../lim/bindings/js/signals-runtime/tests/mockLimCore';
 import { createAppInteractions } from '../native/interactions';
+import {
+  clearMotionSettledListeners,
+  dispatchMotionSettledEvents,
+  resetMockTweens,
+  stepMockTweens,
+  type LimMotionGlobal,
+} from '../native/motion';
 import type { LimScrollGlobal, ScrollCreateConfig } from '../native/scroll';
 import { setTestUiIntentSink, type UiIntent } from '../native/uiIntents';
-import { DURATION, easeCurve } from '../theme/motion';
+import { easeCurve } from '../theme/motion';
 import { DARK_PALETTE, LIGHT_PALETTE, RADIUS, color4f } from '../theme/tokens';
+import type { DialogBounds } from '../components/Dialog';
 import { Menu, type MenuHandle, type MenuItemSpec, type MenuKind } from '../components/Menu';
 import {
   ModalSheet,
@@ -37,10 +47,12 @@ import {
 } from '../components/Popover';
 import { Text } from '../components/Text';
 import { GlobalMenu, type GlobalMenuHandle, type GlobalMenuState } from './GlobalMenu';
+import { createShell, type LegacyOverlayPayload, type ShellState } from './Shell';
 import { UpdateModal, type UpdateModalHandle, type UpdateModalState } from './UpdateModal';
 
 interface TestGlobals {
   __lim_core?: LimCoreGlobal | undefined;
+  __lim_motion?: LimMotionGlobal | undefined;
   __lim_scroll?: LimScrollGlobal | undefined;
   __lim_interactions?: StandardInteractionBridge | undefined;
   __lim_text?: LimTextGlobal | undefined;
@@ -90,8 +102,175 @@ function dp(px: number): number {
   return Math.trunc(px * 64) / 64;
 }
 
+function baseShellState(overrides: Partial<ShellState> = {}): ShellState {
+  return {
+    w: 1280,
+    h: 800,
+    dpr: 2,
+    top: 44,
+    bottom: 0,
+    mini: 0,
+    route: 'home',
+    params: null,
+    settings: {},
+    systemDark: false,
+    fullscreen: false,
+    reduced: false,
+    loading: false,
+    ...overrides,
+  };
+}
+
+function installFakeHostMotion() {
+  let nextId = 1;
+  let nextRunId = 1;
+  const scalarState = new Map<
+    number,
+    { value: number; target: number; active: boolean; runId: number }
+  >();
+  const matrixState = new Map<
+    number,
+    { value: Vec4; target: Vec4; pivot: Vec2; active: boolean; runId: number }
+  >();
+  const startedScalarRuns: { controllerId: number; runId: number; target: number }[] = [];
+
+  const api: LimMotionGlobal = {
+    createSpring: () => nextId++,
+    setSpringTarget: () => {},
+    snapSpring: () => {},
+    impulseSpring: () => {},
+    destroySpring: () => {},
+    createLiquidLens: () => nextId++,
+    setLensTarget: () => {},
+    snapLens: () => {},
+    impulseLens: () => {},
+    destroyLiquidLens: () => {},
+    createHero: () => nextId++,
+    setHeroState: () => {},
+    impulseHero: () => {},
+    destroyHero: () => {},
+    createElastic: () => nextId++,
+    setElasticTarget: () => {},
+    impulseElastic: () => {},
+    snapElastic: () => {},
+    destroyElastic: () => {},
+    createClock: () => nextId++,
+    setClockRunning: () => {},
+    destroyClock: () => {},
+    createScalarTween: (_slot, params) => {
+      const id = nextId++;
+      const init = params?.initial ?? 0;
+      scalarState.set(id, { value: init, target: init, active: false, runId: 0 });
+      return id;
+    },
+    createMatrixTween: (_slot, params) => {
+      const id = nextId++;
+      const init: Vec4 = params?.initial ? [...params.initial] : [1, 1, 0, 0];
+      const pivot: Vec2 = params?.pivot ? [params.pivot[0], params.pivot[1]] : [0, 0];
+      matrixState.set(id, { value: init, target: init, pivot, active: false, runId: 0 });
+      return id;
+    },
+    startScalarTween: (id, target, opts) => {
+      const st = scalarState.get(id)!;
+      const runId = nextRunId++;
+      const from = opts?.from ?? st.value;
+      st.runId = runId;
+      if (opts?.reducedMotion || Math.abs(from - target) <= 1e-5) {
+        st.value = target;
+        st.target = target;
+        st.active = false;
+      } else {
+        st.value = from;
+        st.target = target;
+        st.active = true;
+      }
+      startedScalarRuns.push({ controllerId: id, runId, target });
+      return runId;
+    },
+    startMatrixTween: (id, target, opts) => {
+      const st = matrixState.get(id)!;
+      const runId = nextRunId++;
+      const from: Vec4 = opts?.from ? [...opts.from] : [...st.value];
+      if (opts?.pivot) st.pivot = [opts.pivot[0], opts.pivot[1]];
+      st.runId = runId;
+      if (opts?.reducedMotion) {
+        st.value = [...target];
+        st.target = [...target];
+        st.active = false;
+      } else {
+        st.value = from;
+        st.target = [...target];
+        st.active = true;
+      }
+      return runId;
+    },
+    snapScalarTween: (id, value) => {
+      const st = scalarState.get(id)!;
+      st.value = value;
+      st.target = value;
+      st.active = false;
+      st.runId = nextRunId++;
+    },
+    snapMatrixTween: (id, value, pivot) => {
+      const st = matrixState.get(id)!;
+      st.value = [...value];
+      st.target = [...value];
+      if (pivot) st.pivot = [pivot[0], pivot[1]];
+      st.active = false;
+      st.runId = nextRunId++;
+    },
+    setMatrixTweenPivot: (id, pivot) => {
+      const st = matrixState.get(id);
+      if (st) st.pivot = [pivot[0], pivot[1]];
+    },
+    cancelTween: (id) => {
+      const s = scalarState.get(id);
+      if (s) {
+        s.active = false;
+        s.runId = nextRunId++;
+      }
+      const m = matrixState.get(id);
+      if (m) {
+        m.active = false;
+        m.runId = nextRunId++;
+      }
+    },
+    destroyTween: (id) => {
+      scalarState.delete(id);
+      matrixState.delete(id);
+    },
+    getScalarTween: (id) => scalarState.get(id)?.value ?? 0,
+    getMatrixTween: (id) => matrixState.get(id)?.value ?? [1, 1, 0, 0],
+    isActive: (id) => scalarState.get(id)?.active ?? matrixState.get(id)?.active ?? false,
+    hasActiveAnimations: () =>
+      Array.from(scalarState.values()).some((s) => s.active) ||
+      Array.from(matrixState.values()).some((m) => m.active),
+    currentRunId: (id) => scalarState.get(id)?.runId ?? matrixState.get(id)?.runId ?? 0,
+  };
+
+  g.__lim_motion = api;
+  return {
+    startedScalarRuns,
+    settleScalar(controllerId: number, runId: number) {
+      const s = scalarState.get(controllerId);
+      if (s && s.runId === runId) {
+        s.value = s.target;
+        s.active = false;
+      }
+      for (const m of matrixState.values()) {
+        m.value = [...m.target];
+        m.active = false;
+      }
+      dispatchMotionSettledEvents([{ controllerId, runId }]);
+    },
+  };
+}
+
 afterEach(() => {
+  resetMockTweens();
+  clearMotionSettledListeners();
   setTestUiIntentSink(null);
+  g.__lim_motion = undefined;
   g.__lim_scroll = undefined;
   g.__lim_interactions = undefined;
   g.__lim_text = undefined;
@@ -215,7 +394,7 @@ describe('Popover', () => {
     expect(autoLeft.panel.x).toBe(20);
   });
 
-  test('drives pivot matrix & opacity slots over 160ms easeCurve, freezes on exit, retargets in-flight, and cleans up with zero leaks', () => {
+  test('drives pivot matrix & opacity slots via native Tween over 160ms ease, freezes on exit (incl. t=0 immediate close), retargets in-flight, and cleans up with zero leaks', () => {
     const { mock, root, interactions, uninstallInteractions } = setupMockCore(1280, 800);
 
     const open = signal(false);
@@ -273,12 +452,11 @@ describe('Popover', () => {
     expect(typeof matrixSlot).toBe('object');
     expect(typeof opacitySlot).toBe('object');
 
-    // Clear call logs before sampling to verify ZERO per-frame reflow/setVisual
+    // Clear call logs before stepping tweens to verify ZERO per-frame reflow/setVisual
     mock.setStyleCalls.clear();
     mock.setVisualCalls.clear();
 
-    // Sample t = 1000 (0 ms elapsed -> progress = 0)
-    expect(handle.sample(1000)).toBe(true);
+    // At t = 0 ms: initial closed transform & opacity 0
     const m0 = mock.core.engine.getSlot(matrixSlot as never) as Matrix3;
     const a0 = mock.core.engine.getSlot(opacitySlot as never) as number;
     expect(a0).toBe(0);
@@ -286,8 +464,8 @@ describe('Popover', () => {
     expect(m0[2]).toBeCloseTo(320 * 0.02, 4);
     expect(m0[5]).toBeCloseTo(120 * 0.02 - 4, 4);
 
-    // Sample t = 1080 (80 ms elapsed -> progress = easeCurve(0.5))
-    expect(handle.sample(1080)).toBe(true);
+    // Step 80 ms -> progress = easeCurve(0.5)
+    expect(stepMockTweens(0.08)).toBe(true);
     const pMid = easeCurve(0.5);
     const aMid = mock.core.engine.getSlot(opacitySlot as never) as number;
     const mMid = mock.core.engine.getSlot(matrixSlot as never) as Matrix3;
@@ -300,8 +478,8 @@ describe('Popover', () => {
     expect(interactions.bridge.dispatchNodeClick(backdropNode!)).toBe(true);
     expect(dismissCount).toBe(1);
 
-    // Sample t = 1160 (160 ms -> settled)
-    expect(handle.sample(1160)).toBe(false);
+    // Step remaining 80 ms -> settled at 1.0
+    expect(stepMockTweens(0.08)).toBe(false);
     expect(handle.active()).toBe(false);
     expect(mock.core.engine.getSlot(opacitySlot as never)).toBe(1);
     expect(mock.core.engine.getSlot(matrixSlot as never)).toEqual([1, 0, 0, 0, 1, 0, 0, 0, 1]);
@@ -330,9 +508,8 @@ describe('Popover', () => {
     interactions.bridge.dispatchNodeClick(backdropNode!);
     expect(dismissCount).toBe(1);
 
-    // Sample closing halfway (2000 -> 2080)
-    expect(handle.sample(2000)).toBe(true);
-    expect(handle.sample(2080)).toBe(true);
+    // Step closing halfway (80 ms)
+    expect(stepMockTweens(0.08)).toBe(true);
     const pClosingMid = 1 - easeCurve(0.5);
     expect(mock.core.engine.getSlot(opacitySlot as never) as number).toBeCloseTo(pClosingMid, 5);
 
@@ -341,23 +518,36 @@ describe('Popover', () => {
     flushAll();
     expect(handle.isClosing()).toBe(false);
     expect(handle.active()).toBe(true);
-    expect(handle.sample(2080)).toBe(true);
     expect(mock.core.engine.getSlot(opacitySlot as never) as number).toBeCloseTo(pClosingMid, 5);
-    expect(handle.sample(2160)).toBe(true);
+    expect(stepMockTweens(0.08)).toBe(true);
     expect(mock.core.engine.getSlot(opacitySlot as never) as number).toBeCloseTo(
       pClosingMid + (1 - pClosingMid) * easeCurve(0.5),
       5,
     );
-    expect(handle.sample(2240)).toBe(false);
+    expect(stepMockTweens(0.08)).toBe(false);
     expect(mock.core.engine.getSlot(opacitySlot as never)).toBe(1);
 
-    // Complete exit unmounts subtree
+    // Complete exit unmounts subtree via onSettled
     open(false);
     flushAll();
-    expect(handle.sample(3000)).toBe(true);
-    expect(handle.sample(3000 + DURATION.standard)).toBe(false);
+    expect(stepMockTweens(0.08)).toBe(true);
+    expect(stepMockTweens(0.08)).toBe(false);
+    flushAll();
     expect(handle.isClosing()).toBe(false);
     expect(handle.active()).toBe(false);
+    expect(mock.core.engine.children(root)).toHaveLength(0);
+
+    // 踩坑备忘 #7: Same-frame t=0 open + immediate close MUST NOT bypass exit freeze!
+    open(true);
+    flushAll();
+    open(false);
+    flushAll();
+    expect(handle.isClosing()).toBe(true);
+    expect(handle.active()).toBe(true);
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+    expect(stepMockTweens(0.16)).toBe(false);
+    flushAll();
+    expect(handle.isClosing()).toBe(false);
     expect(mock.core.engine.children(root)).toHaveLength(0);
 
     // Reduced motion snaps straight to terminal open and closed states
@@ -378,14 +568,12 @@ describe('Popover', () => {
     presKey(1);
     open(true);
     flushAll();
-    handle.sample(4000);
-    handle.sample(4160);
+    stepMockTweens(0.16);
     expect(handle.active()).toBe(false);
 
     presKey(2);
     flushAll();
     expect(handle.active()).toBe(true);
-    expect(handle.sample(5000)).toBe(true);
     expect(mock.core.engine.getSlot(opacitySlot as never)).toBe(0);
 
     // Toggling reducedMotion mid-flight immediately snaps to terminal state
@@ -557,8 +745,7 @@ describe('Menu', () => {
     expect(dismissed).toBe(1);
 
     // Settle enter, then close while clearing items -> menu stays frozen during exit
-    handle.sample(1000);
-    handle.sample(1200);
+    stepMockTweens(0.16);
     batch(() => {
       open(false);
       items([]);
@@ -573,8 +760,8 @@ describe('Menu', () => {
       widthBeforeBackfill,
     );
 
-    handle.sample(2000);
-    expect(handle.sample(2000 + DURATION.standard)).toBe(false);
+    expect(stepMockTweens(0.16)).toBe(false);
+    flushAll();
     expect(handle.isClosing()).toBe(false);
     expect(handle.focusedIndex()).toBeNull();
     expect(destroyedScrollIds).toEqual([1]);
@@ -691,7 +878,6 @@ describe('ModalSheet', () => {
     mock.setStyleCalls.clear();
     mock.setVisualCalls.clear();
 
-    expect(handle.sample(100)).toBe(true);
     const mDialog0 = mock.core.engine.getSlot(handle.matrixSlot) as Matrix3;
     expect(mDialog0[0]).toBeCloseTo(0.98, 5);
     expect(mDialog0[4]).toBeCloseTo(0.98, 5);
@@ -700,7 +886,7 @@ describe('ModalSheet', () => {
     expect(mock.core.engine.getSlot(handle.opacitySlot)).toBe(0);
     expect(handle.progress()).toBe(0);
 
-    expect(handle.sample(180)).toBe(true);
+    expect(stepMockTweens(0.08)).toBe(true);
     const pHalf = easeCurve(0.5);
     expect(handle.progress()).toBeCloseTo(pHalf, 5);
     expect(mock.core.engine.getSlot(handle.opacitySlot) as number).toBeCloseTo(pHalf, 5);
@@ -719,7 +905,7 @@ describe('ModalSheet', () => {
     interactions.bridge.dispatchNodeClick(backdrop);
     expect(dismissed).toBe(1);
 
-    expect(handle.sample(260)).toBe(false);
+    expect(stepMockTweens(0.08)).toBe(false);
     expect(handle.progress()).toBe(1);
 
     // Close dialog via reducedMotion so we can test edge sheets cleanly
@@ -732,16 +918,15 @@ describe('ModalSheet', () => {
     variant('bottom-sheet');
     open(true);
     flushAll();
-    expect(handle.sample(1000)).toBe(true);
     const mBottom0 = mock.core.engine.getSlot(handle.matrixSlot) as Matrix3;
     expect(mBottom0).toEqual([1, 0, 0, 0, 1, 400, 0, 0, 1]);
-    expect(handle.sample(1080)).toBe(true);
+    expect(stepMockTweens(0.08)).toBe(true);
     const mBottomHalf = mock.core.engine.getSlot(handle.matrixSlot) as Matrix3;
     expect(mBottomHalf[0]).toBe(1);
     expect(mBottomHalf[4]).toBe(1);
     expect(mBottomHalf[2]).toBe(0);
     expect(mBottomHalf[5]).toBeCloseTo(400 * (1 - easeCurve(0.5)), 4);
-    expect(handle.sample(1160)).toBe(false);
+    expect(stepMockTweens(0.08)).toBe(false);
 
     // Content node of bottom-sheet does NOT attach opacity fade (stays opaque sliding from edge)
     const bottomOverlay = mock.core.engine.children(root)[0]!;
@@ -758,7 +943,6 @@ describe('ModalSheet', () => {
     variant('side-sheet');
     open(true);
     flushAll();
-    expect(handle.sample(2000)).toBe(true);
     const mSide0 = mock.core.engine.getSlot(handle.matrixSlot) as Matrix3;
     expect(mSide0).toEqual([1, 0, 380, 0, 1, 0, 0, 0, 1]);
     const sideOverlay = mock.core.engine.children(root)[0]!;
@@ -782,15 +966,30 @@ describe('ModalSheet', () => {
     variant('lightbox');
     open(true);
     flushAll();
-    expect(handle.sample(3000)).toBe(true);
     const mLight0 = mock.core.engine.getSlot(handle.matrixSlot) as Matrix3;
     expect(mLight0[0]).toBeCloseTo(0.96, 5);
     expect(mLight0[4]).toBeCloseTo(0.96, 5);
     expect(mLight0[2]).toBeCloseTo(500 * 0.04, 4);
     expect(mLight0[5]).toBeCloseTo(400 * 0.04, 4);
     expect(mock.core.engine.getSlot(handle.opacitySlot)).toBe(0);
-    expect(handle.sample(3160)).toBe(false);
+    expect(stepMockTweens(0.16)).toBe(false);
     expect(mock.core.engine.getSlot(handle.opacitySlot)).toBe(1);
+
+    // 5. Same-frame t=0 immediate close preserves exit freeze (踩坑备忘 #7)
+    reduced(true);
+    open(false);
+    flushAll();
+    reduced(false);
+    open(true);
+    flushAll();
+    open(false);
+    flushAll();
+    expect(handle.isClosing()).toBe(true);
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+    stepMockTweens(0.16);
+    flushAll();
+    expect(handle.isClosing()).toBe(false);
+    expect(mock.core.engine.children(root)).toHaveLength(0);
 
     app.unmount();
     flushDeferredDisposals();
@@ -842,23 +1041,20 @@ describe('ModalSheet', () => {
     expect(parentSheet.opacitySlot).not.toBe(childSheet.opacitySlot);
 
     // Settle parent open
-    parentSheet.sample(0);
-    parentSheet.sample(160);
+    stepMockTweens(0.16);
     expect(mock.core.engine.getSlot(parentSheet.opacitySlot)).toBe(1);
 
-    // Open child, interrupt halfway, close child, then reopen child mid-close
+    // Open child, interrupt halfway, close child, then inspect mid-close
     childOpen(true);
     flushAll();
-    childSheet.sample(200);
-    childSheet.sample(280);
+    stepMockTweens(0.08);
     const midOpen = childSheet.progress();
     expect(midOpen).toBeCloseTo(easeCurve(0.5), 5);
 
     childOpen(false);
     flushAll();
     expect(childSheet.isClosing()).toBe(true);
-    childSheet.sample(280);
-    childSheet.sample(360);
+    stepMockTweens(0.08);
     const midClose = childSheet.progress();
     expect(midClose).toBeCloseTo(midOpen * (1 - easeCurve(0.5)), 5);
 
@@ -867,7 +1063,8 @@ describe('ModalSheet', () => {
     expect(mock.core.engine.getSlot(parentSheet.matrixSlot)).toEqual([1, 0, 0, 0, 1, 0, 0, 0, 1]);
 
     // Finish child close
-    expect(childSheet.sample(440)).toBe(false);
+    expect(stepMockTweens(0.08)).toBe(false);
+    flushAll();
     expect(childSheet.isClosing()).toBe(false);
     expect(mock.core.engine.getSlot(parentSheet.opacitySlot)).toBe(1);
 
@@ -885,7 +1082,6 @@ describe('GlobalMenu', () => {
     const intents: UiIntent[] = [];
     setTestUiIntentSink((intent) => intents.push(intent));
 
-    let clock = 1000;
     const state = signal<GlobalMenuState | null>({
       id: 7,
       anchor: [245, 272, 30, 30],
@@ -957,7 +1153,6 @@ describe('GlobalMenu', () => {
           dark,
           reduced,
           interactions: interactions.registry,
-          nowMs: () => clock,
         });
         return handle.node;
       },
@@ -965,8 +1160,8 @@ describe('GlobalMenu', () => {
     );
 
     expect(handle.active()).toBe(true);
-    clock = 1160;
-    expect(handle.sample(clock)).toBe(false);
+    expect(stepMockTweens(0.16)).toBe(false);
+    expect(handle.active()).toBe(false);
 
     // Keyboard Down selects display row 0 -> reordered '下一个播放' which has rawIndex 12!
     expect(handle.handleKey('Down')).toBe(true);
@@ -983,24 +1178,21 @@ describe('GlobalMenu', () => {
     expect(intents[2]).toEqual({ kind: 'run', command: 'ui.dismiss' });
 
     // Setting state to null enters 160ms closing animation while keeping menu mounted (frozen)
-    clock = 2000;
     state(null);
     flushAll();
     expect(handle.isClosing()).toBe(true);
     expect(handle.active()).toBe(true);
     expect(mock.core.engine.children(root)).toHaveLength(1);
 
-    clock = 2080;
-    expect(handle.sample(clock)).toBe(true);
+    expect(stepMockTweens(0.08)).toBe(true);
     expect(mock.core.engine.children(root)).toHaveLength(1);
 
-    clock = 2160;
-    expect(handle.sample(clock)).toBe(false);
+    expect(stepMockTweens(0.08)).toBe(false);
+    flushAll();
     expect(handle.isClosing()).toBe(false);
     expect(mock.core.engine.children(root)).toHaveLength(0);
 
     // Select menu initializes focus on the active option and preserves prefix vocabulary icons
-    clock = 3000;
     state({
       id: 8,
       anchor: [160, 150, 166, 36],
@@ -1030,14 +1222,12 @@ describe('GlobalMenu', () => {
       ],
     });
     flushAll();
-    clock = 3160;
-    handle.sample(clock);
+    stepMockTweens(0.16);
     // Enter immediately selects initially focused active item (rawIndex 1)
     expect(handle.handleKey('Enter')).toBe(true);
     expect(intents[3]).toEqual({ kind: 'menuSelect', index: 1 });
 
     // History menu with toggle row + nestedTitle
-    clock = 4000;
     state({
       id: 9,
       anchor: [1000, 80, 40, 40],
@@ -1068,14 +1258,12 @@ describe('GlobalMenu', () => {
       ],
     });
     flushAll();
-    clock = 4160;
-    handle.sample(clock);
+    stepMockTweens(0.16);
     expect(handle.handleKey('Down')).toBe(true);
     expect(handle.handleKey('Enter')).toBe(true);
     expect(intents[4]).toEqual({ kind: 'menuSelect', index: 20 });
 
     // Heading item (action === 'none' at index 0 in popover) is excluded from selectable rows
-    clock = 5000;
     state({
       id: 10,
       anchor: [400, 200, 40, 40],
@@ -1105,8 +1293,7 @@ describe('GlobalMenu', () => {
       ],
     });
     flushAll();
-    clock = 5160;
-    handle.sample(clock);
+    stepMockTweens(0.16);
     expect(handle.handleKey('Down')).toBe(true);
     expect(handle.handleKey('Enter')).toBe(true);
     expect(intents[5]).toEqual({ kind: 'menuSelect', index: 31 });
@@ -1141,7 +1328,6 @@ describe('UpdateModal', () => {
     const intents: UiIntent[] = [];
     setTestUiIntentSink((intent) => intents.push(intent));
 
-    let clock = 500;
     const widthSig = signal(400);
     const heightSig = signal(800);
     const safeAreaSig = signal<readonly [number, number, number, number]>([40, 0, 20, 0]);
@@ -1161,7 +1347,6 @@ describe('UpdateModal', () => {
           dark: darkSig,
           reduced: reducedSig,
           interactions: interactions.registry,
-          nowMs: () => clock,
         });
         return handle.node;
       },
@@ -1169,8 +1354,8 @@ describe('UpdateModal', () => {
     );
 
     expect(handle.active()).toBe(true);
-    clock = 660;
-    expect(handle.sample(clock)).toBe(false);
+    expect(stepMockTweens(0.16)).toBe(false);
+    expect(handle.active()).toBe(false);
 
     // Inspect card node geometry: width = min(416, 400 - 32) = 368, radius = 28
     const overlayRoot = mock.core.engine.children(root)[0]!;
@@ -1254,7 +1439,6 @@ describe('UpdateModal', () => {
     const preExitH = readDimLength(preExitStyle.size.height)!;
     const preExitY = readDimLength(preExitStyle.inset.top)!;
 
-    clock = 2000;
     batch(() => {
       stateSig(null);
       widthSig(1280);
@@ -1278,16 +1462,14 @@ describe('UpdateModal', () => {
     expect(intents).toHaveLength(countBeforeExitClick);
 
     // Exit completes at +160ms and unmounts cleanly
-    clock = 2080;
-    expect(handle.sample(clock)).toBe(true);
-    clock = 2160;
-    expect(handle.sample(clock)).toBe(false);
+    expect(stepMockTweens(0.08)).toBe(true);
+    expect(stepMockTweens(0.08)).toBe(false);
+    flushAll();
     expect(handle.isClosing()).toBe(false);
     expect(mock.core.engine.children(root)).toHaveLength(0);
 
     // Reduced motion opens & closes immediately
     reducedSig(true);
-    clock = 3000;
     stateSig(sampleAvailable);
     flushAll();
     expect(handle.active()).toBe(false);
@@ -1329,7 +1511,6 @@ describe('UpdateModal', () => {
           dark: always(true),
           reduced: always(true),
           interactions: interactions.registry,
-          nowMs: () => 0,
         }).node,
       { viewport: 0, root },
     );
@@ -1375,6 +1556,313 @@ describe('UpdateModal', () => {
       const rect = fillOp.geometry.rect as { width: number };
       expect(rect.width).toBe(6);
     }
+
+    app.unmount();
+    flushDeferredDisposals();
+    uninstallInteractions();
+    assertZeroLeaks(mock);
+  });
+});
+
+describe('Expired runId settled completion immunity', () => {
+  test('Popover ignores stale close completion event after mid-close reopen', () => {
+    const { mock, root, interactions, uninstallInteractions } = setupMockCore(1280, 800);
+    const fakeMotion = installFakeHostMotion();
+
+    const open = signal(true);
+    const key = signal(1);
+    let handle!: PopoverHandle;
+
+    const app = mountLimApp(
+      (s) => {
+        handle = Popover(s, {
+          open,
+          presentationKey: key,
+          placement: always({
+            panel: { x: 100, y: 120, width: 200, height: 150 },
+            pivotX: 100,
+            pivotY: 120,
+            flippedUp: false,
+          }),
+          palette: always(LIGHT_PALETTE),
+          reduced: always(false),
+          interactions: interactions.registry,
+          viewportWidth: always(1280),
+          viewportHeight: always(800),
+          children: (cs) => Text(cs, { text: 'Item', color: color4f(LIGHT_PALETTE.ink) }),
+        });
+        return handle.node;
+      },
+      { viewport: 0, root },
+    );
+
+    const openRun1 = fakeMotion.startedScalarRuns[fakeMotion.startedScalarRuns.length - 1]!;
+    fakeMotion.settleScalar(openRun1.controllerId, openRun1.runId);
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+
+    // Start closing and capture stale close runId.
+    open(false);
+    flushAll();
+    const staleCloseRun = fakeMotion.startedScalarRuns[fakeMotion.startedScalarRuns.length - 1]!;
+    expect(staleCloseRun.target).toBe(0);
+    expect(handle.isClosing()).toBe(true);
+
+    // Reopen BEFORE close settles.
+    open(true);
+    flushAll();
+    expect(handle.isClosing()).toBe(false);
+
+    // Late arrival of stale close completion MUST NOT unmount the reopened Popover!
+    dispatchMotionSettledEvents([
+      { controllerId: staleCloseRun.controllerId, runId: staleCloseRun.runId },
+    ]);
+    flushAll();
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+    expect(handle.isClosing()).toBe(false);
+
+    app.unmount();
+    flushDeferredDisposals();
+    uninstallInteractions();
+    assertZeroLeaks(mock);
+  });
+
+  test('ModalSheet ignores stale close completion event after mid-close reopen', () => {
+    const { mock, root, interactions, uninstallInteractions } = setupMockCore(1000, 800);
+    const fakeMotion = installFakeHostMotion();
+
+    const open = signal(true);
+    let handle!: ModalSheetHandle;
+
+    const app = mountLimApp(
+      (s) => {
+        handle = ModalSheet(s, {
+          open,
+          variant: always('dialog'),
+          viewportWidth: always(1000),
+          viewportHeight: always(800),
+          palette: always(LIGHT_PALETTE),
+          reduced: always(false),
+          interactions: interactions.registry,
+          children: (cs) => Text(cs, { text: 'Modal', color: color4f(LIGHT_PALETTE.ink) }),
+        });
+        return handle.node;
+      },
+      { viewport: 0, root },
+    );
+
+    const openRun = fakeMotion.startedScalarRuns[fakeMotion.startedScalarRuns.length - 1]!;
+    fakeMotion.settleScalar(openRun.controllerId, openRun.runId);
+
+    open(false);
+    flushAll();
+    const staleClose = fakeMotion.startedScalarRuns[fakeMotion.startedScalarRuns.length - 1]!;
+    expect(staleClose.target).toBe(0);
+
+    open(true);
+    flushAll();
+    dispatchMotionSettledEvents([
+      { controllerId: staleClose.controllerId, runId: staleClose.runId },
+    ]);
+    flushAll();
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+    expect(handle.isClosing()).toBe(false);
+
+    app.unmount();
+    flushDeferredDisposals();
+    uninstallInteractions();
+    assertZeroLeaks(mock);
+  });
+
+  test('Dialog ignores stale close completion event after mid-close reopen', async () => {
+    const { mock, root, interactions, uninstallInteractions } = setupMockCore(1000, 800);
+    const { Dialog } = await import('../components/Dialog');
+    const fakeMotion = installFakeHostMotion();
+
+    const frame = signal<DialogBounds | undefined>({
+      presentation: 1,
+      left: 0,
+      top: 0,
+      right: 1000,
+      bottom: 800,
+      edit: false,
+      closing: false,
+    });
+    let handle!: ReturnType<typeof Dialog>;
+
+    const app = mountLimApp(
+      (s) => {
+        handle = Dialog(s, {
+          frame,
+          dark: always(false),
+          reduced: always(false),
+          interactions: interactions.registry,
+          labels: ['取消', '确定'],
+          placeholder: '请输入',
+        });
+        return handle.node;
+      },
+      { viewport: 0, root },
+    );
+
+    const openRun = fakeMotion.startedScalarRuns[fakeMotion.startedScalarRuns.length - 1]!;
+    fakeMotion.settleScalar(openRun.controllerId, openRun.runId);
+    expect(handle.active()).toBe(false);
+
+    // Begin closing dialog.
+    frame({ ...frame()!, closing: true });
+    flushAll();
+    const staleClose = fakeMotion.startedScalarRuns[fakeMotion.startedScalarRuns.length - 1]!;
+    expect(staleClose.target).toBe(0);
+    expect(handle.isClosing()).toBe(true);
+
+    // Reopen dialog before close settles.
+    frame({ ...frame()!, presentation: 2, closing: false });
+    flushAll();
+    expect(handle.isClosing()).toBe(false);
+    expect(handle.active()).toBe(true);
+
+    // Stale close event must be ignored; dialog stays active & mounted!
+    dispatchMotionSettledEvents([
+      { controllerId: staleClose.controllerId, runId: staleClose.runId },
+    ]);
+    flushAll();
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+    expect(handle.active()).toBe(true);
+    expect(handle.isClosing()).toBe(false);
+
+    app.unmount();
+    flushDeferredDisposals();
+    uninstallInteractions();
+    assertZeroLeaks(mock);
+  });
+
+  test('SessionBanner uses SelfRRect(24), animates 120ms enter/exit, and ignores stale close runId', async () => {
+    const { mock, root, interactions, uninstallInteractions } = setupMockCore(1280, 800);
+    const { SessionBanner } = await import('./SessionBanner');
+    const fakeMotion = installFakeHostMotion();
+    const ui = createShell(baseShellState(), false);
+    let handle!: ReturnType<typeof SessionBanner>;
+
+    const app = mountLimApp(
+      (s) => {
+        handle = SessionBanner(s, ui, interactions.registry);
+        return handle.node;
+      },
+      { viewport: 0, root },
+    );
+
+    // Show expired notice -> mounts with SelfRRect(radius: 24).
+    handle.present(baseShellState(), { epoch: 1, revision: 1, expired: true });
+    flushAll();
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+    const bannerNode = mock.core.engine.children(root)[0]!;
+    expect(mock.getNodeVisual(bannerNode)?.shape).toEqual({ kind: 'SelfRRect', radius: 24 });
+
+    const openRun = fakeMotion.startedScalarRuns[fakeMotion.startedScalarRuns.length - 1]!;
+    fakeMotion.settleScalar(openRun.controllerId, openRun.runId);
+    expect(handle.active()).toBe(false);
+
+    // Begin exit -> captures stale close runId.
+    handle.present(baseShellState(), { epoch: 1, revision: 1, expired: false });
+    flushAll();
+    const staleClose = fakeMotion.startedScalarRuns[fakeMotion.startedScalarRuns.length - 1]!;
+    expect(staleClose.target).toBe(0);
+    expect(handle.active()).toBe(true);
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+
+    // Re-show before exit settles -> stale close completion MUST NOT clear scene!
+    handle.present(baseShellState(), { epoch: 1, revision: 2, expired: true });
+    flushAll();
+    dispatchMotionSettledEvents([
+      { controllerId: staleClose.controllerId, runId: staleClose.runId },
+    ]);
+    flushAll();
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+
+    // Fresh close & settle unmounts banner cleanly.
+    const openRun2 = fakeMotion.startedScalarRuns[fakeMotion.startedScalarRuns.length - 1]!;
+    fakeMotion.settleScalar(openRun2.controllerId, openRun2.runId);
+    handle.present(baseShellState(), { epoch: 1, revision: 2, expired: false });
+    flushAll();
+    const finalClose = fakeMotion.startedScalarRuns[fakeMotion.startedScalarRuns.length - 1]!;
+    fakeMotion.settleScalar(finalClose.controllerId, finalClose.runId);
+    flushAll();
+    expect(mock.core.engine.children(root)).toHaveLength(0);
+
+    app.unmount();
+    flushDeferredDisposals();
+    uninstallInteractions();
+    assertZeroLeaks(mock);
+  });
+
+  test('LegacyOverlayHost animates exit freeze via onSettled and ignores stale close runId', async () => {
+    const { mock, root, interactions, uninstallInteractions } = setupMockCore(1280, 800);
+    const { LegacyOverlayHost } = await import('./LegacyOverlayHost');
+    const fakeMotion = installFakeHostMotion();
+
+    const payload: LegacyOverlayPayload = {
+      key: 'drawer:1',
+      variant: 'side-sheet',
+      sheetX: 864,
+      sheetY: 0,
+      sheetWidth: 416,
+      sheetHeight: 800,
+      showScrim: true,
+      embedded: false,
+    };
+    const stateSig = signal<LegacyOverlayPayload | null>(payload);
+    let handle!: ReturnType<typeof LegacyOverlayHost>;
+
+    const app = mountLimApp(
+      (s) => {
+        handle = LegacyOverlayHost(s, {
+          state: stateSig,
+          width: always(1280),
+          height: always(800),
+          dark: always(false),
+          reduced: always(false),
+          interactions: interactions.registry,
+        });
+        return handle.node;
+      },
+      { viewport: 0, root },
+    );
+
+    const openRun = fakeMotion.startedScalarRuns[fakeMotion.startedScalarRuns.length - 1]!;
+    fakeMotion.settleScalar(openRun.controllerId, openRun.runId);
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+    expect(handle.nodeHandle()).toBeDefined();
+
+    // Begin closing -> frozen remains mounted until onSettled.
+    stateSig(null);
+    flushAll();
+    const staleClose = fakeMotion.startedScalarRuns[fakeMotion.startedScalarRuns.length - 1]!;
+    expect(staleClose.target).toBe(0);
+    expect(handle.isClosing()).toBe(true);
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+
+    // Reopen mid-close -> stale close event MUST NOT clear frozen!
+    stateSig(payload);
+    flushAll();
+    expect(handle.isClosing()).toBe(false);
+    dispatchMotionSettledEvents([
+      { controllerId: staleClose.controllerId, runId: staleClose.runId },
+    ]);
+    flushAll();
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+    expect(handle.nodeHandle()).toBeDefined();
+
+    // Clean close & settle clears frozen and unmounts subtree.
+    const openRun2 = fakeMotion.startedScalarRuns[fakeMotion.startedScalarRuns.length - 1]!;
+    fakeMotion.settleScalar(openRun2.controllerId, openRun2.runId);
+    stateSig(null);
+    flushAll();
+    const finalClose = fakeMotion.startedScalarRuns[fakeMotion.startedScalarRuns.length - 1]!;
+    fakeMotion.settleScalar(finalClose.controllerId, finalClose.runId);
+    flushAll();
+    expect(handle.isClosing()).toBe(false);
+    expect(mock.core.engine.children(root)).toHaveLength(0);
+    expect(handle.nodeHandle()).toBeUndefined();
 
     app.unmount();
     flushDeferredDisposals();

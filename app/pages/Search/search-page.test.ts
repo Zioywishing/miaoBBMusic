@@ -66,7 +66,12 @@ import {
   type TextEditingSnapshot,
   type TextInputHostFocusOptions,
 } from '../../native/textInput';
-import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
+import {
+  UI_INTENT_LIMITS,
+  setTestUiIntentSink,
+  type UiIntent,
+  type UiIntentEmitResult,
+} from '../../native/uiIntents';
 import {
   DEFAULT_SEARCH_PROJECTION,
   DEFAULT_SEARCH_TABS,
@@ -849,6 +854,59 @@ describe('SearchStore & layout math', () => {
       anchor: [10, 20, 100, 40],
     });
     expect(intents.filter((i) => i.kind === 'searchAction' && i.op === 'loadMore').length).toBe(0);
+  });
+
+  test('handles long Chinese queries (120+ chars), clamps overlong inputs, and reconciles TOO_LONG without throwing', () => {
+    const intents: UiIntent[] = [];
+    const store = createSearchStore(
+      makeProjection({ idle: true, draft: '原词', showSuggestions: true, suggestions: ['联想'] }),
+      (intent) => intents.push(intent),
+    );
+
+    // 120 Chinese chars (360 UTF-8 bytes > legacy 256-byte limit) emits intact.
+    const cjk120 = '搜'.repeat(120);
+    store.editDraft(cjk120);
+    store.selectKeyword(cjk120);
+    store.removeHistory(cjk120);
+    expect(store.draft()).toBe(cjk120);
+    expect(intents).toEqual([
+      { kind: 'searchAction', op: 'editDraft', text: cjk120 },
+      { kind: 'searchAction', op: 'selectKeyword', keyword: cjk120 },
+      { kind: 'searchAction', op: 'removeHistory', keyword: cjk120 },
+    ]);
+
+    // Overlong draft (1200 Chinese chars) and keyword (600 Chinese chars) clamp cleanly without throwing.
+    intents.length = 0;
+    expect(() => store.editDraft('草'.repeat(1200))).not.toThrow();
+    expect(() => store.selectKeyword('词'.repeat(600))).not.toThrow();
+    expect(store.draft()).toBe('草'.repeat(UI_INTENT_LIMITS.editDraft));
+    expect(intents).toEqual([
+      { kind: 'searchAction', op: 'editDraft', text: '草'.repeat(UI_INTENT_LIMITS.editDraft) },
+      {
+        kind: 'searchAction',
+        op: 'selectKeyword',
+        keyword: '词'.repeat(UI_INTENT_LIMITS.searchKeyword),
+      },
+    ]);
+
+    // Simulated bridge TOO_LONG response reconciles draft cleanly without throwing or desyncing.
+    const bridgeCalls: UiIntent[] = [];
+    const guardedStore = createSearchStore(
+      makeProjection({ idle: true, draft: '初始' }),
+      (intent): UiIntentEmitResult => {
+        bridgeCalls.push(intent);
+        if (intent.kind === 'searchAction' && intent.op === 'editDraft' && intent.text.length > 8) {
+          return { ok: false, code: 'TOO_LONG', field: 'text', maxChars: 8 };
+        }
+        return { ok: true };
+      },
+    );
+    expect(() => guardedStore.editDraft('一二三四五六七八九十')).not.toThrow();
+    expect(guardedStore.draft()).toBe('一二三四五六七八');
+    expect(bridgeCalls).toEqual([
+      { kind: 'searchAction', op: 'editDraft', text: '一二三四五六七八九十' },
+      { kind: 'searchAction', op: 'editDraft', text: '一二三四五六七八' },
+    ]);
   });
 });
 

@@ -6,7 +6,7 @@
  * - `VirtualGrid` (Taffy `Display.Grid`) + `<VideoCard mediaKey={...}>` for shared cover
  *   transition anchors (`cover-in` / `cover-out`).
  * - Horizontal capsule category strip (Home) and 14-board ranking bar + `播放榜单` CTA +
- *   weekly issue picker (`observeNodeLayout` auto-width pill) + single-line summary.
+ *   weekly issue picker (`SelfRRect` auto-width pill) + single-line summary.
  * - Zero-reflow 40×40 floating pull-to-refresh indicator driven exclusively by `Slot<Matrix>`
  *   and `Slot<Scalar>` with 120 ms ease-out retract and `reducedMotion` support.
  * - Repeat Home tap scroll-to-top via `scrollResetToken` without refreshing when already at top.
@@ -30,24 +30,16 @@ import {
 import {
   HitMode,
   SlotKind,
-  engine,
   skia,
   taffy,
   type DrawOp,
   type Matrix3,
-  type NodeHandle,
   type NodeShape,
   type TaffyStyle,
   type TaffyStyleFull,
   type VisualSpec,
 } from '@lim/ui-core';
-import {
-  A11yRole,
-  useA11y,
-  useInteractive,
-  type InteractionRegistry,
-  type PointerDetail,
-} from '@lim/signals-widgets';
+import { A11yRole, useA11y, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
 import {
   Button,
   Column,
@@ -69,7 +61,7 @@ import {
 import type { LoadFailure, LoadFailurePhase } from '../../contracts/loadFailure';
 import type { M3LoadIssue, M3PageFrame } from '../../contracts/m3';
 import type { PageInput } from '../../contracts/sections';
-import { markObservedLayoutsDirty, observeNodeLayout } from '../../native/layoutMeasure';
+import { measureAnchorBox } from '../../native/measureAnchor';
 import { createElasticController } from '../../native/motion';
 import type { ScrollControllerHandle } from '../../native/scroll';
 import type { AnchorBoxTuple } from '../../native/uiIntents';
@@ -171,44 +163,6 @@ function estimateLabelWidth(text: string, fontSize: number): number {
     width += isWideCodePoint(cp) ? fontSize : fontSize * 0.58;
   }
   return width;
-}
-
-function resolveAnchorBoxTuple(
-  handle: NodeHandle | null,
-  pointer: PointerDetail | null | undefined,
-  measured: { readonly width: number; readonly height: number } | null,
-): AnchorBoxTuple {
-  if (handle !== null) {
-    const eng = engine();
-    try {
-      const vp = eng.nodeViewport(handle);
-      const world = eng.withSpatial(vp, (snap) =>
-        snap.contains(handle) ? snap.worldRect(handle) : null,
-      );
-      if (world !== null && (world.width > 0 || world.height > 0)) {
-        return [world.x, world.y, world.width, world.height];
-      }
-    } catch {
-      // Fallback below when spatial snapshot is unavailable.
-    }
-    try {
-      const rect = eng.layout(handle);
-      if (rect.width > 0 || rect.height > 0) {
-        return [rect.x, rect.y, rect.width, rect.height];
-      }
-    } catch {
-      // Fallback below when layout rect is unavailable.
-    }
-  }
-  if (pointer?.viewportPos !== undefined) {
-    return [
-      pointer.viewportPos[0],
-      pointer.viewportPos[1],
-      measured?.width ?? 1,
-      measured?.height ?? 1,
-    ];
-  }
-  return [0, 0, measured?.width ?? 0, measured?.height ?? 0];
 }
 
 export function readFeedFrame(address: FeedPageAddress, ranked: boolean): M3PageFrame {
@@ -579,9 +533,6 @@ function RankingPlayControl(scope: Scope, props: RankingPlayControlProps): LimCh
         color: () => color4f(props.palette().soft),
       }),
     children: (btnScope) => {
-      const measured = signal<{ readonly width: number; readonly height: number } | null>(null);
-      let unobserve: (() => void) | undefined;
-
       const interactive = useInteractive(btnScope, props.interactions, {
         onClick: () => props.onPlay(),
         trackPress: true,
@@ -615,15 +566,8 @@ function RankingPlayControl(scope: Scope, props: RankingPlayControlProps): LimCh
 
       const visual = (): VisualSpec => {
         const p = props.palette();
-        const box = measured();
-        const w = box !== null && box.width > 0 ? box.width : props.width();
-        const h = box !== null && box.height > 0 ? box.height : props.height();
-        const radius = Math.min(w, h) * 0.5;
         const spec: VisualSpec = {
-          shape:
-            w > 0 && h > 0
-              ? { kind: 'RRect', rect: { x: 0, y: 0, width: w, height: h }, radius }
-              : { kind: 'SelfBox' },
+          shape: { kind: 'SelfRRect', radius: 9999 },
           hit: HitMode.Auto,
           underlay: [{ op: 'shape', paint: { color: color4f(p.cta), antiAlias: true } }],
         };
@@ -638,24 +582,6 @@ function RankingPlayControl(scope: Scope, props: RankingPlayControlProps): LimCh
           style,
           visual,
           attach: interactive.attach,
-          onMountNode: (handle) => {
-            unobserve?.();
-            unobserve = observeNodeLayout(handle, (box) => {
-              const prev = measured();
-              if (
-                prev === null ||
-                Math.abs(prev.width - box.width) > 0.25 ||
-                Math.abs(prev.height - box.height) > 0.25
-              ) {
-                measured(box);
-              }
-            });
-          },
-          onUnmountNode: () => {
-            unobserve?.();
-            unobserve = undefined;
-            measured(null);
-          },
         },
         Icon(btnScope, {
           name: fixed('play'),
@@ -687,19 +613,10 @@ interface WeeklyPickerTriggerProps {
 
 function WeeklyPickerTrigger(scope: Scope, props: WeeklyPickerTriggerProps): LimChild {
   const t = taffy();
-  const measured = signal<{ readonly width: number; readonly height: number } | null>(null);
-  let mountedHandle: NodeHandle | null = null;
-  let unobserve: (() => void) | undefined;
-
-  watch(scope, props.label, () => {
-    if (mountedHandle !== null) {
-      markObservedLayoutsDirty();
-    }
-  });
 
   const interactive = useInteractive(scope, props.interactions, {
     onClick: (handle, pointer) => {
-      props.onOpenMenu(resolveAnchorBoxTuple(handle, pointer, untrack(measured)));
+      props.onOpenMenu(measureAnchorBox(handle, pointer));
     },
     trackPress: true,
     trackHover: true,
@@ -735,33 +652,23 @@ function WeeklyPickerTrigger(scope: Scope, props: WeeklyPickerTriggerProps): Lim
 
   const visual = (): VisualSpec => {
     const p = props.palette();
-    const box = measured();
-    const hasBounds = box !== null && box.width > 0 && box.height > 0;
-    const radius = hasBounds ? Math.min(box.width, box.height) * 0.5 : WEEKLY_PICKER_HEIGHT * 0.5;
-    const shape: NodeShape = hasBounds
-      ? { kind: 'RRect', rect: { x: 0, y: 0, width: box.width, height: box.height }, radius }
-      : { kind: 'SelfBox' };
     const hovered = !props.coarse() && !props.reduced() && interactive.hovered();
     const bgHex = hovered ? p.hover : p.dark ? p.surfaceElevated : p.surface;
-    const underlay: DrawOp[] = [{ op: 'shape', paint: { color: color4f(bgHex), antiAlias: true } }];
-    if (hasBounds && box.width > 1 && box.height > 1) {
-      underlay.push({
+    const underlay: DrawOp[] = [
+      { op: 'shape', paint: { color: color4f(bgHex), antiAlias: true } },
+      {
         op: 'shape',
-        geometry: {
-          kind: 'RRect',
-          rect: { x: 0.5, y: 0.5, width: box.width - 1, height: box.height - 1 },
-          radius: Math.max(0, radius - 0.5),
-        },
+        geometry: { kind: 'SelfRRect', radius: 9999, inset: 0.5 },
         paint: {
           style: 'Stroke',
           strokeWidth: 1,
           color: color4f(p.line),
           antiAlias: true,
         },
-      });
-    }
+      },
+    ];
     const spec: VisualSpec = {
-      shape,
+      shape: { kind: 'SelfRRect', radius: 9999 },
       hit: HitMode.Auto,
       underlay,
     };
@@ -776,26 +683,6 @@ function WeeklyPickerTrigger(scope: Scope, props: WeeklyPickerTriggerProps): Lim
       style,
       visual,
       attach: interactive.attach,
-      onMountNode: (handle) => {
-        mountedHandle = handle;
-        unobserve?.();
-        unobserve = observeNodeLayout(handle, (box) => {
-          const prev = measured();
-          if (
-            prev === null ||
-            Math.abs(prev.width - box.width) > 0.25 ||
-            Math.abs(prev.height - box.height) > 0.25
-          ) {
-            measured(box);
-          }
-        });
-      },
-      onUnmountNode: () => {
-        unobserve?.();
-        unobserve = undefined;
-        mountedHandle = null;
-        measured(null);
-      },
     },
     Text(scope, {
       text: props.label,
@@ -838,8 +725,6 @@ interface IssueBannerRowProps {
 
 function IssueBannerRow(scope: Scope, props: IssueBannerRowProps): LimChild {
   const t = taffy();
-  const measured = signal<{ readonly width: number; readonly height: number } | null>(null);
-  let unobserve: (() => void) | undefined;
 
   const style = computed<TaffyStyle>(() => ({
     display: t.Display.Flex,
@@ -858,36 +743,21 @@ function IssueBannerRow(scope: Scope, props: IssueBannerRowProps): LimChild {
 
   const visual = (): VisualSpec => {
     const p = props.palette();
-    const box = measured();
-    const hasBounds = box !== null && box.width > 0 && box.height > 0;
-    const shape: NodeShape = hasBounds
-      ? {
-          kind: 'RRect',
-          rect: { x: 0, y: 0, width: box.width, height: box.height },
-          radius: ISSUE_CARD_RADIUS,
-        }
-      : { kind: 'SelfBox' };
     const underlay: DrawOp[] = [
       { op: 'shape', paint: { color: color4f(p.surface), antiAlias: true } },
-    ];
-    if (hasBounds && box.width > 1 && box.height > 1) {
-      underlay.push({
+      {
         op: 'shape',
-        geometry: {
-          kind: 'RRect',
-          rect: { x: 0.5, y: 0.5, width: box.width - 1, height: box.height - 1 },
-          radius: ISSUE_CARD_RADIUS - 0.5,
-        },
+        geometry: { kind: 'SelfRRect', radius: ISSUE_CARD_RADIUS, inset: 0.5 },
         paint: {
           style: 'Stroke',
           strokeWidth: 1,
           color: color4f(p.line),
           antiAlias: true,
         },
-      });
-    }
+      },
+    ];
     return {
-      shape,
+      shape: { kind: 'SelfRRect', radius: ISSUE_CARD_RADIUS },
       hit: HitMode.PassThroughSelf,
       underlay,
     };
@@ -897,24 +767,6 @@ function IssueBannerRow(scope: Scope, props: IssueBannerRowProps): LimChild {
     {
       style,
       visual,
-      onMountNode: (handle) => {
-        unobserve?.();
-        unobserve = observeNodeLayout(handle, (box) => {
-          const prev = measured();
-          if (
-            prev === null ||
-            Math.abs(prev.width - box.width) > 0.25 ||
-            Math.abs(prev.height - box.height) > 0.25
-          ) {
-            measured(box);
-          }
-        });
-      },
-      onUnmountNode: () => {
-        unobserve?.();
-        unobserve = undefined;
-        measured(null);
-      },
     },
     Icon(scope, {
       name: fixed('alert-circle'),

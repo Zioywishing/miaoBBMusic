@@ -3,15 +3,18 @@
  * `src/controls/progress.rs::MiniProgress`, and `src/app/overlay_motion.rs`.
  *
  * Key properties:
- * - Two-layer composite transforms:
- *   1. Outer layer drives 160ms fade-in/out + 16dp vertical travel, freezing the last rendered
- *      snapshot during exit so content never blanks abruptly.
+ * - Pure native `lim-motion` tweens + `ClockController` (zero per-frame JS `.sample(now)`):
+ *   1. Outer layer drives 160ms fade-in/out + 16dp vertical travel via native Scalar + Matrix
+ *      tweens, freezing the last rendered snapshot during exit until `onSettled` fires.
  *   2. Inner layer binds `navMiniShiftSlot` from `NavigationBar` for 1:1 lockstep vertical
  *      continuity with the phone bottom bar (zero 1-frame teleport).
- * - Horizontal swipe on the non-dormant main area translates visual content via an isolated
- *   `dragMatrix` Slot (`clamp(dx * 0.4, -36, 36)`), springs back in 160ms on release, and emits
- *   `player.next` / `player.prev` when horizontal displacement reaches `>= 48dp`.
- * - Transport buttons reuse `controlsEvent({ type: 'mini', ... })` directly.
+ *   3. Horizontal swipe on the non-dormant main area tracks finger displacement via
+ *      `dragTween.snap([1, 1, clampedDx, 0])`, rebounds natively in 160ms on release/cancel,
+ *      and emits `player.next` / `player.prev` when displacement reaches `>= 48dp`.
+ *   4. Progress rail glides via 260ms `linear` Matrix tween (`scaleX: ratio` around `[0, 0]`);
+ *      loading pulse uses `createClockController` running strictly when `animate && !reduced`.
+ * - Internal card layout uses Taffy Flexbox (`Row` with growing `mainArea` + fixed `controlsRow`,
+ *   zero hand-calculated `controlsLeft` / `mainLeft` / `mainW` coordinates).
  */
 
 import {
@@ -24,15 +27,21 @@ import {
   taffy,
   type Color4f,
   type DrawOp,
+  type ReactivePaintHandle,
   type SlotHandle,
   type TaffyStyle,
+  type Vec4,
   type VisualSpec,
 } from '@lim/ui-core';
 import {
   For,
   LimNode,
   Show,
+  batch,
   computed,
+  createDerivedSlot,
+  createRuntimeShader,
+  createShaderPaint,
   createSlot,
   fixed,
   signal,
@@ -46,7 +55,6 @@ import {
   DragPhase,
   autoBounds,
   makeVisual,
-  rectShape,
   rrectShape,
   shapeOp,
   useInteractive,
@@ -58,9 +66,14 @@ import { Image } from '../components/Image';
 import { Text } from '../components/Text';
 import type { IconName } from '../components/icons/lucide';
 import { controlsEvent } from '../features/playback/controls';
+import {
+  createClockController,
+  createMatrixTweenController,
+  createScalarTweenController,
+} from '../native/motion';
 import { emitUiIntent, type UiIntentCommand } from '../native/uiIntents';
 import type { ChromeStore, DockRect, MiniPlayerProjection } from '../stores/chrome';
-import { DURATION, easeCurve } from '../theme/motion';
+import { DURATION } from '../theme/motion';
 import { NARROW_BREAKPOINT, color4f, resolvePalette } from '../theme/tokens';
 
 export interface MiniPlayerProps {
@@ -71,23 +84,44 @@ export interface MiniPlayerProps {
 
 export interface MiniPlayerHandle {
   readonly node: LimChild;
-  readonly sample: (nowMs: number) => boolean;
   readonly active: () => boolean;
   readonly visible: () => boolean;
   readonly miniMatrixSlot: SlotHandle<'matrix'>;
 }
 
-const FADE_DURATION_MS = DURATION.standard; // 160 ms
-const DRAG_RETURN_DURATION_MS = DURATION.standard; // 160 ms
+type FadePhase = 'hidden' | 'entering' | 'shown' | 'exiting';
+
+const FADE_DURATION_SECS = DURATION.standard / 1000; // 0.16 s
+const DRAG_RETURN_DURATION_SECS = DURATION.standard / 1000; // 0.16 s
 const MINI_TRAVEL_DP = 16;
 const SWIPE_SLOP_DP = 6;
 const SWIPE_TRIGGER_DP = 48;
 const SWIPE_OFFSET_FACTOR = 0.4;
 const SWIPE_MAX_OFFSET_DP = 36;
-const PROGRESS_GLIDE_MS = 260;
+const PROGRESS_GLIDE_SECS = 0.26;
 const PROGRESS_REBASE_MS = 245;
-const PULSE_PERIOD_MS = 1920;
+const PULSE_PERIOD_SECS = 1.92;
 const BUTTON_ICON_SIZE_DP = 17.6;
+const IMMEDIATE_CLOSE_MIN_ALPHA = 0.01;
+const META_TITLE_H = 18.9;
+const META_SUB_H = 18;
+
+const SHOWN_MATRIX: Vec4 = [1, 1, 0, 0];
+const HIDDEN_MATRIX: Vec4 = [1, 1, 0, MINI_TRAVEL_DP];
+const IDENTITY_VEC4: Vec4 = [1, 1, 0, 0];
+
+const PULSE_RAIL_SKSL = `
+uniform float4 u_color;
+uniform float u_phase;
+
+half4 main(float2 coord) {
+    float tri = 1.0 - abs(fract(u_phase) * 2.0 - 1.0);
+    float eased = tri * tri * (3.0 - 2.0 * tri);
+    float a = 0.45 + 0.55 * eased;
+    float out_a = clamp(u_color.a * a, 0.0, 1.0);
+    return half4(half3(u_color.rgb * out_a), half(out_a));
+}
+`;
 
 interface MiniControlItem {
   readonly key: string;
@@ -109,10 +143,6 @@ interface MiniLayoutMetrics {
   readonly compact: boolean;
   readonly buttonSize: number;
   readonly buttonGap: number;
-  readonly controlsWidth: number;
-  readonly mainLeft: number;
-  readonly controlsLeft: number;
-  readonly mainW: number;
   readonly railWidth: number;
 }
 
@@ -191,7 +221,6 @@ function computeMiniLayout(
   viewportWidth: number,
   rect: DockRect,
   coarse: boolean,
-  buttonCount: number,
 ): MiniLayoutMetrics {
   const mobile = viewportWidth <= NARROW_BREAKPOINT;
   const h = rect.height;
@@ -207,10 +236,6 @@ function computeMiniLayout(
   const coverRadius = mobile ? coverH * 0.5 : 12;
   const buttonSize = mobile || coarse ? 44 : 36;
   const buttonGap = mobile ? 0 : 4;
-  const controlsWidth = buttonCount > 0 ? buttonCount * (buttonSize + buttonGap) - buttonGap : 0;
-  const mainLeft = border + padLeft;
-  const controlsLeft = w - border - padRight - controlsWidth;
-  const mainW = Math.max(0, controlsLeft - gap - mainLeft);
   const railWidth = Math.max(1, w - 2 * radius);
 
   return {
@@ -225,10 +250,6 @@ function computeMiniLayout(
     compact: mobile,
     buttonSize,
     buttonGap,
-    controlsWidth,
-    mainLeft,
-    controlsLeft,
-    mainW,
     railWidth,
   };
 }
@@ -278,230 +299,6 @@ function buildMiniSnapshot(
   };
 }
 
-class FadeMotion {
-  shown: boolean;
-  value: number;
-  from: number;
-  private startMs: number | null = null;
-  private running = false;
-
-  constructor(initialShown: boolean) {
-    this.shown = initialShown;
-    this.value = initialShown ? 1 : 0;
-    this.from = this.value;
-  }
-
-  sync(nextShown: boolean, reduced: boolean): void {
-    if (reduced) {
-      this.shown = nextShown;
-      this.value = nextShown ? 1 : 0;
-      this.from = this.value;
-      this.startMs = null;
-      this.running = false;
-      return;
-    }
-    if (nextShown !== this.shown) {
-      this.from = this.value;
-      this.shown = nextShown;
-      this.startMs = null;
-      const target = nextShown ? 1 : 0;
-      this.running = Math.abs(this.from - target) > 1e-4;
-    }
-  }
-
-  active(): boolean {
-    return this.running;
-  }
-
-  step(nowMs: number, reduced: boolean): number {
-    const target = this.shown ? 1 : 0;
-    if (!this.running) {
-      this.value = target;
-      return this.value;
-    }
-    if (reduced) {
-      this.value = target;
-      this.from = target;
-      this.startMs = null;
-      this.running = false;
-      return this.value;
-    }
-    if (this.startMs === null) {
-      this.startMs = nowMs;
-      return this.value;
-    }
-    const elapsed = Math.max(0, nowMs - this.startMs);
-    if (elapsed >= FADE_DURATION_MS) {
-      this.value = target;
-      this.from = target;
-      this.startMs = null;
-      this.running = false;
-      return this.value;
-    }
-    const t = easeCurve(elapsed / FADE_DURATION_MS);
-    this.value = this.from + (target - this.from) * t;
-    return this.value;
-  }
-}
-
-class DragReturnMotion {
-  dx = 0;
-  private releaseFrom = 0;
-  private releaseStartMs: number | null = null;
-  private releasing = false;
-
-  setDirect(nextDx: number): void {
-    const clamped = Number.isFinite(nextDx)
-      ? clamp(nextDx, -SWIPE_MAX_OFFSET_DP, SWIPE_MAX_OFFSET_DP)
-      : 0;
-    this.dx = clamped;
-    this.releaseFrom = clamped;
-    this.releaseStartMs = null;
-    this.releasing = false;
-  }
-
-  release(reduced: boolean): void {
-    if (reduced || Math.abs(this.dx) <= 1e-4) {
-      this.reset();
-      return;
-    }
-    if (!this.releasing) {
-      this.releaseFrom = this.dx;
-      this.releaseStartMs = null;
-      this.releasing = true;
-    }
-  }
-
-  reset(): void {
-    this.dx = 0;
-    this.releaseFrom = 0;
-    this.releaseStartMs = null;
-    this.releasing = false;
-  }
-
-  active(): boolean {
-    return this.releasing;
-  }
-
-  step(nowMs: number, reduced: boolean): number {
-    if (!this.releasing) {
-      return this.dx;
-    }
-    if (reduced) {
-      this.reset();
-      return 0;
-    }
-    if (this.releaseStartMs === null) {
-      this.releaseStartMs = nowMs;
-      return this.dx;
-    }
-    const elapsed = Math.max(0, nowMs - this.releaseStartMs);
-    if (elapsed >= DRAG_RETURN_DURATION_MS) {
-      this.reset();
-      return 0;
-    }
-    const t = easeCurve(elapsed / DRAG_RETURN_DURATION_MS);
-    this.dx = this.releaseFrom * (1 - t);
-    return this.dx;
-  }
-}
-
-class ProgressGlideMotion {
-  durationMs = 0;
-  value = 0;
-  private targetMs = 0;
-  private from = 0;
-  private to = 0;
-  private startMs: number | null = null;
-  private running = false;
-  private trackKey = '';
-
-  sync(
-    title: string,
-    coverAsset: string,
-    positionMs: number,
-    durationMs: number,
-    dormant: boolean,
-    reduced: boolean,
-    nowMs: number,
-  ): void {
-    const key = `${title}\0${coverAsset}\0${durationMs}`;
-    const target = progressRatio(positionMs, durationMs);
-    if (key !== this.trackKey || dormant || reduced || durationMs <= 0) {
-      this.trackKey = key;
-      this.durationMs = durationMs;
-      this.value = target;
-      this.from = target;
-      this.to = target;
-      this.targetMs = positionMs;
-      this.startMs = null;
-      this.running = false;
-      return;
-    }
-
-    if (Math.abs(target - this.to) <= 1e-6) {
-      return;
-    }
-
-    const elapsed =
-      this.startMs === null ? Number.POSITIVE_INFINITY : Math.max(0, nowMs - this.startMs);
-    const jumped = target < this.to || Math.abs(positionMs - this.targetMs) > 1000;
-    const nextCadence =
-      this.running && elapsed >= PROGRESS_REBASE_MS && elapsed < PROGRESS_GLIDE_MS;
-    if (!this.running || jumped || nextCadence) {
-      this.from = this.value;
-      this.to = target;
-      this.targetMs = positionMs;
-      this.startMs = null;
-      this.running = Math.abs(this.from - this.to) > 1e-5;
-    }
-  }
-
-  active(): boolean {
-    return this.running;
-  }
-
-  step(nowMs: number, frozen: boolean, reduced: boolean): number {
-    if (frozen) {
-      this.running = false;
-      this.startMs = null;
-      return this.value;
-    }
-    if (!this.running) {
-      return this.value;
-    }
-    if (reduced) {
-      this.value = this.to;
-      this.from = this.to;
-      this.startMs = null;
-      this.running = false;
-      return this.value;
-    }
-    if (this.startMs === null) {
-      this.startMs = nowMs;
-      return this.value;
-    }
-    const elapsed = Math.max(0, nowMs - this.startMs);
-    if (elapsed >= PROGRESS_GLIDE_MS) {
-      this.value = this.to;
-      this.from = this.to;
-      this.startMs = null;
-      this.running = false;
-      return this.value;
-    }
-    const t = elapsed / PROGRESS_GLIDE_MS;
-    this.value = this.from + (this.to - this.from) * t;
-    return this.value;
-  }
-}
-
-function loadingPulseAlpha(nowMs: number): number {
-  const phase = (((nowMs % PULSE_PERIOD_MS) + PULSE_PERIOD_MS) % PULSE_PERIOD_MS) / PULSE_PERIOD_MS;
-  const half = phase * 2;
-  const tri = half <= 1 ? half : 2 - half;
-  return 0.45 + 0.55 * easeCurve(tri);
-}
-
 export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHandle {
   const { store, interactions, navMiniShiftSlot } = props;
   const t = taffy();
@@ -513,15 +310,13 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
     return m !== null && m.visible && !store.fullscreen();
   });
 
-  // Initial snapshot & motion state.
+  // Initial snapshot & native motion state.
   let initialized = untrack(store.synced);
   const initialWant = untrack(wantVisible);
   const initialMini = untrack(store.mini);
   const initialReduced = untrack(store.reduced);
 
-  const fadeMotion = new FadeMotion(initialWant);
-  const dragMotion = new DragReturnMotion();
-  const progressMotion = new ProgressGlideMotion();
+  let fadePhase: FadePhase = initialWant ? 'shown' : 'hidden';
 
   const initialSnapshot: MiniDisplaySnapshot | null =
     initialWant && initialMini !== null
@@ -533,36 +328,82 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
         )
       : null;
 
-  if (initialMini !== null && initialWant) {
-    progressMotion.sync(
-      initialMini.title,
-      initialMini.coverAsset,
-      initialMini.positionMs,
-      initialMini.durationMs,
-      initialMini.dormant,
-      initialReduced,
-      untrack(store.nowMs),
-    );
-  }
+  const initialRatio =
+    initialMini !== null && initialWant
+      ? progressRatio(initialMini.positionMs, initialMini.durationMs)
+      : 0;
+
+  let progressTrackKey =
+    initialMini !== null && initialWant
+      ? `${initialMini.title}\0${initialMini.coverAsset}\0${initialMini.durationMs}`
+      : '';
+  let progressTargetRatio = initialRatio;
+  let progressTargetMs = initialMini !== null && initialWant ? initialMini.positionMs : 0;
+  let progressStartMs = Number.NEGATIVE_INFINITY;
 
   const displaySnapshotSig = signal<MiniDisplaySnapshot | null>(initialSnapshot);
   const exitingSig = signal<boolean>(false);
-  const fadingSig = signal<boolean>(fadeMotion.active());
 
-  // Scope-owned animation slots (zero layout reflow during enter/exit, swipe, and progress).
+  // Scope-owned animation slots + pure native lim-motion controllers (zero per-frame JS re-entry).
   const miniMatrixRef = createSlot(
     scope,
     SlotKind.Matrix,
-    skia().Matrix.translate(0, MINI_TRAVEL_DP * (1 - fadeMotion.value)),
+    initialWant ? skia().Matrix.identity() : skia().Matrix.translate(0, MINI_TRAVEL_DP),
   );
-  const miniAlphaRef = createSlot(scope, SlotKind.Scalar, fadeMotion.value);
+  const miniAlphaRef = createSlot(scope, SlotKind.Scalar, initialWant ? 1 : 0);
   const dragMatrixRef = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
   const progressMatrixRef = createSlot(
     scope,
     SlotKind.Matrix,
-    skia().Matrix.scale(progressMotion.value, 1),
+    skia().Matrix.scale(initialRatio, 1),
   );
-  const progressAlphaRef = createSlot(scope, SlotKind.Scalar, 1);
+  const pulsePhaseRef = createSlot(scope, SlotKind.Scalar, 0);
+
+  const miniMatrixTween = createMatrixTweenController(scope, miniMatrixRef.handle, {
+    pivot: [0, 0],
+    initial: initialWant ? SHOWN_MATRIX : HIDDEN_MATRIX,
+    curve: 'ease',
+    durationSecs: FADE_DURATION_SECS,
+  });
+  const miniAlphaTween = createScalarTweenController(scope, miniAlphaRef.handle, {
+    initial: initialWant ? 1 : 0,
+    curve: 'ease',
+    durationSecs: FADE_DURATION_SECS,
+  });
+  const dragTween = createMatrixTweenController(scope, dragMatrixRef.handle, {
+    pivot: [0, 0],
+    initial: IDENTITY_VEC4,
+    curve: 'ease',
+    durationSecs: DRAG_RETURN_DURATION_SECS,
+  });
+  const progressTween = createMatrixTweenController(scope, progressMatrixRef.handle, {
+    pivot: [0, 0],
+    initial: [initialRatio, 1, 0, 0],
+    curve: 'linear',
+    durationSecs: PROGRESS_GLIDE_SECS,
+  });
+  const pulseClock = createClockController(scope, pulsePhaseRef.handle, 1 / PULSE_PERIOD_SECS);
+
+  // Lazily compile the 2dp loading-pulse SkSL shader only when loading animation actually runs.
+  let pulsePaintHandle: ReactivePaintHandle | null = null;
+  function ensurePulsePaint(): ReactivePaintHandle {
+    if (pulsePaintHandle !== null) {
+      return pulsePaintHandle;
+    }
+    const pulseEffect = createRuntimeShader(scope, PULSE_RAIL_SKSL);
+    const pulseColorSlot = createDerivedSlot(scope, SlotKind.Vec4, () => {
+      const c = color4f(palette().cta);
+      return [c[0], c[1], c[2], c[3]] as const;
+    });
+    pulsePaintHandle = createShaderPaint(scope, {
+      effect: pulseEffect.handle,
+      uniforms: {
+        u_color: pulseColorSlot.handle,
+        u_phase: pulsePhaseRef.handle,
+      },
+    }).handle;
+    return pulsePaintHandle;
+  }
 
   // Active pointer swipe tracking.
   let swipeActive = false;
@@ -574,33 +415,82 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
   let swipeLastDy = 0;
   let suppressNextRestoreClick = false;
 
-  function applySlots(nowMs: number): void {
-    const a = fadeMotion.value;
-    miniAlphaRef.set(a);
-    const dy = MINI_TRAVEL_DP * (1 - a);
-    miniMatrixRef.set(
-      Math.abs(dy) > 1e-4 ? skia().Matrix.translate(0, dy) : skia().Matrix.identity(),
-    );
-    const dx = dragMotion.dx;
-    dragMatrixRef.set(
-      Math.abs(dx) > 1e-4 ? skia().Matrix.translate(dx, 0) : skia().Matrix.identity(),
-    );
-    progressMatrixRef.set(skia().Matrix.scale(progressMotion.value, 1));
-
+  function syncPulseClock(): void {
     const snap = untrack(displaySnapshotSig);
-    const pulsing =
-      snap !== null &&
-      snap.animate &&
-      !untrack(exitingSig) &&
-      !snap.mini.dormant &&
-      progressMotion.value > 0;
-    progressAlphaRef.set(pulsing ? loadingPulseAlpha(nowMs) : 1);
+    const reduced = untrack(store.reduced);
+    const exiting = untrack(exitingSig);
+    const shouldPulse = snap !== null && snap.animate && !exiting && !snap.mini.dormant && !reduced;
+    pulseClock.setRunning(shouldPulse);
+  }
 
-    const nextFading = fadeMotion.active();
-    if (untrack(fadingSig) !== nextFading) {
-      fadingSig(nextFading);
+  function releaseDrag(reduced: boolean): void {
+    const curDx = dragTween.current()[2];
+    if (reduced || Math.abs(curDx) <= 1e-4) {
+      dragTween.snap(IDENTITY_VEC4);
+      return;
+    }
+    dragTween.start(IDENTITY_VEC4, {
+      durationSecs: DRAG_RETURN_DURATION_SECS,
+      curve: 'ease',
+      reducedMotion: false,
+    });
+  }
+
+  function syncProgress(mini: MiniPlayerProjection, reduced: boolean, nowMs: number): void {
+    const key = `${mini.title}\0${mini.coverAsset}\0${mini.durationMs}`;
+    const target = progressRatio(mini.positionMs, mini.durationMs);
+    if (key !== progressTrackKey || mini.dormant || reduced || mini.durationMs <= 0) {
+      progressTrackKey = key;
+      progressTargetRatio = target;
+      progressTargetMs = mini.positionMs;
+      progressStartMs = Number.NEGATIVE_INFINITY;
+      progressTween.snap([target, 1, 0, 0]);
+      return;
+    }
+
+    if (Math.abs(target - progressTargetRatio) <= 1e-6) {
+      return;
+    }
+
+    const elapsed = Number.isFinite(progressStartMs)
+      ? Math.max(0, nowMs - progressStartMs)
+      : Number.POSITIVE_INFINITY;
+    const jumped =
+      target < progressTargetRatio || Math.abs(mini.positionMs - progressTargetMs) > 1000;
+    const nextCadence =
+      progressTween.isActive() &&
+      elapsed >= PROGRESS_REBASE_MS &&
+      elapsed < PROGRESS_GLIDE_SECS * 1000;
+    if (!progressTween.isActive() || jumped || nextCadence) {
+      progressTargetRatio = target;
+      progressTargetMs = mini.positionMs;
+      progressStartMs = nowMs;
+      progressTween.start([target, 1, 0, 0], {
+        durationSecs: PROGRESS_GLIDE_SECS,
+        curve: 'linear',
+        reducedMotion: false,
+      });
     }
   }
+
+  const handleEnterSettled = (): void => {
+    if (scope.disposed || scope.closing) return;
+    if (fadePhase === 'entering') {
+      fadePhase = 'shown';
+    }
+  };
+
+  const handleExitSettled = (): void => {
+    if (scope.disposed || scope.closing) return;
+    if (fadePhase !== 'exiting') return;
+    batch(() => {
+      fadePhase = 'hidden';
+      displaySnapshotSig(null);
+      exitingSig(false);
+      dragTween.snap(IDENTITY_VEC4);
+      pulseClock.setRunning(false);
+    });
+  };
 
   function cancelSwipe(): void {
     const reduced = untrack(store.reduced);
@@ -608,11 +498,10 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
     swipeDragging = false;
     swipeMoved = false;
     suppressNextRestoreClick = false;
-    dragMotion.release(reduced);
-    applySlots(untrack(store.nowMs));
+    releaseDrag(reduced);
   }
 
-  // Sync store updates -> live snapshot or frozen exit snapshot + fade/progress state.
+  // Sync store updates -> live snapshot or frozen exit snapshot + native tweens & pulse clock.
   watch(
     scope,
     () =>
@@ -629,62 +518,111 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
       if (!initialized) {
         if (!synced) return;
         initialized = true;
-        fadeMotion.sync(visible, true);
         if (visible && mini !== null) {
+          fadePhase = 'shown';
+          miniMatrixTween.snap(SHOWN_MATRIX);
+          miniAlphaTween.snap(1);
           displaySnapshotSig(buildMiniSnapshot(width, miniRect, mini, reduced));
           exitingSig(false);
-          progressMotion.sync(
-            mini.title,
-            mini.coverAsset,
-            mini.positionMs,
-            mini.durationMs,
-            mini.dormant,
-            reduced,
-            nowMs,
-          );
+          syncProgress(mini, true, nowMs);
         } else {
+          fadePhase = 'hidden';
+          miniMatrixTween.snap(HIDDEN_MATRIX);
+          miniAlphaTween.snap(0);
           displaySnapshotSig(null);
           exitingSig(false);
-          dragMotion.reset();
+          dragTween.snap(IDENTITY_VEC4);
         }
-        applySlots(nowMs);
+        syncPulseClock();
         return;
       }
-
-      fadeMotion.sync(visible, reduced);
 
       if (visible && mini !== null) {
         if (mini.dormant || reduced) {
           swipeActive = false;
           swipeDragging = false;
-          dragMotion.reset();
+          dragTween.snap(IDENTITY_VEC4);
         }
         displaySnapshotSig(buildMiniSnapshot(width, miniRect, mini, reduced));
         exitingSig(false);
-        progressMotion.sync(
-          mini.title,
-          mini.coverAsset,
-          mini.positionMs,
-          mini.durationMs,
-          mini.dormant,
-          reduced,
-          nowMs,
-        );
-      } else {
-        swipeActive = false;
-        swipeDragging = false;
-        if (reduced || !fadeMotion.active()) {
-          displaySnapshotSig(null);
-          exitingSig(false);
-          dragMotion.reset();
-        } else {
-          // Freeze the last displayed snapshot during the 160ms exit slide/fade.
-          exitingSig(true);
-          dragMotion.release(reduced);
+
+        if (reduced) {
+          fadePhase = 'shown';
+          miniMatrixTween.snap(SHOWN_MATRIX);
+          miniAlphaTween.snap(1);
+        } else if (fadePhase === 'hidden' || fadePhase === 'exiting') {
+          const fromHidden = fadePhase === 'hidden';
+          fadePhase = 'entering';
+          miniMatrixTween.start(SHOWN_MATRIX, {
+            durationSecs: FADE_DURATION_SECS,
+            curve: 'ease',
+            ...(fromHidden ? { from: HIDDEN_MATRIX } : {}),
+            reducedMotion: false,
+          });
+          miniAlphaTween.start(
+            1,
+            {
+              durationSecs: FADE_DURATION_SECS,
+              curve: 'ease',
+              ...(fromHidden ? { from: 0 } : {}),
+              reducedMotion: false,
+            },
+            handleEnterSettled,
+          );
         }
+
+        syncProgress(mini, reduced, nowMs);
+        syncPulseClock();
+        return;
       }
 
-      applySlots(nowMs);
+      // Not visible
+      swipeActive = false;
+      swipeDragging = false;
+      if (fadePhase === 'hidden') {
+        syncPulseClock();
+        return;
+      }
+
+      if (reduced) {
+        fadePhase = 'hidden';
+        displaySnapshotSig(null);
+        exitingSig(false);
+        dragTween.snap(IDENTITY_VEC4);
+        progressTween.cancel();
+        miniMatrixTween.snap(HIDDEN_MATRIX);
+        miniAlphaTween.snap(0);
+        syncPulseClock();
+        return;
+      }
+
+      if (fadePhase !== 'exiting') {
+        // Freeze the last displayed snapshot during the 160ms exit slide/fade.
+        // Guard t=0 same-frame immediate close so exit freeze is never bypassed.
+        fadePhase = 'exiting';
+        exitingSig(true);
+        releaseDrag(false);
+        progressTween.cancel();
+        const curAlpha = miniAlphaTween.current();
+        const fromAlpha = curAlpha <= 1e-4 ? IMMEDIATE_CLOSE_MIN_ALPHA : undefined;
+        miniMatrixTween.start(HIDDEN_MATRIX, {
+          durationSecs: FADE_DURATION_SECS,
+          curve: 'ease',
+          reducedMotion: false,
+        });
+        miniAlphaTween.start(
+          0,
+          {
+            durationSecs: FADE_DURATION_SECS,
+            curve: 'ease',
+            ...(fromAlpha !== undefined ? { from: fromAlpha } : {}),
+            reducedMotion: false,
+          },
+          handleExitSettled,
+        );
+      }
+
+      syncPulseClock();
     },
   );
 
@@ -697,7 +635,7 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
     },
   );
 
-  applySlots(untrack(store.nowMs));
+  syncPulseClock();
 
   const outerStyle = computed<TaffyStyle>(() => ({
     position: t.Position.Absolute,
@@ -711,11 +649,13 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
     },
   }));
 
+  // `PushGroupLayer` is zero-save_layer at opacity >= 1.0 and zero-draw skip at opacity <= 0.0,
+  // so keeping `layer: { opacity: miniAlphaRef.handle }` bound avoids mid-animation `setVisual`.
   const outerVisual = computed<VisualSpec>(() =>
     makeVisual({
       hit: exitingSig() ? HitMode.IgnoreSubtree : HitMode.PassThroughSelf,
       transform: miniMatrixRef.handle,
-      layer: fadingSig() ? { opacity: miniAlphaRef.handle } : null,
+      layer: { opacity: miniAlphaRef.handle },
     }),
   );
 
@@ -730,7 +670,7 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
       const snap = computed<MiniDisplaySnapshot>(() => displaySnapshotSig()!);
       const layout = computed<MiniLayoutMetrics>(() => {
         const s = snap();
-        return computeMiniLayout(s.viewportWidth, s.rect, s.mini.coarse, s.buttons.length);
+        return computeMiniLayout(s.viewportWidth, s.rect, s.mini.coarse);
       });
 
       const resolveSwipePoint = (ev: DragEvent): readonly [number, number] => {
@@ -783,8 +723,11 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
               swipeLastDx = dx;
               swipeLastDy = dy;
               if (!reduced) {
-                dragMotion.setDirect(dx * SWIPE_OFFSET_FACTOR);
-                applySlots(untrack(store.nowMs));
+                const rawOffset = dx * SWIPE_OFFSET_FACTOR;
+                const clampedDx = Number.isFinite(rawOffset)
+                  ? clamp(rawOffset, -SWIPE_MAX_OFFSET_DP, SWIPE_MAX_OFFSET_DP)
+                  : 0;
+                dragTween.snap([1, 1, clampedDx, 0]);
               }
             }
             return;
@@ -804,8 +747,7 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
 
             if (wasDragging) {
               suppressNextRestoreClick = true;
-              dragMotion.release(reduced);
-              applySlots(untrack(store.nowMs));
+              releaseDrag(reduced);
 
               if (
                 !exiting &&
@@ -845,7 +787,11 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
 
       const cardStyle = computed<TaffyStyle>(() => {
         const r = snap().rect;
+        const l = layout();
         return {
+          display: t.Display.Flex,
+          flexDirection: t.FlexDirection.Row,
+          alignItems: t.AlignItems.Center,
           position: t.Position.Absolute,
           inset: {
             left: t.LengthPercentageAuto.length(r.x),
@@ -854,6 +800,14 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
           size: {
             width: t.Dimension.length(Math.max(0, r.width)),
             height: t.Dimension.length(Math.max(0, r.height)),
+          },
+          padding: {
+            left: t.LengthPercentage.length(l.border + l.padLeft),
+            right: t.LengthPercentage.length(l.border + l.padRight),
+          },
+          gap: {
+            width: t.LengthPercentage.length(l.gap),
+            height: t.LengthPercentage.length(0),
           },
         };
       });
@@ -877,10 +831,9 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
                   },
                   {
                     geometry: {
-                      kind: NodeShapeKind.RRect,
-                      rect: [0.5, 0.5, w - 0.5, h - 0.5],
-                      rx: Math.max(0, l.radius - 0.5),
-                      ry: Math.max(0, l.radius - 0.5),
+                      kind: NodeShapeKind.SelfRRect,
+                      radius: l.radius,
+                      inset: 0.5,
                     },
                     bounds: autoBounds(),
                   },
@@ -921,53 +874,63 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
 
       const railFillVisual = computed<VisualSpec>(() => {
         const s = snap();
-        const pulsing = s.animate && !exitingSig() && !s.mini.dormant;
+        const pulsing = s.animate && !exitingSig() && !s.mini.dormant && !store.reduced();
+        const paint = pulsing ? untrack(ensurePulsePaint) : { color: color4f(palette().cta) };
         return makeVisual({
           hit: HitMode.IgnoreSubtree,
           transform: progressMatrixRef.handle,
-          layer: pulsing ? { opacity: progressAlphaRef.handle } : null,
-          content: [shapeOp({ color: color4f(palette().cta) }, { bounds: autoBounds() })],
+          content: [shapeOp(paint, { bounds: autoBounds() })],
         });
       });
 
-      const mainClipStyle = computed<TaffyStyle>(() => {
-        const s = snap();
-        const l = layout();
-        return {
-          position: t.Position.Absolute,
-          inset: {
-            left: t.LengthPercentageAuto.length(l.mainLeft),
-            top: t.LengthPercentageAuto.length(0),
-          },
-          size: {
-            width: t.Dimension.length(l.mainW),
-            height: t.Dimension.length(s.rect.height),
-          },
-        };
+      // Flex-growing main interactive region (clips horizontally sliding content cleanly).
+      const mainAreaStyle = fixed<TaffyStyle>({
+        display: t.Display.Flex,
+        flexDirection: t.FlexDirection.Row,
+        alignItems: t.AlignItems.Center,
+        flexGrow: 1,
+        flexShrink: 1,
+        minSize: {
+          width: t.Dimension.length(0),
+          height: t.Dimension.length(44),
+        },
+        size: {
+          height: t.Dimension.percent(1),
+        },
+        overflow: {
+          x: t.Overflow.Clip,
+          y: t.Overflow.Clip,
+        },
       });
 
-      const mainClipVisual = computed<VisualSpec>(() => {
-        const s = snap();
-        const l = layout();
-        return makeVisual({
-          hit: HitMode.IgnoreSubtree,
+      const mainAreaVisual = computed<VisualSpec>(() =>
+        makeVisual({
+          hit: exitingSig() ? HitMode.IgnoreSubtree : HitMode.Auto,
           clip: ClipScope.Children,
-          shape: rectShape(0, 0, l.mainW, s.rect.height),
-        });
-      });
+          shape: { kind: NodeShapeKind.SelfBox },
+        }),
+      );
 
       const mainSlideStyle = computed<TaffyStyle>(() => {
-        const s = snap();
         const l = layout();
         return {
-          position: t.Position.Absolute,
-          inset: {
-            left: t.LengthPercentageAuto.length(0),
-            top: t.LengthPercentageAuto.length(0),
-          },
+          display: t.Display.Flex,
+          flexDirection: t.FlexDirection.Row,
+          alignItems: t.AlignItems.Center,
+          flexGrow: 1,
+          flexShrink: 1,
+          minSize: { width: t.Dimension.length(0) },
           size: {
-            width: t.Dimension.length(l.mainW),
-            height: t.Dimension.length(s.rect.height),
+            width: t.Dimension.percent(1),
+            height: t.Dimension.percent(1),
+          },
+          padding: {
+            left: t.LengthPercentage.length(l.compact ? 2.4 : 4),
+            right: t.LengthPercentage.length(l.compact ? 2.4 : 6.4),
+          },
+          gap: {
+            width: t.LengthPercentage.length(l.compact ? 8 : 12),
+            height: t.LengthPercentage.length(0),
           },
         };
       });
@@ -977,21 +940,13 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
         transform: dragMatrixRef.handle,
       });
 
-      // Cover dimensions & placement inside mainSlide.
       const coverBoxStyle = computed<TaffyStyle>(() => {
-        const s = snap();
         const l = layout();
-        const coverX = l.compact ? 2.4 : 4;
-        const coverY = (s.rect.height - l.coverH) * 0.5;
         return {
           display: t.Display.Flex,
           alignItems: t.AlignItems.Center,
           justifyContent: t.JustifyContent.Center,
-          position: t.Position.Absolute,
-          inset: {
-            left: t.LengthPercentageAuto.length(coverX),
-            top: t.LengthPercentageAuto.length(coverY),
-          },
+          flexShrink: 0,
           size: {
             width: t.Dimension.length(l.coverW),
             height: t.Dimension.length(l.coverH),
@@ -1006,7 +961,7 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
           ? color4f('#ffffff', 0.08)
           : color4f('#0f172a', 0.08);
         return makeVisual({
-          shape: rrectShape(l.coverW, l.coverH, l.coverRadius),
+          shape: { kind: NodeShapeKind.SelfRRect, radius: l.coverRadius },
           clip: ClipScope.Content,
           hit: HitMode.IgnoreSubtree,
           underlay: [
@@ -1022,10 +977,9 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
               },
               {
                 geometry: {
-                  kind: NodeShapeKind.RRect,
-                  rect: [0.5, 0.5, Math.max(0.5, l.coverW - 0.5), Math.max(0.5, l.coverH - 0.5)],
-                  rx: Math.max(0, l.coverRadius - 0.5),
-                  ry: Math.max(0, l.coverRadius - 0.5),
+                  kind: NodeShapeKind.SelfRRect,
+                  radius: l.coverRadius,
+                  inset: 0.5,
                 },
                 bounds: autoBounds(),
               },
@@ -1034,94 +988,42 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
         });
       });
 
-      // Fixed two-line baseline metadata block (title 18.9 + gap 2 + sub 18 = 38.9dp).
-      const META_TITLE_H = 18.9;
-      const META_SUB_H = 18;
-      const META_TOTAL_H = META_TITLE_H + 2 + META_SUB_H;
-
-      const metaWidth = computed<number>(() => {
-        const l = layout();
-        const coverX = l.compact ? 2.4 : 4;
-        const metaLeft = coverX + l.coverW + (l.compact ? 8 : 12);
-        return Math.max(0, l.mainW - metaLeft - (l.compact ? 2.4 : 6.4));
+      const metaContainerStyle = fixed<TaffyStyle>({
+        display: t.Display.Flex,
+        flexDirection: t.FlexDirection.Column,
+        justifyContent: t.JustifyContent.Center,
+        flexGrow: 1,
+        flexShrink: 1,
+        minSize: { width: t.Dimension.length(0) },
+        gap: {
+          width: t.LengthPercentage.length(0),
+          height: t.LengthPercentage.length(2),
+        },
       });
 
-      const metaContainerStyle = computed<TaffyStyle>(() => {
-        const s = snap();
-        const l = layout();
-        const coverX = l.compact ? 2.4 : 4;
-        const metaLeft = coverX + l.coverW + (l.compact ? 8 : 12);
-        const top = (s.rect.height - META_TOTAL_H) * 0.5;
-        return {
-          display: t.Display.Flex,
-          flexDirection: t.FlexDirection.Column,
-          position: t.Position.Absolute,
-          inset: {
-            left: t.LengthPercentageAuto.length(metaLeft),
-            top: t.LengthPercentageAuto.length(top),
-          },
-          size: {
-            width: t.Dimension.length(metaWidth()),
-            height: t.Dimension.length(META_TOTAL_H),
-          },
-          gap: {
-            width: t.LengthPercentage.length(0),
-            height: t.LengthPercentage.length(2),
-          },
-        };
-      });
-
-      const subRowStyle = computed<TaffyStyle>(() => ({
+      const subRowStyle = fixed<TaffyStyle>({
         display: t.Display.Flex,
         flexDirection: t.FlexDirection.Row,
         alignItems: t.AlignItems.Center,
+        flexShrink: 1,
+        minSize: { width: t.Dimension.length(0) },
         gap: {
           width: t.LengthPercentage.length(4),
           height: t.LengthPercentage.length(0),
         },
         size: {
-          width: t.Dimension.length(metaWidth()),
+          width: t.Dimension.percent(1),
           height: t.Dimension.length(META_SUB_H),
         },
-      }));
-
-      const mainHitStyle = computed<TaffyStyle>(() => {
-        const s = snap();
-        const l = layout();
-        const mainH = Math.max(44, META_TOTAL_H + (l.compact ? 6.4 : 8));
-        return {
-          position: t.Position.Absolute,
-          inset: {
-            left: t.LengthPercentageAuto.length(l.mainLeft),
-            top: t.LengthPercentageAuto.length((s.rect.height - mainH) * 0.5),
-          },
-          size: {
-            width: t.Dimension.length(l.mainW),
-            height: t.Dimension.length(mainH),
-          },
-        };
       });
 
-      const mainHitVisual = computed<VisualSpec>(() => ({
-        hit: exitingSig() ? HitMode.IgnoreSubtree : HitMode.Auto,
-      }));
-
       const controlsRowStyle = computed<TaffyStyle>(() => {
-        const s = snap();
         const l = layout();
         return {
           display: t.Display.Flex,
           flexDirection: t.FlexDirection.Row,
           alignItems: t.AlignItems.Center,
-          position: t.Position.Absolute,
-          inset: {
-            left: t.LengthPercentageAuto.length(l.controlsLeft),
-            top: t.LengthPercentageAuto.length((s.rect.height - l.buttonSize) * 0.5),
-          },
-          size: {
-            width: t.Dimension.length(l.controlsWidth),
-            height: t.Dimension.length(l.buttonSize),
-          },
+          flexShrink: 0,
           gap: {
             width: t.LengthPercentage.length(l.buttonGap),
             height: t.LengthPercentage.length(0),
@@ -1144,8 +1046,9 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
         }),
         LimNode(
           {
-            style: mainClipStyle,
-            visual: mainClipVisual,
+            style: mainAreaStyle,
+            visual: mainAreaVisual,
+            attach: mainInteractive.attach,
           },
           LimNode(
             {
@@ -1189,7 +1092,11 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
                 lineHeight: fixed(META_TITLE_H),
                 color: () => color4f(palette().ink),
                 maxLines: fixed(1),
-                maxWidth: metaWidth,
+                style: fixed({
+                  flexShrink: 1,
+                  minSize: { width: t.Dimension.length(0) },
+                  size: { width: t.Dimension.percent(1) },
+                }),
               }),
               LimNode(
                 {
@@ -1206,7 +1113,7 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
                       lineHeight: fixed(META_SUB_H),
                       color: () => color4f(palette().muted),
                       maxLines: fixed(1),
-                      style: fixed({ flexShrink: 1 }),
+                      style: fixed({ flexShrink: 1, minSize: { width: t.Dimension.length(0) } }),
                     }),
                 }),
                 Show({
@@ -1237,7 +1144,7 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
                       visual: () =>
                         makeVisual({
                           hit: HitMode.IgnoreSubtree,
-                          shape: rrectShape(6.4, 6.4, 3.2),
+                          shape: { kind: NodeShapeKind.SelfRRect, radius: 3.2 },
                           content: [
                             shapeOp(
                               { color: color4f(palette().danger), antiAlias: true },
@@ -1251,11 +1158,6 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
             ),
           ),
         ),
-        LimNode({
-          style: mainHitStyle,
-          visual: mainHitVisual,
-          attach: mainInteractive.attach,
-        }),
         LimNode(
           {
             style: controlsRowStyle,
@@ -1309,7 +1211,7 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
                   hit: exitingSig() ? HitMode.IgnoreSubtree : HitMode.Auto,
                   ...(filled
                     ? {
-                        shape: rrectShape(sz, sz, sz * 0.5),
+                        shape: { kind: NodeShapeKind.SelfRRect, radius: sz * 0.5 },
                         underlay: [
                           shapeOp(
                             { color: color4f(p.soft), antiAlias: true },
@@ -1367,43 +1269,19 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
     if (untrack(store.reduced)) {
       return false;
     }
-    const snap = untrack(displaySnapshotSig);
-    const pulsing =
-      snap !== null &&
-      snap.animate &&
-      !untrack(exitingSig) &&
-      !snap.mini.dormant &&
-      progressMotion.value > 0;
-    return fadeMotion.active() || dragMotion.active() || progressMotion.active() || pulsing;
-  }
-
-  function sample(nowMs: number): boolean {
-    if (!active()) {
-      return false;
-    }
-    const reduced = untrack(store.reduced);
-    const wasFading = fadeMotion.active();
-    fadeMotion.step(nowMs, reduced);
-    dragMotion.step(nowMs, reduced);
-
-    const exiting = untrack(exitingSig);
-    const snap = untrack(displaySnapshotSig);
-    const frozen = exiting || snap === null || snap.mini.dormant;
-    progressMotion.step(nowMs, frozen, reduced);
-
-    if (wasFading && !fadeMotion.active() && !fadeMotion.shown) {
-      displaySnapshotSig(null);
-      exitingSig(false);
-      dragMotion.reset();
-    }
-
-    applySlots(nowMs);
-    return active();
+    return (
+      fadePhase === 'entering' ||
+      fadePhase === 'exiting' ||
+      miniAlphaTween.isActive() ||
+      miniMatrixTween.isActive() ||
+      dragTween.isActive() ||
+      progressTween.isActive() ||
+      pulseClock.isActive()
+    );
   }
 
   return {
     node,
-    sample,
     active,
     visible: () => untrack(displaySnapshotSig) !== null,
     miniMatrixSlot: miniMatrixRef.handle,
