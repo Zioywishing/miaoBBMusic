@@ -164,4 +164,7 @@
     - **Wave 3.1-C（全仓含 M0–M4/W3 架构清淤 + 运行态回归 + 二轮 `perf`）**：收敛 `downloads`、`settings` 及已迁页面领域状态归口 `createOwners.ts` 单例图、`MainLayout`/`router/pages` 收紧纯 TS 页脱离旧 `compose()`；`m2/m3/m4_projection.rs` 与 `ui_intents.rs` 彻底去中文文案/去格式化/去过滤策略/去菜单拼装/去纯 UI 态往返；沉降重复原语到 `app/components/` 并合理拆分 2,000–4,000 行巨石视图；补齐运行态一致性与全资源计数回归 + 二轮 release `examples/perf` 配对基准（对比 Wave 3 首轮数据）。
   - **Wave 4（暂缓，待 Wave 3.1 独立审查确认后启动）**：M5 社区与图文 8 页（`Following`、`Space` & `Collection`、`Groups`、`Dynamic`/`Article`/`Comments`/`Image`，4 路并行 → 提交 M5）
   - **Wave 5（暂缓）**：M6 播放核心（`VideoDetail`/`Player`、`PlayerControls`、`Drawer`/`TrackPanel`、`Live`，4 路并行）+ 总清场（删除 `WidgetTree`/`Plan.rows`/`src/ui.rs`/`src/components.rs`/`scene.actions`、`src/chrome_metrics.rs`、`src/drawer_extensions.rs`）+ 终验全量 `compare.py` & release `examples/perf` & APK 校验 → 提交 M6
-- **波次换鲜接力**：每一波结束提交 Git 并更新 `docs/ts-ui-migration-progress.md`，由护航协调器复核 6 道门禁后拉起全新干净上下文的下一波总调度接力推进。
+- **前审方案 + 后审代码双闭环严审制（Wave 3.1-C 起所有后续波次强制执行）**：
+  - **前审方案（不干净直接打回）**：每波总调度启动后第一步严禁改代码、严禁派发子 Agent，必须先提交干净的架构与文件边界方案，逐项自证符合本节 5 条硬架构红线 + 5 条运行态不变量 + LIM 零业务污染；经护航协调器审阅通过后才放行写代码，任何捷径、状态分裂、Rust 业务回流或巨石堆砌直接打回重改方案。
+  - **后审代码（防污染直接打回）**：每波编码完工后，护航协调器逐文件代码级复核红线、`just check-lim`/`just check`、真实运行态回归、视觉与性能指标；任一红线破防直接打回当前波次返工，绝不带病推送或放行下一波。
+- **波次换鲜接力**：每一波结束通过后审并提交推送 `origin/refactor/0.4.1` 备份、更新 `docs/ts-ui-migration-progress.md`，再拉起全新干净上下文的下一波总调度接力推进。
