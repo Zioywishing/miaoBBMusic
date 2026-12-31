@@ -19,7 +19,13 @@ export const destinationIndex = (name: (typeof destinations)[number]) => destina
 export function chrome(name: Dest, hasRoom: boolean) {
   const video = name === 'detail' || name === 'player';
   const stage = video || (name === 'live' && hasRoom);
-  const fixed = stage || name === 'dynamic' || name === 'comments' || name === 'search';
+  const fixed =
+    stage ||
+    name === 'dynamic' ||
+    name === 'article' ||
+    name === 'comments' ||
+    name === 'image' ||
+    name === 'search';
   return {
     bar: !fixed && !isPrimary(name),
     inset: !stage,

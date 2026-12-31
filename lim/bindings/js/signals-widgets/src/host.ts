@@ -278,8 +278,26 @@ export enum TextAlign {
 
 export type ParagraphAlign = Exclude<TextAlign, TextAlign.Justify>;
 
+export type ParagraphRunSpec =
+  | {
+      readonly kind: 'text';
+      readonly text: string;
+      readonly color?: Color4f | undefined;
+      readonly weight?: number | undefined;
+      readonly fontSize?: number | undefined;
+      readonly fontFamily?: string | undefined;
+      readonly underline?: boolean | undefined;
+    }
+  | {
+      readonly kind: 'placeholder';
+      readonly width: number;
+      readonly height: number;
+      readonly baselineOffset?: number | undefined;
+    };
+
 export interface ParagraphSpec {
   text: string;
+  runs?: readonly ParagraphRunSpec[] | undefined;
   fontSize: number;
   color: Color4f;
   fontFamily?: string | undefined;
@@ -362,6 +380,7 @@ export interface LimTextGlobal {
   measureMetrics?(id: number): TextMetrics;
   lineCount?(id: number): number;
   didExceedMaxLines?(id: number): boolean;
+  placeholderRects?(id: number): readonly RectTuple[];
 }
 
 export enum TextInputDevice {

@@ -17,8 +17,10 @@ mod gpu_warmup;
 #[cfg(all(feature = "fixtures", not(target_os = "android")))]
 #[path = "test_driver.rs"]
 pub mod test_driver;
-pub(crate) use discussion::Discussion;
+pub(crate) use discussion::{Discussion, FocusedComment};
 pub(crate) use following::Following;
+#[cfg(test)]
+pub(crate) use navigation::detail_later_button;
 mod gesture;
 mod ime;
 mod inbox;
@@ -819,7 +821,7 @@ impl App {
             ext_bridge: extensions::ExtensionBridgeState::default(),
             extensions: Default::default(),
             controllers: Default::default(),
-            following: Following::new(engine),
+            following: Following::new(),
             discussion: Discussion::new(engine),
             closing_modal: overlays::ClosingModal::default(),
             overlays: overlay_motion::OverlayMotion::new(engine),
@@ -1386,7 +1388,7 @@ impl App {
         self.extensions
             .clear_panel_host(&mut self.scene.script.extension_panel_host().borrow_mut());
         let _ = self.scene.teardown(engine);
-        let _ = self.following.teardown(engine);
+        self.following.clear();
         let _ = self.discussion.teardown(engine);
         self.closing_modal.cancel();
         let _ = self.overlays.teardown(engine);
@@ -1542,7 +1544,6 @@ impl App {
     }
     pub fn settled(&self) -> bool {
         !self.scene.ui_motions_active()
-            && !self.following.transition.active()
             && !self.discussion.tabs.active()
             && !self.discussion.panel.active()
             && !(self.screen.route.name == "following" && self.following.loading)
@@ -1567,6 +1568,7 @@ impl App {
                 .borrow()
                 .wants_next_frame()
             && !self.scene.script.media_images().borrow().animating()
+            && !self.scene.script.gallery_surface().borrow().animating()
             && self.media.transition.is_none()
             && !self.images.pending()
             && !self.scene.images_animating()
@@ -1641,7 +1643,6 @@ impl App {
     }
     pub(crate) fn animated(&self) -> bool {
         let fast = self.scene.ui_motions_active()
-            || self.following.transition.active()
             || self.discussion.tabs.active()
             || self.discussion.panel.active()
             || self.closing_modal.get().is_some()
@@ -1656,6 +1657,7 @@ impl App {
                 .borrow()
                 .wants_next_frame()
             || self.scene.script.media_images().borrow().animating()
+            || self.scene.script.gallery_surface().borrow().animating()
             || self.scene.lanes.values().any(|l| l.state.is_animating())
             || self.scene.images_animating()
             || self.media.transition.is_some()
@@ -1840,7 +1842,6 @@ impl App {
         self.last_tick = sample;
         self.tick_async(engine, sample);
         if self.scene.finish_ui_motions()
-            | self.following.transition.finish()
             | self.discussion.tabs.finish()
             | self.discussion.panel.finish()
         {
@@ -1849,7 +1850,6 @@ impl App {
             }
             self.invalidate()
         } else if self.scene.ui_motions_active()
-            || self.following.transition.active()
             || self.discussion.tabs.active()
             || self.discussion.panel.active()
         {
@@ -1946,15 +1946,39 @@ impl App {
             Ok(false) => {}
             Err(e) => self.scene.error = Some(e),
         }
+        match self
+            .scene
+            .script
+            .gallery_surface()
+            .borrow_mut()
+            .animate(engine, sample, self.reduced)
+        {
+            Ok(true) => self.dirty = true,
+            Ok(false) => {}
+            Err(e) => self.scene.error = Some(e),
+        }
+        if !self.scene.script.gallery_surface().borrow().is_empty() {
+            match self
+                .scene
+                .script
+                .gallery_surface()
+                .borrow_mut()
+                .sync_viewer(engine, &self.scene.viewer)
+            {
+                Ok(true) => self.dirty = true,
+                Ok(false) => {}
+                Err(e) => self.scene.error = Some(e),
+            }
+        }
         if self.scene.script.animating() || self.scene.clock.active() {
             self.dirty = true
         }
         if let Some((_, at)) = &self.previous {
-            let gallery = crate::social_ui::is_gallery(&self.screen.route)
+            let gallery = router::is_gallery(&self.screen.route)
                 || self
                     .leaving_dialog
                     .as_ref()
-                    .is_some_and(|v| crate::social_ui::is_gallery(&v.route));
+                    .is_some_and(|v| router::is_gallery(&v.route));
             let done = if gallery && self.scene.viewer.anchored() {
                 !self.scene.viewer.transitioning()
             } else if let Some(flight) = &self.search_flight {
@@ -1995,7 +2019,7 @@ impl App {
             return;
         }
         let lane_id = if self.screen.route.name == "space"
-            && crate::social_ui::is_drawer(&self.screen.route)
+            && router::is_drawer(&self.screen.route)
         {
             "space.relations"
         } else {
@@ -2003,7 +2027,7 @@ impl App {
         };
         let near_end = if let Some(lane) = self.scene.lanes.get(lane_id) {
             lane.state.max_offset()[1] - lane.state.offset()[1] < 420.
-        } else if lane_id == "page" {
+        } else {
             self.primary_ts_scroll_id(engine).is_some_and(|sid| {
                 self.scene
                     .script
@@ -2012,8 +2036,6 @@ impl App {
                     .get(sid)
                     .is_some_and(|b| b.state.max_offset()[1] - b.state.offset()[1] < 420.)
             })
-        } else {
-            false
         };
         if near_end {
             self.fills += 1;

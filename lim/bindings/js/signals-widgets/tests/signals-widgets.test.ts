@@ -48,8 +48,10 @@ import type {
   LimHostIoGlobal,
   LimTextGlobal,
   LimTextHandle,
+  ParagraphRunSpec,
   ParagraphSpec,
   PressDetail,
+  RectTuple,
 } from '../src/index';
 
 interface WidgetTestGlobal {
@@ -1054,6 +1056,77 @@ describe('@lim/signals-widgets standalone contract', () => {
 
     app.unmount();
     reg.clearAll();
+    flushDeferredDisposals();
+  });
+
+  test('LimText forwards styled runs and placeholderRects reactively', () => {
+    const mock = createStrictMockLimCore();
+    g.__lim_core = mock.core;
+    const root = mock.core.engine.createViewport(0, { width: 320, height: 240 }, 1.0);
+
+    const seenSpecs: ParagraphSpec[] = [];
+    const expectedPlaceholders: RectTuple[] = [
+      [32, 4, 54, 26],
+      [110, 4, 150, 44],
+    ];
+    g.__lim_text = {
+      bindParagraph(_node, spec) {
+        seenSpecs.push(spec);
+        return {
+          id: 7,
+          picture: mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle,
+          width: 200,
+          height: 44,
+        };
+      },
+      updateParagraph(_id, _node, spec) {
+        seenSpecs.push(spec);
+        return {
+          picture: mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle,
+          width: 220,
+          height: 44,
+        };
+      },
+      destroyParagraph() {},
+      placeholderRects(id) {
+        return id === 7 ? expectedPlaceholders : [];
+      },
+    };
+
+    const runsSig = signal<readonly ParagraphRunSpec[]>([
+      { kind: 'text', text: 'Hi ' },
+      { kind: 'placeholder', width: 22, height: 22 },
+      { kind: 'text', text: ' @bob', color: [0.1, 0.4, 0.9, 1], weight: 600, underline: true },
+    ]);
+    let handle: LimTextHandle | null = null;
+    const app = mountLimApp(
+      (s) =>
+        LimText(s, {
+          text: fixed(''),
+          runs: runsSig,
+          fontSize: fixed(15),
+          color: fixed([0.1, 0.1, 0.1, 1] as Color4f),
+          onParagraphReady: (ref) => {
+            handle = ref;
+          },
+        }),
+      { viewport: 0, root },
+    );
+
+    expect(seenSpecs.length).toBe(1);
+    expect(seenSpecs[0]?.runs?.length).toBe(3);
+    expect(handle).not.toBeNull();
+    expect(handle!.placeholderRects()).toEqual(expectedPlaceholders);
+
+    runsSig([
+      { kind: 'text', text: 'Updated ' },
+      { kind: 'placeholder', width: 40, height: 40 },
+    ]);
+    flushAll();
+    expect(seenSpecs.length).toBe(2);
+    expect(seenSpecs[1]?.runs?.length).toBe(2);
+
+    app.unmount();
     flushDeferredDisposals();
   });
 });

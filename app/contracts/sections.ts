@@ -9,6 +9,8 @@ export interface SheetResource {
   widget: NonNullable<ReturnType<typeof sheetKind>>;
   own: boolean;
   phase: 'parent' | 'current' | 'enter' | 'leave';
+  spaceData?: import('./space').SpaceProjection | null | undefined;
+  imageViewerData?: import('./imageViewer').ImageViewerProjection | null | undefined;
 }
 
 export interface WidgetTree {
@@ -54,13 +56,6 @@ export type FolderFilter = {
   descending: boolean;
   choices: { id: string; label: string; active: boolean }[];
 };
-export type DiscussionPart =
-  | { kind: 'discussionBar'; box: Box; title: string; menu: boolean }
-  | { kind: 'articleBody'; box: Box; offset: number; edge: number; maxWidth: number }
-  | { kind: 'discussionRail'; box: Box; pad: number; side: boolean }
-  | { kind: 'mobileThread'; box: Box; pad: number }
-  | { kind: 'mobileFlow'; box: Box; pad: number; footer: number }
-  | { kind: 'replyBar'; box: Box; pad: number };
 export type Box = readonly [x: number, y: number, width: number, height: number];
 export type ReadingPart = {
   name: 'information' | 'comments' | 'episodes' | 'subtitles' | 'related' | 'tabs';
@@ -99,7 +94,6 @@ export interface PageInput {
   room?: import('./chat').RoomView;
   queueVisible?: Accessor<boolean>;
   folderFilter?: FolderFilter | undefined;
-  editor?: GroupEditor | undefined;
   forceDark?: boolean;
   w: number;
   h: number;
@@ -183,27 +177,20 @@ export interface Snapshot {
   favoritesData?: import('./favorites').FavoritesProjection | null | undefined;
   historyData?: import('./history').HistoryProjection | null | undefined;
   watchLaterData?: import('./watchLater').WatchLaterProjection | null | undefined;
+  followingData?: import('./following').FollowingProjection | null | undefined;
+  spaceData?: import('./space').SpaceProjection | null | undefined;
+  collectionData?: import('./collection').CollectionProjection | null | undefined;
+  groupsData?: import('./groups').GroupsProjection | null | undefined;
+  dynamicData?: import('./dynamic').DynamicDetailProjection | null | undefined;
+  commentsData?: import('./discussion').DiscussionProjection | null | undefined;
+  imageViewerData?: import('./imageViewer').ImageViewerProjection | null | undefined;
   pluginId?: boolean;
   attached?: boolean;
   bar?: boolean;
   frame?: { x: number; y: number; width: number; height: number; top: number; bottom: number };
   stage?: { bottom?: number };
   community?: {
-    membership?: GroupFacts | null;
-    matchingGroup?: boolean;
-    members?: boolean;
     areas?: AreaInput | null;
-    profile?: {
-      blocked?: boolean | null;
-      owner: boolean;
-      keyword: boolean;
-      denied: boolean;
-      profileError: boolean;
-      feedError: boolean;
-      videos: number;
-      folders: number;
-      total: string;
-    };
     upStrip: boolean;
     known: boolean;
     prompt: boolean;
@@ -227,48 +214,15 @@ export interface Snapshot {
 export type Row =
   | { kind: 'gap'; height: number }
   | PlayerPart
-  | DiscussionPart
-  | { kind: 'groupList'; widget: GroupWidget; width: number }
-  | { kind: 'profileNotice'; field: 'profile' | 'feed'; title: string; retry: string }
-  | { kind: 'profileLogin' }
-  | { kind: 'profileOrder'; placeholder: string; label: string }
-  | {
-      kind: 'profileHeader';
-      moderation?:
-        | { kind: 'block'; label: string; confirm: string }
-        | { kind: 'unblock'; label: string; message: string };
-    }
-  | { kind: 'profilePrivacy'; title: string; hint: string }
-  | { kind: 'profilePosts'; empty: string }
-  | { kind: 'profileFolders'; favorites: boolean; empty: string; pending: boolean; footer: string }
-  | {
-      kind: 'profileClips';
-      order: boolean;
-      placeholders: number;
-      empty: string;
-      footer: string;
-      gap: number;
-    }
   | { kind: 'liveAreas'; strip: AreaStrip }
   | {
-      kind:
-        | 'activity'
-        | 'profileTabs'
-        | 'collectionVideos'
-        | 'relations'
-        | 'feedGate'
-        | 'liveTabs'
-        | 'liveRooms'
-        | 'liveGate'
-        | 'errors';
-    }
-  | { kind: 'lightbox'; controls: import('./photo').PhotoControls };
+      kind: 'liveTabs' | 'liveRooms' | 'liveGate';
+    };
 export type Plan = {
   [template]: PageTemplate;
   title?: string;
   surface: 'scroll' | 'stage' | 'stream' | 'discussion';
   keyboard?: boolean;
-  pinned?: 'creators';
   spacing?: number;
   headerHeight?: number;
   rows: Row[];
@@ -293,40 +247,7 @@ export type AreaStrip = {
   allChildren: boolean;
 };
 
-export type GroupFacts = { tags: string[]; stored: string[]; mid: string; tag: string };
-export type GroupEditor = {
-  rows: { id: string; active: boolean; editable: boolean }[];
-  save: string[] | null;
-};
 export type BoundPage = {
   receive?: (snapshot: Snapshot | undefined) => void;
-  project: () => Pick<PageInput, 'editor' | 'folderFilter' | 'room'>;
+  project: () => Pick<PageInput, 'folderFilter' | 'room'>;
 };
-
-type CreateGroup = { label: string; prompt: string };
-export type GroupWidget =
-  | { part: 'assignmentHeading'; label: string; named: string; hint: string }
-  | { part: 'membersHeading'; fallback: string; unit: string }
-  | { part: 'assignmentPlaceholder' | 'tagsPlaceholder' | 'peoplePlaceholder' }
-  | { part: 'empty'; message: string }
-  | { part: 'switches'; rows: GroupEditor['rows']; unit: string }
-  | {
-      part: 'submit';
-      create: CreateGroup;
-      save: GroupEditor['save'];
-      commit: string;
-      reset: string;
-      done: string;
-    }
-  | { part: 'people'; assign: string }
-  | { part: 'append'; label: string }
-  | ({ part: 'create' } & CreateGroup)
-  | {
-      part: 'tags';
-      rows: GroupEditor['rows'];
-      unit: string;
-      rename: string;
-      prompt: string;
-      remove: string;
-      confirm: string;
-    };

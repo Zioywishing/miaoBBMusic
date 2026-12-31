@@ -61,7 +61,6 @@ pub(super) enum Effect {
     },
     Copy,
     Open,
-    Tile,
     Media,
     Invalid,
     Ignore,
@@ -221,33 +220,6 @@ impl App {
                     }
                     Err(e) => e,
                 })
-            }
-            Effect::Tile => {
-                let mut item = v;
-                item["auth"] = self.auth.clone();
-                item["enablePlayQueue"] = json!(self.settings["enablePlayQueue"] == true);
-                let menu = match crate::tile_menu::buttons(
-                    &self.scene.script.program(),
-                    &self.host,
-                    &item,
-                    None,
-                ) {
-                    Ok(menu) => menu,
-                    Err(error) => return self.notify(error),
-                };
-                self.dispatch(engine, Action::Menu(menu.buttons));
-                let (tx, host, id, menu_id) = (
-                    self.tx.clone(),
-                    self.host.clone(),
-                    self.generation,
-                    self.menu_id,
-                );
-                self.runtime.spawn(async move {
-                    let state = crate::tile_menu::state(&host, &item).await;
-                    if !state.is_null() {
-                        let _ = tx.send(Event::Tile(id, menu_id, item, state));
-                    }
-                });
             }
         }
     }

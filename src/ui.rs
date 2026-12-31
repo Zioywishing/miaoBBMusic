@@ -40,17 +40,6 @@ pub const FONT_FAMILIES: &[&str] = &[
     #[cfg(not(target_os = "android"))]
     "DejaVu Sans",
 ];
-pub const MONO_FAMILIES: &[&str] = &[
-    "SFMono-Regular",
-    "Menlo",
-    "Monaco",
-    "Consolas",
-    "Noto Sans Mono",
-    "DejaVu Sans Mono",
-    "Noto Sans CJK SC",
-    #[cfg(target_os = "android")]
-    "monospace",
-];
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub dark: bool,
@@ -69,7 +58,6 @@ pub struct Palette {
     pub on_cta: Color,
     pub accent: Color,
     pub danger: Color,
-    pub scrim: Color,
 }
 impl Palette {
     pub fn new(dark: bool) -> Self {
@@ -91,7 +79,6 @@ impl Palette {
             on_cta: c(0xffffffff, 0xff0e0f12),
             accent: c(0xff181a1f, 0xffedeef0),
             danger: c(0xffc53932, 0xfff07a74),
-            scrim: c(0x6b0f172a, 0xad07080a),
         }
     }
 }
@@ -117,7 +104,6 @@ pub struct Ui<'a> {
     pub route: &'a Route,
     pub settings: &'a Value,
     pub auth: &'a Value,
-    pub following: Option<&'a crate::app::Following>,
     pub discussion: Option<&'a crate::app::Discussion>,
     pub loading: bool,
     pub pending: bool,
@@ -231,6 +217,7 @@ pub(crate) fn image_visual(
 
 /// Mounts a fullscreen/zoomable viewer image directly onto a parent node using
 /// the single unified image slot/fade pipeline.
+#[cfg(test)]
 pub(crate) fn mount_viewer_image(
     engine: &mut UiEngine,
     scene: &mut Scene,
@@ -579,28 +566,6 @@ impl Ui<'_> {
         node
     }
 
-    /// Mounts a fullscreen/zoomable image viewer through the single unified
-    /// image pipeline while letting the viewer supply aspect-fitted geometry.
-    pub fn viewer_image(
-        &mut self,
-        url: &str,
-        w: f32,
-        h: f32,
-        role: ImageRole,
-        geometry: impl Fn(lim_ui_core::Slot<Option<sk::Image>>) -> CustomImageGeometry,
-    ) -> Option<NodeId> {
-        mount_viewer_image(
-            self.engine,
-            self.scene,
-            self.parent,
-            url,
-            w,
-            h,
-            role,
-            geometry,
-        )
-    }
-
     /// Role-specific image without an automatic backdrop rectangle.
     pub fn image_layer_with_role(
         &mut self,
@@ -740,48 +705,6 @@ impl Ui<'_> {
         build: impl FnOnce(&mut Self) -> f32,
     ) {
         self.build_lane(id, x, y, w, h, layout, None, build)
-    }
-    /// An attachment may opt into retention when its complete paint and
-    /// binding inputs are explicit and it owns no time-varying resources.
-    pub(crate) fn static_widget(
-        &mut self,
-        parent: NodeId,
-        inputs: Value,
-        draw: impl FnOnce(&mut Self) -> f32,
-    ) -> f32 {
-        if let Some(old) = self.scene.static_widgets.get_mut(&parent)
-            && old.inputs == inputs
-        {
-            old.painted = true;
-            self.scene.actions.extend(old.actions.clone());
-            self.scene.order.extend_from_slice(&old.order);
-            return old.height;
-        }
-        if let Err(e) = self.scene.release_widget(self.engine, parent) {
-            self.scene.error = Some(e);
-            return 0.;
-        }
-        let previous = self.parent;
-        self.parent = self.scene.layer(self.engine, parent, self.w, self.h);
-        let bindings = std::mem::take(&mut self.scene.actions);
-        let order = self.scene.order.len();
-        let height = draw(self);
-        let actions = std::mem::replace(&mut self.scene.actions, bindings);
-        self.scene.actions.extend(actions.clone());
-        let roots = self.scene.layers.remove(&parent).unwrap_or_default();
-        self.scene.static_widgets.insert(
-            parent,
-            crate::scene::StaticWidget {
-                painted: true,
-                roots,
-                actions,
-                order: self.scene.order[order..].to_vec(),
-                inputs,
-                height,
-            },
-        );
-        self.parent = previous;
-        height
     }
     pub(crate) fn mounted_lane(
         &mut self,

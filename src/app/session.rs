@@ -203,7 +203,7 @@ impl App {
             self.pending_ts_overlay_dismiss = false;
             self.reset_account_views();
             self.scene.clear_text();
-            crate::tile_menu::changed(&self.host, "auth.logout", &Value::Null);
+            crate::projections::card_facts::changed(&self.host, "auth.logout", &Value::Null);
             self.screen.fields = Value::Null;
             self.page_event("rebind", false);
         }

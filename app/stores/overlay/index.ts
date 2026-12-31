@@ -6,7 +6,15 @@
  * Rust projections. Strictly coordinates mutual exclusion with legacy host modals.
  */
 
-import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
+import {
+  batch,
+  computed,
+  signal,
+  untrack,
+  type Accessor,
+  type LimChild,
+  type Scope,
+} from '@lim/signals-runtime';
 import type { MenuItemSpec, MenuKind } from '../../components/Menu';
 import type { RectBox } from '../../components/Popover';
 import type { AnchorBoxTuple, UiIntent } from '../../native/uiIntents';
@@ -46,6 +54,13 @@ export interface TsOverlayInputRequest {
   readonly onCancel?: (() => void) | undefined;
 }
 
+export interface TsOverlayComposerRequest {
+  readonly render: (scope: Scope, close: () => void) => LimChild;
+  readonly maxWidth?: number | undefined;
+  readonly maxHeight?: number | undefined;
+  readonly onDismiss?: (() => void) | undefined;
+}
+
 export type ActiveTsOverlay =
   | {
       readonly id: number;
@@ -82,12 +97,20 @@ export type ActiveTsOverlay =
       readonly validate?: ((value: string) => string | null) | undefined;
       readonly onSubmit: (value: string) => void;
       readonly onCancel?: (() => void) | undefined;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'composer';
+      readonly render: (scope: Scope, close: () => void) => LimChild;
+      readonly maxWidth: number;
+      readonly maxHeight: number;
+      readonly onDismiss?: (() => void) | undefined;
     };
 
 export interface TsOverlayStore {
   readonly active: Accessor<ActiveTsOverlay | null>;
   readonly isOpen: Accessor<boolean>;
-  readonly activeKind: Accessor<'menu' | 'confirm' | 'input' | null>;
+  readonly activeKind: Accessor<'menu' | 'confirm' | 'input' | 'composer' | null>;
   readonly immediateSnapToken: Accessor<number>;
   openMenu(req: TsOverlayMenuRequest): number;
   updateMenuItems(
@@ -97,6 +120,7 @@ export interface TsOverlayStore {
   ): boolean;
   openConfirm(req: TsOverlayConfirmRequest): void;
   openInput(req: TsOverlayInputRequest): void;
+  openComposer(req: TsOverlayComposerRequest): number;
   selectMenu(index: number): boolean;
   confirmActive(): boolean;
   submitInput(value: string): string | null;
@@ -131,7 +155,9 @@ export function createTsOverlayStore(
   const immediateSnapTokenSig = signal(0);
 
   const isOpen = computed<boolean>(() => activeSig() !== null);
-  const activeKind = computed<'menu' | 'confirm' | 'input' | null>(() => activeSig()?.kind ?? null);
+  const activeKind = computed<'menu' | 'confirm' | 'input' | 'composer' | null>(
+    () => activeSig()?.kind ?? null,
+  );
 
   function dismissHostModalIfNeeded(): void {
     emitIntent({ kind: 'run', command: 'ui.dismiss' });
@@ -210,6 +236,21 @@ export function createTsOverlayStore(
     });
   }
 
+  function openComposer(req: TsOverlayComposerRequest): number {
+    detachActiveHostTextInput();
+    dismissHostModalIfNeeded();
+    const id = nextId++;
+    activeSig({
+      id,
+      kind: 'composer',
+      render: req.render,
+      maxWidth: req.maxWidth ?? 640,
+      maxHeight: req.maxHeight ?? 520,
+      onDismiss: req.onDismiss,
+    });
+    return id;
+  }
+
   function selectMenu(index: number): boolean {
     const cur = untrack(activeSig);
     if (cur === null || cur.kind !== 'menu') return false;
@@ -256,7 +297,7 @@ export function createTsOverlayStore(
       }
       activeSig(null);
     });
-    if (cur.kind === 'menu') {
+    if (cur.kind === 'menu' || cur.kind === 'composer') {
       cur.onDismiss?.();
     } else {
       cur.onCancel?.();
@@ -277,6 +318,7 @@ export function createTsOverlayStore(
     updateMenuItems,
     openConfirm,
     openInput,
+    openComposer,
     selectMenu,
     confirmActive,
     submitInput,

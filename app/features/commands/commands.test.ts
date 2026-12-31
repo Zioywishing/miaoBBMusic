@@ -140,7 +140,8 @@ test('all CLI destinations resolve via nativePageMeta or legacy compose, includi
     expect(typeof result.title).toBe('string');
     expect(['scroll', 'discussion', 'stream', 'stage']).toContain(result.surface);
   }
-  expect(compose({ ...shell, route: 'article' }).surface).toBe('discussion');
+  expect(resolveNativeRoute({ route: 'article' })).toBe('article');
+  expect(nativePageMeta('article', { ...shell, route: 'article' }).surface).toBe('scroll');
   expect(compose({ ...shell, route: 'live', params: { roomId: 1 } }).surface).toBe('stream');
   expect(isNativePage('plugin')).toBe(true);
   expect(resolveNativeRoute({ route: 'plugin' })).toBe('plugins');
@@ -158,7 +159,10 @@ test('all CLI destinations resolve via nativePageMeta or legacy compose, includi
       },
     }),
   ).toBe('plugin');
-  expect(compose({ ...shell, route: 'following', w: 751 }).spacing).toBe(18.390625);
+  expect(isNativePage('following')).toBe(true);
+  expect(nativePageMeta('following', { ...shell, route: 'following', w: 751 }).surface).toBe(
+    'scroll',
+  );
   expect(
     nativePageMeta('settings', { ...shell, route: 'settings', params: { section: 'backup' } }),
   ).toMatchObject({

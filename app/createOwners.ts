@@ -26,6 +26,13 @@ import { createSearchStore } from './stores/search';
 import { createFavoritesStore } from './stores/favorites';
 import { createHistoryStore } from './stores/history';
 import { createWatchLaterStore } from './stores/watchLater';
+import { createFollowingStore } from './stores/following';
+import { createSpaceStore } from './stores/space';
+import { createCollectionStore } from './stores/collection';
+import { createGroupsStore } from './stores/groups';
+import { createDiscussionStore } from './stores/discussion';
+import { createDynamicDetailStore } from './stores/dynamic';
+import { createImageViewerStore } from './stores/imageViewer';
 import type { DomainStores } from './stores/domains';
 import { emitUiIntent } from './native/uiIntents';
 
@@ -148,6 +155,13 @@ export function createOwners(api: Capabilities) {
   const favoritesStore = createFavoritesStore({ emitIntent: emitUiIntent, queueVisible, overlay });
   const history = createHistoryStore({ emitIntent: emitUiIntent, queueVisible, overlay });
   const watchLater = createWatchLaterStore({ emitIntent: emitUiIntent, queueVisible, overlay });
+  const following = createFollowingStore({ emitIntent: emitUiIntent, overlay, queueVisible });
+  const space = createSpaceStore({ emitIntent: emitUiIntent, overlay, queueVisible });
+  const collection = createCollectionStore({ emitIntent: emitUiIntent, overlay, queueVisible });
+  const groups = createGroupsStore({ emitIntent: emitUiIntent, overlay });
+  const discussion = createDiscussionStore({ emitIntent: emitUiIntent, overlay });
+  const dynamic = createDynamicDetailStore({ emitIntent: emitUiIntent, overlay });
+  const imageViewer = createImageViewerStore({ emitIntent: emitUiIntent, overlay });
   const stores: DomainStores = {
     chrome,
     overlay,
@@ -164,6 +178,13 @@ export function createOwners(api: Capabilities) {
     favorites: favoritesStore,
     history,
     watchLater,
+    following,
+    space,
+    collection,
+    groups,
+    discussion,
+    dynamic,
+    imageViewer,
   };
   const resetUiStores = () => {
     lastTrackedSuggestGen = null;
@@ -184,6 +205,13 @@ export function createOwners(api: Capabilities) {
     favoritesStore.reset();
     history.reset();
     watchLater.reset();
+    following.reset();
+    space.reset();
+    collection.reset();
+    groups.reset();
+    discussion.reset();
+    dynamic.reset();
+    imageViewer.reset();
   };
   const syncUiStores = () => {
     batch(() => {

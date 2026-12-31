@@ -289,9 +289,9 @@ impl Shortcuts {
         let (overlay, menu_count) = if let Some(kind) = app.scene.script.ts_overlay_kind() {
             match kind {
                 crate::script::TsOverlayKind::Menu => (Some("menu"), 1),
-                crate::script::TsOverlayKind::Confirm | crate::script::TsOverlayKind::Input => {
-                    (Some("other"), 0)
-                }
+                crate::script::TsOverlayKind::Confirm
+                | crate::script::TsOverlayKind::Input
+                | crate::script::TsOverlayKind::Composer => (Some("other"), 0),
             }
         } else {
             match &app.modal {

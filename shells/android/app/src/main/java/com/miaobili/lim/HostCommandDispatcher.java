@@ -360,7 +360,7 @@ final class HostCommandDispatcher {
                     multiline,
                     selectionBase,
                     caret);
-            if (comment) {
+            if (multiline || comment) {
                 editor.setGravity(Gravity.START | Gravity.TOP);
                 editor.setOnTouchListener((v, event) -> {
                     if (commentGrid && event.getActionMasked() == MotionEvent.ACTION_DOWN) {
@@ -378,11 +378,11 @@ final class HostCommandDispatcher {
             field.setVisibility(View.VISIBLE);
         }
         field.setShowSoftInputOnFocus(!grid);
+        if (grid && (!wasGrid || keyboardInsetPx > 0) && keyboard != null) {
+            keyboard.hideSoftInputFromWindow(editorOverlay.getWindowToken(), 0);
+        }
         if (comment) {
             field.setCursorVisible(!sending);
-            if (grid && (!wasGrid || keyboardInsetPx > 0) && keyboard != null) {
-                keyboard.hideSoftInputFromWindow(editorOverlay.getWindowToken(), 0);
-            }
         }
         FrameLayout.LayoutParams layout = (FrameLayout.LayoutParams) field.getLayoutParams();
         if (layout.width != width || layout.height != height) {

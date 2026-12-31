@@ -64,12 +64,7 @@ export function MainLayout(
     if (nativeRoute() !== null) return [];
     const seen = new Map<string, number>();
     return (plan()?.rows ?? []).map((row) => {
-      const type =
-        row.kind === 'profileNotice'
-          ? 'notice.' + row.field
-          : row.kind === 'groupList'
-            ? 'groups.' + row.widget.part
-            : row.kind;
+      const type = row.kind;
       const ordinal = seen.get(type) ?? 0;
       seen.set(type, ordinal + 1);
       return { key: current?.route + '/' + type + '/' + ordinal, kind: type, row };
@@ -223,14 +218,7 @@ export function MainLayout(
     reduced,
     interactions,
   });
-  const nodes = [
-    part('backdrop'),
-    body.node,
-    nativePage,
-    topBar,
-    Show({ when: () => plan()?.pinned, keyed: true, children: (_, kind) => part('@' + kind()) }),
-    part('foreground'),
-  ];
+  const nodes = [part('backdrop'), body.node, nativePage, topBar, part('foreground')];
   function present(input: Address) {
     const nextNative = resolveNativeRoute(input);
     batch(() => {

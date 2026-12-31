@@ -91,6 +91,11 @@ export const ICON_NAMES = [
   'cloud',
   'calendar',
   'arrow-up-right',
+  'users',
+  'file-text',
+  'layout-grid',
+  'delete',
+  'pin',
 ] as const;
 
 export type IconName = (typeof ICON_NAMES)[number];
@@ -671,6 +676,47 @@ const ICON_DEFS: Readonly<Record<IconName, IconDef>> = {
   },
   'arrow-up-right': {
     shapes: [{ kind: 'path', d: 'M7 7h10v10 M7 17 17 7' }],
+  },
+  users: {
+    shapes: [
+      {
+        kind: 'path',
+        d: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M16 3.128a4 4 0 0 1 0 7.744 M22 21v-2a4 4 0 0 0-3-3.87',
+      },
+      { kind: 'circle', cx: 9, cy: 7, r: 4 },
+    ],
+  },
+  'file-text': {
+    shapes: [
+      {
+        kind: 'path',
+        d: 'M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z M14 2v4a2 2 0 0 0 2 2h4 M10 9H8 M16 13H8 M16 17H8',
+      },
+    ],
+  },
+  'layout-grid': {
+    shapes: [
+      { kind: 'rrect', x: 3, y: 3, w: 7, h: 7, rx: 1.5, ry: 1.5 },
+      { kind: 'rrect', x: 14, y: 3, w: 7, h: 7, rx: 1.5, ry: 1.5 },
+      { kind: 'rrect', x: 14, y: 14, w: 7, h: 7, rx: 1.5, ry: 1.5 },
+      { kind: 'rrect', x: 3, y: 14, w: 7, h: 7, rx: 1.5, ry: 1.5 },
+    ],
+  },
+  delete: {
+    shapes: [
+      {
+        kind: 'path',
+        d: 'M10 5a2 2 0 0 0-1.344.519l-6.328 5.74a1 1 0 0 0 0 1.481l6.328 5.741A2 2 0 0 0 10 19h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2Z M12 9l6 6 M18 9l-6 6',
+      },
+    ],
+  },
+  pin: {
+    shapes: [
+      {
+        kind: 'path',
+        d: 'M12 17v5 M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1Z',
+      },
+    ],
   },
 };
 

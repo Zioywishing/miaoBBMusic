@@ -21,7 +21,7 @@ use lim_rquickjs::{
 };
 use lim_ui_core::{
     Dependency, EngineError, NodeId, NodeShape, Reactive, ResolveError, Slot, UiEngine, ViewportId,
-    skia_safe::{self as sk, Rect},
+    skia_safe::{self as sk, Contains, Rect},
 };
 
 use crate::{
@@ -758,6 +758,174 @@ impl MediaImageStore {
             },
             clipped,
         ))
+    }
+
+    /// Resolves the best visible TS photo/thumbnail binding matching `url` so
+    /// anchored full-screen gallery transitions originate from pure TS
+    /// `<ThumbnailStrip>` / `<Image>` nodes without relying on legacy `Scene.images`.
+    pub(crate) fn thumbnail_bounds(
+        &self,
+        engine: &mut UiEngine,
+        viewport_id: ViewportId,
+        url: &str,
+        viewport: Rect,
+        point: (f32, f32),
+    ) -> Option<Rect> {
+        if url.is_empty()
+            || self.bindings.is_empty()
+            || !viewport.is_finite()
+            || viewport.is_empty()
+        {
+            return None;
+        }
+        {
+            let _ = engine.spatial_snapshot(viewport_id).ok()?;
+        }
+
+        let mut raw_candidates: Vec<(u32, NodeId, f32, f32)> = self
+            .bindings
+            .iter()
+            .filter_map(|(&id, b)| {
+                if !matches!(b.role, ImageRole::Photo | ImageRole::Thumbnail) {
+                    return None;
+                }
+                if self.resolve_asset(&b.asset_key) != Some(url) || !engine.contains_node(b.node) {
+                    return None;
+                }
+                let layout = engine.layout(b.node).ok()?;
+                let bw = layout.size.width;
+                let bh = layout.size.height;
+                if !bw.is_finite() || !bh.is_finite() || bw <= 0.5 || bh <= 0.5 {
+                    return None;
+                }
+                Some((id, b.node, bw, bh))
+            })
+            .collect();
+        if raw_candidates.is_empty() {
+            return None;
+        }
+        raw_candidates.sort_unstable_by_key(|(id, _, _, _)| *id);
+
+        struct ThumbGeom {
+            id: u32,
+            rect: Rect,
+            path: Vec<NodeId>,
+        }
+
+        let (candidates, unique_ancestors): (Vec<ThumbGeom>, HashSet<NodeId>) = {
+            let snapshot = engine.spatial_snapshot(viewport_id).ok()?;
+            let mut geoms = Vec::with_capacity(raw_candidates.len());
+            let mut ancestors = HashSet::new();
+            for (id, node, bw, bh) in raw_candidates {
+                let Ok(bounds) = snapshot.map_rect(Some(node), None, Rect::from_wh(bw, bh)) else {
+                    continue;
+                };
+                if !bounds.is_finite() || bounds.width() <= 0.5 || bounds.height() <= 0.5 {
+                    continue;
+                }
+                let Ok(path) = snapshot.visual_path(node).map(|v| v.to_vec()) else {
+                    continue;
+                };
+                for &anc in &path[..path.len().saturating_sub(1)] {
+                    ancestors.insert(anc);
+                }
+                geoms.push(ThumbGeom {
+                    id,
+                    rect: bounds,
+                    path,
+                });
+            }
+            (geoms, ancestors)
+        };
+
+        if candidates.is_empty() {
+            return None;
+        }
+
+        let mut local_clips: HashMap<NodeId, Rect> = HashMap::new();
+        for anc in unique_ancestors {
+            let Ok(vis) = engine.visual(anc) else {
+                continue;
+            };
+            if !vis.clip.clips_children() {
+                continue;
+            }
+            let local_clip = match &vis.shape {
+                Reactive::Static(NodeShape::Rect(r)) => *r,
+                Reactive::Static(NodeShape::RRect(rr)) => *rr.bounds(),
+                Reactive::Static(NodeShape::Path(p)) => {
+                    if p.is_inverse_fill_type() {
+                        continue;
+                    }
+                    *p.bounds()
+                }
+                _ => {
+                    let Ok(layout) = engine.layout(anc) else {
+                        continue;
+                    };
+                    Rect::from_wh(layout.size.width, layout.size.height)
+                }
+            };
+            if local_clip.is_finite() {
+                local_clips.insert(anc, local_clip);
+            }
+        }
+
+        let snapshot = engine.spatial_snapshot(viewport_id).ok()?;
+        let mut world_clips: HashMap<NodeId, Rect> = HashMap::with_capacity(local_clips.len());
+        for (anc, local_rect) in local_clips {
+            if local_rect.is_empty() {
+                world_clips.insert(anc, Rect::new_empty());
+            } else if let Ok(mapped) = snapshot.map_rect(Some(anc), None, local_rect)
+                && mapped.is_finite()
+            {
+                world_clips.insert(anc, mapped);
+            }
+        }
+
+        let mut best: Option<(bool, f32, u32, Rect)> = None;
+        for cand in candidates {
+            let mut clipped = cand.rect;
+            if !clipped.intersect(viewport) {
+                continue;
+            }
+            let mut fully_clipped = false;
+            for &anc in &cand.path[..cand.path.len().saturating_sub(1)] {
+                if let Some(&anc_clip) = world_clips.get(&anc)
+                    && !clipped.intersect(anc_clip)
+                {
+                    fully_clipped = true;
+                    break;
+                }
+            }
+            if fully_clipped
+                || !clipped.is_finite()
+                || clipped.width() <= 0.5
+                || clipped.height() <= 0.5
+            {
+                continue;
+            }
+            let contains = clipped.contains(sk::Point::new(point.0, point.1));
+            let cx = cand.rect.center_x() - point.0;
+            let cy = cand.rect.center_y() - point.1;
+            let dist_sq = cx * cx + cy * cy;
+            let better = match best {
+                None => true,
+                Some((best_contains, best_dist, best_id, _)) => match contains.cmp(&best_contains) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Less => false,
+                    std::cmp::Ordering::Equal => match dist_sq.total_cmp(&best_dist) {
+                        std::cmp::Ordering::Less => true,
+                        std::cmp::Ordering::Greater => false,
+                        std::cmp::Ordering::Equal => cand.id < best_id,
+                    },
+                },
+            };
+            if better {
+                best = Some((contains, dist_sq, cand.id, cand.rect));
+            }
+        }
+        best.map(|(_, _, _, rect)| rect)
     }
 
     /// Returns all mounted non-empty `media_key` values for diagnostic / test inspection.

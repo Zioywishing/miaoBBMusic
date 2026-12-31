@@ -1,0 +1,503 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { flushAll, mountLimApp, signal, type MountedLimApp } from '@lim/signals-runtime';
+import {
+  HitMode,
+  type LimCoreGlobal,
+  type NodeHandle,
+  type ReactivePictureHandle,
+} from '@lim/ui-core';
+import {
+  A11yRole,
+  InteractionRegistry,
+  resetA11yRegistry,
+  type LimA11yGlobal,
+  type LimA11yNodeSpec,
+  type LimHostIoGlobal,
+} from '@lim/signals-widgets';
+import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
+import type { ImageViewerProjection } from '../../contracts/imageViewer';
+import type {
+  GallerySurfaceBindSpec,
+  GallerySurfaceSlots,
+  LimGallerySurfaceGlobal,
+} from '../../native/gallerySurface';
+import type { LimMotionGlobal } from '../../native/motion';
+import type { UiIntent } from '../../native/uiIntents';
+import { createImageViewerStore } from '../../stores/imageViewer';
+import { createTsOverlayStore } from '../../stores/overlay';
+import { mountImagePage, type ImagePageAddress } from './view';
+
+interface TestGlobals {
+  __lim_core?: LimCoreGlobal | undefined;
+  __lim_host_io?: LimHostIoGlobal | undefined;
+  __lim_a11y?: LimA11yGlobal | undefined;
+  __lim_motion?: LimMotionGlobal | undefined;
+  __lim_gallery_surface?: LimGallerySurfaceGlobal | undefined;
+}
+
+const g = globalThis as unknown as TestGlobals;
+
+interface GalleryBindingRecord {
+  readonly id: number;
+  readonly node: NodeHandle;
+  readonly slots: GallerySurfaceSlots;
+  spec: GallerySurfaceBindSpec;
+  readonly picture: ReactivePictureHandle;
+}
+
+interface TestHarness {
+  readonly mock: ReturnType<typeof createStrictMockLimCore>;
+  readonly root: NodeHandle;
+  readonly interactions: InteractionRegistry;
+  readonly a11yNodes: Map<NodeHandle, LimA11yNodeSpec>;
+  readonly activeGalleryBindings: Map<number, GalleryBindingRecord>;
+  readonly galleryUpdates: Array<{ readonly id: number; readonly spec: GallerySurfaceBindSpec }>;
+  readonly disposalLog: string[];
+  findA11yNodes(predicate: (spec: LimA11yNodeSpec) => boolean): NodeHandle[];
+  cleanup(): void;
+}
+
+function setupHarness(width = 1024, height = 768): TestHarness {
+  const mock = createStrictMockLimCore();
+  const disposalLog: string[] = [];
+
+  const origDestroyPicture = mock.core.skia.destroyPicture.bind(mock.core.skia);
+  (mock.core.skia as { destroyPicture: typeof mock.core.skia.destroyPicture }).destroyPicture = (
+    handle,
+  ) => {
+    disposalLog.push('destroyPicture');
+    origDestroyPicture(handle);
+  };
+  const origDestroySlot = mock.core.engine.destroySlot.bind(mock.core.engine);
+  (mock.core.engine as { destroySlot: typeof mock.core.engine.destroySlot }).destroySlot = (
+    handle,
+  ) => {
+    disposalLog.push('destroySlot');
+    origDestroySlot(handle);
+  };
+
+  g.__lim_core = mock.core;
+  const root = mock.core.engine.createViewport(1, { width, height }, 2);
+
+  const a11yNodes = new Map<NodeHandle, LimA11yNodeSpec>();
+  const activeGalleryBindings = new Map<number, GalleryBindingRecord>();
+  const galleryUpdates: Array<{ readonly id: number; readonly spec: GallerySurfaceBindSpec }> = [];
+
+  let nextGalleryId = 1;
+  let nextSpringId = 1;
+  let nextElasticId = 1;
+
+  g.__lim_host_io = {
+    setNodeCapabilities() {},
+    clearNodeCapabilities() {},
+  };
+
+  g.__lim_a11y = {
+    setNode(node, spec) {
+      a11yNodes.set(node, spec);
+    },
+    removeNode(node) {
+      a11yNodes.delete(node);
+    },
+    setFocus() {},
+    setTitle() {},
+    announce() {},
+    isActive: () => true,
+    nodeCount: () => a11yNodes.size,
+    setActionHandler() {},
+  };
+
+  g.__lim_motion = {
+    createSpring(slot, params) {
+      const id = nextSpringId++;
+      mock.core.engine.setSlot(slot, params.initial ?? 0);
+      return id;
+    },
+    setSpringTarget() {},
+    snapSpring() {},
+    impulseSpring() {},
+    destroySpring() {},
+    createLiquidLens: () => 0,
+    setLensTarget() {},
+    snapLens() {},
+    impulseLens() {},
+    destroyLiquidLens() {},
+    createHero: () => 0,
+    setHeroState() {},
+    impulseHero() {},
+    destroyHero() {},
+    createElastic() {
+      return nextElasticId++;
+    },
+    setElasticTarget() {},
+    impulseElastic() {},
+    snapElastic() {},
+    destroyElastic() {},
+    createClock: () => 0,
+    setClockRunning() {},
+    destroyClock() {},
+    isActive: () => false,
+    hasActiveAnimations: () => false,
+  };
+
+  g.__lim_gallery_surface = {
+    bind(node, slots, spec) {
+      const id = nextGalleryId++;
+      const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
+      activeGalleryBindings.set(id, { id, node, slots, spec, picture });
+      return { id, picture };
+    },
+    update(id, spec) {
+      const rec = activeGalleryBindings.get(id);
+      if (rec !== undefined) {
+        rec.spec = spec;
+      }
+      galleryUpdates.push({ id, spec });
+    },
+    unbind(id) {
+      disposalLog.push('unbind');
+      return activeGalleryBindings.delete(id);
+    },
+  };
+
+  const interactions = new InteractionRegistry();
+
+  function findA11yNodes(predicate: (spec: LimA11yNodeSpec) => boolean): NodeHandle[] {
+    const matches: NodeHandle[] = [];
+    for (const [node, spec] of a11yNodes) {
+      if (!mock.core.engine.containsNode(node)) continue;
+      if (predicate(spec)) matches.push(node);
+    }
+    return matches;
+  }
+
+  function cleanup(): void {
+    interactions.clearAll();
+    resetA11yRegistry();
+    g.__lim_gallery_surface = undefined;
+    g.__lim_motion = undefined;
+    g.__lim_a11y = undefined;
+    g.__lim_host_io = undefined;
+    g.__lim_core = undefined;
+  }
+
+  return {
+    mock,
+    root,
+    interactions,
+    a11yNodes,
+    activeGalleryBindings,
+    galleryUpdates,
+    disposalLog,
+    findA11yNodes,
+    cleanup,
+  };
+}
+
+function makeProjection(overrides: Partial<ImageViewerProjection> = {}): ImageViewerProjection {
+  return {
+    frame: { x: 0, y: 0, width: 1024, height: 768, top: 24, bottom: 16 },
+    index: 0,
+    count: 3,
+    slides: [
+      {
+        assetKey: 'm:img-0',
+        width: 1920,
+        height: 1080,
+        caption: '第一张图',
+        canCopyOriginal: true,
+      },
+      {
+        assetKey: 'm:img-1',
+        width: 1200,
+        height: 1600,
+        caption: '第二张图',
+        canCopyOriginal: false,
+      },
+      { assetKey: 'm:img-2', width: 800, height: 800, caption: '', canCopyOriginal: true },
+    ],
+    canCopyPost: true,
+    originalFailed: false,
+    viewerAnchored: true,
+    coarse: false,
+    ...overrides,
+  };
+}
+
+function makeAddress(
+  proj: ImageViewerProjection,
+  overrides: Partial<ImagePageAddress> = {},
+): ImagePageAddress {
+  return {
+    w: 1024,
+    h: 768,
+    viewportHeight: 768,
+    dpr: 2,
+    top: 24,
+    bottom: 16,
+    mini: 0,
+    route: 'image',
+    params: { index: proj.index },
+    settings: null,
+    systemDark: true,
+    fullscreen: false,
+    reduced: true,
+    loading: false,
+    coarse: proj.coarse,
+    failed: false,
+    generation: '1',
+    snapshot: {
+      empty: proj.count === 0,
+      hasGrid: false,
+      next: false,
+      pending: false,
+      authenticated: true,
+      userId: '1',
+      frame: proj.frame,
+      imageViewerData: proj,
+    },
+    ...overrides,
+  };
+}
+
+let activeApp: MountedLimApp | null = null;
+let activeHarness: TestHarness | null = null;
+
+afterEach(() => {
+  if (activeApp !== null) {
+    activeApp.unmount();
+    activeApp = null;
+  }
+  if (activeHarness !== null) {
+    activeHarness.cleanup();
+    activeHarness = null;
+  }
+});
+
+describe('ImageViewerStore bounded stepping & overlay menu assembly', () => {
+  test('enforces index bounds on step and populates menu items from slide/post capabilities', () => {
+    const intents: UiIntent[] = [];
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const store = createImageViewerStore({
+      emitIntent: (i) => intents.push(i),
+      overlay,
+    });
+
+    store.sync(makeProjection({ index: 0, count: 3, canCopyPost: true }));
+
+    // Out-of-bounds step(-1) at index 0 is ignored
+    store.step(-1);
+    expect(intents).toEqual([]);
+
+    // Valid step(1) emits intent
+    store.step(1);
+    expect(intents).toEqual([{ kind: 'imageViewerAction', op: 'step', delta: 1 }]);
+
+    // Menu at index 0: copy original + copy post + next (no prev)
+    store.openMoreMenu([960, 24, 44, 44]);
+    const active0 = overlay.active();
+    expect(active0?.kind).toBe('menu');
+    if (active0?.kind === 'menu') {
+      expect(active0.items.map((x) => x.label)).toEqual([
+        '复制原图链接',
+        '复制动态链接',
+        '下一张图片',
+      ]);
+    }
+    overlay.selectMenu(0);
+    expect(intents[intents.length - 1]).toEqual({ kind: 'imageViewerAction', op: 'copyLink' });
+
+    // Menu at index 1 (canCopyOriginal: false): copy post + prev + next
+    store.sync(makeProjection({ index: 1, count: 3, canCopyPost: true }));
+    store.openMoreMenu([960, 24, 44, 44]);
+    const active1 = overlay.active();
+    expect(active1?.kind).toBe('menu');
+    if (active1?.kind === 'menu') {
+      expect(active1.items.map((x) => x.label)).toEqual([
+        '复制动态链接',
+        '上一张图片',
+        '下一张图片',
+      ]);
+    }
+    overlay.selectMenu(0);
+    expect(intents[intents.length - 1]).toEqual({ kind: 'imageViewerAction', op: 'copyPostLink' });
+  });
+});
+
+describe('Image page & ImageViewerPanel native GallerySurface binding and chrome', () => {
+  test('binds GallerySurface with HitMode.SelfOnly, updates on slide change, handles controls & disposes cleanly', async () => {
+    const harness = setupHarness(1024, 768);
+    activeHarness = harness;
+    const { TsOverlayHost } = await import('../../layouts/TsOverlayHost');
+
+    const intents: UiIntent[] = [];
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const store = createImageViewerStore({
+      emitIntent: (i) => intents.push(i),
+      overlay,
+    });
+
+    const proj0 = makeProjection({ index: 0, count: 3, coarse: false, originalFailed: false });
+    const addr = signal<ImagePageAddress>(makeAddress(proj0));
+    const dark = signal(true);
+    const reduced = signal(true);
+
+    let mountedSync: ((a: ImagePageAddress) => void) | null = null;
+    activeApp = mountLimApp(
+      (scope) => {
+        const page = mountImagePage(scope, {
+          address: addr,
+          dark,
+          reduced,
+          interactions: harness.interactions,
+          stores: { imageViewer: store },
+        });
+        mountedSync = page.sync;
+        const overlayHost = TsOverlayHost(scope, {
+          store: overlay,
+          width: () => addr().w,
+          height: () => addr().h,
+          safeArea: () => ({ top: 24, right: 0, bottom: 16, left: 0 }),
+          coarse: () => addr().coarse === true,
+          dark,
+          reduced,
+          interactions: harness.interactions,
+        });
+        return [page.node, overlayHost.node];
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // 1. Native GallerySurface bound with 3 image/fade slots + pose/alpha/loaded slots
+    expect(harness.activeGalleryBindings.size).toBe(1);
+    const binding = Array.from(harness.activeGalleryBindings.values())[0]!;
+    expect(binding.spec.index).toBe(0);
+    expect(binding.spec.slides.map((s) => s.assetKey)).toEqual(['m:img-0', 'm:img-1', 'm:img-2']);
+    expect(binding.slots.imageSlots).toHaveLength(3);
+    expect(binding.slots.fadeSlots).toHaveLength(3);
+
+    // Canvas node explicitly uses HitMode.SelfOnly to prevent underlying page click/wheel penetration
+    const canvasVisual = harness.mock.getNodeVisual(binding.node);
+    expect(canvasVisual?.hit).toBe(HitMode.SelfOnly);
+
+    // 2. Desktop index 0 shows Next arrow (not Prev), clicking emits step(1)
+    expect(harness.findA11yNodes((s) => s.label === '上一张')).toHaveLength(0);
+    const nextBtns = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '下一张',
+    );
+    expect(nextBtns).toHaveLength(1);
+    expect(harness.interactions.dispatchClick(nextBtns[0]!)).toBeTrue();
+    expect(intents).toContainEqual({ kind: 'imageViewerAction', op: 'step', delta: 1 });
+
+    // 3. Advancing to index 1 calls __lim_gallery_surface.update and reveals Prev arrow
+    const proj1 = makeProjection({ index: 1, count: 3, coarse: false, originalFailed: true });
+    const addr1 = makeAddress(proj1);
+    addr(addr1);
+    mountedSync!(addr1);
+    flushAll();
+
+    expect(harness.galleryUpdates.length).toBeGreaterThanOrEqual(1);
+    expect(harness.galleryUpdates[harness.galleryUpdates.length - 1]!.spec.index).toBe(1);
+    const prevBtns = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '上一张',
+    );
+    expect(prevBtns).toHaveLength(1);
+    expect(harness.interactions.dispatchClick(prevBtns[0]!)).toBeTrue();
+    expect(intents).toContainEqual({ kind: 'imageViewerAction', op: 'step', delta: -1 });
+
+    // 4. originalFailed === true shows retry capsule and clicking emits retryOriginal
+    const retryBtns = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '原图加载失败 · 重试',
+    );
+    expect(retryBtns).toHaveLength(1);
+    expect(harness.interactions.dispatchClick(retryBtns[0]!)).toBeTrue();
+    expect(intents).toContainEqual({ kind: 'imageViewerAction', op: 'retryOriginal' });
+
+    // 5. More button opens TsOverlayHost menu; Close button emits close
+    const moreBtns = harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '更多');
+    expect(moreBtns).toHaveLength(1);
+    expect(harness.interactions.dispatchClick(moreBtns[0]!)).toBeTrue();
+    flushAll();
+    expect(overlay.activeKind()).toBe('menu');
+    overlay.dismiss(true);
+    flushAll();
+
+    const closeBtns = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '关闭',
+    );
+    expect(closeBtns).toHaveLength(1);
+    expect(harness.interactions.dispatchClick(closeBtns[0]!)).toBeTrue();
+    expect(intents).toContainEqual({ kind: 'imageViewerAction', op: 'close' });
+
+    // 6. Coarse touch pointer hides desktop prev/next arrows
+    const coarseProj = makeProjection({ index: 1, count: 3, coarse: true });
+    const coarseAddr = makeAddress(coarseProj);
+    addr(coarseAddr);
+    mountedSync!(coarseAddr);
+    flushAll();
+    expect(harness.findA11yNodes((s) => s.label === '上一张')).toHaveLength(0);
+    expect(harness.findA11yNodes((s) => s.label === '下一张')).toHaveLength(0);
+
+    // 7. Unmount verifies deterministic disposal ordering: unbind -> destroyPicture -> destroySlot
+    harness.disposalLog.length = 0;
+    activeApp.unmount();
+    activeApp = null;
+
+    expect(harness.activeGalleryBindings.size).toBe(0);
+    const unbindIdx = harness.disposalLog.indexOf('unbind');
+    const destroyPicIdx = harness.disposalLog.indexOf('destroyPicture');
+    const firstDestroySlotIdx = harness.disposalLog.indexOf('destroySlot');
+    expect(unbindIdx).toBeGreaterThanOrEqual(0);
+    expect(destroyPicIdx).toBeGreaterThan(unbindIdx);
+    expect(firstDestroySlotIdx).toBeGreaterThan(destroyPicIdx);
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.livePictureCount()).toBe(0);
+    expect(harness.mock.liveReactiveCount()).toBe(0);
+    expect(harness.mock.liveEffectCount()).toBe(0);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+  });
+
+  test('renders missing-image fallback when count is 0 while keeping close control usable', () => {
+    const harness = setupHarness(412, 860);
+    activeHarness = harness;
+
+    const intents: UiIntent[] = [];
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const store = createImageViewerStore({
+      emitIntent: (i) => intents.push(i),
+      overlay,
+    });
+
+    const emptyProj = makeProjection({ count: 0, slides: [], canCopyPost: false, coarse: true });
+    const addr = signal<ImagePageAddress>(makeAddress(emptyProj));
+
+    activeApp = mountLimApp(
+      (scope) =>
+        mountImagePage(scope, {
+          address: addr,
+          dark: signal(true),
+          reduced: signal(true),
+          interactions: harness.interactions,
+          stores: { imageViewer: store },
+        }).node,
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    expect(harness.findA11yNodes((s) => s.label === '图片不可用')).toHaveLength(1);
+    expect(harness.findA11yNodes((s) => s.label === '更多')).toHaveLength(0);
+    const closeBtns = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '关闭',
+    );
+    expect(closeBtns).toHaveLength(1);
+    expect(harness.interactions.dispatchClick(closeBtns[0]!)).toBeTrue();
+    expect(intents).toContainEqual({ kind: 'imageViewerAction', op: 'close' });
+
+    activeApp.unmount();
+    activeApp = null;
+    expect(harness.activeGalleryBindings.size).toBe(0);
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+  });
+});

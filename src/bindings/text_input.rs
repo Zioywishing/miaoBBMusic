@@ -135,6 +135,7 @@ pub(crate) struct ActiveTextFieldTarget {
     pub(crate) connection_id: Option<ImeConnectionId>,
     pub(crate) multiline: bool,
     pub(crate) search: bool,
+    pub(crate) suppress_soft_keyboard: bool,
     pub(crate) placeholder: String,
     pub(crate) font_size: f32,
     pub(crate) ink_argb: i32,
@@ -186,12 +187,14 @@ impl ActiveTextFieldBridge {
     /// Preserves `connection_id` when updating metadata on the exact same live target
     /// `(controller_id, node_id, page_generation, multiline, search)` so theme/layout
     /// updates never recreate an active Android `LimEditText` session.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn focus(
         &mut self,
         controller_id: u32,
         node_id: NodeId,
         multiline: bool,
         search: bool,
+        suppress_soft_keyboard: bool,
         placeholder: String,
         font_size: f32,
         ink_argb: i32,
@@ -204,10 +207,12 @@ impl ActiveTextFieldBridge {
             && existing.multiline == multiline
             && existing.search == search
         {
-            let meta_changed = existing.placeholder != placeholder
+            let meta_changed = existing.suppress_soft_keyboard != suppress_soft_keyboard
+                || existing.placeholder != placeholder
                 || (existing.font_size - font_size).abs() > 1e-3
                 || existing.ink_argb != ink_argb
                 || existing.muted_argb != muted_argb;
+            existing.suppress_soft_keyboard = suppress_soft_keyboard;
             existing.placeholder = placeholder;
             existing.font_size = font_size;
             existing.ink_argb = ink_argb;
@@ -229,6 +234,7 @@ impl ActiveTextFieldBridge {
             connection_id: None,
             multiline,
             search,
+            suppress_soft_keyboard,
             placeholder,
             font_size,
             ink_argb,
@@ -459,6 +465,10 @@ pub(crate) fn install<'js>(
                         .and_then(|o| o.get::<_, Value<'_>>("search").ok())
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                    let suppress_soft_keyboard = opts_obj
+                        .and_then(|o| o.get::<_, Value<'_>>("suppressSoftKeyboard").ok())
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     let placeholder = opts_obj
                         .map(|o| parse_string_default(o, "placeholder"))
                         .unwrap_or_default();
@@ -479,6 +489,7 @@ pub(crate) fn install<'js>(
                         node_id,
                         multiline,
                         search,
+                        suppress_soft_keyboard,
                         placeholder,
                         font_size,
                         ink_argb,
@@ -774,7 +785,7 @@ mod tests {
         assert_eq!(bridge.active(), None);
         assert!(bridge.to_ime_state(&store).is_none());
 
-        bridge.focus(id, node, false, true, String::new(), 15.0, -1, -2);
+        bridge.focus(id, node, false, true, false, String::new(), 15.0, -1, -2);
         assert_eq!(bridge.active(), Some(id));
         assert!(bridge.set_connection_id(id, 0, Some(ImeConnectionId(7))));
         assert!(bridge.matches_connection(ImeConnectionId(7)).is_some());
@@ -862,7 +873,7 @@ mod tests {
         let mut store = TextInputAdapterStore::new();
         let id = store.create(TextDocumentConfig::default())?;
         let mut bridge = ActiveTextFieldBridge::new();
-        bridge.focus(id, node, false, false, String::new(), 14.0, -1, -2);
+        bridge.focus(id, node, false, false, false, String::new(), 14.0, -1, -2);
 
         let (fx, state) = bridge
             .apply_host_edit_command(&mut store, TextEditAction::InsertText("你好🌱".to_owned()))?

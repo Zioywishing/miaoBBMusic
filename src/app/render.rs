@@ -1,12 +1,11 @@
 //! The Signals shell owns the viewport, route layout, motion and z-order.
 //! Native widgets attach to its persistent content, chrome and overlay nodes.
 use super::*;
-use crate::bindings::view::{Header, Mounted, Row, Surface};
+use crate::bindings::view::{Mounted, Row, Surface};
 use crate::{
     chrome_metrics as chrome,
     scene::{PosterOverlay, crop, fill},
     script::Layout,
-    social_ui,
     ui::paragraph,
 };
 use lim_host::GpuImportContext;
@@ -138,6 +137,14 @@ fn is_ts_native_route(name: &str) -> bool {
             | "downloads"
             | "plugins"
             | "plugin"
+            | "following"
+            | "space"
+            | "collection"
+            | "groups"
+            | "dynamic"
+            | "article"
+            | "comments"
+            | "image"
     )
 }
 
@@ -205,7 +212,7 @@ fn mount_content(
                     refresh,
                     author,
                 } => {
-                    social_ui::room_stage(
+                    crate::live_ui::room_stage(
                         ui,
                         page,
                         *rect,
@@ -216,33 +223,7 @@ fn mount_content(
                     );
                     stage = Some(*rect);
                 }
-                Row::RoomChat { rect, panel } => social_ui::room_chat(ui, page, *rect, panel),
-                Row::DiscussionRail { rect, side, pad } => {
-                    social_ui::comment_rail(ui, page, *rect, *side, *pad, bottom)
-                }
-                Row::DiscussionBar { rect, title, menu } => {
-                    social_ui::discussion_bar(ui, page, *rect, title, *menu)
-                }
-                Row::ArticleBody {
-                    rect,
-                    offset,
-                    edge,
-                    max_width,
-                } => social_ui::article_body(ui, page, *rect, *offset, *edge, *max_width, bottom),
-                Row::MobileFlow { rect, pad, footer } => {
-                    social_ui::mobile_flow(ui, page, *rect, *pad, *footer, bottom)
-                }
-                Row::MobileThread {
-                    rect: [x, y, w, h],
-                    pad,
-                } => {
-                    ui.rect(*x, 0., *w, ui.h, 0., ui.p.bg);
-                    crate::watch::render_discussion_thread(ui, page, *x, *y, *w, *h, *pad, bottom)
-                }
-                Row::ReplyBar {
-                    rect: [x, y, w, _],
-                    pad,
-                } => crate::watch::render_discussion_composer(ui, page, *x, *y, *w, *pad, bottom),
+                Row::RoomChat { rect, panel } => crate::live_ui::room_chat(ui, page, *rect, panel),
                 _ => {
                     ui.scene.error = Some(anyhow::anyhow!("scroll widget outside list"));
                     break;
@@ -268,11 +249,6 @@ fn mount_content(
         }
     }
     let height = ui.h.max(1.);
-    let fixed_following = if plan.pinned == Some(Header::Creators) {
-        plan.header_height
-    } else {
-        0.
-    };
     if !is_ts_native_route(ui.route.name) {
         ui.mounted_lane(plan, height, |ui| {
             let mut range = y;
@@ -282,80 +258,25 @@ fn mount_content(
                         ui.parent = ui.scene.layer(ui.engine, node, ui.w, ui.h);
                     }
                     let y = range;
-                    let area = social_ui::Area { x, y, w };
+                    let live_area = crate::live_ui::Area { x, y, w };
                     range += match row {
                         Row::Gap { height } => *height,
-                        Row::Activity => {
-                            let dy = fixed_following + plan.spacing;
-                            dy + social_ui::following_content(ui, page, x, y + dy, w)
-                        }
-                        Row::ProfileHeader { moderation } => {
-                            social_ui::profile_header(ui, page, area, moderation.as_ref())
-                        }
-                        Row::ProfileTabs => social_ui::profile_tabs(ui, area),
-                        Row::ProfileNotice {
-                            field,
-                            title,
-                            retry,
-                        } => social_ui::profile_notice(ui, page, area, *field, title, retry),
-                        Row::ProfileLogin => social_ui::profile_login(ui, area),
-                        Row::ProfileOrder { placeholder, label } => {
-                            social_ui::profile_order(ui, area, placeholder, label)
-                        }
-                        Row::ProfilePrivacy { title, hint } => {
-                            social_ui::profile_privacy(ui, area, title, hint)
-                        }
-                        Row::ProfilePosts { empty } => {
-                            social_ui::profile_posts(ui, page, area, empty)
-                        }
-                        Row::ProfileFolders {
-                            favorites,
-                            empty,
-                            pending,
-                            footer,
-                        } => social_ui::profile_folders(
-                            ui, page, area, *favorites, empty, *pending, footer,
-                        ),
-                        Row::ProfileClips {
-                            order,
-                            placeholders,
-                            empty,
-                            footer,
-                            gap,
-                        } => social_ui::profile_clips(
-                            ui,
-                            page,
-                            area,
-                            *order,
-                            *placeholders,
-                            empty,
-                            footer,
-                            *gap,
-                        ),
-                        Row::CollectionVideos => social_ui::collection_videos(ui, page, area),
-                        Row::Relations => social_ui::relations(ui, page, area),
-                        Row::Errors => social_ui::error_blocks(ui, page, area),
-                        Row::GroupList { widget, width } => {
-                            social_ui::group_widget(ui, page, area, *width, widget, Some(plan))
-                        }
-                        Row::FeedGate => social_ui::login_prompt(ui, area, false),
-                        Row::LiveTabs => social_ui::live_tabs(ui, area),
-                        Row::LiveRooms => social_ui::live_rooms(ui, page, area),
+                        Row::LiveTabs => crate::live_ui::live_tabs(ui, live_area),
+                        Row::LiveRooms => crate::live_ui::live_rooms(ui, page, live_area),
                         Row::LiveAreas { strip } => {
                             let mut height = 0.;
                             crate::tabs::route_body(ui, "live.tabs", |ui| {
-                                height = social_ui::areas(ui, page, area, strip)
+                                height = crate::live_ui::areas(ui, page, live_area, strip)
                             });
                             height
                         }
                         Row::LiveGate => {
                             let mut height = 0.;
                             crate::tabs::route_body(ui, "live.tabs", |ui| {
-                                height = social_ui::login_prompt(ui, area, true)
+                                height = crate::live_ui::login_prompt(ui, live_area)
                             });
                             height
                         }
-                        Row::Lightbox { controls } => social_ui::lightbox(ui, area, controls),
                         _ => {
                             ui.scene.error = Some(anyhow::anyhow!("viewport widget in list"));
                             0.
@@ -389,15 +310,6 @@ fn mount_content(
             }
             range + bottom + chrome::edge(ui.w)
         });
-    }
-    if let Some(&parent) = plan.outlets.get("creators") {
-        ui.parent = ui.scene.layer(ui.engine, parent, ui.w, ui.h);
-    }
-    if fixed_following > 0. {
-        let solid = y + fixed_following;
-        crate::components::fade_mask(ui, 0., 0., ui.w, solid, 6., ui.p.bg);
-        ui.hit(0., 0., ui.w, solid, Action::None);
-        social_ui::following_header(ui, x, y, w);
     }
     ui.h = window_height;
     None
@@ -821,7 +733,7 @@ impl App {
         if self.reduced {
             self.closing_modal.cancel();
         }
-        let drawer = social_ui::is_drawer(&self.screen.route);
+        let drawer = router::is_drawer(&self.screen.route);
         let mut settings = self.settings.clone();
         if self.override_dark {
             settings["themeMode"] = json!("dark");
@@ -863,7 +775,7 @@ impl App {
         let backing_index = if drawer {
             self.retained_pages
                 .values()
-                .rposition(|screen| !social_ui::is_drawer(&screen.route))
+                .rposition(|screen| !router::is_drawer(&screen.route))
         } else {
             None
         };
@@ -886,17 +798,6 @@ impl App {
         if self.tray_view.is_object() {
             merge(&mut route.params, self.tray_view.clone());
         }
-        let active_drawer = drawer.then(|| self.screen.projection());
-        let parent_routes: Vec<_> = if drawer {
-            self.retained_pages
-                .values()
-                .skip(backing_index.map_or(0, |i| i + 1))
-                .map(Screen::projection)
-                .collect()
-        } else {
-            vec![]
-        };
-        let leaving_route = self.leaving_dialog.as_ref().map(Screen::projection);
         let in_stage = self.stage_matches(current);
         let playing = self.media.playing();
         let frame = chrome::frame(&route);
@@ -1181,22 +1082,76 @@ impl App {
             .map(|(_, at)| crate::motion::elapsed(at).as_secs_f64() * 1000.);
         let viewer_anchored = self.scene.viewer.anchored();
         let mut sheets = Vec::new();
-        let mut retain = |screen: &Screen, phase: &str| {
-            let mid = screen.route.params["mid"]
+        let gallery_stage = {
+            let top_in = st.max(14.0);
+            let bottom_in = sb.max(16.0);
+            let toolbar = top_in + 44.0 + 8.0;
+            Rect::from_xywh(0.0, toolbar, w.max(1.0), (h - toolbar - bottom_in).max(1.0))
+        };
+        let mut active_gallery_mount: Option<(usize, usize)> = None;
+        self.scene
+            .script
+            .media_images()
+            .borrow_mut()
+            .begin_lease_scope("sheets");
+        let mut retain = |screen: &Screen, phase: &str, sheet_loading: bool| {
+            let projected_route = screen.projection();
+            let widget = router::sheet_widget(&projected_route);
+            let mid = projected_route.params["mid"]
                 .as_u64()
-                .or_else(|| s(&screen.route.params["mid"]).parse().ok())
+                .or_else(|| s(&projected_route.params["mid"]).parse().ok())
                 .unwrap_or_default();
             let user = &self.auth["user"]["id"];
             let own = mid != 0 && Some(mid) == user.as_u64().or_else(|| s(user).parse().ok());
-            sheets.push(json!({"id":screen.page.projection.0.to_string(),"widget":social_ui::sheet_widget(&screen.route),"own":own,"phase":phase}));
+            let mut entry = json!({
+                "id": screen.page.projection.0.to_string(),
+                "widget": widget,
+                "own": own,
+                "phase": phase,
+            });
+            if widget == Some("relations") {
+                let mut store = self.scene.script.media_images().borrow_mut();
+                entry["spaceData"] = crate::projections::space::space_projection(
+                    &projected_route,
+                    &screen.page,
+                    &self.auth,
+                    sheet_loading,
+                    self.mutation.is_some() || self.operation.is_some(),
+                    self.appending && phase != "parent" && phase != "leave",
+                    self.coarse,
+                    screen.offsets.get("space.relations").map_or(0.0, |o| o[1]),
+                    self.scroll_reset_token,
+                    &mut store,
+                );
+            } else if widget == Some("lightbox") {
+                let mount_info = crate::projections::image_viewer::viewer_mount_info(&projected_route);
+                let orig_failed = mount_info
+                    .as_ref()
+                    .is_some_and(|(_, _, url)| self.images.original_failed(url));
+                if let Some((idx, cnt, _)) = &mount_info
+                    && matches!(phase, "current" | "enter")
+                {
+                    active_gallery_mount = Some((*idx, *cnt));
+                }
+                let mut store = self.scene.script.media_images().borrow_mut();
+                entry["imageViewerData"] =
+                    crate::projections::image_viewer::image_viewer_projection(
+                        &projected_route,
+                        viewer_anchored,
+                        orig_failed,
+                        self.coarse,
+                        &mut store,
+                    );
+            }
+            sheets.push(entry);
         };
-        if drawer {
+        if drawer && backing.is_some() {
             for parent in self
                 .retained_pages
                 .values()
                 .skip(backing_index.map_or(0, |i| i + 1))
             {
-                retain(parent, "parent");
+                retain(parent, "parent", false);
             }
             retain(
                 &self.screen,
@@ -1205,10 +1160,21 @@ impl App {
                 } else {
                     "current"
                 },
+                self.loading,
             );
         }
         if let Some(screen) = &self.leaving_dialog {
-            retain(screen, "leave");
+            retain(screen, "leave", false);
+        }
+        self.scene
+            .script
+            .media_images()
+            .borrow_mut()
+            .end_lease_scope();
+        if let Some((idx, cnt)) = active_gallery_mount {
+            self.scene
+                .viewer
+                .mount(gallery_stage, idx, cnt, self.reduced);
         }
         let mut state = json!({
             "sheets":sheets,
@@ -1299,9 +1265,6 @@ impl App {
             }
             self.images.retain_for_remount(engine, scene);
             scene.begin_update(engine, self.generation)?;
-            if full {
-                scene.release_widgets(engine)?;
-            }
             self.search_bg_node = None;
             self.outgoing_node = None;
             self.pending_search_soften = None;
@@ -1346,7 +1309,6 @@ impl App {
                 route: &route,
                 settings: &settings,
                 auth: &self.auth,
-                following: Some(&self.following),
                 discussion: Some(&self.discussion),
                 loading: self.loading && backing.is_none(),
                 pending: self.mutation.is_some() && self.optimistic.is_none(),
@@ -1558,46 +1520,217 @@ impl App {
                     &mut store,
                 )
             });
+            let following_data = (route.name == "following").then(|| {
+                let mut store = ui.scene.script.media_images().borrow_mut();
+                crate::projections::following::following_projection(
+                    &route,
+                    &page,
+                    &self.auth,
+                    Some(&self.following),
+                    ui.loading,
+                    ui.pending,
+                    ui.appending,
+                    self.coarse,
+                    initial_scroll_y,
+                    self.scroll_reset_token,
+                    &mut store,
+                )
+            });
+            let space_data = (route.name == "space").then(|| {
+                let mut store = ui.scene.script.media_images().borrow_mut();
+                let mut proj = crate::projections::space::space_projection(
+                    &route,
+                    &page,
+                    &self.auth,
+                    ui.loading,
+                    ui.pending,
+                    ui.appending,
+                    self.coarse,
+                    initial_scroll_y,
+                    self.scroll_reset_token,
+                    &mut store,
+                );
+                if matches!(proj["tab"].as_str(), Some("followings" | "followers")) {
+                    proj["standalone"] = json!(true);
+                }
+                proj
+            });
+            let collection_data = (route.name == "collection").then(|| {
+                let mut store = ui.scene.script.media_images().borrow_mut();
+                crate::projections::collection::collection_projection(
+                    &route,
+                    &page,
+                    &self.auth,
+                    ui.loading,
+                    ui.pending,
+                    ui.appending,
+                    self.coarse,
+                    initial_scroll_y,
+                    self.scroll_reset_token,
+                    &mut store,
+                )
+            });
+            let groups_data = (route.name == "groups").then(|| {
+                let mut store = ui.scene.script.media_images().borrow_mut();
+                crate::projections::groups::groups_projection(
+                    &route,
+                    &page,
+                    &self.auth,
+                    ui.loading,
+                    ui.pending,
+                    ui.appending,
+                    self.coarse,
+                    initial_scroll_y,
+                    self.scroll_reset_token,
+                    &mut store,
+                )
+            });
+            let dynamic_data = matches!(route.name, "dynamic" | "article").then(|| {
+                let disc_input = self.discussion.ts_snapshot_input();
+                let mut store = ui.scene.script.media_images().borrow_mut();
+                let disc_json = crate::projections::discussion::discussion_projection(
+                    &route,
+                    &page,
+                    &self.auth,
+                    &settings,
+                    &disc_input,
+                    ui.loading,
+                    ui.pending,
+                    self.extras.is_some(),
+                    self.coarse,
+                    initial_scroll_y,
+                    self.scroll_reset_token,
+                    &mut store,
+                );
+                crate::projections::dynamic::dynamic_detail_projection(
+                    &route,
+                    &page,
+                    &self.auth,
+                    disc_json,
+                    ui.loading,
+                    ui.pending,
+                    self.coarse,
+                    initial_scroll_y,
+                    self.scroll_reset_token,
+                    &mut store,
+                )
+            });
+            let comments_data = (route.name == "comments").then(|| {
+                let disc_input = self.discussion.ts_snapshot_input();
+                let mut store = ui.scene.script.media_images().borrow_mut();
+                crate::projections::discussion::discussion_projection(
+                    &route,
+                    &page,
+                    &self.auth,
+                    &settings,
+                    &disc_input,
+                    ui.loading,
+                    ui.pending,
+                    ui.appending,
+                    self.coarse,
+                    initial_scroll_y,
+                    self.scroll_reset_token,
+                    &mut store,
+                )
+            });
+            let image_viewer_data = (route.name == "image").then(|| {
+                let mount_info = crate::projections::image_viewer::viewer_mount_info(&route);
+                let orig_failed = mount_info
+                    .as_ref()
+                    .is_some_and(|(_, _, url)| self.images.original_failed(url));
+                if let Some((idx, cnt, _)) = &mount_info {
+                    ui.scene
+                        .viewer
+                        .mount(gallery_stage, *idx, *cnt, self.reduced);
+                }
+                let mut store = ui.scene.script.media_images().borrow_mut();
+                crate::projections::image_viewer::image_viewer_projection(
+                    &route,
+                    viewer_anchored,
+                    orig_failed,
+                    self.coarse,
+                    &mut store,
+                )
+            });
             ui.scene.script.media_images().borrow_mut().end_lease_scope();
             let tile_menu_facts = self
                 .tile_menu_facts
                 .as_ref()
                 .filter(|(page_gen, _)| *page_gen == self.generation)
                 .map(|(_, state)| state);
-            let view = json!({
-                "loading":ui.loading,"forceDark":self.override_dark,
-                "video":video,"safeLeft":sl,"safeRight":sr,"generation":self.generation.to_string(),"failed":self.error.is_some()&&self.retry.is_some(),
-                "loadFailure":&load_failure,
-                "viewportHeight":if route.name == "search" && ime>0.{(h-ime.max(sb)).max(1.)}else{h},"h":h,
-                "route":route.name,"params":{"roomId":route.params["roomId"],"extension":route.params["extension"],
-                    "section":route.params["section"],"tab":route.params["tab"],"pick":!s(&route.params["pick"]).is_empty(),"readOnly":route.params["readOnly"]==true,"subscribed":route.params["subscribed"]==true,
-                    "standalone":route.params["standalone"],"searchResults":!s(&route.params["query"]).trim().is_empty()},
-                "w":w,"snapshot":{
-                    "bar":chrome::metrics(w,h,&route,&settings).0>0.,"frame":{"x":layout.x,"y":layout.y,"width":layout.w,"height":layout.h,"top":st,"bottom":bottom+mini_h+reserve+sb},
-                    "authenticated":self.auth["status"]=="authenticated",
-                    "tileMenuFacts":tile_menu_facts,
-                    "me":me,
-                    "homeData":home_data,
-                    "rankingData":ranking_data,
-                    "searchData":search_data,
-                    "favoritesData":favorites_data,
-                    "historyData":history_data,
-                    "watchLaterData":watch_later_data,
-                    "settingsData":settings_data,
-                    "loginData":login_data,
-                    "messagesData":messages_data,
-                    "downloadsData":downloads_data,
-                    "pluginsData":plugins_data,
-                    "pluginDetailData":plugin_detail_data,
-                    "community":social_ui::facts(&ui,&page),
-                    "stage":crate::watch::stage_facts(&ui),"attached":in_stage,
-                    "pluginId":has_plugin_id,
-                    "empty":!page.has_projection() && page.failure.is_none() && !page.extra["recent"].as_array().is_some_and(|a|!a.is_empty()),
-                    "hasGrid":!page.cards().is_empty(),
-                    "next":page.next.is_some(),"pending":ui.loading,
-                    "authenticated":ui.auth["status"]=="authenticated",
-                    "userId":writes::decimal(&ui.auth["user"]["id"])
+            let mut snapshot = json!({
+                "bar": chrome::metrics(w, h, &route, &settings).0 > 0.,
+                "frame": {
+                    "x": layout.x,
+                    "y": layout.y,
+                    "width": layout.w,
+                    "height": layout.h,
+                    "top": st,
+                    "bottom": bottom + mini_h + reserve + sb
+                },
+                "authenticated": self.auth["status"] == "authenticated",
+                "tileMenuFacts": tile_menu_facts,
+                "community": crate::live_ui::facts(&ui, &page),
+                "stage": crate::watch::stage_facts(&ui),
+                "attached": in_stage,
+                "pluginId": has_plugin_id,
+                "empty": !page.has_projection() && page.failure.is_none() && !page.extra["recent"].as_array().is_some_and(|a| !a.is_empty()),
+                "hasGrid": !page.cards().is_empty(),
+                "next": page.next.is_some(),
+                "pending": ui.loading,
+                "userId": writes::decimal(&ui.auth["user"]["id"]),
+            });
+            if let Some(obj) = snapshot.as_object_mut() {
+                for (key, val) in [
+                    ("me", me),
+                    ("homeData", home_data),
+                    ("rankingData", ranking_data),
+                    ("searchData", search_data),
+                    ("favoritesData", favorites_data),
+                    ("historyData", history_data),
+                    ("watchLaterData", watch_later_data),
+                    ("followingData", following_data),
+                    ("spaceData", space_data),
+                    ("collectionData", collection_data),
+                    ("groupsData", groups_data),
+                    ("dynamicData", dynamic_data),
+                    ("commentsData", comments_data),
+                    ("imageViewerData", image_viewer_data),
+                    ("settingsData", settings_data),
+                    ("loginData", login_data),
+                    ("messagesData", messages_data),
+                    ("downloadsData", downloads_data),
+                    ("pluginsData", plugins_data),
+                    ("pluginDetailData", plugin_detail_data),
+                ] {
+                    obj.insert(key.to_owned(), val.unwrap_or(Value::Null));
                 }
+            }
+            let view = json!({
+                "loading": ui.loading,
+                "forceDark": self.override_dark,
+                "video": video,
+                "safeLeft": sl,
+                "safeRight": sr,
+                "generation": self.generation.to_string(),
+                "failed": self.error.is_some() && self.retry.is_some(),
+                "loadFailure": &load_failure,
+                "viewportHeight": if route.name == "search" && ime > 0. { (h - ime.max(sb)).max(1.) } else { h },
+                "h": h,
+                "route": route.name,
+                "params": {
+                    "roomId": route.params["roomId"],
+                    "extension": route.params["extension"],
+                    "section": route.params["section"],
+                    "tab": route.params["tab"],
+                    "pick": !s(&route.params["pick"]).is_empty(),
+                    "readOnly": route.params["readOnly"] == true,
+                    "subscribed": route.params["subscribed"] == true,
+                    "standalone": route.params["standalone"],
+                    "searchResults": !s(&route.params["query"]).trim().is_empty()
+                },
+                "w": w,
+                "snapshot": snapshot,
             });
             if ui
                 .scene
@@ -1729,10 +1862,9 @@ impl App {
                     queue,
                     &plan,
                     bottom + mini_h + reserve + sb,
-                    if drawer { None } else { error },
+                    if drawer && backing.is_some() { None } else { error },
                 )
             };
-            ui.scene.finish_widgets(ui.engine)?;
             ui.parent = ui.scene.layer(ui.engine, plan.foreground, w, h);
             // When exiting idle search back to a primary tab, fade out the
             // blurred backdrop smoothly over the returning primary page and
@@ -1877,7 +2009,6 @@ impl App {
                                     ..Default::default()
                                 },
                             )?;
-                            ui.scene.finish_widgets(ui.engine)?;
                             ui.parent = ui.scene.layer(ui.engine, plan.foreground, w, h);
                             ui.paint(0., 0., w, h, |canvas| {
                                 canvas.clip_rect(
@@ -2173,53 +2304,8 @@ impl App {
                     }
                 }
             }
-            // Every sheet has a dedicated LIM parent owned and animated by TS `RouteSheets`.
-            // Ancestors and the outgoing layer remain painted without registering input.
-            if drawer {
-                let parent_start = backing_index.map_or(0, |i| i + 1);
-                for (idx, ancestor) in self.retained_pages.values().skip(parent_start).enumerate() {
-                    let sheet = &layout.sheets[idx];
-                    ui.parent = ui.scene.layer(ui.engine, sheet.node, w, h);
-                    let saved_route = ui.route;
-                    let saved_loading = ui.loading;
-                    ui.route = &parent_routes[idx];
-                    ui.loading = false;
-                    for (&id, &pos) in &ancestor.offsets {
-                        ui.offsets.entry(id).or_insert(pos);
-                    }
-                    let saved_order = std::mem::take(&mut ui.scene.order);
-                    crate::controls::layer(&mut ui, None, None, false, |ui| {
-                        social_ui::sheet_widget_content(ui, &ancestor.page, sheet, true);
-                    });
-                    ui.scene.order = saved_order;
-                    ui.route = saved_route;
-                    ui.loading = saved_loading;
-                }
-                let active = &layout.sheets[parent_routes.len()];
-                ui.parent = ui.scene.layer(ui.engine, active.node, w, h);
-                ui.route = active_drawer.as_ref().unwrap_or(&self.screen.route);
-                ui.loading = self.loading;
-                social_ui::sheet_widget_content(&mut ui, &self.screen.page, active, true);
-            }
-            if let Some(leaving) = &self.leaving_dialog {
-                let sheet = layout
-                    .sheets
-                    .last()
-                    .ok_or_else(|| anyhow::anyhow!("missing outgoing sheet"))?;
-                ui.parent = ui.scene.layer(ui.engine, sheet.node, w, h);
-                let route = ui.route;
-                let loading = ui.loading;
-                ui.route = leaving_route.as_ref().unwrap_or(&leaving.route);
-                ui.loading = false;
-                for (&id, &pos) in &leaving.offsets {
-                    ui.offsets.entry(id).or_insert(pos);
-                }
-                let saved_order = std::mem::take(&mut ui.scene.order);
-                social_ui::sheet_widget_content(&mut ui, &leaving.page, sheet, true);
-                ui.scene.order = saved_order;
-                ui.route = route;
-                ui.loading = loading;
-            }
+            // Pure-TS `RouteSheets` renders all active, ancestor, and leaving sheets natively.
+            let _ = drawer;
             ui.parent = ui.scene.layer(ui.engine, layout.overlay, w, h);
             let notice_active = self.notice.is_some();
             if let Some(notice) = self.notice.as_ref().or(self.closing_notice.as_ref())
@@ -2414,9 +2500,16 @@ impl App {
             .and_then(|a| a.motion.fullscreen_frame());
         self.overlays.sample(engine, flight)?;
         self.scene.sample_ui_motions(engine, self.reduced)?;
-        self.following.transition.sample(engine, self.reduced)?;
         self.discussion.tabs.sample(engine, self.reduced)?;
         self.discussion.panel.sample(engine, self.reduced)?;
+        if !self.scene.script.gallery_surface().borrow().is_empty() {
+            let _ = self
+                .scene
+                .script
+                .gallery_surface()
+                .borrow_mut()
+                .sync_viewer(engine, &self.scene.viewer);
+        }
         self.scene.sync_watch_header(engine)?;
         let mut icon_motion = sk::Matrix::new_identity();
         let mut body_motion = sk::Matrix::new_identity();
@@ -2572,9 +2665,25 @@ impl App {
                 self.dpr,
                 self.reduced,
             );
+            let gallery_scan = {
+                let media_images = self.scene.script.media_images().borrow();
+                self.scene
+                    .script
+                    .gallery_surface()
+                    .borrow_mut()
+                    .scan_slides(
+                        engine,
+                        &media_images,
+                        &mut self.images,
+                        &mut self.scene.viewer,
+                        self.dpr,
+                        self.reduced,
+                    )
+            };
             self.images.finish_remount();
             legacy_scan?;
             ts_scan?;
+            gallery_scan?;
             self.scan = false;
         }
         if self.media.transition.is_none() {

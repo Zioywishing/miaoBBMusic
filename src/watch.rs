@@ -9,10 +9,6 @@ use crate::model::{Action, Button, Card, Page, Route};
 use crate::tracks::TrackWidget;
 use crate::ui::Ui;
 use chrono::{DateTime, Local};
-pub(crate) use comments::{
-    render_discussion_composer, render_discussion_inline, render_discussion_rail,
-    render_discussion_thread,
-};
 pub(crate) use editor::{comment_editor, inline_send_editor};
 pub(crate) use rail::Rail;
 use regex::Regex;
@@ -363,6 +359,7 @@ enum Click {
 
 // Standalone discussions have one read-only projection per scene. The
 // settings owner invalidates it on edits and receipts, including rollback.
+#[cfg(test)]
 fn project(ui: &mut Ui<'_>, input: Value) -> Rc<Plan> {
     let scene = &mut ui.scene;
     if scene.discussion_plan.peek().is_some_and(refresh_deadline) {
@@ -401,9 +398,11 @@ impl<'a> Watch<'a> {
     pub(crate) fn new(ui: &mut Ui<'_>, page: &'a Page, playing: bool) -> Self {
         Self::build(ui, page, playing, false)
     }
+    #[cfg(test)]
     fn new_discussion(ui: &mut Ui<'_>, page: &'a Page) -> Self {
         Self::build(ui, page, false, true)
     }
+    #[cfg(test)]
     fn build(ui: &mut Ui<'_>, page: &'a Page, playing: bool, discussion: bool) -> Self {
         let mut watch = Self::from_page(page, None, Default::default(), Rc::default());
         watch.plan = project(ui, watch.snapshot(ui, playing, discussion));
@@ -4657,7 +4656,7 @@ impl Watch<'_> {
             }
         }
         y += height;
-        y += crate::social_ui::comment_pictures(ui, item, left, y, width, band.before);
+        y += comments::comment_pictures(ui, item, left, y, width, band.before);
         if item["upLiked"] == true {
             y += 5.6;
             if band.visible(ui, y, 19.392) {
@@ -4690,7 +4689,7 @@ pub(crate) fn widget_targets(page: &Page, route: &Route) -> Vec<Action> {
 }
 
 #[cfg(test)]
-pub(crate) fn widget_targets_after(page: &Page, route: &Route, intents: &[&Action]) -> Vec<Action> {
+pub(crate) fn widget_targets_after(page: &Page, route: &Route, _intents: &[&Action]) -> Vec<Action> {
     let images = crate::images::Images::new(tokio::runtime::Handle::current()).unwrap();
     let mut engine = lim_ui_core::UiEngine::new();
     let mut scene = crate::scene::Scene::new(&mut engine, lim_ui_core::ViewportId(0)).unwrap();
@@ -4711,7 +4710,6 @@ pub(crate) fn widget_targets_after(page: &Page, route: &Route, intents: &[&Actio
         h: 844.,
         route,
         settings: &page.extra["settings"],
-        following: None,
         discussion: None,
         auth: &page.extra["auth"],
         loading: false,
@@ -4725,91 +4723,14 @@ pub(crate) fn widget_targets_after(page: &Page, route: &Route, intents: &[&Actio
         cursor: 0,
     };
 
-    if route.name == "groups" {
-        use crate::bindings::view::{Composition, Row};
-        use crate::social_ui as social;
-        let program = ui.scene.script.program();
-        let input = json!({"route":"groups","w":390,"h":844,"params":{},"snapshot":{"community":social::facts(&ui,page),"pending":false}});
-        let state:Value=program.navigation(&json!({"op":"lifecycle","step":"select","route":{"name":"groups","params":{"mid":route.params["mid"],"tagId":route.params["tagId"]}}})).unwrap();
-        let mut plan: Composition = program.composition(&input).unwrap();
-        for action in intents {
-            let Action::Run("ui.control", intent) = action else {
-                panic!("Expected local control")
-            };
-            let receipt: Value = program
-                .navigation(
-                    &json!({"op":"intent","generation":state["generation"],"intent":intent}),
-                )
-                .unwrap();
-            assert_eq!(receipt, json!({"page":{}}));
-            plan = program.composition(&input).unwrap();
-        }
-        for row in plan.rows {
-            if let Row::GroupList { widget, width } = row {
-                social::group_widget(
-                    &mut ui,
-                    page,
-                    social::Area {
-                        x: 14.,
-                        y: 0.,
-                        w: 362.,
-                    },
-                    width,
-                    &widget,
-                    None,
-                );
-            }
-        }
-    } else if route.name == "live" {
-        let area = crate::social_ui::Area {
+    if route.name == "live" {
+        let area = crate::live_ui::Area {
             x: 14.,
             y: 0.,
             w: 362.,
         };
-        crate::social_ui::live_tabs(&mut ui, area);
-        crate::social_ui::live_rooms(&mut ui, page, area);
-    } else if route.name == "space" {
-        use crate::bindings::view::{Composition, Row};
-        use crate::social_ui as social;
-        let plan: Composition = ui
-            .scene
-            .script
-            .program()
-            .composition(&json!({
-                "route":"space","w":390,"h":844,"params":{"tab":route.params["tab"]},
-                "snapshot":{"community":social::facts(&ui,page),"pending":false}
-            }))
-            .unwrap();
-        for row in plan.rows {
-            let area = social::Area {
-                x: 14.,
-                y: 0.,
-                w: 362.,
-            };
-            match row {
-                Row::ProfileHeader { moderation } => {
-                    social::profile_header(&mut ui, page, area, moderation.as_ref());
-                }
-                Row::ProfileTabs => {
-                    social::profile_tabs(&mut ui, area);
-                }
-                Row::ProfileFolders {
-                    favorites,
-                    empty,
-                    pending,
-                    footer,
-                } => {
-                    social::profile_folders(
-                        &mut ui, page, area, favorites, &empty, pending, &footer,
-                    );
-                }
-                _ => {}
-            }
-        }
-    } else if route.name == "dynamic" {
-        crate::social_ui::article_body(&mut ui, page, [0., 0., 390., 844.], 0., 14., 362., 0.);
-    } else if route.name == "following" {
-        crate::social_ui::following_content(&mut ui, page, 0., 0., 362.);
+        crate::live_ui::live_tabs(&mut ui, area);
+        crate::live_ui::live_rooms(&mut ui, page, area);
     } else if route.name == "comments" {
         let watch = Watch::new_discussion(&mut ui, page);
         let root = &page.extra["comments"]["root"];
@@ -4951,7 +4872,6 @@ mod tests {
                 h: 844.,
                 route: &route,
                 settings: &settings,
-                following: None,
                 discussion: None,
                 auth: &auth,
                 loading: false,
@@ -5261,7 +5181,6 @@ mod tests {
                 h: 844.,
                 route: &route,
                 settings: &settings,
-                following: None,
                 discussion: None,
                 auth: &auth,
                 loading,
@@ -5301,7 +5220,6 @@ mod tests {
             h: 844.,
             route: &route,
             settings: &settings,
-            following: None,
             discussion: None,
             auth: &auth,
             loading: true,

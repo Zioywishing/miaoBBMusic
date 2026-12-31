@@ -46,7 +46,7 @@ export type ShellMenuKey =
   | 'Space'
   | 'Escape';
 
-export type TsOverlayKind = 'menu' | 'confirm' | 'input';
+export type TsOverlayKind = 'menu' | 'confirm' | 'input' | 'composer';
 
 export interface ShellNavInspect {
   readonly tracking: boolean;

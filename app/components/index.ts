@@ -124,3 +124,12 @@ export type { DisclosureMotionOptions, DisclosureMotionHandle } from './Disclosu
 
 export { Spinner } from './Spinner';
 export type { SpinnerProps } from './Spinner';
+
+export { RichText } from './RichText';
+export type { RichTextProps, RichEmoteDef, RichLinkTarget } from './RichText';
+
+export { ThumbnailStrip } from './ThumbnailStrip';
+export type { ThumbnailStripProps, ThumbnailItem } from './ThumbnailStrip';
+
+export { UserListRow } from './UserListRow';
+export type { UserListRowProps } from './UserListRow';

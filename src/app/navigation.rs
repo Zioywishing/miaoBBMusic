@@ -8,6 +8,65 @@ fn num(v: &Value) -> u64 {
         .unwrap_or_default()
 }
 
+/// Minimal M6 `detail` watch-later menu item builder (replaces deleted `src/tile_menu.rs`).
+pub(crate) fn detail_later_button(
+    program: &crate::bindings::Program,
+    item: &Value,
+    state: Option<&Value>,
+) -> crate::model::Result<Button> {
+    #[derive(serde::Deserialize)]
+    struct Spec {
+        label: String,
+        action: String,
+        #[serde(default)]
+        active: bool,
+    }
+    const ERR: &str = "操作菜单暂不可用，请重试";
+    let video_id = ["videoId", "id", "bvid"]
+        .iter()
+        .find_map(|k| item[*k].as_str().map(str::trim).filter(|t| !t.is_empty()))
+        .unwrap_or_default();
+    let bvid = item["bvid"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or(video_id);
+    let aid = state
+        .and_then(|s| num(&s["aid"]).gt(&0).then_some(num(&s["aid"])))
+        .or_else(|| num(&item["aid"]).gt(&0).then_some(num(&item["aid"])));
+    let auth = &item["auth"];
+    let authenticated = match auth["status"].as_str() {
+        Some("authenticated") => Some(true),
+        Some("anonymous") => Some(false),
+        _ => None,
+    };
+    let event = if state.is_none() {
+        json!({ "op": "pending" })
+    } else {
+        json!({
+            "op": "later",
+            "authenticated": authenticated,
+            "present": state.and_then(|s| s["inWatchLater"].as_bool()),
+        })
+    };
+    let spec: Spec = program.tile_menu(&event).map_err(|_| ERR.to_owned())?;
+    let action = match spec.action.as_str() {
+        "login" => Action::Go(Route::root("login")),
+        "loginHint" => Action::Run("ui.loginHint", Value::Null),
+        "add" if authenticated != Some(false) && !video_id.is_empty() => Action::Run(
+            "watchLater.add",
+            json!({ "videoId": video_id, "bvid": bvid, "aid": aid }),
+        ),
+        "remove" if authenticated != Some(false) && !video_id.is_empty() => Action::Run(
+            "watchLater.remove",
+            json!({ "videoId": video_id, "aid": aid }),
+        ),
+        "disabled" => Action::None,
+        _ => return Err(ERR.to_owned()),
+    };
+    Ok(Button::new(spec.label, action).active(spec.active))
+}
+
 pub(super) struct Screen {
     pub route: Route,
     pub fields: Value,
@@ -69,7 +128,6 @@ pub(super) enum Event {
     Posted(u64, u64, Value),
     Mutated(u64, u64, &'static str, crate::model::Result<String>),
     Scenes(u64, u64, u64, &'static str, crate::model::Result<Value>),
-    Tile(u64, u64, Value, Value),
     TileFacts(u64, Value, Value),
     LaterButton(u64, u64, Value, usize, Value),
     DownloadOptions(u64, crate::model::Result<Value>),
@@ -321,7 +379,7 @@ impl App {
         self.invalidate();
     }
     fn request_extra(&mut self, comments_only: bool, cursor: Option<(Value, Value)>) {
-        let is_dynamic = self.screen.route.name == "dynamic";
+        let is_dynamic = matches!(self.screen.route.name, "dynamic" | "article");
         if is_dynamic {
             if !self.screen.page.extra["article"].is_object() {
                 return;
@@ -627,7 +685,7 @@ impl App {
                     && (self.discussion.sending
                         || matches!(
                             self.screen.route.name,
-                            "detail" | "player" | "dynamic" | "comments"
+                            "detail" | "player" | "dynamic" | "article" | "comments"
                         ))
                 {
                     self.discussion.receipt = Some(comment);
@@ -681,7 +739,7 @@ impl App {
                     && let Some(target) = items.get_mut(index)
                     && matches!(target.action, Action::None)
                 {
-                    *target = crate::tile_menu::later_button(
+                    *target = detail_later_button(
                         &self.scene.script.program(),
                         &item,
                         Some(&state),
@@ -702,30 +760,6 @@ impl App {
                 }
                 self.tile_menu_facts = Some((id, state));
                 self.invalidate();
-            }
-            Event::Tile(id, menu_id, item, state)
-                if id == self.generation
-                    && menu_id == self.menu_id
-                    && item["auth"] == self.auth =>
-            {
-                if let Some(Modal::Menu(items, _)) = &mut self.modal {
-                    let next = match crate::tile_menu::buttons(
-                        &self.scene.script.program(),
-                        &self.host,
-                        &item,
-                        Some(&state),
-                    ) {
-                        Ok(menu) => menu,
-                        Err(error) => return self.notify(error),
-                    };
-                    if *items != next.buttons {
-                        *items = next.buttons;
-                        self.invalidate()
-                    }
-                    if let Some(notice) = next.notice {
-                        self.notify(notice);
-                    }
-                }
             }
             Event::DownloadOptions(job, result) => {
                 let event =
@@ -833,7 +867,7 @@ impl App {
                             self.images.clear_persistent_memory();
                         }
                         if let Some(p) = payload {
-                            crate::tile_menu::changed(&self.host, method, p);
+                            crate::projections::card_facts::changed(&self.host, method, p);
                         }
                         if let Some(p) =
                             payload.filter(|p| receipt.undo_block && p.get("mid").is_some())
@@ -946,7 +980,6 @@ impl App {
         if !changed {
             return false;
         }
-        self.following.transition.stop();
         self.search_flight = None;
         self.tile_menu_facts = None;
         let interrupted = self.previous.is_some()
@@ -1003,7 +1036,7 @@ impl App {
         if let Some(patch) = target.patch {
             merge(&mut route.params, patch)
         }
-        if replace && self.switch_following(engine, &route) {
+        if replace && self.switch_following(&route) {
             return;
         }
         match target.resume.as_deref() {
@@ -1157,7 +1190,7 @@ impl App {
         }
         if self.in_stage()
             && !self.playback_policy.mini
-            && !crate::social_ui::is_drawer(&new.route)
+            && !router::is_drawer(&new.route)
             && !matches!(new.route.name, "detail" | "player" | "plugin")
         {
             self.stop_media()
@@ -1165,7 +1198,7 @@ impl App {
         let opening_search = new.route.name == "search"
             && s(&new.route.params["query"]).is_empty()
             && chrome::primary(&self.screen.route);
-        if (changes_view || opening_search) && !crate::social_ui::is_drawer(&new.route) {
+        if (changes_view || opening_search) && !router::is_drawer(&new.route) {
             let ready = self.prepared_page.as_mut().and_then(|(_, pic)| pic.take());
             self.freeze_page(engine);
             if opening_search {
@@ -1344,7 +1377,7 @@ impl App {
         } else {
             None
         };
-        let closing_dialog = changes_view && crate::social_ui::is_drawer(&self.screen.route);
+        let closing_dialog = changes_view && router::is_drawer(&self.screen.route);
         if changes_view {
             if !closing_dialog {
                 self.freeze_page(engine);
@@ -1655,7 +1688,12 @@ impl App {
             None|Some(commands::Dismiss::Keep)=>return,
             Some(commands::Dismiss::Modal)=>{}
         }
-        if self.scene.script.ts_overlay_kind() != Some(crate::script::TsOverlayKind::Input) {
+        if !self
+            .scene
+            .script
+            .ts_overlay_kind()
+            .is_some_and(crate::script::TsOverlayKind::is_text_input)
+        {
             self.detach_ts_text_input();
         }
         self.close_input_session();
@@ -1776,7 +1814,7 @@ impl App {
                     if let Action::Run("ui.detailLater", value) = &button.action {
                         let mut item = value.clone();
                         item["auth"] = self.auth.clone();
-                        *button = match crate::tile_menu::later_button(
+                        *button = match detail_later_button(
                             &self.scene.script.program(),
                             &item,
                             None,
@@ -1791,7 +1829,7 @@ impl App {
                             self.menu_id,
                         );
                         self.runtime.spawn(async move {
-                            let state = crate::tile_menu::state(&host, &item).await;
+                            let state = crate::projections::card_facts::state(&host, &item).await;
                             let _ = tx.send(Event::LaterButton(id, menu, item, index, state));
                         });
                     }

@@ -478,6 +478,131 @@ impl App {
                         queue,
                     )
                 }
+                UiIntent::FollowingAction(op) => {
+                    if let crate::bindings::ui_intents::FollowingActionOp::CardMenu(
+                        crate::bindings::ui_intents::CardMenuOp::QueryFacts { video_id },
+                    ) = &op
+                    {
+                        self.query_card_menu_facts(video_id);
+                        Action::None
+                    } else {
+                        crate::projections::following::resolve_following_action(
+                            &op,
+                            &self.screen.route,
+                            &self.screen.page,
+                            &self.auth,
+                        )
+                    }
+                }
+                UiIntent::SpaceAction(op) => {
+                    if let crate::bindings::ui_intents::SpaceActionOp::CardMenu(
+                        crate::bindings::ui_intents::CardMenuOp::QueryFacts { video_id },
+                    ) = &op
+                    {
+                        self.query_card_menu_facts(video_id);
+                        Action::None
+                    } else {
+                        crate::projections::space::resolve_space_action(
+                            &op,
+                            &self.screen.route,
+                            &self.screen.page,
+                            &self.auth,
+                        )
+                    }
+                }
+                UiIntent::CollectionAction(op) => {
+                    if let crate::bindings::ui_intents::CollectionActionOp::CardMenu(
+                        crate::bindings::ui_intents::CardMenuOp::QueryFacts { video_id },
+                    ) = &op
+                    {
+                        self.query_card_menu_facts(video_id);
+                        Action::None
+                    } else {
+                        crate::projections::collection::resolve_collection_action(
+                            &op,
+                            &self.screen.route,
+                            &self.screen.page,
+                        )
+                    }
+                }
+                UiIntent::GroupsAction(op) => crate::projections::groups::resolve_groups_action(
+                    &op,
+                    &self.screen.route,
+                    &self.screen.page,
+                ),
+                UiIntent::DiscussionAction(op) => {
+                    use crate::projections::discussion::DiscussionHostCommand;
+                    let thread_root = self
+                        .discussion
+                        .thread
+                        .as_ref()
+                        .map(discussion::Replies::root);
+                    let thread_items = self
+                        .discussion
+                        .thread
+                        .as_ref()
+                        .and_then(|t| t.page["items"].as_array())
+                        .map_or(&[][..], Vec::as_slice);
+                    match crate::projections::discussion::resolve_discussion_action(
+                        &op,
+                        &self.screen.route,
+                        &self.screen.page,
+                        &self.auth,
+                        thread_root,
+                        thread_items,
+                    ) {
+                        DiscussionHostCommand::Action(act) => act,
+                        DiscussionHostCommand::OpenThread {
+                            root_rpid,
+                            highlight_rpid,
+                        } => {
+                            self.ts_open_thread(root_rpid, highlight_rpid);
+                            Action::None
+                        }
+                        DiscussionHostCommand::CloseThread => {
+                            self.thread_back();
+                            Action::None
+                        }
+                        DiscussionHostCommand::LoadThreadMore => {
+                            self.ts_request_replies(true);
+                            Action::None
+                        }
+                        DiscussionHostCommand::RetryThread => {
+                            self.ts_request_replies(false);
+                            Action::None
+                        }
+                        DiscussionHostCommand::LoadEmotes => {
+                            self.ts_load_emotes();
+                            Action::None
+                        }
+                        DiscussionHostCommand::PostComment {
+                            target,
+                            message,
+                            root_rpid,
+                            parent_rpid,
+                        } => {
+                            self.ts_post_comment(target, message, root_rpid, parent_rpid);
+                            Action::None
+                        }
+                        DiscussionHostCommand::RecordRecentEmote { text } => {
+                            self.ts_record_recent_emote(&text);
+                            Action::None
+                        }
+                        DiscussionHostCommand::None => Action::None,
+                    }
+                }
+                UiIntent::DynamicAction(op) => crate::projections::dynamic::resolve_dynamic_action(
+                    &op,
+                    &self.screen.route,
+                    &self.screen.page,
+                    &self.auth,
+                ),
+                UiIntent::ImageViewerAction(op) => {
+                    crate::projections::image_viewer::resolve_image_viewer_action(
+                        &op,
+                        &self.screen.route,
+                    )
+                }
             };
             if action != Action::None {
                 self.dispatch(engine, action);
@@ -788,7 +913,11 @@ impl App {
         let legacy_modal_editor = self.editor.active && self.modal.is_some();
         if self.has_active_modal()
             && !legacy_modal_editor
-            && self.scene.script.ts_overlay_kind() != Some(crate::script::TsOverlayKind::Input)
+            && !self
+                .scene
+                .script
+                .ts_overlay_kind()
+                .is_some_and(crate::script::TsOverlayKind::is_text_input)
         {
             return;
         }
@@ -1348,11 +1477,17 @@ impl App {
     fn query_card_menu_facts(&mut self, video_id: &str) {
         let Some(mut item) =
             crate::projections::feed::card_menu_item_payload(&self.screen.page, video_id)
+                .or_else(|| {
+                    crate::projections::following::dynamic_video_card_payload(
+                        &self.screen.page,
+                        video_id,
+                    )
+                })
         else {
             return;
         };
         item["auth"] = self.auth.clone();
-        let cached = crate::tile_menu::cached_facts(&self.host, &item);
+        let cached = crate::projections::card_facts::cached_facts(&self.host, &item);
         self.tile_menu_facts = Some((self.generation, cached));
         self.invalidate();
         let (tx, host, id, auth) = (
@@ -1362,7 +1497,7 @@ impl App {
             self.auth.clone(),
         );
         self.runtime.spawn(async move {
-            let state = crate::tile_menu::state(&host, &item).await;
+            let state = crate::projections::card_facts::state(&host, &item).await;
             if !state.is_null() {
                 let _ = tx.send(Event::TileFacts(id, auth, state));
             }
@@ -1633,7 +1768,7 @@ impl App {
                 let delta = if key == Key::Left { -1 } else { 1 };
                 self.dispatch(
                     engine,
-                    crate::social_ui::image_step(&self.screen.route, delta),
+                    crate::projections::image_viewer::image_step(&self.screen.route, delta),
                 )
             }
             Key::Left | Key::Right if self.in_stage() && !self.has_active_modal() => self.dispatch(
@@ -1913,19 +2048,66 @@ impl App {
         };
         let [x, y] = ev.position.map(|v| v as f32);
         let stage = self.scene.viewer.stage;
+        let ts_image = self
+            .scene
+            .script
+            .gallery_surface()
+            .borrow()
+            .active_image(engine);
+        let legacy_image = if ts_image.is_none() {
+            self.scene
+                .images
+                .iter()
+                .rev()
+                .find(|i| i.role == crate::image_view::ImageRole::Viewer)
+                .and_then(|i| engine.get_slot(i.slot).ok()?.clone())
+        } else {
+            None
+        };
+        let active_img = ts_image.or(legacy_image);
+        let base = Frame {
+            stage,
+            intrinsic: [0., 0.],
+        }
+        .bounds(active_img.as_ref());
         let mut backdrop = false;
         if !self.scene.viewer.tracking() {
-            if kind != Kind::Down || y < stage.top {
+            if kind != Kind::Down {
                 return false;
             }
-            match self
-                .scene
-                .hit(engine, x, y)
-                .and_then(|t| self.scene.bound(&t))
+            let visual_path = self.ts_visual_path_at(engine, x, y);
+            if self
+                .resolve_ts_target(&visual_path, NodeInteractionCapabilities::CLICK)
+                .is_some()
             {
-                Some(Action::Back) => backdrop = true,
-                Some(Action::None) => {}
-                _ => return false,
+                return false;
+            }
+            let has_ts_stage = self
+                .scene
+                .script
+                .gallery_surface()
+                .borrow()
+                .active_stage_node(engine)
+                .is_some();
+            if has_ts_stage {
+                if y < stage.top {
+                    return false;
+                }
+                use skia_safe::Contains;
+                backdrop = !base.contains(sk::Point::new(x, y));
+            } else {
+                if y < stage.top {
+                    return false;
+                }
+                match self
+                    .scene
+                    .hit(engine, x, y)
+                    .and_then(|t| self.scene.bound(&t))
+                {
+                    Some(Action::Back) => backdrop = true,
+                    Some(Action::None) => {}
+                    _ => return false,
+                }
             }
         }
         let edge =
@@ -1936,18 +2118,6 @@ impl App {
             position: [x, y],
             timestamp_ns: ev.timestamp_ns,
         };
-        let image = self
-            .scene
-            .images
-            .iter()
-            .rev()
-            .find(|i| i.role == crate::image_view::ImageRole::Viewer)
-            .and_then(|i| engine.get_slot(i.slot).ok()?.as_ref());
-        let base = Frame {
-            stage,
-            intrinsic: [0., 0.],
-        }
-        .bounds(image);
         self.mouse = (x, y);
         match self
             .scene
@@ -1956,7 +2126,7 @@ impl App {
         {
             Intent::Step(delta) => self.dispatch(
                 engine,
-                crate::social_ui::image_step(&self.screen.route, delta),
+                crate::projections::image_viewer::image_step(&self.screen.route, delta as i32),
             ),
             Intent::Dismiss => self.dispatch(engine, Action::Back),
             Intent::None => {}
@@ -2467,7 +2637,7 @@ impl App {
                             || t.rect.height() > 44.
                     }
                     Action::Go(Route {
-                        name: "space" | "live" | "dynamic",
+                        name: "space" | "live" | "dynamic" | "article",
                         ..
                     }) => true,
                     Action::Go(Route { name: "detail", .. }) => {

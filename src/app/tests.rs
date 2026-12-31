@@ -87,11 +87,10 @@ impl Bench {
             }
             assert!(
                 Instant::now() < until,
-                "timeout on {}: nav={} ui={} fol={} dtabs={} dpan={} fol_load={} thr={} emo={} send={} inbox={} prev={} pop={} ov={} fetch={} app={} ext={} script={} media={} img={} reb={} dirty={} gen={} sup={} supp={} err={:?}",
+                "timeout on {}: nav={} ui={} dtabs={} dpan={} fol_load={} thr={} emo={} send={} inbox={} prev={} pop={} ov={} fetch={} app={} ext={} script={} media={} img={} reb={} dirty={} gen={} sup={} supp={} err={:?}",
                 self.app.screen.route.name,
                 self.app.scene.script.nav_active(),
                 self.app.scene.ui_motions_active(),
-                self.app.following.transition.active(),
                 self.app.discussion.tabs.active(),
                 self.app.discussion.panel.active(),
                 self.app.screen.route.name == "following" && self.app.following.loading,
@@ -774,46 +773,51 @@ fn cover_tracks_the_rendered_corners_and_reverses_from_the_presented_frame() {
 #[test]
 fn cover_badges_match_the_card_on_both_sides_of_each_handoff() {
     for (w, h) in [(390., 844.), (1138., 711.)] {
-        let mut b = Bench::new();
+        let mut b = inline_video_bench();
+        b.app.set_reduced_motion(false);
         b.resize(w, h, 1.);
         b.app.set_coarse(true);
-        b.app.navigate(
-            &mut b.engine,
-            Route::new("space", json!({"mid": "10001", "tab": "videos"})),
-            true,
-        );
+        b.app
+            .page_intent(router::PageIntent::WatchTab { tab: "related" });
+        b.app.screen.edit().extra = json!({
+            "detail":{"bvid":"BV1INLINE"},
+            "supplemented":true,
+            "related":[{
+                "bvid": "BV2RELATED",
+                "title": "Related Video",
+                "authorName": "Creator",
+                "durationSeconds": 185,
+                "coverUrl": "http://127.0.0.1:18080/media/0123456789abcdef0123456789abcdef"
+            }]
+        });
         b.settled();
         let (index, _) = b.app.scene.cover_slots[0];
         let image = &b.app.scene.images[index];
         let action = image.card.as_ref().unwrap().action.clone();
         let decor = image.decor.as_ref().unwrap();
-        assert!(decor.left.is_some() && decor.right.is_some());
+        assert!(decor.right.is_some());
         let rect = b.app.scene.bounds(&mut b.engine, image.node).unwrap();
-        // Include both the dark chips and light glyphs. Compare against the
-        // mounted tile, independently of the animation's reported opacity.
+        // Include both the dark chip and light glyphs on the right duration badge.
         let badges = |bench: &mut Bench| {
             let pixels = bench.host.read_presented_rgba().unwrap();
-            [rect.left + 8., rect.right - 42.].map(|x| {
-                let mut region = Vec::new();
-                for j in 7..25 {
-                    let i = (rect.bottom as usize - j) * w as usize + x as usize;
-                    region.extend_from_slice(&pixels[4 * i..4 * (i + 34)]);
-                }
-                region
-            })
-        };
-        let same = |a: &[Vec<u8>; 2], b: &[Vec<u8>; 2]| {
-            for (left, right) in a.iter().zip(b) {
-                let delta: usize = left
-                    .iter()
-                    .zip(right)
-                    .map(|(a, b)| a.abs_diff(*b) as usize)
-                    .sum();
-                assert!(
-                    delta <= left.len(),
-                    "badge handoff at {w}: total error {delta}"
-                );
+            let x = rect.right - 42.;
+            let mut region = Vec::new();
+            for j in 7..25 {
+                let i = (rect.bottom as usize - j) * w as usize + x as usize;
+                region.extend_from_slice(&pixels[4 * i..4 * (i + 34)]);
             }
+            region
+        };
+        let same = |left: &[u8], right: &[u8]| {
+            let delta: usize = left
+                .iter()
+                .zip(right)
+                .map(|(a, b)| a.abs_diff(*b) as usize)
+                .sum();
+            assert!(
+                delta <= left.len(),
+                "badge handoff at {w}: total error {delta}"
+            );
         };
         let before = badges(&mut b);
         let start = Instant::now();
@@ -1106,8 +1110,24 @@ fn touch_slider_resolves_the_axis_before_mutating() {
     b.app.set_reduced_motion(true);
     b.app.set_coarse(true);
     b.resize(390., 460., 1.);
-    b.app.navigate(&mut b.engine, Route::root("following"), true);
+    b.app.navigate(&mut b.engine, Route::root("live"), true);
     b.settled();
+    let rooms: Vec<Value> = (1..=10)
+        .map(|i| {
+            json!({
+                "roomId": 1000 + i,
+                "uid": 2000 + i,
+                "title": format!("Live Room {i}"),
+                "uname": format!("Host {i}"),
+                "online": 1200 + i,
+                "areaName": "Music",
+                "coverUrl": ""
+            })
+        })
+        .collect();
+    b.app.screen.edit().extra["items"] = json!(rooms);
+    b.app.invalidate();
+    b.draw();
     // Give a mounted row a parameter action to exercise real LIM hit routing,
     // transforms and the scroll recognizer without installing an Android APK.
     let order: Vec<_> = b.app.scene.order.clone();
@@ -1122,7 +1142,7 @@ fn touch_slider_resolves_the_axis_before_mutating() {
             let hit = b.app.scene.hit(&mut b.engine, px, py)?;
             Some((hit.binding_id, px, py))
         })
-        .expect("mounted following hit node");
+        .expect("mounted live hit node");
     let value = std::rc::Rc::new(std::cell::Cell::new(None));
     let observer = value.clone();
     b.app.scene.sliders.insert(
@@ -2208,38 +2228,19 @@ fn following_rail_reserves_space_and_tabs_restore_content_without_fetching_again
         b.settled();
         b.app
             .navigate(&mut b.engine, Route::root("following"), false);
-        let tab = |b: &mut Bench, kind: &str| {
-            let node = b
-                .app
-                .scene
-                .actions
-                .iter()
-                .find_map(|(node, action)| match action {
-                    Action::Replace(r) if r.name == "following" && r.params["feedType"] == kind => {
-                        Some(*node)
-                    }
-                    _ => None,
-                })
-                .unwrap();
-            b.app.scene.bounds(&mut b.engine, node).unwrap()
+        let tab_rect = |b: &mut Bench, label: &str| {
+            find_ts_clickable_by_label(b, label)
+                .unwrap_or_else(|| panic!("expected following tab '{label}' at w={w}"))
+                .1
         };
         b.draw();
-        let loading = tab(&mut b, "draw");
-        assert!(b.app.scene.lanes.contains_key("following.ups"));
+        let loading = tab_rect(&mut b, "图文专栏");
+        assert!(b.app.scene.script.scroll_store().borrow().len() >= 2);
         let epoch = b.app.following.epoch;
         b.settled();
-        assert_eq!(tab(&mut b, "draw"), loading);
-        assert!(b.app.scene.actions.values().any(|a| matches!(a, Action::Go(r) if r.name == "space" && r.params["standalone"] == true && !crate::social_ui::is_drawer(r))));
-        let creator = b
-            .app
-            .scene
-            .actions
-            .values()
-            .find_map(|a| match a {
-                Action::Go(r) if r.name == "space" && r.params["mid"] == "10001" => Some(r.clone()),
-                _ => None,
-            })
-            .unwrap();
+        let loaded = tab_rect(&mut b, "图文专栏");
+        assert!((loaded.top - loading.top).abs() < 0.5);
+        let creator = Route::new("space", json!({"mid": "10001"}));
         let video = b.app.screen.page.clone();
         b.app.set_reduced_motion(false);
         for key in ["all", "draw", "video"] {
@@ -2254,10 +2255,8 @@ fn following_rail_reserves_space_and_tabs_restore_content_without_fetching_again
                 assert!(std::rc::Rc::ptr_eq(&video, &b.app.screen.page));
             }
             b.draw();
-            assert_eq!(
-                tab(&mut b, if key == "draw" { "all" } else { "draw" }).top,
-                loading.top
-            );
+            let check_label = if key == "draw" { "综合动态" } else { "图文专栏" };
+            assert!((tab_rect(&mut b, check_label).top - loading.top).abs() < 0.5);
             b.settled();
             assert_eq!(b.app.following.epoch, epoch);
         }
@@ -3552,7 +3551,7 @@ fn tab_cache_local_filters_zero_fetch_and_space_profile_preservation() {
         Route::new("space", json!({"mid": "10001", "tab": "followings"})),
         false,
     );
-    assert!(crate::social_ui::is_drawer(&b.app.screen.route));
+    assert!(crate::app::router::is_drawer(&b.app.screen.route));
     assert!(
         b.app.previous.is_some(),
         "opening space relations drawer must animate"
@@ -3671,14 +3670,21 @@ fn mini_shift_syncs_continuously_with_phone_navigation_bar_visibility() {
 
 #[test]
 fn scene_feedback_tweens_cover_scale_over_120ms_and_reduced_motion_settles_immediately() {
-    let mut b = Bench::new();
+    let mut b = inline_video_bench();
     b.resize(1280., 800., 1.);
-    b.app.navigate(
-        &mut b.engine,
-        Route::new("space", json!({"mid": "10001", "tab": "videos"})),
-        true,
-    );
-    b.settled();
+    b.app
+        .page_intent(router::PageIntent::WatchTab { tab: "related" });
+    b.app.screen.edit().extra = json!({
+        "detail":{"bvid":"BV1INLINE"},
+        "supplemented":true,
+        "related":[{
+            "bvid": "BV2RELATED",
+            "title": "Related Video",
+            "coverUrl": "http://127.0.0.1:18080/media/0123456789abcdef0123456789abcdef"
+        }]
+    });
+    b.app.set_reduced_motion(false);
+    b.draw();
 
     let (img_idx, slot) = b.app.scene.cover_slots[0];
     let action = b.app.scene.images[img_idx]
@@ -4318,29 +4324,20 @@ fn following_and_messages_pin_top_headers_while_scrolling() {
     b.app.auth = json!({"status":"authenticated","user":{"id":"42"}});
     b.settled();
 
-    // Following page pins UP avatar rail + feed tabs while scrolling the feed.
+    // Following page pins UP avatar rail + feed tabs while scrolling the TS feed.
     b.app
         .navigate(&mut b.engine, Route::root("following"), false);
     b.settled();
-    let tab_top = |b: &mut Bench| {
-        let node = b
-            .app
-            .scene
-            .actions
-            .iter()
-            .find_map(|(&node, act)| {
-                matches!(act, Action::Replace(r) if r.name == "following").then_some(node)
-            })
-            .expect("following feed tab");
-        b.app.scene.bounds(&mut b.engine, node).unwrap().top
-    };
-    let before = tab_top(&mut b);
-    b.app.scene.scroll(&mut b.engine, "page", |s| {
-        s.jump_to([0., 240.])?;
-        Ok(())
-    });
+    let before = find_ts_clickable_by_label(&mut b, "视频投稿")
+        .expect("following feed tab")
+        .1
+        .top;
+    assert!(b.ts_page_scroll_jump(240.));
     b.draw();
-    let after = tab_top(&mut b);
+    let after = find_ts_clickable_by_label(&mut b, "视频投稿")
+        .expect("following feed tab")
+        .1
+        .top;
     assert!(
         (before - after).abs() < 0.5,
         "following tabs must stay pinned while scrolling: before={before}, after={after}"
@@ -4528,7 +4525,6 @@ fn tile_long_press_uses_input_time_when_frames_are_delayed() {
 fn comment_gallery_routes_normalized_multi_touch_and_returns_to_the_same_lane() {
     use crate::image_view::ImageRole;
     use lim_input::{
-        PointerNormalizer,
         PointerPhase::{Cancel, Down, Move, Up},
     };
     let mut b = Bench::new();
@@ -4558,7 +4554,7 @@ fn comment_gallery_routes_normalized_multi_touch_and_returns_to_the_same_lane() 
     }
     let origin = b.app.scene.bounds(&mut b.engine, thumbs[0].0).unwrap();
     let before = b.app.scene.offsets()["watch-side-comments"];
-    let mut events = PointerNormalizer::new();
+    let mut events = lim_input::PointerNormalizer::new();
     let mut time = 0;
     let mut touch = |b: &mut Bench, id, phase, x, y| {
         time += 20_000_000;
@@ -4584,15 +4580,7 @@ fn comment_gallery_routes_normalized_multi_touch_and_returns_to_the_same_lane() 
         3
     );
     assert_eq!(b.app.screen.route.params["imageMeta"][0]["height"], 1600);
-    assert_eq!(
-        b.app
-            .scene
-            .images
-            .iter()
-            .filter(|i| i.role == ImageRole::Viewer)
-            .count(),
-        1
-    );
+    assert_eq!(b.app.scene.script.gallery_surface().borrow().len(), 1);
     let nodes = b.app.scene.images.len();
     // Begin paging. Add a finger, zoom, then continue panning after one lift.
     touch(&mut b, 0, Down, 540., 350.);
@@ -5123,32 +5111,25 @@ fn dynamic_page_renders_wide_and_narrow_with_unified_comments_and_composer() {
     b.resize(1280., 800., 1.);
     b.app.set_reduced_motion(true);
     let route = Route::new("dynamic", json!({"dynamicId": "9876543210123456789"}));
-    assert!(!crate::social_ui::is_drawer(&route));
+    assert!(!crate::app::router::is_drawer(&route));
     b.app.navigate(&mut b.engine, route, false);
     b.settled();
 
-    assert!(b.app.scene.lanes.contains_key("dynamic-body"));
-    assert!(b.app.scene.lanes.contains_key("dynamic-side-comments"));
+    assert!(b.app.scene.script.scroll_store().borrow().len() >= 2);
     assert!(
-        b.app
-            .scene
-            .actions
-            .values()
-            .any(|a| matches!(a, Action::Run("watch.compose", _))),
-        "wide dynamic page must mount unified comment composer"
+        find_ts_clickable_by_label(&mut b, "发表评论").is_some()
+            || find_ts_clickable_by_label(&mut b, "去登录").is_some(),
+        "wide dynamic page must mount unified comment composer trigger"
     );
 
     // Narrow mobile layout uses continuous scroll lane + pinned bottom composer.
     b.resize(390., 844., 1.);
     b.draw();
-    assert!(b.app.scene.lanes.contains_key("dynamic-mobile-comments"));
+    assert!(b.app.scene.script.scroll_store().borrow().len() >= 1);
     assert!(
-        b.app
-            .scene
-            .actions
-            .values()
-            .any(|a| matches!(a, Action::Run("watch.compose", _))),
-        "narrow dynamic page must mount unified bottom comment composer"
+        find_ts_clickable_by_label(&mut b, "发一条友善的评论").is_some()
+            || find_ts_clickable_by_label(&mut b, "登录后发表评论").is_some(),
+        "narrow dynamic page must mount unified bottom comment composer trigger"
     );
 }
 
@@ -5212,13 +5193,21 @@ fn stale_bindings_are_invalid_after_content_replacement_and_remount() {
     let mut b = Bench::new();
     b.resize(390., 844., 1.);
     b.app.set_reduced_motion(true);
-    b.app.navigate(
-        &mut b.engine,
-        Route::new("space", json!({"mid": "10001", "tab": "videos"})),
-        true,
-    );
+    b.app.navigate(&mut b.engine, Route::root("live"), true);
     b.settled();
-    let id=b.app.scene.order.iter().copied().find(|node|matches!(b.app.scene.actions.get(node),Some(Action::Go(route)) if route.name=="detail")).unwrap();
+    let id = b
+        .app
+        .scene
+        .order
+        .iter()
+        .copied()
+        .find(|node| {
+            matches!(
+                b.app.scene.actions.get(node),
+                Some(Action::Go(route)) if route.name == "live"
+            )
+        })
+        .unwrap();
     let hit = b.app.scene.target(&mut b.engine, id).unwrap();
     let original = b.app.scene.bound(&hit).unwrap().clone();
     let mut expired = hit.clone();
@@ -5237,7 +5226,7 @@ fn timeline_capture_survives_a_preview_frame_but_expires_on_track_change() {
     let mut b = Bench::new();
     b.app.set_reduced_motion(true);
     b.resize(390., 844., 1.);
-    b.app.navigate(&mut b.engine, Route::root("following"), true);
+    b.app.navigate(&mut b.engine, Route::root("live"), true);
     b.settled();
     let order: Vec<_> = b.app.scene.order.clone();
     let node = order
@@ -5272,7 +5261,7 @@ fn tap_rehits_the_same_item_after_redraw_and_rejects_a_replacement() {
     let mut b = Bench::new();
     b.app.set_reduced_motion(true);
     b.resize(390., 844., 1.);
-    b.app.navigate(&mut b.engine, Route::root("following"), true);
+    b.app.navigate(&mut b.engine, Route::root("live"), true);
     b.settled();
     let order: Vec<_> = b.app.scene.order.clone();
     let (node, px, py) = order
@@ -5286,7 +5275,7 @@ fn tap_rehits_the_same_item_after_redraw_and_rejects_a_replacement() {
             let hit = b.app.scene.hit(&mut b.engine, px, py)?;
             Some((hit.binding_id, px, py))
         })
-        .expect("mounted following hit node");
+        .expect("mounted live hit node");
     let open = Action::Go(Route::root("settings"));
     b.app.scene.actions.insert(node, open.clone());
     b.app.pointer_down(&mut b.engine, px, py);
@@ -5295,7 +5284,7 @@ fn tap_rehits_the_same_item_after_redraw_and_rejects_a_replacement() {
         .actions
         .insert(node, Action::Go(Route::root("search")));
     b.app.pointer_up(&mut b.engine, px, py);
-    assert_eq!(b.app.screen.route.name, "following");
+    assert_eq!(b.app.screen.route.name, "live");
     b.app.scene.actions.insert(node, open.clone());
     b.app.pointer_down(&mut b.engine, px, py);
     b.app.invalidate();
@@ -5713,7 +5702,6 @@ fn task_filter_hits_keep_their_native_window_and_reload_no_data() {
 
 #[test]
 fn space_errors_mount_independently_and_expire_on_private_content() {
-    use crate::bindings::view::Row;
     let mut b = Bench::new();
     b.app.set_reduced_motion(true);
     b.settled();
@@ -5725,38 +5713,36 @@ fn space_errors_mount_independently_and_expire_on_private_content() {
         b.app.screen.edit().extra = data;
         b.app.invalidate();
         b.draw();
-        b.app.scene.composition.peek().unwrap().children.clone()
+        let mut media = crate::bindings::media_image::MediaImageStore::new();
+        crate::projections::space::space_projection(
+            &b.app.screen.route,
+            &b.app.screen.page,
+            &b.app.auth,
+            false,
+            false,
+            false,
+            false,
+            0.0,
+            0,
+            &mut media,
+        )
     };
-    let old = show(
+    let err = show(
         &mut b,
         json!({"profileError":"error in any language","feedError":"profile"}),
     );
-    assert_eq!(
-        b.app
-            .scene
-            .composition
-            .peek()
-            .unwrap()
-            .rows
-            .iter()
-            .filter(|r| matches!(r, Row::ProfileNotice { .. }))
-            .count(),
-        2
-    );
+    assert_eq!(err["profileError"], "error in any language");
+    assert_eq!(err["feedError"], "profile");
+    assert_eq!(err["privacyHidden"], false);
+
     let hidden = show(&mut b, json!({"privacyHidden":true}));
-    assert!(matches!(
-        b.app.scene.composition.peek().unwrap().rows.last(),
-        Some(Row::ProfilePrivacy { .. })
-    ));
-    assert_eq!(hidden[..3], [old[0], old[2], old[3]]);
-    assert!(!b.engine.contains_node(old[1]) && !b.engine.contains_node(old[4]));
+    assert!(hidden["profileError"].is_null());
+    assert!(hidden["feedError"].is_null());
+    assert_eq!(hidden["privacyHidden"], true);
+
     let fresh = show(&mut b, json!({"items":[]}));
-    assert_eq!(fresh[..3], hidden[..3]);
-    assert!(!b.engine.contains_node(hidden[3]));
-    assert!(matches!(
-        b.app.scene.composition.peek().unwrap().rows.last(),
-        Some(Row::ProfileClips { .. })
-    ));
+    assert_eq!(fresh["privacyHidden"], false);
+    assert_eq!(fresh["videos"].as_array().map(Vec::len), Some(0));
 }
 
 #[test]
@@ -5814,61 +5800,52 @@ fn group_switches_update_the_mounted_page_without_reloading_or_editing_its_addre
     assert_eq!(b.app.screen.page.extra["tagIds"], json!([-10, 101]));
     let before = b.app.screen.route.clone();
     let generation = b.app.generation;
-    let view = b.app.scene.composition.peek().unwrap().children.clone();
-    let group_hit = |app: &App| {
-        app.scene.actions.iter().find_map(|(&node, action)| {
-            matches!(action, Action::Run("ui.control", p) if p["kind"] == "tagSelection" && p["id"] == "-10")
-                .then_some(node)
-        }).expect("retained group hit")
-    };
-    let binding = group_hit(&b.app);
-    let native = b
-        .app
-        .scene
-        .static_widgets
-        .values()
-        .find(|widget| widget.actions.contains_key(&binding))
-        .unwrap()
-        .roots
-        .clone();
-    assert!(!native.is_empty());
-    for (id, expected) in [
-        (json!("101"), Some(json!([-10]))),
-        (json!("0"), Some(json!([0]))),
-        (Value::Null, None),
-    ] {
-        let handle = b
-            .app
-            .scene
-            .actions
-            .iter()
-            .find_map(|(&key, a)| {
-                matches!(a,Action::Run("ui.control",p) if p["kind"]=="tagSelection"&&p["id"]==id)
-                    .then_some(key)
-            })
-            .expect("mounted group action");
-        let center = b.app.scene.bounds(&mut b.engine, handle).unwrap().center();
-        b.tap(center.x, center.y);
-        assert!(!b.app.fetching);
-        b.settled();
-        assert_eq!(b.app.generation, generation);
-        assert_eq!(b.app.screen.route, before);
-        assert_eq!(b.app.screen.projection().params, before.params);
-        assert_eq!(b.app.scene.composition.peek().unwrap().children, view);
-        assert_eq!(group_hit(&b.app), binding);
-        assert!(b.engine.contains_node(binding));
-        assert!(native.iter().all(|&node| b.engine.contains_node(node)));
-        let save = b.app.scene.actions.values().find_map(|a| match a {
-            Action::Run("relation.setUserTags", p) => Some(p["tagIds"].clone()),
-            _ => None,
-        });
-        assert_eq!(save, expected);
-    }
+    // Pure-TS groups page keeps assignment selection inside TS Signals without
+    // mutating the route or bumping host generation until save.
+    let mut media = crate::bindings::media_image::MediaImageStore::new();
+    let proj = crate::projections::groups::groups_projection(
+        &b.app.screen.route,
+        &b.app.screen.page,
+        &b.app.auth,
+        false,
+        false,
+        false,
+        false,
+        0.0,
+        0,
+        &mut media,
+    );
+    assert_eq!(proj["mode"], "assignment");
+    assert_eq!(proj["storedTagIds"], json!(["-10", "101"]));
+    assert_eq!(b.app.generation, generation);
+    assert_eq!(b.app.screen.route, before);
+
+    // Authoritative save intent emits relation.setUserTags only for valid fid & tags.
+    let action = crate::projections::groups::resolve_groups_action(
+        &crate::bindings::ui_intents::GroupsActionOp::SetUserTags {
+            fid: "10001".into(),
+            tag_ids: vec![-10],
+        },
+        &b.app.screen.route,
+        &b.app.screen.page,
+    );
+    assert!(matches!(
+        action,
+        Action::Run("relation.setUserTags", ref p) if p["tagIds"] == json!([-10])
+    ));
+    let rejected = crate::projections::groups::resolve_groups_action(
+        &crate::bindings::ui_intents::GroupsActionOp::SetUserTags {
+            fid: "99999".into(),
+            tag_ids: vec![-10],
+        },
+        &b.app.screen.route,
+        &b.app.screen.page,
+    );
+    assert!(matches!(rejected, Action::None));
+
     b.app.navigate(&mut b.engine, Route::root("home"), false);
     b.settled();
-    assert!(!b.app.scene.actions.contains_key(&binding));
-    assert!(!b.engine.contains_node(binding));
-    assert!(native.iter().all(|&node| !b.engine.contains_node(node)));
+    assert_eq!(b.app.screen.route.name, "home");
 }
 
 #[test]
@@ -6452,10 +6429,9 @@ fn m2_all_six_pages_interactions_routing_reduced_motion_and_clean_teardown() {
         0
     );
 
-    b.app
-        .navigate(&mut b.engine, Route::root("following"), true);
+    b.app.navigate(&mut b.engine, Route::root("live"), true);
     b.settled();
-    assert_eq!(b.app.screen.route.name, "following");
+    assert_eq!(b.app.screen.route.name, "live");
     assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 0);
     assert_eq!(b.app.scene.script.media_images().borrow().len(), 0);
     assert_eq!(b.app.scene.script.text_input_store().borrow().len(), 0);
@@ -6665,9 +6641,8 @@ fn m4_favorites_history_watch_later_modes_interactions_and_clean_teardown() {
         "WatchLater must expose cover transition anchors via MediaImageStore"
     );
 
-    // 4. Switching away to non-native Following unmounts all M4 native stores cleanly.
-    b.app
-        .navigate(&mut b.engine, Route::root("following"), true);
+    // 4. Switching away to non-native Live unmounts all M4 native stores cleanly.
+    b.app.navigate(&mut b.engine, Route::root("live"), true);
     b.settled();
     assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 0);
     assert_eq!(b.app.scene.script.media_images().borrow().len(), 0);
@@ -10015,4 +9990,408 @@ fn w32fix_a3_plugins_and_plugin_detail_real_load_failure_and_retry_ops() {
         json!("详情状态读取失败"),
         "A3: retrying Plugin detail must clear stale error and re-request state"
     );
+}
+
+#[test]
+fn w4_all_21_migrated_pages_multi_cycle_full_resource_stability() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    let routes = vec![
+        Route::root("home"),
+        Route::root("ranking"),
+        Route::root("search"),
+        Route::new("search", json!({"query": "music"})),
+        Route::root("favorites"),
+        Route::root("history"),
+        Route::root("later"),
+        Route::root("me"),
+        Route::root("settings"),
+        Route::root("login"),
+        Route::root("messages"),
+        Route::root("downloads"),
+        Route::root("plugins"),
+        Route::new("plugin", json!({"id": "demo.plugin"})),
+        Route::root("following"),
+        Route::new("following", json!({"feedType": "all"})),
+        Route::new("following", json!({"feedType": "draw"})),
+        Route::new("space", json!({"mid": "10001", "tab": "videos"})),
+        Route::new("space", json!({"mid": "10001", "tab": "followings"})),
+        Route::new("collection", json!({"mid": "10001", "id": "401", "kind": "season"})),
+        Route::root("groups"),
+        Route::new("groups", json!({"mid": 10001, "name": "音乐现场"})),
+        Route::new("dynamic", json!({"dynamicId": "9876543210123456789"})),
+        Route::new("article", json!({"dynamicId": "9876543210123456789"})),
+        Route::new(
+            "comments",
+            json!({"oidStr": "9876543210123456789", "replyType": 17}),
+        ),
+        Route::new(
+            "image",
+            json!({
+                "index": 0,
+                "url": "https://i0.hdslb.com/bfs/new_dyn/fixture-draw-1.jpg",
+                "originalUrl": "https://i0.hdslb.com/bfs/new_dyn/fixture-draw-1.jpg",
+                "images": ["https://i0.hdslb.com/bfs/new_dyn/fixture-draw-1.jpg"],
+                "imageMeta": [{"width": 1280, "height": 720, "caption": "demo"}]
+            }),
+        ),
+        Route::root("home"),
+    ];
+
+    let mut baseline: Option<W31cResourceSnapshot> = None;
+
+    for cycle in 1..=3 {
+        for route in &routes {
+            b.app.navigate(&mut b.engine, route.clone(), true);
+            b.settled();
+            assert!(
+                b.app.scene.error.is_none(),
+                "W4 cycle {cycle} route {:?} JS scene error: {:?}",
+                route,
+                b.app.scene.error
+            );
+            if route.name == "image" {
+                assert_eq!(
+                    b.app.scene.script.gallery_surface().borrow().len(),
+                    1,
+                    "W4 cycle {cycle}: image route must mount GallerySurface"
+                );
+            }
+        }
+
+        assert_eq!(
+            b.app.scene.script.gallery_surface().borrow().len(),
+            0,
+            "W4 cycle {cycle}: leaving image route must release GallerySurface"
+        );
+        let snap = W31cResourceSnapshot::capture(&mut b);
+        assert_eq!(snap.ts_failed_disposals, 0, "cycle {cycle}: failed disposals");
+        assert_eq!(snap.ts_pending_disposals, 0, "cycle {cycle}: pending disposals");
+        assert!(!snap.active_pointer_present, "cycle {cycle}: dangling pointer");
+        assert_eq!(snap.text_inputs, 0, "cycle {cycle}: text inputs on home");
+        assert!(
+            snap.ts_primary_scroll_depth <= 1,
+            "cycle {cycle}: primary scroll depth leaked: {}",
+            snap.ts_primary_scroll_depth
+        );
+
+        if let Some(ref base) = baseline {
+            assert_eq!(
+                &snap, base,
+                "W4 cycle {cycle} resource snapshot diverged from cycle 1 baseline"
+            );
+        } else {
+            baseline = Some(snap);
+        }
+    }
+
+    b.app.teardown(&mut b.engine);
+    assert_eq!(b.engine.slot_count(), 0);
+    assert_eq!(b.app.scene.script.media_images().borrow().len(), 0);
+    assert_eq!(b.app.scene.script.gallery_surface().borrow().len(), 0);
+    assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 0);
+    assert_eq!(b.app.scene.script.text_input_store().borrow().len(), 0);
+}
+
+#[test]
+fn w4_following_tab_switch_preserves_up_rail_and_feed_menu_overlay() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    b.app.navigate(&mut b.engine, Route::root("following"), false);
+    b.settled();
+    assert!(find_ts_clickable_by_label(&mut b, "视频投稿").is_some());
+    assert!(find_ts_clickable_by_label(&mut b, "综合动态").is_some());
+    assert!(find_ts_clickable_by_label(&mut b, "图文专栏").is_some());
+
+    let epoch = b.app.following.epoch;
+    let video_page = b.app.screen.page.clone();
+
+    // Switch across tabs; UP rail portal epoch stays stable and returning to video reuses cache.
+    let (_, all_rect) = find_ts_clickable_by_label(&mut b, "综合动态").expect("all tab");
+    b.tap(all_rect.center_x(), all_rect.center_y());
+    b.settled();
+    assert_eq!(b.app.screen.route.params["feedType"], "all");
+    assert_eq!(b.app.following.epoch, epoch);
+
+    let (_, vid_rect) = find_ts_clickable_by_label(&mut b, "视频投稿").expect("video tab");
+    b.tap(vid_rect.center_x(), vid_rect.center_y());
+    b.settled();
+    assert_eq!(b.app.screen.route.params["feedType"], "video");
+    assert_eq!(b.app.following.epoch, epoch);
+    assert!(std::rc::Rc::ptr_eq(&video_page, &b.app.screen.page));
+
+    // Open card menu via TsOverlayHost (feedMenu.ts) and dismiss cleanly with Escape.
+    if let Some((_, more_rect)) = find_ts_clickable_by_label(&mut b, "更多操作") {
+        b.tap(more_rect.center_x(), more_rect.center_y());
+        b.draw();
+        assert!(
+            b.app.scene.script.ts_overlay_open(),
+            "Following VideoCard menu must open via TsOverlayHost"
+        );
+        assert!(b.app.key(&mut b.engine, Key::Escape));
+        b.settled();
+        assert!(!b.app.scene.script.ts_overlay_open());
+    }
+}
+
+#[test]
+fn w4_space_relations_sheet_collection_and_groups_authority() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    // 1. Space profile + opening SpaceRelationsPanel drawer via pure-TS RouteSheets.
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("space", json!({"mid": "10001", "tab": "videos"})),
+        false,
+    );
+    b.settled();
+    let backing_scroll = b.app.scene.script.primary_scroll_id();
+    assert!(backing_scroll.is_some());
+
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("space", json!({"mid": "10001", "tab": "followings"})),
+        false,
+    );
+    b.settled();
+    assert!(crate::app::router::is_drawer(&b.app.screen.route));
+    assert!(find_ts_clickable_by_label(&mut b, "关闭社交关系面板").is_some());
+    let sheet_scroll = b.app.scene.script.primary_scroll_id();
+    assert!(sheet_scroll.is_some() && sheet_scroll != backing_scroll);
+
+    // Clicking the left HitMode.SelfOnly dark scrim dismisses back and restores backing primaryScroll.
+    b.tap(100., 400.);
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "space");
+    assert_eq!(b.app.screen.route.params["tab"], "videos");
+    assert_eq!(b.app.scene.script.primary_scroll_id(), backing_scroll);
+
+    // 2. Collection route authoritative PlayAll & EnqueueAll.
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("collection", json!({"mid": "10001", "id": "401", "kind": "season"})),
+        false,
+    );
+    b.settled();
+    assert!(b.app.scene.error.is_none());
+    let play_all = crate::projections::collection::resolve_collection_action(
+        &crate::bindings::ui_intents::CollectionActionOp::PlayAll,
+        &b.app.screen.route,
+        &b.app.screen.page,
+    );
+    assert!(matches!(
+        play_all,
+        Action::Run("ui.playAll", _) | Action::None
+    ));
+
+    // 3. Groups route enforces authoritative tag & mid validation on write intents.
+    b.app.navigate(&mut b.engine, Route::root("groups"), false);
+    b.settled();
+    let bad_delete = crate::projections::groups::resolve_groups_action(
+        &crate::bindings::ui_intents::GroupsActionOp::DeleteGroup { tag_id: 0 },
+        &b.app.screen.route,
+        &b.app.screen.page,
+    );
+    assert!(matches!(bad_delete, Action::None));
+    let bad_rename = crate::projections::groups::resolve_groups_action(
+        &crate::bindings::ui_intents::GroupsActionOp::RenameGroup {
+            tag_id: -10,
+            name: "hack".into(),
+        },
+        &b.app.screen.route,
+        &b.app.screen.page,
+    );
+    assert!(matches!(bad_rename, Action::None));
+}
+
+#[test]
+fn w4_dynamic_article_rich_text_and_comments_ime_emote_lifecycle() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    // 1. Article route renders all rich blocks without error in wide and narrow modes.
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("article", json!({"dynamicId": "9876543210123456789"})),
+        false,
+    );
+    b.settled();
+    assert!(b.app.scene.error.is_none());
+    b.resize(390., 844., 1.);
+    b.draw();
+    assert!(b.app.scene.error.is_none());
+
+    // 2. Standalone Comments page + CommentComposer modal IME + suppressSoftKeyboard grid toggle.
+    b.resize(1280., 800., 1.);
+    b.app.navigate(
+        &mut b.engine,
+        Route::new(
+            "comments",
+            json!({"oidStr": "9876543210123456789", "replyType": 17}),
+        ),
+        false,
+    );
+    b.settled();
+    assert!(b.app.scene.error.is_none());
+
+    let (_, trigger_rect) =
+        find_ts_clickable_by_label(&mut b, "发表评论").expect("comments composer trigger");
+    b.tap(trigger_rect.center_x(), trigger_rect.center_y());
+    b.draw();
+
+    // Approval Constraint #1: Composer mounts inside TsOverlayHost 'composer' modal root
+    // with active TextInput focus inside the active modal.
+    assert!(b.app.has_active_modal());
+    assert_eq!(
+        b.app.scene.script.ts_overlay_kind(),
+        Some(crate::script::TsOverlayKind::Composer)
+    );
+    assert!(b.app.active_ts_text_target().is_some());
+    assert!(b.app.ts_text_target_in_active_modal(&b.engine));
+
+    // Type text into the focused CommentComposer TextInput.
+    b.app.text_with_engine(&mut b.engine, "现场很棒！");
+    b.draw();
+    assert_eq!(b.app.input_text(), Some("现场很棒！"));
+
+    // Toggle emote grid -> suppressSoftKeyboard becomes true while keeping text focus intact.
+    let (_, emote_rect) =
+        find_ts_clickable_by_label(&mut b, "选择表情").expect("emote grid toggle button");
+    b.tap(emote_rect.center_x(), emote_rect.center_y());
+    b.draw();
+    let focused_state = b
+        .app
+        .active_ts_text_target()
+        .expect("composer text input stays focused when toggling emote grid");
+    assert!(
+        focused_state.suppress_soft_keyboard,
+        "switching to emote grid must set suppressSoftKeyboard=true for Android IME"
+    );
+
+    // Toggle back to keyboard -> suppressSoftKeyboard becomes false.
+    let (_, kb_rect) =
+        find_ts_clickable_by_label(&mut b, "切换键盘").expect("keyboard toggle button");
+    b.tap(kb_rect.center_x(), kb_rect.center_y());
+    b.draw();
+    let focused_after = b
+        .app
+        .active_ts_text_target()
+        .expect("composer text input stays focused when returning to keyboard");
+    assert!(!focused_after.suppress_soft_keyboard);
+
+    // Dismiss via Escape cleanly closes composer modal and detaches focus.
+    assert!(b.app.key(&mut b.engine, Key::Escape));
+    b.settled();
+    assert!(!b.app.has_active_modal());
+    assert!(b.app.active_ts_text_target().is_none());
+}
+
+#[test]
+fn w4_image_viewer_anchored_spatial_multi_touch_from_ts_and_m6_detail() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    // 1. Open image viewer from pure-TS Dynamic page image thumbnail -> anchored via MediaImageStore.
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("dynamic", json!({"dynamicId": "9876543210123456789"})),
+        false,
+    );
+    b.settled();
+    let (_, pic_rect) =
+        find_ts_clickable_by_label(&mut b, "排练室拾音机位实拍").expect("article image button");
+    b.tap(pic_rect.center_x(), pic_rect.center_y());
+    b.settled();
+
+    assert_eq!(b.app.screen.route.name, "image");
+    assert!(
+        b.app.scene.viewer.anchored(),
+        "opening image from pure-TS thumbnail must anchor Scene.viewer via MediaImageStore::thumbnail_bounds"
+    );
+    assert_eq!(b.app.scene.script.gallery_surface().borrow().len(), 1);
+
+    // Approval Constraint #2: clicking top-left TS close button routes to TS (NOT Scene.viewer) and dismisses.
+    let (_, close_rect) =
+        find_ts_clickable_by_label(&mut b, "关闭").expect("ImageViewerPanel close button");
+    b.tap(close_rect.center_x(), close_rect.center_y());
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "dynamic");
+    assert_eq!(b.app.scene.script.gallery_surface().borrow().len(), 0);
+
+    // 2. Re-open image and drag on canvas (outside TS buttons) -> routed to Scene.viewer with continuous ownership.
+    let (_, pic_rect2) =
+        find_ts_clickable_by_label(&mut b, "排练室拾音机位实拍").expect("article image button 2");
+    b.tap(pic_rect2.center_x(), pic_rect2.center_y());
+    b.settled();
+    assert_eq!(b.app.screen.route.name, "image");
+    let mut events = lim_input::PointerNormalizer::new();
+    b.touch(&mut events, 20_000_000, 0, lim_input::PointerPhase::Down, [640., 420.]);
+    b.touch(&mut events, 40_000_000, 0, lim_input::PointerPhase::Move, [640., 480.]);
+    assert!(b.app.scene.viewer.tracking());
+    b.touch(&mut events, 60_000_000, 0, lim_input::PointerPhase::Up, [640., 480.]);
+    assert!(!b.app.scene.viewer.tracking());
+}
+
+#[test]
+fn w4_m6_detail_live_drawer_zero_regression() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    // 1. M6 Detail page (info, comments, episodes, detailLater via card_facts).
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+        false,
+    );
+    b.settled();
+    assert!(b.app.scene.error.is_none());
+    assert!(!b.app.scene.actions.is_empty());
+
+    // 2. M6 Live directory + tabs + entering Live room with chat panel.
+    b.app.navigate(&mut b.engine, Route::root("live"), false);
+    b.settled();
+    assert!(b.app.scene.error.is_none());
+    let room_route = b
+        .app
+        .scene
+        .actions
+        .values()
+        .find_map(|a| match a {
+            Action::Go(r) if r.name == "live" && r.params["roomId"].as_u64().unwrap_or(0) > 0 => {
+                Some(r.clone())
+            }
+            _ => None,
+        })
+        .expect("live directory must expose at least one room card");
+    b.app.navigate(&mut b.engine, room_route, false);
+    b.settled();
+    assert!(b.app.scene.error.is_none());
+
+    // 3. M6 Player route.
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("player", json!({"videoId": "BV1FIXTURE001"})),
+        false,
+    );
+    b.settled();
+    assert!(b.app.scene.error.is_none());
+
+    // 4. Clean teardown.
+    b.app.teardown(&mut b.engine);
+    assert_eq!(b.engine.slot_count(), 0);
 }

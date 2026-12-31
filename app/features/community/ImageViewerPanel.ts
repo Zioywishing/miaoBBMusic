@@ -1,0 +1,735 @@
+/**
+ * Shared full-screen lightbox viewer panel (`ImageViewerPanel`) used by both the
+ * standalone `Image` route and pure-TS `RouteSheets` gallery overlays.
+ *
+ * Binds directly to native `GallerySurfaceStore` (`__lim_gallery_surface`) with
+ * Scope-managed Slot/Picture disposal (`removeNode -> unbind -> destroyPicture -> destroySlot`)
+ * and zero per-frame JS animation.
+ */
+
+import { HitMode, SlotKind, skia, taffy } from '@lim/ui-core';
+import type { NodeHandle, ReactivePictureHandle, TaffyStyle, VisualSpec } from '@lim/ui-core';
+import {
+  LimNode,
+  NativeResourcePhase,
+  Show,
+  computed,
+  createRuntimeShader,
+  createShaderPaint,
+  createSlot,
+  deferDisposePicture,
+  fixed,
+  shallowArrayEqual,
+  signal,
+  untrack,
+  watch,
+  type Accessor,
+  type LimChild,
+  type LimSlotRef,
+  type NodeAttachment,
+  type Scope,
+} from '@lim/signals-runtime';
+import {
+  A11yRole,
+  autoBounds,
+  envelopeBounds,
+  pictureOp,
+  shapeOp,
+  useInteractive,
+  type InteractionRegistry,
+} from '@lim/signals-widgets';
+import { Column, GlassSurface, Icon, Row, Text, type IconName } from '../../components';
+import type { ImageViewerProjection } from '../../contracts/imageViewer';
+import {
+  hostGallerySurface,
+  type GallerySurfaceBindSpec,
+  type GallerySurfaceSlots,
+} from '../../native/gallerySurface';
+import { measureAnchorBox } from '../../native/measureAnchor';
+import type { AnchorBoxTuple } from '../../native/uiIntents';
+import type { ImageViewerStore } from '../../stores/imageViewer';
+import {
+  HIT_TARGET_MIN,
+  RADIUS,
+  SPACING,
+  TYPOGRAPHY,
+  color4f,
+  type ThemePalette,
+} from '../../theme/tokens';
+
+export interface ImageViewerPanelProps {
+  readonly data: Accessor<ImageViewerProjection | null>;
+  readonly store: ImageViewerStore;
+  readonly width: Accessor<number>;
+  readonly height: Accessor<number>;
+  readonly safeTop: Accessor<number>;
+  readonly safeBottom: Accessor<number>;
+  readonly palette: Accessor<ThemePalette>;
+  readonly reduced: Accessor<boolean>;
+  readonly interactions: InteractionRegistry;
+  readonly onClose?: (() => void) | undefined;
+}
+
+export interface BoundGallerySurface {
+  readonly poseSlot: LimSlotRef<SlotKind.Vec4>;
+  readonly alphaSlot: LimSlotRef<SlotKind.Scalar>;
+  readonly loadedSlot: LimSlotRef<SlotKind.Scalar>;
+  readonly picture: Accessor<ReactivePictureHandle | null>;
+  readonly attach: NodeAttachment;
+}
+
+const LIGHT_INK = '#f2f3f5';
+const BACKDROP_HEX = '#08090c';
+const PILL_BG_HEX = '#17191f';
+const BUTTON_SIZE = HIT_TARGET_MIN;
+const LOADER_SIZE = 32;
+
+// Native slot-gated loading ring: draws zero pixels the instant `loadedSlot >= 0.5`
+// with zero per-frame JS re-entry and zero idle clock wakeups.
+const LOAD_RING_SKSL = `
+uniform float u_loaded;
+uniform float u_size;
+
+half4 main(float2 coord) {
+    if (u_loaded >= 0.5) {
+        return half4(0.0);
+    }
+    float halfSize = u_size * 0.5;
+    float radius = max(1.0, halfSize - 2.5);
+    float2 p = coord - float2(halfSize, halfSize);
+    float dist = length(p);
+    float ring = 1.0 - smoothstep(0.9, 1.8, abs(dist - radius));
+    float angle = atan(p.y, p.x);
+    float norm = fract(angle / 6.28318530718);
+    float arc = 1.0 - smoothstep(0.72, 0.78, norm);
+    float out_a = clamp(0.82 * ring * arc, 0.0, 1.0);
+    return half4(half3(0.95 * out_a), half(out_a));
+}
+`;
+
+/**
+ * Scope-managed binder for native `__lim_gallery_surface`. Allocates all slots
+ * inside `scope` and guarantees deterministic disposal ordering:
+ * `removeNode -> unbind -> destroyPicture -> destroySlot`.
+ */
+export function bindGallerySurface(
+  scope: Scope,
+  specAccessor: Accessor<GallerySurfaceBindSpec>,
+): BoundGallerySurface {
+  const poseSlot = createSlot(scope, SlotKind.Vec4, [1, 0, 0, 0] as const);
+  const alphaSlot = createSlot(scope, SlotKind.Scalar, 1);
+  const loadedSlot = createSlot(scope, SlotKind.Scalar, 0);
+  const img0 = createSlot(scope, SlotKind.Image, null);
+  const img1 = createSlot(scope, SlotKind.Image, null);
+  const img2 = createSlot(scope, SlotKind.Image, null);
+  const fade0 = createSlot(scope, SlotKind.Scalar, 1);
+  const fade1 = createSlot(scope, SlotKind.Scalar, 1);
+  const fade2 = createSlot(scope, SlotKind.Scalar, 1);
+
+  const slots: GallerySurfaceSlots = {
+    poseSlot: poseSlot.handle,
+    alphaSlot: alphaSlot.handle,
+    loadedSlot: loadedSlot.handle,
+    imageSlots: [img0.handle, img1.handle, img2.handle],
+    fadeSlots: [fade0.handle, fade1.handle, fade2.handle],
+  };
+
+  const pictureSig = signal<ReactivePictureHandle | null>(null);
+  let bindingId: number | null = null;
+  let boundPicture: ReactivePictureHandle | null = null;
+
+  const releaseBinding = (): void => {
+    if (bindingId !== null) {
+      const id = bindingId;
+      hostGallerySurface()?.unbind(id);
+      bindingId = null;
+    }
+  };
+
+  scope.onResourceDispose(NativeResourcePhase.Reactive, () => {
+    releaseBinding();
+  });
+
+  scope.onResourceDispose(NativeResourcePhase.Picture, () => {
+    if (boundPicture !== null) {
+      const pic = boundPicture;
+      skia().destroyPicture(pic);
+      boundPicture = null;
+      pictureSig(null);
+    }
+  });
+
+  const attach: NodeAttachment = (node: NodeHandle) => {
+    const api = hostGallerySurface();
+    if (api !== null) {
+      const res = api.bind(node, slots, untrack(specAccessor));
+      bindingId = res.id;
+      boundPicture = res.picture;
+      pictureSig(res.picture);
+    }
+
+    return () => {
+      if (!scope.closing && !scope.disposed) {
+        let unbindErr: unknown = undefined;
+        let hasUnbindErr = false;
+        try {
+          releaseBinding();
+        } catch (err) {
+          unbindErr = err;
+          hasUnbindErr = true;
+        }
+        if (boundPicture !== null) {
+          const pic = boundPicture;
+          pictureSig(null);
+          deferDisposePicture(pic);
+          boundPicture = null;
+        }
+        if (hasUnbindErr) {
+          throw unbindErr;
+        }
+      }
+    };
+  };
+
+  watch(
+    scope,
+    () => {
+      const spec = specAccessor();
+      const slideKey = spec.slides.map((s) => `${s.assetKey}:${s.width}x${s.height}`).join('|');
+      return [
+        slideKey,
+        spec.index,
+        spec.stageRect[0],
+        spec.stageRect[1],
+        spec.stageRect[2],
+        spec.stageRect[3],
+        spec.reduced,
+      ] as const;
+    },
+    () => {
+      if (bindingId === null) return;
+      hostGallerySurface()?.update(bindingId, untrack(specAccessor));
+    },
+    { equals: shallowArrayEqual },
+  );
+
+  return {
+    poseSlot,
+    alphaSlot,
+    loadedSlot,
+    picture: pictureSig,
+    attach,
+  };
+}
+
+function GlassOverlayButton(
+  scope: Scope,
+  props: {
+    readonly icon: IconName;
+    readonly label: string;
+    readonly reduced: Accessor<boolean>;
+    readonly interactions: InteractionRegistry;
+    readonly onClick?: (() => void) | undefined;
+    readonly onTrigger?: ((anchor: AnchorBoxTuple) => void) | undefined;
+    readonly style?: TaffyStyle | undefined;
+  },
+): LimChild {
+  const t = taffy();
+  let handleRef: NodeHandle | null = null;
+
+  const interactive = useInteractive(scope, props.interactions, {
+    onClick: (handle, pointer) => {
+      props.onClick?.();
+      if (props.onTrigger !== undefined) {
+        props.onTrigger(
+          measureAnchorBox(handle ?? handleRef, pointer, {
+            fallbackWidth: BUTTON_SIZE,
+            fallbackHeight: BUTTON_SIZE,
+          }),
+        );
+      }
+    },
+    trackPress: true,
+    trackHover: true,
+    a11y: {
+      role: A11yRole.Button,
+      label: props.label,
+    },
+  });
+
+  return LimNode(
+    {
+      style: fixed<TaffyStyle>({
+        ...props.style,
+        display: t.Display.Flex,
+        alignItems: t.AlignItems.Center,
+        justifyContent: t.JustifyContent.Center,
+        flexShrink: 0,
+        size: {
+          width: t.Dimension.length(BUTTON_SIZE),
+          height: t.Dimension.length(BUTTON_SIZE),
+        },
+        minSize: {
+          width: t.Dimension.length(BUTTON_SIZE),
+          height: t.Dimension.length(BUTTON_SIZE),
+        },
+      }),
+      visual: () => ({
+        hit: HitMode.Auto,
+        ...(interactive.pressed() ? { layer: { opacity: 0.72 } } : {}),
+      }),
+      attach: interactive.attach,
+      onMountNode: (node) => {
+        handleRef = node;
+      },
+      onUnmountNode: () => {
+        handleRef = null;
+      },
+    },
+    GlassSurface(
+      scope,
+      {
+        mode: fixed('blur'),
+        width: fixed(BUTTON_SIZE),
+        height: fixed(BUTTON_SIZE),
+        radius: fixed(BUTTON_SIZE * 0.5),
+        light: fixed(false),
+        style: fixed<TaffyStyle>({
+          alignItems: t.AlignItems.Center,
+          justifyContent: t.JustifyContent.Center,
+        }),
+      },
+      Icon(scope, {
+        name: fixed(props.icon),
+        size: fixed(20),
+        color: fixed(color4f(LIGHT_INK)),
+      }),
+    ),
+  );
+}
+
+export function ImageViewerPanel(scope: Scope, props: ImageViewerPanelProps): LimChild {
+  const t = taffy();
+
+  const slides = computed(() => props.data()?.slides ?? []);
+  const count = computed(() => {
+    const d = props.data();
+    return d !== null ? Math.max(0, d.count) : 0;
+  });
+  const activeIndex = computed(() => {
+    const c = count();
+    if (c === 0) return 0;
+    const raw = props.data()?.index ?? 0;
+    return Math.max(0, Math.min(c - 1, raw));
+  });
+  const activeSlide = computed(() => slides()[activeIndex()] ?? null);
+  const originalFailed = computed(() => props.data()?.originalFailed === true);
+  const isCoarse = computed(() => props.data()?.coarse === true);
+
+  const topInset = computed(() => Math.max(14, props.safeTop()));
+  const bottomInset = computed(() => Math.max(16, props.safeBottom()));
+  const toolbarBottom = computed(() => topInset() + BUTTON_SIZE + 8);
+
+  const stageRect = computed<readonly [number, number, number, number]>(() => {
+    const w = Math.max(1, props.width());
+    const tb = toolbarBottom();
+    const h = Math.max(1, props.height() - tb - bottomInset());
+    return [0, tb, w, h];
+  });
+
+  const surface = bindGallerySurface(
+    scope,
+    computed<GallerySurfaceBindSpec>(() => ({
+      slides: slides().map((s) => ({
+        assetKey: s.assetKey,
+        width: s.width,
+        height: s.height,
+      })),
+      index: activeIndex(),
+      stageRect: stageRect(),
+      reduced: props.reduced(),
+    })),
+  );
+
+  // Slot-driven loading indicator (vanishes natively when `loadedSlot` flips to 1.0).
+  const sizeSlot = createSlot(scope, SlotKind.Scalar, LOADER_SIZE);
+  const loaderEffect = createRuntimeShader(scope, LOAD_RING_SKSL);
+  const loaderPaint = createShaderPaint(scope, {
+    effect: loaderEffect.handle,
+    uniforms: {
+      u_loaded: surface.loadedSlot.handle,
+      u_size: sizeSlot.handle,
+    },
+  });
+
+  const showMoreButton = computed<boolean>(() => {
+    const d = props.data();
+    if (d === null || d.count === 0) return false;
+    const cur = activeSlide();
+    return cur?.canCopyOriginal === true || d.canCopyPost || d.count > 1;
+  });
+
+  const showDesktopArrows = computed<boolean>(() => !isCoarse() && count() > 1);
+  const canStepPrev = computed<boolean>(() => showDesktopArrows() && activeIndex() > 0);
+  const canStepNext = computed<boolean>(() => showDesktopArrows() && activeIndex() + 1 < count());
+
+  const triggerClose = (): void => {
+    if (props.onClose !== undefined) {
+      props.onClose();
+    } else {
+      props.store.close();
+    }
+  };
+
+  const retryInteractive = useInteractive(scope, props.interactions, {
+    onClick: () => props.store.retryOriginal(),
+    trackPress: true,
+    trackHover: true,
+    a11y: {
+      role: A11yRole.Button,
+      label: '原图加载失败 · 重试',
+    },
+  });
+
+  const fullScreenStyle = computed<TaffyStyle>(() => ({
+    position: t.Position.Absolute,
+    inset: {
+      left: t.LengthPercentageAuto.length(0),
+      top: t.LengthPercentageAuto.length(0),
+    },
+    size: {
+      width: t.Dimension.length(Math.max(1, props.width())),
+      height: t.Dimension.length(Math.max(1, props.height())),
+    },
+  }));
+
+  const canvasVisual = (): VisualSpec => {
+    const pic = surface.picture();
+    return {
+      // Explicitly block pointer & scroll wheel penetration to underlying pages.
+      hit: HitMode.SelfOnly,
+      layer: { opacity: surface.alphaSlot.handle },
+      underlay: [
+        {
+          op: 'shape',
+          paint: { color: color4f(BACKDROP_HEX, 0.92), antiAlias: true },
+        },
+      ],
+      ...(pic !== null ? { content: [pictureOp(pic, { bounds: autoBounds() })] } : {}),
+    };
+  };
+
+  const overlayRootA11y = useInteractive(scope, props.interactions, {
+    a11y: {
+      role: A11yRole.Dialog,
+      modal: true,
+      label: '图片查看器',
+    },
+  });
+
+  return LimNode(
+    {
+      style: fullScreenStyle,
+      visual: fixed({ hit: HitMode.PassThroughSelf }),
+      attach: overlayRootA11y.attach,
+    },
+    // 1. Full-screen dark canvas + native GallerySurface picture (HitMode.SelfOnly blocks underlying pages)
+    LimNode({
+      style: fullScreenStyle,
+      visual: canvasVisual,
+      attach: surface.attach,
+    }),
+    // 2. Centered missing-image fallback or native-slot-gated loading indicator
+    Show({
+      when: () => count() === 0,
+      fallback: (_loadBranchScope) =>
+        Show({
+          when: () => !originalFailed(),
+          children: () =>
+            LimNode({
+              style: computed<TaffyStyle>(() => {
+                const [sx, sy, sw, sh] = stageRect();
+                return {
+                  position: t.Position.Absolute,
+                  inset: {
+                    left: t.LengthPercentageAuto.length(sx + (sw - LOADER_SIZE) * 0.5),
+                    top: t.LengthPercentageAuto.length(sy + (sh - LOADER_SIZE) * 0.5),
+                  },
+                  size: {
+                    width: t.Dimension.length(LOADER_SIZE),
+                    height: t.Dimension.length(LOADER_SIZE),
+                  },
+                };
+              }),
+              visual: fixed<VisualSpec>({
+                hit: HitMode.IgnoreSubtree,
+                content: [
+                  shapeOp(loaderPaint.handle, {
+                    bounds: envelopeBounds([0, 0, LOADER_SIZE, LOADER_SIZE]),
+                  }),
+                ],
+              }),
+            }),
+        }),
+      children: (missingScope) =>
+        LimNode(
+          {
+            style: computed<TaffyStyle>(() => {
+              const [sx, sy, sw, sh] = stageRect();
+              return {
+                position: t.Position.Absolute,
+                inset: {
+                  left: t.LengthPercentageAuto.length(sx),
+                  top: t.LengthPercentageAuto.length(sy),
+                },
+                display: t.Display.Flex,
+                alignItems: t.AlignItems.Center,
+                justifyContent: t.JustifyContent.Center,
+                size: { width: t.Dimension.length(sw), height: t.Dimension.length(sh) },
+              };
+            }),
+            visual: fixed({ hit: HitMode.IgnoreSubtree }),
+          },
+          Text(missingScope, {
+            text: fixed('图片不可用'),
+            fontSize: fixed(TYPOGRAPHY.label),
+            color: fixed(color4f(LIGHT_INK, 0.85)),
+          }),
+        ),
+    }),
+    // 3. Top safe-area chrome bar: left Close glass button + right More glass button (>= 44dp)
+    LimNode(
+      {
+        style: computed<TaffyStyle>(() => ({
+          position: t.Position.Absolute,
+          inset: {
+            left: t.LengthPercentageAuto.length(SPACING.lg),
+            right: t.LengthPercentageAuto.length(SPACING.lg),
+            top: t.LengthPercentageAuto.length(topInset()),
+          },
+          display: t.Display.Flex,
+          flexDirection: t.FlexDirection.Row,
+          alignItems: t.AlignItems.Center,
+          justifyContent: t.JustifyContent.SpaceBetween,
+          size: { width: t.Dimension.auto(), height: t.Dimension.length(BUTTON_SIZE) },
+        })),
+        visual: fixed({
+          hit: HitMode.PassThroughSelf,
+          layer: { opacity: surface.alphaSlot.handle },
+        }),
+      },
+      GlassOverlayButton(scope, {
+        icon: 'close',
+        label: '关闭',
+        reduced: props.reduced,
+        interactions: props.interactions,
+        onClick: triggerClose,
+      }),
+      Show({
+        when: showMoreButton,
+        children: (moreScope) =>
+          GlassOverlayButton(moreScope, {
+            icon: 'more',
+            label: '更多',
+            reduced: props.reduced,
+            interactions: props.interactions,
+            onTrigger: (anchor) => props.store.openMoreMenu(anchor),
+          }),
+      }),
+    ),
+    // 4. Desktop previous / next arrow glass buttons (>= 44dp)
+    Show({
+      when: canStepPrev,
+      children: (prevScope) =>
+        LimNode(
+          {
+            style: computed<TaffyStyle>(() => {
+              const [, sy, , sh] = stageRect();
+              return {
+                position: t.Position.Absolute,
+                inset: {
+                  left: t.LengthPercentageAuto.length(SPACING.lg),
+                  top: t.LengthPercentageAuto.length(sy + (sh - BUTTON_SIZE) * 0.5),
+                },
+              };
+            }),
+            visual: fixed({
+              hit: HitMode.PassThroughSelf,
+              layer: { opacity: surface.alphaSlot.handle },
+            }),
+          },
+          GlassOverlayButton(prevScope, {
+            icon: 'chevron-left',
+            label: '上一张',
+            reduced: props.reduced,
+            interactions: props.interactions,
+            onClick: () => props.store.step(-1),
+          }),
+        ),
+    }),
+    Show({
+      when: canStepNext,
+      children: (nextScope) =>
+        LimNode(
+          {
+            style: computed<TaffyStyle>(() => {
+              const [, sy, , sh] = stageRect();
+              return {
+                position: t.Position.Absolute,
+                inset: {
+                  right: t.LengthPercentageAuto.length(SPACING.lg),
+                  top: t.LengthPercentageAuto.length(sy + (sh - BUTTON_SIZE) * 0.5),
+                },
+              };
+            }),
+            visual: fixed({
+              hit: HitMode.PassThroughSelf,
+              layer: { opacity: surface.alphaSlot.handle },
+            }),
+          },
+          GlassOverlayButton(nextScope, {
+            icon: 'chevron',
+            label: '下一张',
+            reduced: props.reduced,
+            interactions: props.interactions,
+            onClick: () => props.store.step(1),
+          }),
+        ),
+    }),
+    // 5. Bottom chrome: optional original-failed retry pill + page counter pill + optional caption
+    LimNode(
+      {
+        style: computed<TaffyStyle>(() => ({
+          position: t.Position.Absolute,
+          inset: {
+            left: t.LengthPercentageAuto.length(SPACING.lg),
+            right: t.LengthPercentageAuto.length(SPACING.lg),
+            bottom: t.LengthPercentageAuto.length(bottomInset()),
+          },
+          display: t.Display.Flex,
+          flexDirection: t.FlexDirection.Column,
+          alignItems: t.AlignItems.Center,
+          gap: { height: t.LengthPercentage.length(SPACING.sm) },
+        })),
+        visual: fixed({
+          hit: HitMode.PassThroughSelf,
+          layer: { opacity: surface.alphaSlot.handle },
+        }),
+      },
+      Show({
+        when: originalFailed,
+        children: (retryScope) =>
+          LimNode(
+            {
+              style: fixed<TaffyStyle>({
+                display: t.Display.Flex,
+                flexDirection: t.FlexDirection.Row,
+                alignItems: t.AlignItems.Center,
+                justifyContent: t.JustifyContent.Center,
+                gap: { width: t.LengthPercentage.length(6) },
+                minSize: { height: t.Dimension.length(HIT_TARGET_MIN) },
+                padding: {
+                  left: t.LengthPercentage.length(16),
+                  right: t.LengthPercentage.length(16),
+                },
+              }),
+              visual: () => ({
+                shape: { kind: 'SelfRRect', radius: RADIUS.pill },
+                hit: HitMode.Auto,
+                underlay: [
+                  {
+                    op: 'shape',
+                    paint: { color: color4f(PILL_BG_HEX, 0.86), antiAlias: true },
+                  },
+                  {
+                    op: 'shape',
+                    geometry: { kind: 'SelfRRect', radius: RADIUS.pill, inset: 0.5 },
+                    paint: {
+                      style: 'Stroke',
+                      strokeWidth: 1,
+                      color: color4f(LIGHT_INK, 0.25),
+                      antiAlias: true,
+                    },
+                  },
+                ],
+                ...(retryInteractive.pressed() ? { layer: { opacity: 0.72 } } : {}),
+              }),
+              attach: retryInteractive.attach,
+            },
+            Icon(retryScope, {
+              name: fixed('retry'),
+              size: fixed(16),
+              color: fixed(color4f(LIGHT_INK)),
+            }),
+            Text(retryScope, {
+              text: fixed('原图加载失败 · 重试'),
+              fontSize: fixed(TYPOGRAPHY.caption),
+              fontWeight: fixed(500),
+              color: fixed(color4f(LIGHT_INK)),
+              maxLines: fixed(1),
+            }),
+          ),
+      }),
+      Show({
+        when: () => {
+          const cap = activeSlide()?.caption.trim() ?? '';
+          return cap.length > 0 ? cap : null;
+        },
+        children: (capScope, capAcc) =>
+          Column(
+            capScope,
+            {
+              align: 'center',
+              padding: { left: 12, right: 12, top: 6, bottom: 6 },
+              visual: fixed({
+                shape: { kind: 'SelfRRect', radius: RADIUS.thumb },
+                hit: HitMode.IgnoreSubtree,
+                underlay: [
+                  {
+                    op: 'shape',
+                    paint: { color: color4f(PILL_BG_HEX, 0.72), antiAlias: true },
+                  },
+                ],
+              }),
+            },
+            Text(capScope, {
+              text: capAcc,
+              fontSize: fixed(TYPOGRAPHY.caption),
+              align: fixed('center'),
+              maxLines: fixed(2),
+              color: fixed(color4f(LIGHT_INK)),
+            }),
+          ),
+      }),
+      Show({
+        when: () => count() > 0,
+        children: (pillScope) =>
+          Row(
+            pillScope,
+            {
+              align: 'center',
+              justify: 'center',
+              padding: { left: 14, right: 14, top: 6, bottom: 6 },
+              visual: fixed({
+                shape: { kind: 'SelfRRect', radius: RADIUS.pill },
+                hit: HitMode.IgnoreSubtree,
+                underlay: [
+                  {
+                    op: 'shape',
+                    paint: { color: color4f(PILL_BG_HEX, 0.76), antiAlias: true },
+                  },
+                ],
+              }),
+            },
+            Text(pillScope, {
+              text: () => `${activeIndex() + 1} / ${count()}`,
+              fontSize: fixed(TYPOGRAPHY.caption),
+              fontWeight: fixed(500),
+              color: fixed(color4f(LIGHT_INK)),
+              maxLines: fixed(1),
+            }),
+          ),
+      }),
+    ),
+  );
+}

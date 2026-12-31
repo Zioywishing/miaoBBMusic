@@ -33,6 +33,7 @@ import {
 import type {
   NativePictureCmd,
   ParagraphAlign,
+  ParagraphRunSpec,
   ParagraphSpec,
   RectTuple,
   TextAffinity,
@@ -55,10 +56,12 @@ export interface LimTextHandle {
   hitTestPosition(x: number, y: number): TextPosition | null;
   selectionRects(startUtf16: number, endUtf16: number): readonly RectTuple[];
   caretRect(offsetUtf16: number, affinity?: TextAffinity): RectTuple | null;
+  placeholderRects(): readonly RectTuple[];
 }
 
 export interface LimTextProps {
   readonly text: Prop<string>;
+  readonly runs?: Prop<readonly ParagraphRunSpec[] | undefined> | undefined;
   readonly fontSize?: Prop<number | undefined> | undefined;
   readonly color: Prop<Color4f>;
   readonly fontFamily?: Prop<string | undefined> | undefined;
@@ -94,6 +97,34 @@ function resolveEllipsis(value: boolean | string | undefined): string | undefine
   return undefined;
 }
 
+function runsSignature(runs: readonly ParagraphRunSpec[] | undefined, fontScale: number): string {
+  if (runs === undefined || runs.length === 0) return '';
+  let out = '';
+  for (let i = 0; i < runs.length; i++) {
+    const r = runs[i]!;
+    if (r.kind === 'placeholder') {
+      out += `P:${r.width},${r.height},${r.baselineOffset ?? 0};`;
+    } else {
+      const c = r.color;
+      const cStr = c ? `${c[0]},${c[1]},${c[2]},${c[3]}` : '';
+      const fs = r.fontSize !== undefined ? r.fontSize * fontScale : '';
+      out += `T:${r.text.length}:${r.text}|${cStr}|${r.weight ?? ''}|${fs}|${r.fontFamily ?? ''}|${r.underline ? 1 : 0};`;
+    }
+  }
+  return out;
+}
+
+function scaleRuns(
+  runs: readonly ParagraphRunSpec[] | undefined,
+  fontScale: number,
+): readonly ParagraphRunSpec[] | undefined {
+  if (runs === undefined) return undefined;
+  if (fontScale === 1.0) return runs;
+  return runs.map((r) =>
+    r.kind === 'text' && r.fontSize !== undefined ? { ...r, fontSize: r.fontSize * fontScale } : r,
+  );
+}
+
 export function LimText(s: Scope, props: LimTextProps): LimChild {
   const textApi = hostText();
   const revisionSlot = textApi ? createSlot(s, SlotKind.Scalar, 1) : null;
@@ -101,6 +132,7 @@ export function LimText(s: Scope, props: LimTextProps): LimChild {
   const defaultFont = ctx?.defaultFontFamily ?? FALLBACK_FONT_FAMILY;
 
   const textVal = () => readProp(props.text);
+  const runsVal = () => readProp(props.runs);
   const fontSizeBase = () => readPropOr(props.fontSize, 14);
   const fontFamilyVal = () => readPropOr(props.fontFamily, defaultFont);
   const fontWeightVal = () => readPropOr(props.fontWeight, 400);
@@ -126,6 +158,7 @@ export function LimText(s: Scope, props: LimTextProps): LimChild {
   let paragraphPic: AnyPictureHandle | null = null;
 
   function buildSpec(): ParagraphSpec {
+    const scale = ctx?.fontScale?.() ?? 1.0;
     const fSize = scaledFontSize();
     const lHeight = scaledLineHeight();
     const lineHeightMultiplier =
@@ -133,6 +166,8 @@ export function LimText(s: Scope, props: LimTextProps): LimChild {
     const rawAlign = textAlignVal();
     const align: ParagraphAlign = rawAlign === TextAlign.Justify ? TextAlign.Left : rawAlign;
     const letterSpacingDp = letterSpacingVal() * fSize;
+    const rawRuns = runsVal();
+    const scaledRuns = scaleRuns(rawRuns, scale);
     const spec: ParagraphSpec = {
       text: textVal(),
       fontSize: fSize,
@@ -144,6 +179,9 @@ export function LimText(s: Scope, props: LimTextProps): LimChild {
       maxLines: maxLinesVal(),
       align,
     };
+    if (scaledRuns !== undefined) {
+      spec.runs = scaledRuns;
+    }
     const ell = ellipsisVal();
     if (ell !== undefined) {
       spec.ellipsis = ell;
@@ -155,9 +193,17 @@ export function LimText(s: Scope, props: LimTextProps): LimChild {
     return spec;
   }
 
+  function resolvedA11yText(): string {
+    const raw = textVal();
+    if (raw.trim().length > 0) return raw;
+    const runs = runsVal();
+    if (runs === undefined || runs.length === 0) return '';
+    return runs.map((r) => (r.kind === 'text' ? r.text : '')).join('');
+  }
+
   function syncTextA11y(): void {
     if (mountedNode === null) return;
-    const txt = textVal();
+    const txt = resolvedA11yText();
     if (a11yHiddenVal() || txt.trim().length === 0) {
       setA11yNode(mountedNode, null);
       return;
@@ -221,6 +267,10 @@ export function LimText(s: Scope, props: LimTextProps): LimChild {
             if (paragraphId !== boundId || !textApi.caretRect) return null;
             return textApi.caretRect(boundId, offsetUtf16, affinity);
           },
+          placeholderRects(): readonly RectTuple[] {
+            if (paragraphId !== boundId || !textApi.placeholderRects) return [];
+            return textApi.placeholderRects(boundId);
+          },
         });
       }
     }
@@ -278,8 +328,10 @@ export function LimText(s: Scope, props: LimTextProps): LimChild {
       s,
       () => {
         const c = colorVal();
+        const scale = ctx?.fontScale?.() ?? 1.0;
         return [
           textVal(),
+          runsSignature(runsVal(), scale),
           scaledFontSize(),
           c[0],
           c[1],
@@ -312,7 +364,7 @@ export function LimText(s: Scope, props: LimTextProps): LimChild {
 
   watch(
     s,
-    () => [textVal(), a11yRoleVal(), a11yLevelVal(), a11yHiddenVal()] as const,
+    () => [resolvedA11yText(), a11yRoleVal(), a11yLevelVal(), a11yHiddenVal()] as const,
     () => syncTextA11y(),
     { equals: shallowArrayEqual },
   );

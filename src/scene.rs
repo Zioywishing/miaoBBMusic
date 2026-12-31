@@ -259,16 +259,6 @@ fn cover_matrix(scale: f32, w: f32, h: f32) -> sk::Matrix {
     m
 }
 
-// A static widget owns text, shapes and hit bindings. Slot-backed images,
-// scroll controllers and transient menus have their own resource lifetimes.
-pub(crate) struct StaticWidget {
-    pub painted: bool,
-    pub inputs: serde_json::Value,
-    pub roots: Vec<NodeId>,
-    pub actions: HashMap<NodeId, Action>,
-    pub order: Vec<NodeId>,
-    pub height: f32,
-}
 pub struct Scene {
     pub viewport: ViewportId,
     pub tab_line: crate::tabs::RouteLine,
@@ -276,7 +266,7 @@ pub struct Scene {
     pub glass_notice: Option<&'static str>,
     pub glass_warned: bool,
     pub watch: crate::watch::Rail,
-    pub(crate) chat_scroll: Option<crate::social_ui::ChatScroll>,
+    pub(crate) chat_scroll: Option<crate::live_ui::ChatScroll>,
     pub viewer: crate::gallery::Viewer,
     pub clock: crate::controls::TransportClock,
     pub occluded: Slot<f32>,
@@ -331,7 +321,6 @@ pub struct Scene {
     pub show_field: bool,
     pub script: Script,
     pub root: NodeId,
-    pub(crate) static_widgets: HashMap<NodeId, StaticWidget>,
     pub layers: HashMap<NodeId, Vec<NodeId>>,
     pub view_generation: u64,
     pub actions: HashMap<NodeId, Action>,
@@ -504,7 +493,6 @@ impl Scene {
             root,
             script,
             fonts,
-            static_widgets: HashMap::new(),
             layers: HashMap::new(),
             images: vec![],
             cover_slots: vec![],
@@ -903,46 +891,11 @@ impl Scene {
         self.tile_captions.clear();
     }
 
-    pub(crate) fn release_widget(&mut self, engine: &mut UiEngine, parent: NodeId) -> Result<()> {
-        if let Some(widget) = self.static_widgets.remove(&parent) {
-            self.router.on_nodes_removed(&widget.roots);
-            for root in widget.roots {
-                // LIM may already have removed this whole subtree together
-                // with its owning Show or For. Node ids include a generation.
-                if engine.contains_node(root) {
-                    engine.remove_node(root)?;
-                }
-            }
-            for id in widget.actions.keys() {
-                self.actions.remove(id);
-            }
-        }
-        Ok(())
-    }
-    pub(crate) fn finish_widgets(&mut self, engine: &mut UiEngine) -> Result<()> {
-        let retired: Vec<_> = self
-            .static_widgets
-            .iter()
-            .filter_map(|(&key, item)| (!item.painted).then_some(key))
-            .collect();
-        for key in retired {
-            self.release_widget(engine, key)?;
-        }
-        Ok(())
-    }
-    pub(crate) fn release_widgets(&mut self, engine: &mut UiEngine) -> Result<()> {
-        for node in self.static_widgets.keys().copied().collect::<Vec<_>>() {
-            self.release_widget(engine, node)?;
-        }
-        Ok(())
-    }
     pub fn clear(&mut self, engine: &mut UiEngine) -> Result<()> {
-        self.release_widgets(engine)?;
         self.begin_update(engine, self.view_generation)
     }
     pub(crate) fn begin_update(&mut self, engine: &mut UiEngine, generation: u64) -> Result<()> {
         if generation != self.view_generation {
-            self.release_widgets(engine)?;
             self.view_generation = generation;
         }
         let _scope = lim_ui_core::profile::scope("Clear");
@@ -984,9 +937,6 @@ impl Scene {
             }
         }
         self.windows.get_mut().clear();
-        for widget in self.static_widgets.values_mut() {
-            widget.painted = false;
-        }
         // Rebind only the attachments actually revisited in this pass.
         // No scan of all widgets for every hit in a virtual window.
         self.actions.clear();
@@ -1512,6 +1462,15 @@ impl Scene {
         viewport: Rect,
         point: (f32, f32),
     ) -> Option<Rect> {
+        if let Some(bounds) = self
+            .script
+            .media_images()
+            .borrow()
+            .thumbnail_bounds(engine, self.viewport, url, viewport, point)
+        {
+            return Some(bounds);
+        }
+        // Fallback for legacy M6 `detail` comment thumbnails.
         // The viewer and its preloaded neighbours follow the backing page.
         // Ignore those nodes, including when navigating to a different slide.
         let ids: Vec<_> = self

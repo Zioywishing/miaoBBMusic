@@ -127,7 +127,9 @@ pub(crate) async fn load(
     let plan = plan?;
     match route.name {
         "home" | "ranking" | "search" | "following" | "space" | "collection" | "groups"
-        | "dynamic" | "comments" | "live" => browse::load(host, route, plan, owner).await,
+        | "dynamic" | "article" | "comments" | "live" => {
+            browse::load(host, route, plan, owner).await
+        }
         "image" => Ok(Page::default()),
         _ => Err(format!("无法打开页面 {}", route.name)),
     }

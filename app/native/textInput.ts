@@ -16,6 +16,7 @@ export type SelectionHandleKind = 'caret' | 'start' | 'end';
 export interface TextInputHostFocusOptions {
   readonly multiline: boolean;
   readonly search: boolean;
+  readonly suppressSoftKeyboard?: boolean | undefined;
   readonly placeholder: string;
   readonly fontSize: number;
   readonly inkArgb: number;
@@ -25,12 +26,14 @@ export interface TextInputHostFocusOptions {
 export type TextInputHostEvent =
   | { readonly kind: 'imeSync'; readonly controllerId: number }
   | { readonly kind: 'submit'; readonly controllerId: number }
-  | { readonly kind: 'blur'; readonly controllerId: number };
+  | { readonly kind: 'blur'; readonly controllerId: number }
+  | { readonly kind: 'focus'; readonly controllerId: number };
 
 export interface TextInputHostListener {
   readonly onHostImeSync: () => void;
   readonly onHostSubmit: () => void;
   readonly onHostBlur: () => void;
+  readonly onHostFocus?: (() => void) | undefined;
 }
 
 export interface TextDocumentConfig {
@@ -254,6 +257,9 @@ export function dispatchTextInputHostEvent(event: TextInputHostEvent): boolean {
       return true;
     case 'blur':
       listener.onHostBlur();
+      return true;
+    case 'focus':
+      listener.onHostFocus?.();
       return true;
   }
 }

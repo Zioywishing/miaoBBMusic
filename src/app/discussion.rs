@@ -220,6 +220,8 @@ pub(crate) struct Discussion {
     pub grid: bool,
     pub failed: bool,
     pub sending: bool,
+    pub ts_post_status: &'static str,
+    pub ts_post_seq: u64,
     pub supplement: u64,
     pub receipt: Option<Value>,
     pub waiting_ime: Option<Instant>,
@@ -252,6 +254,8 @@ impl Discussion {
             grid: false,
             failed: false,
             sending: false,
+            ts_post_status: "idle",
+            ts_post_seq: 0,
             supplement: 0,
             receipt: None,
             waiting_ime: None,
@@ -265,6 +269,72 @@ impl Discussion {
             focus_fetch: None,
         }
     }
+    pub(crate) fn ts_snapshot_input(
+        &self,
+    ) -> crate::projections::discussion::DiscussionSnapshotInput<'_> {
+        let (
+            thread_root_rpid,
+            thread_root,
+            thread_items,
+            thread_total,
+            thread_loading,
+            thread_has_more,
+            thread_error,
+            thread_highlight_rpid,
+        ) = if let Some(t) = self.thread.as_ref() {
+            let root = t.root();
+            let root_id = root["rpid"]
+                .as_u64()
+                .or_else(|| t.target["root"].as_u64())
+                .or_else(|| {
+                    t.target["root"]
+                        .as_str()
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                })
+                .unwrap_or(0);
+            let items = rows(&t.page);
+            let total = t.page["total"]
+                .as_u64()
+                .or_else(|| root["replyCount"].as_u64())
+                .unwrap_or(items.len() as u64);
+            let highlight = self
+                .focused
+                .as_ref()
+                .filter(|f| f.root_rpid == root_id)
+                .map_or(0, |f| f.target_rpid);
+            (
+                (root_id > 0).then_some(root_id),
+                root.is_object().then_some(root),
+                items,
+                total,
+                t.loading,
+                t.page["hasMore"] == true,
+                t.error.as_deref(),
+                highlight,
+            )
+        } else {
+            (None, None, &[][..], 0, false, false, None, 0)
+        };
+        crate::projections::discussion::DiscussionSnapshotInput {
+            target_key: String::new(),
+            focused: self.focused.as_ref(),
+            thread_root_rpid,
+            thread_root,
+            thread_items,
+            thread_total,
+            thread_loading,
+            thread_has_more,
+            thread_error,
+            thread_highlight_rpid,
+            emote_packages: &self.emotes.packages,
+            recent_emotes: &self.emotes.recent,
+            emotes_loading: self.emotes.pending,
+            emotes_error: self.emotes.error,
+            post_status: self.ts_post_status,
+            post_seq: self.ts_post_seq,
+        }
+    }
+
     pub fn teardown(&mut self, engine: &mut UiEngine) -> Result<()> {
         self.release_account();
         self.tabs.teardown(engine)?;
@@ -304,6 +374,7 @@ impl Discussion {
         self.grid = false;
         self.sending = false;
         self.failed = false;
+        self.ts_post_status = "idle";
         self.waiting_ime = None;
         self.emotes.used.clear();
     }
@@ -633,10 +704,7 @@ impl App {
             || self.discussion.sending
             || self.mutation.is_some()
             || self.previous.is_some()
-            || !matches!(
-                self.screen.route.name,
-                "detail" | "player" | "dynamic" | "comments"
-            )
+            || !matches!(self.screen.route.name, "detail" | "player")
             || self.fullscreen()
         {
             return;
@@ -658,19 +726,9 @@ impl App {
                 t.error.is_some(),
                 t.page["hasMore"] == true,
             )
-        } else if route == "comments" {
-            (
-                near_end("comments-list"),
-                self.fetching || self.appending,
-                self.error.is_some(),
-                self.screen.page.next.is_some(),
-            )
         } else {
             (
-                near_end("watch-side-comments")
-                    || near_end("watch-mobile-comments")
-                    || near_end("dynamic-side-comments")
-                    || near_end("dynamic-mobile-comments"),
+                near_end("watch-side-comments") || near_end("watch-mobile-comments"),
                 self.extras.is_some(),
                 extra["commentsMoreError"].is_string() || extra["commentsError"].is_string(),
                 data["isEnd"] == false,
@@ -831,7 +889,11 @@ impl App {
                 .collect();
         }
         e.error = e.packages.is_empty();
-        if self.discussion.composer.is_some() && self.discussion.grid {
+        if (self.discussion.composer.is_some() && self.discussion.grid)
+            || self.scene.script.ts_overlay_kind()
+                == Some(crate::script::TsOverlayKind::Composer)
+            || matches!(self.screen.route.name, "comments" | "dynamic" | "article")
+        {
             self.invalidate()
         }
     }
@@ -959,6 +1021,8 @@ impl App {
         self.discussion.sending = state.sending;
     }
     pub(super) fn send_failed(&mut self) {
+        self.discussion.sending = false;
+        self.discussion.ts_post_status = "failed";
         if let Some(state) = self.composer_plan::<Delivery>(json!({"type":"sendFailed"})) {
             self.project_delivery(state);
         }
@@ -1012,8 +1076,14 @@ impl App {
             "loaded":thread.is_some_and(|t|t.page["items"].is_array()),
             "inThread":thread.is_some_and(|t|rows(&t.page).iter().any(matches))});
         let Some(plan) = self.composer_plan::<Posted>(input) else {
+            self.discussion.sending = false;
+            self.discussion.ts_post_status = "sent";
+            self.discussion.ts_post_seq = self.discussion.ts_post_seq.saturating_add(1);
             return;
         };
+        self.discussion.sending = false;
+        self.discussion.ts_post_status = "sent";
+        self.discussion.ts_post_seq = self.discussion.ts_post_seq.saturating_add(1);
         if plan.close {
             self.close_comment(false);
         }
@@ -1231,5 +1301,188 @@ impl App {
             _ => return,
         }
         self.invalidate()
+    }
+
+    pub(super) fn ts_open_thread(
+        &mut self,
+        root_rpid: u64,
+        highlight_rpid: Option<u64>,
+    ) {
+        let Some(root_item) = crate::projections::discussion::find_comment_by_rpid(
+            &self.screen.page,
+            self.discussion.thread.as_ref().map(Replies::root),
+            self.discussion
+                .thread
+                .as_ref()
+                .map_or(&[][..], |t| rows(&t.page)),
+            root_rpid,
+        )
+        .cloned()
+        .or_else(|| {
+            self.discussion
+                .focused
+                .as_ref()
+                .and_then(|f| f.root.clone())
+                .filter(|r| r["rpid"].as_u64() == Some(root_rpid))
+        }) else {
+            return;
+        };
+        let mut target = if self.screen.page.extra["comments"]["oidStr"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            json!({
+                "oidStr": self.screen.page.extra["comments"]["oidStr"],
+                "replyType": self.screen.page.extra["comments"]["replyType"].as_u64().unwrap_or(1).max(1),
+            })
+        } else if self.screen.page.extra["article"].is_object() {
+            let article = &self.screen.page.extra["article"];
+            let oid = article["commentIdStr"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| article["id"].as_str())
+                .unwrap_or_default();
+            json!({
+                "oidStr": oid,
+                "replyType": article["commentType"].as_u64().unwrap_or(17).max(1),
+            })
+        } else {
+            let p = &self.screen.route.params;
+            let oid = p["oidStr"]
+                .as_str()
+                .or_else(|| p["commentIdStr"].as_str())
+                .or_else(|| p["dynamicId"].as_str())
+                .unwrap_or_default();
+            json!({
+                "oidStr": oid,
+                "replyType": p["replyType"].as_u64().or_else(|| p["commentType"].as_u64()).unwrap_or(17).max(1),
+            })
+        };
+        target["root"] = json!(root_rpid);
+        if let Some(hl) = highlight_rpid
+            && let Some(f) = self.discussion.focused.as_mut()
+            && f.root_rpid == root_rpid
+        {
+            f.target_rpid = hl;
+        }
+        let v = json!({
+            "payload": target,
+            "original": root_item,
+        });
+        let Some(OpenThread {
+            root,
+            visible,
+            request,
+        }) = self.composer_plan(json!({ "type": "thread", "address": address(&v) }))
+        else {
+            return;
+        };
+        if root != root_rpid.to_string() {
+            self.thread_back();
+            return;
+        }
+        self.discussion.visible = visible;
+        self.discussion.thread = Some(Replies {
+            target,
+            original: root_item,
+            ..Default::default()
+        });
+        self.focus = None;
+        self.hover = None;
+        self.start_reply_read(false, false, request);
+    }
+
+    pub(super) fn ts_request_replies(&mut self, append: bool) {
+        self.request_replies(append);
+    }
+
+    pub(super) fn ts_load_emotes(&mut self) {
+        self.load_emotes();
+    }
+
+    pub(super) fn ts_post_comment(
+        &mut self,
+        mut target: Value,
+        message: String,
+        root_rpid: Option<u64>,
+        parent_rpid: Option<u64>,
+    ) {
+        if self.discussion.sending || self.mutation.is_some() {
+            return;
+        }
+        let trimmed = message.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(root) = root_rpid.filter(|&v| v > 0) {
+            target["root"] = json!(root);
+        }
+        if let Some(parent) = parent_rpid.filter(|&v| v > 0) {
+            target["parent"] = json!(parent);
+        }
+        let final_message = if let (Some(root), Some(parent)) = (root_rpid, parent_rpid)
+            && root > 0
+            && parent > 0
+            && root != parent
+        {
+            let parent_name = crate::projections::discussion::find_comment_by_rpid(
+                &self.screen.page,
+                self.discussion.thread.as_ref().map(Replies::root),
+                self.discussion
+                    .thread
+                    .as_ref()
+                    .map_or(&[][..], |t| rows(&t.page)),
+                parent,
+            )
+            .map(|item| s(&item["memberName"]).to_owned())
+            .filter(|n| !n.is_empty());
+            match parent_name {
+                Some(name) if !trimmed.starts_with(&format!("回复 @{name}")) => {
+                    format!("回复 @{name}：{trimmed}")
+                }
+                _ => trimmed.to_owned(),
+            }
+        } else {
+            trimmed.to_owned()
+        };
+        target["message"] = json!(final_message);
+        self.discussion.sending = true;
+        self.discussion.failed = false;
+        self.discussion.ts_post_status = "sending";
+        self.mutate("comments.post", target);
+    }
+
+    pub(super) fn ts_record_recent_emote(&mut self, text: &str) {
+        let token = text.trim();
+        if token.is_empty() {
+            return;
+        }
+        let matched = self
+            .discussion
+            .emotes
+            .packages
+            .iter()
+            .flat_map(|pkg| pkg["emotes"].as_array().into_iter().flatten())
+            .chain(self.discussion.emotes.recent.iter())
+            .find(|item| s(&item["text"]) == token)
+            .cloned();
+        let Some(v) = matched else {
+            return;
+        };
+        let recent = &self.discussion.emotes.recent;
+        let input = json!({
+            "type": "recent",
+            "size": recent.len(),
+            "match": recent.iter().position(|i| s(&i["text"]) == token),
+        });
+        let Some(indices) = self.social::<Vec<usize>>(input) else {
+            return;
+        };
+        let e = &mut self.discussion.emotes;
+        e.used.insert(token.to_owned(), v.clone());
+        let mut items = vec![v];
+        items.extend(indices.into_iter().filter_map(|i| e.recent.get(i).cloned()));
+        e.recent = items;
+        self.invalidate();
     }
 }

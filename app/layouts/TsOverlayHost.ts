@@ -52,7 +52,7 @@ export interface TsOverlayHostProps {
 export interface TsOverlayHostHandle {
   readonly node: LimChild;
   readonly isOpen: () => boolean;
-  readonly activeKind: () => 'menu' | 'confirm' | 'input' | null;
+  readonly activeKind: () => 'menu' | 'confirm' | 'input' | 'composer' | null;
   readonly active: () => boolean;
   readonly isClosing: () => boolean;
   readonly modalRoot: () => NodeHandle | null;
@@ -67,6 +67,7 @@ const EMPTY_ITEMS: readonly MenuItemSpec[] = Object.freeze([]);
 
 type ActiveMenuOverlay = Extract<ActiveTsOverlay, { readonly kind: 'menu' }>;
 type ActiveDialogOverlay = Extract<ActiveTsOverlay, { readonly kind: 'confirm' | 'input' }>;
+type ActiveComposerOverlay = Extract<ActiveTsOverlay, { readonly kind: 'composer' }>;
 
 export function TsOverlayHost(scope: Scope, props: TsOverlayHostProps): TsOverlayHostHandle {
   const t = taffy();
@@ -91,11 +92,18 @@ export function TsOverlayHost(scope: Scope, props: TsOverlayHostProps): TsOverla
     return prev ?? null;
   });
 
+  const frozenComposer = computed<ActiveComposerOverlay | null>((prev) => {
+    const cur = props.store.active();
+    if (cur !== null && cur.kind === 'composer') return cur;
+    return prev ?? null;
+  });
+
   const menuOpen = computed<boolean>(() => props.store.activeKind() === 'menu');
   const dialogOpen = computed<boolean>(() => {
     const k = props.store.activeKind();
     return k === 'confirm' || k === 'input';
   });
+  const composerOpen = computed<boolean>(() => props.store.activeKind() === 'composer');
 
   // Local input draft & validation error for the active input modal.
   const inputDraftSig = signal('');
@@ -122,6 +130,7 @@ export function TsOverlayHost(scope: Scope, props: TsOverlayHostProps): TsOverla
 
   let menuRootNode: NodeHandle | null = null;
   let dialogRootNode: NodeHandle | null = null;
+  let composerRootNode: NodeHandle | null = null;
 
   const menuViewport = computed<RectBox>(() => {
     const safe = props.safeArea();
@@ -361,6 +370,42 @@ export function TsOverlayHost(scope: Scope, props: TsOverlayHostProps): TsOverla
     },
   });
 
+  const composerSheet = ModalSheet(scope, {
+    open: composerOpen,
+    variant: () => 'bottom-sheet',
+    presentationKey: () => frozenComposer()?.id ?? 0,
+    sheetWidth: () => {
+      const w = props.width();
+      const maxW = frozenComposer()?.maxWidth ?? 640;
+      return w <= 680 ? w : Math.min(w - 32, maxW);
+    },
+    sheetHeight: () => {
+      const h = props.height();
+      const maxH = frozenComposer()?.maxHeight ?? 520;
+      return Math.min(h * 0.86, maxH);
+    },
+    viewportWidth: props.width,
+    viewportHeight: props.height,
+    palette,
+    reduced: forceImmediateReduced,
+    interactions: props.interactions,
+    showScrim: () => true,
+    zIndex: 92,
+    onDismiss: () => {
+      props.store.dismiss(false);
+    },
+    children: (_composerScope) =>
+      Show({
+        when: () => frozenComposer(),
+        children: (innerScope, specAcc) =>
+          untrack(() =>
+            specAcc().render(innerScope, () => {
+              props.store.dismiss(false);
+            }),
+          ),
+      }),
+  });
+
   const menuContainer = LimNode(
     {
       style: fixed(screen),
@@ -395,7 +440,24 @@ export function TsOverlayHost(scope: Scope, props: TsOverlayHostProps): TsOverla
     dialogSheet.node,
   );
 
-  const node: LimChild = [menuContainer, dialogContainer];
+  const composerContainer = LimNode(
+    {
+      style: fixed(screen),
+      visual: () => ({
+        hit: composerOpen() ? HitMode.PassThroughSelf : HitMode.IgnoreSubtree,
+        zIndex: 92,
+      }),
+      onMountNode: (node) => {
+        composerRootNode = node;
+      },
+      onUnmountNode: () => {
+        composerRootNode = null;
+      },
+    },
+    composerSheet.node,
+  );
+
+  const node: LimChild = [menuContainer, dialogContainer, composerContainer];
 
   const handleKey = (key: MenuKey): boolean => {
     const kind = untrack(props.store.activeKind);
@@ -416,12 +478,13 @@ export function TsOverlayHost(scope: Scope, props: TsOverlayHostProps): TsOverla
     node,
     isOpen: () => untrack(props.store.isOpen),
     activeKind: () => untrack(props.store.activeKind),
-    active: () => menu.active() || dialogSheet.active(),
-    isClosing: () => menu.isClosing() || dialogSheet.isClosing(),
+    active: () => menu.active() || dialogSheet.active() || composerSheet.active(),
+    isClosing: () => menu.isClosing() || dialogSheet.isClosing() || composerSheet.isClosing(),
     modalRoot: () => {
       const kind = untrack(props.store.activeKind);
       if (kind === 'menu') return menuRootNode;
       if (kind === 'confirm' || kind === 'input') return dialogRootNode;
+      if (kind === 'composer') return composerRootNode;
       return null;
     },
     handleKey,

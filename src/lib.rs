@@ -43,10 +43,9 @@ mod extension_controller;
 mod extension_panel;
 mod extensions;
 mod live_chat;
+mod live_ui;
 mod plugin_support;
 mod projections;
-mod social_ui;
-mod tile_menu;
 
 /// Use the same contrast and gamma as the original Chromium raster surfaces.
 pub fn surface_props() -> skia_safe::SurfaceProps {

@@ -6,6 +6,26 @@ use crate::bindings::Program;
 use serde::Deserialize;
 use std::{collections::HashMap, rc::Rc};
 
+pub(crate) fn sheet_widget(route: &Route) -> Option<&'static str> {
+    crate::bindings::routes::ROUTE_SHEETS
+        .iter()
+        .find_map(|&(name, widget, tabs)| {
+            (route.name == name
+                && (tabs.is_empty()
+                    || route.params["standalone"] != true
+                        && tabs.contains(&route.params["tab"].as_str().unwrap_or_default().trim())))
+            .then_some(widget)
+        })
+}
+
+pub(crate) fn is_drawer(route: &Route) -> bool {
+    sheet_widget(route).is_some()
+}
+
+pub(crate) fn is_gallery(route: &Route) -> bool {
+    sheet_widget(route) == Some("lightbox")
+}
+
 pub(super) fn identity(route: &Route) -> Value {
     const PARAMS: &[&str] = &[
         "literal",

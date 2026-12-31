@@ -210,7 +210,10 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
     });
     sheets = RouteSheets(scope, {
       dark: ui.dark,
+      reduced: ui.reduced,
+      safeArea: chromeStore.safeInsets,
       interactions: interactions.registry,
+      stores: selectors.stores,
     });
     legacyOverlay = LegacyOverlayHost(scope, {
       state: legacyOverlayState,
@@ -511,7 +514,6 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       },
       chrome: layers.get('chrome'),
       underlay: layers.get('underlay'),
-      sheets: sheets.bindings(),
       sheetSlots: sheets.slots(),
       sheetMotionMeta: sheets.sheetMotionMeta(),
       overlay: layers.get('overlay'),

@@ -50,7 +50,9 @@ test('primary dock, page insets and mini player locations retain distinct rules'
         'player',
         'detail',
         'dynamic',
+        'article',
         'comments',
+        'image',
         'search',
       ].includes(name),
     );

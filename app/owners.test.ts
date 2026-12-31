@@ -347,14 +347,14 @@ test('page actions belong to a mounted instance and expire with their account', 
   nav({
     op: 'change',
     from: { name: 'detail', params: {} },
-    to: { name: 'space', params: { mid: '1' } },
+    to: { name: 'live', params: { roomId: '1' } },
   });
   expect(dispatch(detail, section)).toBeNull();
   nav({ op: 'push', from: { name: 'detail', params: {} } });
   nav({ op: 'lifecycle', step: 'cancel', generation: detail });
-  const spaceGen = start('space', { mid: '1' });
-  const spaceBio = { kind: 'bio', open: true };
-  expect(dispatch(spaceGen, spaceBio)).toEqual({ page: { _bio: true } });
+  const liveGen = start('live', { roomId: '1' });
+  const liveDesc = { kind: 'description', open: true };
+  expect(dispatch(liveGen, liveDesc)).toEqual({ page: {} });
   expect(dispatch(detail, section)).toBeNull();
   for (const auth of [bob, alice]) {
     call('session', {
@@ -363,28 +363,28 @@ test('page actions belong to a mounted instance and expire with their account', 
       auth,
       settings: {},
     });
-    const current = start('space', { mid: '1' });
+    const current = start('live', { roomId: '1' });
     expect(nav({ op: 'readView' })).toEqual({});
-    expect(dispatch(spaceGen, spaceBio)).toBeNull();
-    expect(dispatch(current, spaceBio)).toEqual({ page: { _bio: true } });
+    expect(dispatch(liveGen, liveDesc)).toBeNull();
+    expect(dispatch(current, liveDesc)).toEqual({ page: {} });
   }
 });
 
-test('same route name cannot transfer video or space controls to a new identity', () => {
+test('same route name cannot transfer video or live controls to a new identity', () => {
   const call = mount();
   const mountPage = (name: string, params: object) =>
     call('navigation', { op: 'lifecycle', step: 'select', route: { name, params } }).generation;
   const action = (generation: number, intent: object) =>
     call('navigation', { op: 'intent', generation, intent });
   const view = () => call('navigation', { op: 'readView' });
-  const spaceA = mountPage('space', { mid: '100' });
-  const spaceBio = { kind: 'bio', open: true };
-  expect(action(spaceA, spaceBio).page._bio).toBe(true);
-  mountPage('space', { mid: '200' });
+  const liveA = mountPage('live', { roomId: '100' });
+  const liveDesc = { kind: 'description', open: true };
+  expect(action(liveA, liveDesc)).toEqual({ page: {} });
+  mountPage('live', { roomId: '200' });
   expect(view()).toEqual({});
   mountPage('image', {});
-  expect(action(spaceA, spaceBio)).toBeNull();
-  mountPage('space', { mid: '100' });
+  expect(action(liveA, liveDesc)).toBeNull();
+  mountPage('live', { roomId: '100' });
   expect(view()).toEqual({});
   const video = mountPage('detail', { videoId: 'BV1' });
   expect(action(video, { kind: 'descriptionOpen', value: true }).page.descriptionOpen).toBe(true);
@@ -394,7 +394,7 @@ test('same route name cannot transfer video or space controls to a new identity'
   expect(view()).toEqual({});
 });
 
-test('migrated M0-M4 pure-TS routes are absent from legacy plans/compose and expose nativePageMeta', () => {
+test('migrated M0-M5 pure-TS routes are absent from legacy plans/compose and expose nativePageMeta', () => {
   const migrated = [
     'home',
     'ranking',
@@ -409,7 +409,16 @@ test('migrated M0-M4 pure-TS routes are absent from legacy plans/compose and exp
     'downloads',
     'plugins',
     'plugin',
+    'following',
+    'space',
+    'collection',
+    'groups',
+    'dynamic',
+    'article',
+    'comments',
+    'image',
   ] as const;
+  expect(Object.keys(plans).sort()).toEqual(['detail', 'live', 'player']);
   for (const route of migrated) {
     expect(isNativePage(route)).toBe(true);
     expect(plans[route]).toBeUndefined();

@@ -421,8 +421,8 @@ async fn detail_cover_is_independent_of_optional_panels_and_settings() {
     // This particular fixture already belongs to Watch Later. The visible
     // action must remove it first. A second menu should now offer Add.
     for expected in ["watchLater.remove", "watchLater.add"] {
-        let state = crate::tile_menu::state(&host, item).await;
-        let button = crate::tile_menu::later_button(
+        let state = crate::projections::card_facts::state(&host, item).await;
+        let button = crate::app::detail_later_button(
             &crate::script::Script::new().unwrap().program(),
             item,
             Some(&state),
@@ -433,7 +433,7 @@ async fn detail_cover_is_independent_of_optional_panels_and_settings() {
         };
         assert_eq!(*method, expected);
         execute(&host, &button.action).await;
-        crate::tile_menu::changed(&host, method, payload);
+        crate::projections::card_facts::changed(&host, method, payload);
     }
     // The video has a season. Enter the part tab before resolving its third row.
     assert!(hits.iter().any(|a|matches!(a,Action::Run("ui.control",p) if p["kind"]=="episodeTab"&&p["tab"]=="parts")),"{hits:?}");
@@ -569,28 +569,48 @@ async fn comments_keep_full_dynamic_ids_and_reply_thread_targets() {
     run(&host, method, merge(payload, json!({"message":"测试回复"})))
         .await
         .unwrap();
-    let feed = load(&host, &Route::new("following", json!({"feedType":"all"})))
-        .await
-        .unwrap();
-    let actions =
-        crate::watch::widget_targets(&feed, &Route::new("following", json!({"feedType":"all"})));
-    let entry = actions
+    let feed_route = Route::new("following", json!({"feedType":"all"}));
+    let feed = load(&host, &feed_route).await.unwrap();
+    let dyn_with_45 = items(&feed.extra["dynamics"])
         .iter()
-        .find_map(|a| match a {
-            Action::Go(r) if r.name == "comments" && r.params["commentCount"] == 45 => Some(r),
-            _ => None,
-        })
+        .find(|d| d["commentCount"] == 45)
         .expect("评论 45");
+    let dyn_id = dyn_with_45["id"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| dyn_with_45["id"].to_string());
+    let Action::Go(entry) = crate::projections::following::resolve_following_action(
+        &crate::bindings::ui_intents::FollowingActionOp::DynamicCard(
+            crate::bindings::ui_intents::DynamicCardOp::OpenDynamicComments { dynamic_id: dyn_id },
+        ),
+        &feed_route,
+        &feed,
+        &feed.extra["auth"],
+    ) else {
+        panic!("expected comments route for 评论 45");
+    };
+    assert_eq!(entry.name, "comments");
     assert_eq!(entry.params["oidStr"], "1029384756192837466");
-    let comments = load(&host, entry).await.unwrap();
+    let comments = load(&host, &entry).await.unwrap();
     assert_eq!(comments.extra["comments"]["replyType"], 17);
-    let actions = crate::watch::widget_targets(&comments, entry);
-    let like = actions
-        .iter()
-        .find(|a| matches!(a, Action::Run("comments.like", _)))
-        .unwrap();
-    assert!(matches!(like,Action::Run("comments.like",v) if v["oidStr"]=="1029384756192837466"));
-    execute(&host, like).await;
+    let first_rpid = num(&comments.extra["comments"]["items"][0]["rpid"]);
+    let crate::projections::discussion::DiscussionHostCommand::Action(like) =
+        crate::projections::discussion::resolve_discussion_action(
+            &crate::bindings::ui_intents::DiscussionActionOp::ToggleLike {
+                rpid: first_rpid,
+                liked: true,
+            },
+            &entry,
+            &comments,
+            &json!({"status": "authenticated", "user": {"id": 1}}),
+            None,
+            &[],
+        )
+    else {
+        panic!("expected comments.like action");
+    };
+    assert!(matches!(&like, Action::Run("comments.like", v) if v["oidStr"] == "1029384756192837466"));
+    execute(&host, &like).await;
     let disabled = Route::new("comments", json!({"oidStr":"120002","replyType":17}));
     assert!(
         load(&host, &disabled)
@@ -603,35 +623,62 @@ async fn comments_keep_full_dynamic_ids_and_reply_thread_targets() {
 #[tokio::test]
 async fn dynamic_articles_profiles_live_and_collections_are_navigable() {
     let (_dir, host) = fixture().await;
-    let feed = load(
-        &host,
-        &Route::new("following", json!({"feedType":"all","hostMid":"19001"})),
-    )
-    .await
-    .unwrap();
-    let actions = crate::watch::widget_targets(
-        &feed,
-        &Route::new("following", json!({"feedType":"all","hostMid":"19001"})),
-    );
-    let full = actions
+    let feed_route = Route::new("following", json!({"feedType":"all","hostMid":"19001"}));
+    let feed = load(&host, &feed_route).await.unwrap();
+    let auth = json!({"status": "authenticated", "user": {"id": 1}});
+    let full = items(&feed.extra["dynamics"])
         .iter()
-        .find_map(|a| match a {
-            Action::Go(r) if r.name == "dynamic" => Some(r),
-            _ => None,
+        .find_map(|d| {
+            let id = d["id"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| d["id"].to_string());
+            match crate::projections::following::resolve_following_action(
+                &crate::bindings::ui_intents::FollowingActionOp::DynamicCard(
+                    crate::bindings::ui_intents::DynamicCardOp::OpenDynamic { dynamic_id: id },
+                ),
+                &feed_route,
+                &feed,
+                &auth,
+            ) {
+                Action::Go(r) if matches!(r.name, "dynamic" | "article") => Some(r),
+                _ => None,
+            }
         })
         .expect("阅读全文");
-    let article = load(&host, full).await.unwrap();
-    let pictures = crate::watch::widget_targets(&article, full);
-    assert!(
-        pictures.iter().any(
-            |a| matches!(a,Action::Go(r) if r.name=="image" && !s(&r.params["url"]).is_empty())
-        )
+    let article = load(&host, &full).await.unwrap();
+    let pic_action = crate::projections::dynamic::resolve_dynamic_action(
+        &crate::bindings::ui_intents::DynamicActionOp::OpenImage {
+            index: 0,
+            orig: false,
+        },
+        &full,
+        &article,
+        &auth,
     );
-    assert!(
-        actions.iter().any(
-            |a| matches!(a,Action::Go(r) if r.name=="detail" && r.params["videoId"]=="ep216794")
+    assert!(matches!(pic_action, Action::Go(r) if r.name == "image" && !s(&r.params["url"]).is_empty()));
+    let has_pgc = items(&feed.extra["dynamics"]).iter().any(|d| {
+        let id = d["id"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| d["id"].to_string());
+        matches!(
+            crate::projections::following::resolve_following_action(
+                &crate::bindings::ui_intents::FollowingActionOp::DynamicCard(
+                    crate::bindings::ui_intents::DynamicCardOp::OpenDynamicAttachment {
+                        dynamic_id: id,
+                        attachment_index: 0,
+                        orig: false,
+                    },
+                ),
+                &feed_route,
+                &feed,
+                &auth,
+            ),
+            Action::Go(r) if r.name == "detail" && r.params["videoId"] == "ep216794"
         )
-    );
+    });
+    assert!(has_pgc);
     let live = load(
         &host,
         &Route::new("live", json!({"parentAreaId":2,"areaId":86})),
@@ -661,31 +708,26 @@ async fn dynamic_articles_profiles_live_and_collections_are_navigable() {
             ..
         }
     ));
-    let space = load(
-        &host,
-        &Route::new("space", json!({"mid":10001,"tab":"collections"})),
-    )
-    .await
-    .unwrap();
     let space_route = Route::new("space", json!({"mid":10001,"tab":"collections"}));
-    let targets = crate::watch::widget_targets(&space, &space_route);
-    let collection = targets
-        .iter()
-        .find_map(|a| match a {
-            Action::Go(r) if r.name == "collection" => Some(r),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(cards(&load(&host, collection).await.unwrap()).len(), 3);
-    let blocked = targets
-        .iter()
-        .find_map(|a| match a {
-            Action::Replace(r) if r.name == "space" && r.params["tab"] == "videos" => {
-                Some(r.clone())
-            }
-            _ => None,
-        })
-        .expect("投稿");
+    let space = load(&host, &space_route).await.unwrap();
+    let Action::Go(collection) = crate::projections::space::resolve_space_action(
+        &crate::bindings::ui_intents::SpaceActionOp::OpenFolder { index: 0 },
+        &space_route,
+        &space,
+        &auth,
+    ) else {
+        panic!("expected collection route");
+    };
+    assert_eq!(collection.name, "collection");
+    assert_eq!(cards(&load(&host, &collection).await.unwrap()).len(), 3);
+    let Action::Replace(blocked) = crate::projections::space::resolve_space_action(
+        &crate::bindings::ui_intents::SpaceActionOp::SelectTab { tab: "videos" },
+        &space_route,
+        &space,
+        &auth,
+    ) else {
+        panic!("expected space videos tab");
+    };
     assert_eq!(blocked.params["mid"], 10001);
     run(
         &host,
@@ -695,19 +737,30 @@ async fn dynamic_articles_profiles_live_and_collections_are_navigable() {
     .await
     .unwrap();
     let creator = load(&host, &blocked).await.unwrap();
-    let controls = crate::watch::widget_targets(&creator, &blocked);
+    let unblock = crate::projections::space::resolve_space_action(
+        &crate::bindings::ui_intents::SpaceActionOp::ToggleBlock {
+            mid: "10001".into(),
+            block: false,
+        },
+        &blocked,
+        &creator,
+        &auth,
+    );
     assert!(
-        controls
-            .iter()
-            .any(|a| matches!(a,Action::Run("blocklist.removeUp",v) if v["mid"]==10001)),
+        matches!(unblock, Action::Run("blocklist.removeUp", v) if v["mid"] == 10001),
         "取消屏蔽"
     );
     let stale = Route::new("space", json!({"mid":10002,"tab":"videos"}));
-    assert!(
-        !crate::watch::widget_targets(&creator, &stale)
-            .iter()
-            .any(|a| matches!(a, Action::Run("blocklist.removeUp", _)))
+    let stale_unblock = crate::projections::space::resolve_space_action(
+        &crate::bindings::ui_intents::SpaceActionOp::ToggleBlock {
+            mid: "10001".into(),
+            block: false,
+        },
+        &stale,
+        &creator,
+        &auth,
     );
+    assert_eq!(stale_unblock, Action::None);
     call(
         &host,
         "blocklist.addKeyword",
@@ -803,95 +856,83 @@ async fn hidden_results_keep_source_totals_and_next_page() {
 
 #[tokio::test]
 async fn follow_groups_preserve_special_ids_and_protect_system_groups() {
+    use crate::bindings::ui_intents::GroupsActionOp;
+    use crate::projections::groups::resolve_groups_action;
+
     let (_dir, host) = fixture().await;
-    let initial = load(&host, &Route::root("groups")).await.unwrap();
-    use crate::watch::{widget_targets, widget_targets_after};
-    let actions = widget_targets(&initial, &Route::root("groups"));
-    let all: Vec<_> = items(&initial.extra["groups"])
+    let root_route = Route::root("groups");
+    let initial = load(&host, &root_route).await.unwrap();
+    let all: Vec<Route> = items(&initial.extra["groups"])
         .iter()
         .map(|tag| {
-            actions
-                .iter()
-                .find_map(|a| match a {
-                    Action::Go(r) if r.name == "groups" && r.params["tagId"] == tag["tagId"] => {
-                        Some(r)
-                    }
-                    _ => None,
-                })
-                .expect("分组入口")
+            let tag_id = tag["tagId"].as_i64().unwrap();
+            let Action::Go(r) =
+                resolve_groups_action(&GroupsActionOp::OpenGroup { tag_id }, &root_route, &initial)
+            else {
+                panic!("expected groups route for {tag_id}");
+            };
+            assert_eq!(r.name, "groups");
+            assert_eq!(r.params["tagId"], tag["tagId"]);
+            r
         })
         .collect();
     assert_eq!(all.len(), 3);
-    let deletes: Vec<_> = actions
-        .iter()
-        .filter_map(|a| match a {
-            Action::Confirm(_, inner) => match inner.as_ref() {
-                Action::Run("relation.deleteTag", v) => Some(&v["tagId"]),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect();
-    assert_eq!(deletes, [&json!(101)]);
-    let mut special = load(&host, all[0]).await.unwrap();
-    assert_eq!(special.extra["items"][0]["mid"], "10001");
-    special.extra["auth"] =
-        call(&host, "app.getCoreSnapshot", json!({})).await.unwrap()["auth"].clone();
-    let actions = widget_targets(&special, all[0]);
-    let assign = actions
-        .iter()
-        .find_map(|a| match a {
-            Action::Go(r) if r.name == "groups" && num(&r.params["mid"]) == 10001 => Some(r),
-            _ => None,
-        })
-        .expect("设置分组");
-    let selected = load(&host, assign).await.unwrap();
-    assert_eq!(selected.extra["tagIds"], json!([-10, 101]));
-    fn toggle(actions: &[Action], id: i64) -> &Action {
-        actions.iter().find(|a|matches!(a,Action::Run("ui.control",v) if v["kind"]=="tagSelection"&&v["id"]==id.to_string())).expect("local group checkbox")
+    // System groups (tagId <= 0) must be protected from delete/rename.
+    let mut allowed_deletes = Vec::new();
+    for tag in items(&initial.extra["groups"]) {
+        let tag_id = tag["tagId"].as_i64().unwrap();
+        if let Action::Run("relation.deleteTag", v) =
+            resolve_groups_action(&GroupsActionOp::DeleteGroup { tag_id }, &root_route, &initial)
+        {
+            allowed_deletes.push(v["tagId"].clone());
+        }
     }
-    let actions = widget_targets(&selected, assign);
-    // Use the actual control in a single projection; no route replacement or RPC.
-    let target = items(&selected.extra["groups"])
-        .iter()
-        .find(|v| v["name"] == "音乐现场")
-        .unwrap();
-    let choice = toggle(&actions, target["tagId"].as_i64().unwrap());
-    let toggled = widget_targets_after(&selected, assign, &[choice]);
-    let cancel = Action::Run("ui.control", json!({"kind":"tagSelection","id":null}));
-    assert!(toggled.contains(&cancel));
-    let original = widget_targets_after(&selected, assign, &[choice, &cancel]);
-    assert!(
-        !original
-            .iter()
-            .any(|a| matches!(a, Action::Run("relation.setUserTags", _)))
+    assert_eq!(allowed_deletes, vec![json!(101)]);
+    let special = load(&host, &all[0]).await.unwrap();
+    assert_eq!(special.extra["items"][0]["mid"], "10001");
+    let Action::Go(assign) = resolve_groups_action(
+        &GroupsActionOp::OpenAssign {
+            mid: "10001".into(),
+        },
+        &all[0],
+        &special,
+    ) else {
+        panic!("expected assign route");
+    };
+    let selected = load(&host, &assign).await.unwrap();
+    assert_eq!(selected.extra["tagIds"], json!([-10, 101]));
+    let save = resolve_groups_action(
+        &GroupsActionOp::SetUserTags {
+            fid: "10001".into(),
+            tag_ids: vec![-10],
+        },
+        &assign,
+        &selected,
     );
-    let save=toggled.iter().find(|a|matches!(a,Action::Run("relation.setUserTags",p) if p["tagIds"]==json!([-10])&&p["fid"]==10001)).expect("保存");
-    execute(&host, save).await;
-    let updated = load(&host, assign).await.unwrap();
+    assert!(matches!(&save, Action::Run("relation.setUserTags", p) if p["tagIds"] == json!([-10]) && p["fid"] == 10001));
+    execute(&host, &save).await;
+    let updated = load(&host, &assign).await.unwrap();
     assert_eq!(updated.extra["tagIds"], json!([-10]));
-    let actions = widget_targets(&updated, assign);
-    let default = items(&updated.extra["groups"])
-        .iter()
-        .find(|v| v["name"] == "默认分组")
-        .unwrap();
-    let choice = toggle(&actions, default["tagId"].as_i64().unwrap());
-    let reset = widget_targets_after(&updated, assign, &[choice]);
-    let save = reset
-        .iter()
-        .find(|a| matches!(a,Action::Run("relation.setUserTags",p) if p["tagIds"]==json!([0])))
-        .unwrap();
-    execute(&host, save).await;
+    let save = resolve_groups_action(
+        &GroupsActionOp::SetUserTags {
+            fid: "10001".into(),
+            tag_ids: vec![0],
+        },
+        &assign,
+        &updated,
+    );
+    assert!(matches!(&save, Action::Run("relation.setUserTags", p) if p["tagIds"] == json!([0])));
+    execute(&host, &save).await;
     assert_eq!(
-        load(&host, assign).await.unwrap().extra["tagIds"],
+        load(&host, &assign).await.unwrap().extra["tagIds"],
         json!([0])
     );
-    let members = load(&host, all[1]).await.unwrap();
+    let members = load(&host, &all[1]).await.unwrap();
     assert_eq!(items(&members.extra["items"]).len(), 2);
     run(&host, "relation.createTag", json!({"name":"我的分组"}))
         .await
         .unwrap();
-    let changed = load(&host, &Route::root("groups")).await.unwrap();
+    let changed = load(&host, &root_route).await.unwrap();
     let id = &changed.extra["groups"][3]["tagId"];
     run(
         &host,
@@ -1230,14 +1271,27 @@ async fn social_feed_categories_and_profile_reuse_use_the_production_owner() {
         .map(|v| s(&v["kind"]))
         .collect();
     assert_eq!(kinds, ["draw", "word"]);
-    let actions = crate::watch::widget_targets(&feed, &draw);
-    let album = actions
+    let dyn_with_19 = items(&feed.extra["dynamics"])
         .iter()
-        .find_map(|a| match a {
-            Action::Go(r) if r.name == "comments" && r.params["commentCount"] == 19 => Some(r),
-            _ => None,
-        })
+        .find(|d| d["commentCount"] == 19)
         .expect("评论 19");
+    let dyn_id_19 = dyn_with_19["id"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| dyn_with_19["id"].to_string());
+    let Action::Go(album) = crate::projections::following::resolve_following_action(
+        &crate::bindings::ui_intents::FollowingActionOp::DynamicCard(
+            crate::bindings::ui_intents::DynamicCardOp::OpenDynamicComments {
+                dynamic_id: dyn_id_19,
+            },
+        ),
+        &draw,
+        &feed,
+        &json!({"status": "authenticated", "user": {"id": 1}}),
+    ) else {
+        panic!("expected comments route for 评论 19");
+    };
+    assert_eq!(album.name, "comments");
     assert_eq!(
         album.params,
         json!({"replyType":11,"oidStr":"300011","authorMid":feed.extra["dynamics"][0]["authorMid"],"commentCount":19})

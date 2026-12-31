@@ -379,6 +379,20 @@ impl ParagraphLayout {
             .collect()
     }
 
+    /// Returns laid-out bounding boxes `[left, top, right, bottom]` for inline placeholders in
+    /// insertion order (`SkParagraph::get_rects_for_placeholders`).
+    ///
+    /// Uses [`Self::committed_width`] if laid out (or the last committed / measured width),
+    /// lazily laying out at an unbounded finite width if the paragraph has never been laid out.
+    pub fn placeholder_rects(&mut self) -> Vec<[f32; 4]> {
+        self.ensure_laid_out();
+        self.paragraph
+            .get_rects_for_placeholders()
+            .into_iter()
+            .map(|tb| [tb.rect.left, tb.rect.top, tb.rect.right, tb.rect.bottom])
+            .collect()
+    }
+
     /// Returns the first and last visual selection boxes `([left, top, right, bottom], [left, top, right, bottom])`
     /// for the UTF-16 range between `start_utf16` and `end_utf16` (matching Flutter's
     /// `RenderEditable.getEndpointsForSelection`), or `None` when the range is empty.
@@ -1127,5 +1141,49 @@ mod tests {
         assert_eq!(short.line_count(), 1);
         assert_eq!(m_short.line_count, 1);
         assert!(!short.did_exceed_max_lines());
+    }
+
+    #[test]
+    fn placeholder_rects_match_inserted_inline_boxes() {
+        let mut font_collection = textlayout::FontCollection::new();
+        font_collection.set_default_font_manager(sk::FontMgr::new(), None);
+        let p_style = textlayout::ParagraphStyle::new();
+        let mut t_style = textlayout::TextStyle::new();
+        t_style.set_font_size(16.0);
+        let mut builder = textlayout::ParagraphBuilder::new(&p_style, font_collection);
+        builder.push_style(&t_style);
+        builder.add_text("Hello ");
+        builder.add_placeholder(&textlayout::PlaceholderStyle::new(
+            20.0,
+            20.0,
+            textlayout::PlaceholderAlignment::Middle,
+            textlayout::TextBaseline::Alphabetic,
+            0.0,
+        ));
+        builder.add_text(" world ");
+        builder.add_placeholder(&textlayout::PlaceholderStyle::new(
+            36.0,
+            36.0,
+            textlayout::PlaceholderAlignment::Middle,
+            textlayout::TextBaseline::Alphabetic,
+            0.0,
+        ));
+        let mut layout = ParagraphLayout::new(builder.build());
+        let _ = layout.commit_layout(320.0).expect("commit placeholder paragraph");
+        let rects = layout.placeholder_rects();
+        assert_eq!(rects.len(), 2);
+        assert!(
+            (rects[0][2] - rects[0][0] - 20.0).abs() < 1.0
+                && (rects[0][3] - rects[0][1] - 20.0).abs() < 1.0,
+            "first placeholder box mismatch: {:?}",
+            rects[0]
+        );
+        assert!(
+            (rects[1][2] - rects[1][0] - 36.0).abs() < 1.0
+                && (rects[1][3] - rects[1][1] - 36.0).abs() < 1.0,
+            "second placeholder box mismatch: {:?}",
+            rects[1]
+        );
+        assert!(rects[1][0] > rects[0][2]);
     }
 }

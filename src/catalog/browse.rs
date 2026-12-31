@@ -256,7 +256,7 @@ pub(super) async fn load(
         }
         ("groups", Plan::Groups(mode)) => groups::load(host, route, mode, owner).await,
         ("comments", Plan::Comments(query)) => comments::list(host, route, query, owner).await,
-        ("dynamic", Plan::Other) => social::article(host, route, owner).await,
+        ("dynamic" | "article", Plan::Other) => social::article(host, route, owner).await,
         ("live", Plan::Live(plan)) => live(host, route, plan, owner, resources.areas).await,
         _ => Err("页面与请求不匹配，请重试".into()),
     }

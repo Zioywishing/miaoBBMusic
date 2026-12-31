@@ -255,7 +255,11 @@ impl App {
         }
         if self.modal.is_some()
             || !self.scene.script.ts_overlay_open()
-            || self.scene.script.ts_overlay_kind() != Some(crate::script::TsOverlayKind::Input)
+            || !self
+                .scene
+                .script
+                .ts_overlay_kind()
+                .is_some_and(crate::script::TsOverlayKind::is_text_input)
         {
             return false;
         }

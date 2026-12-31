@@ -39,7 +39,7 @@ fn publication_ts(item: &Value) -> Option<i64> {
     })
 }
 
-pub(super) fn project_feed_card(
+pub(crate) fn project_feed_card(
     index: usize,
     card: &Card,
     ranked: bool,
@@ -159,6 +159,14 @@ pub(crate) fn resolve_card_menu_op(
     let Some(item) = card_menu_item_payload(page, video_id) else {
         return Action::None;
     };
+    resolve_card_menu_op_from_item(op, &item)
+}
+
+pub(crate) fn resolve_card_menu_op_from_item(
+    op: &crate::bindings::ui_intents::CardMenuOp,
+    item: &Value,
+) -> Action {
+    use crate::bindings::ui_intents::CardMenuOp;
     let mid = item["authorId"]
         .as_u64()
         .or_else(|| s(&item["authorId"]).parse().ok())

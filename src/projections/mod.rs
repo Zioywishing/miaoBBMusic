@@ -11,15 +11,24 @@ use serde_json::{Value, json};
 use crate::model::Page;
 
 pub(crate) mod account;
+pub(crate) mod card_facts;
+pub(crate) mod collection;
+pub(crate) mod community;
+pub(crate) mod discussion;
 pub(crate) mod downloads;
+pub(crate) mod dynamic;
 pub(crate) mod favorites;
 pub(crate) mod feed;
+pub(crate) mod following;
+pub(crate) mod groups;
 pub(crate) mod history;
+pub(crate) mod image_viewer;
 pub(crate) mod library;
 pub(crate) mod me;
 pub(crate) mod messages;
 pub(crate) mod search;
 pub(crate) mod settings;
+pub(crate) mod space;
 pub(crate) mod watch_later;
 
 pub(super) fn s(value: &Value) -> &str {

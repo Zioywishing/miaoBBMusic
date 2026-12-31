@@ -228,19 +228,6 @@ impl TabItem {
             ui.hit(r.left, r.top, r.width(), r.height(), action());
         }
     }
-    pub fn label(self, ui: &mut Ui<'_>, text: &str, font: f32, top: f32, margin: f32) {
-        let r = self.rect;
-        ui.text(
-            text,
-            r.left,
-            r.top + top,
-            r.width() - margin,
-            font,
-            self.selected,
-            if self.selected { ui.p.ink } else { ui.p.muted },
-            1,
-        );
-    }
 }
 
 struct RouteEntry {

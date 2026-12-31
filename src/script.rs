@@ -48,6 +48,7 @@ pub(crate) enum TsOverlayKind {
     Menu,
     Confirm,
     Input,
+    Composer,
 }
 
 impl TsOverlayKind {
@@ -56,8 +57,13 @@ impl TsOverlayKind {
             "menu" => Some(Self::Menu),
             "confirm" => Some(Self::Confirm),
             "input" => Some(Self::Input),
+            "composer" => Some(Self::Composer),
             _ => None,
         }
+    }
+
+    pub(crate) fn is_text_input(self) -> bool {
+        matches!(self, Self::Input | Self::Composer)
     }
 }
 
@@ -149,17 +155,7 @@ pub(crate) enum EditorPlacement {
     },
 }
 #[derive(Debug)]
-pub(crate) struct Sheet {
-    pub node: NodeId,
-    pub photo: Option<crate::social_ui::PhotoControls>,
-    pub interactive: bool,
-    pub scrim: bool,
-    pub title: String,
-    pub placeholder: String,
-}
-#[derive(Debug)]
 pub struct Layout {
-    pub(crate) sheets: Vec<Sheet>,
     pub underlay: NodeId,
     pub(crate) editor: Option<EditorPlacement>,
     pub(crate) dialog: Option<Dialog>,
@@ -300,6 +296,7 @@ pub struct Script {
     text_input_store: Rc<RefCell<TextInputAdapterStore>>,
     text_input_bridge: Rc<RefCell<crate::bindings::text_input::ActiveTextFieldBridge>>,
     media_images: Rc<RefCell<crate::bindings::media_image::MediaImageStore>>,
+    gallery_surface: Rc<RefCell<crate::bindings::gallery_surface::GallerySurfaceStore>>,
     extension_panel_host: Rc<RefCell<crate::bindings::extension_panel_host::ExtensionPanelHostStore>>,
     ui_intents: Rc<RefCell<crate::bindings::ui_intents::UiIntentStore>>,
     clock: Instant,
@@ -357,6 +354,9 @@ impl Script {
         ));
         let media_images = Rc::new(RefCell::new(
             crate::bindings::media_image::MediaImageStore::new(),
+        ));
+        let gallery_surface = Rc::new(RefCell::new(
+            crate::bindings::gallery_surface::GallerySurfaceStore::new(),
         ));
         let extension_panel_host = Rc::new(RefCell::new(
             crate::bindings::extension_panel_host::ExtensionPanelHostStore::new(),
@@ -447,6 +447,13 @@ impl Script {
                 )
                 .catch(&ctx)
                 .map_err(|e| anyhow!("install LIM media image: {e}"))?;
+                crate::bindings::gallery_surface::install(
+                    &ctx,
+                    handle.clone(),
+                    Rc::clone(&gallery_surface),
+                )
+                .catch(&ctx)
+                .map_err(|e| anyhow!("install LIM gallery surface: {e}"))?;
                 crate::bindings::extension_panel_host::install(
                     &ctx,
                     handle.clone(),
@@ -490,6 +497,7 @@ impl Script {
             text_input_store,
             text_input_bridge,
             media_images,
+            gallery_surface,
             extension_panel_host,
             ui_intents,
             clock,
@@ -782,6 +790,12 @@ impl Script {
         &self,
     ) -> &Rc<RefCell<crate::bindings::media_image::MediaImageStore>> {
         &self.media_images
+    }
+
+    pub(crate) fn gallery_surface(
+        &self,
+    ) -> &Rc<RefCell<crate::bindings::gallery_surface::GallerySurfaceStore>> {
+        &self.gallery_surface
     }
 
     pub(crate) fn extension_panel_host(
@@ -1239,53 +1253,6 @@ impl Script {
                         .map_err(|e| Exception::throw_message(ctx, &e.to_string()))
                 })
                 .transpose()?;
-            let mounts: Array = result.get("sheets")?;
-            let mut sheets = Vec::with_capacity(mounts.len());
-            let resources = state["sheets"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            if mounts.len() != resources.len() {
-                return Err(Exception::throw_message(ctx, "sheet count mismatch"));
-            }
-            for (index, resource) in resources.iter().enumerate() {
-                let item: Object = mounts.get(index)?;
-                let node = handle
-                    .extract_node_id(&item.get("mount")?)
-                    .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
-                let widget: String = item.get("widget")?;
-                let phase: String = item.get("phase")?;
-                let interactive: bool = item.get("interactive")?;
-                if resource["widget"] != widget
-                    || resource["phase"] != phase
-                    || interactive && !matches!(phase.as_str(), "current" | "enter")
-                {
-                    return Err(Exception::throw_message(ctx, "sheet scope mismatch"));
-                }
-                let photo = item
-                    .get::<_, Option<Object>>("photo")?
-                    .map(|obj| -> rquickjs::Result<_> {
-                        let data = ctx
-                            .json_stringify(obj)?
-                            .ok_or(rquickjs::Error::Unknown)?
-                            .to_string()?;
-                        serde_json::from_str::<crate::social_ui::PhotoControls>(&data).map_err(
-                            |e| Exception::throw_message(ctx, &format!("image controls: {e}")),
-                        )
-                    })
-                    .transpose()?;
-                if photo.is_some() != (widget == "lightbox") {
-                    return Err(Exception::throw_message(ctx, "incorrect gallery binding"));
-                }
-                sheets.push(Sheet {
-                    node,
-                    photo,
-                    interactive,
-                    scrim: item.get("scrim")?,
-                    title: item.get("title")?,
-                    placeholder: item.get("placeholder")?,
-                });
-            }
             let nav_obj: Object = result.get("navInspect")?;
             let nav_inspect = NavInspect {
                 tracking: nav_obj.get("tracking")?,
@@ -1362,7 +1329,6 @@ impl Script {
             let transition_clip_top: f32 = result.get("transitionClipTop").unwrap_or(0.0);
             let layout = Layout {
                 underlay: mount("underlay")?,
-                sheets,
                 editor,
                 dialog,
                 legacy_overlay,
@@ -1467,6 +1433,7 @@ impl Script {
         self.media_images
             .borrow_mut()
             .retain_lease_scopes(&HashSet::new());
+        self.gallery_surface.borrow_mut().clear_bindings();
         self.extension_panel_host.borrow_mut().clear_pictures();
         self.a11y_store.borrow_mut().tree_mut().set_focus(None);
         self.primary_scroll_id.set(None);
@@ -1630,7 +1597,7 @@ mod tests {
         assert!(results.children.is_empty());
 
         // Legacy scrolling page still mounts RetryCard when failed=true and tears it down cleanly.
-        p["route"] = json!("following");
+        p["route"] = json!("live");
         p["failed"] = true.into();
         let failed_legacy = script.present(&mut engine, &p)?;
         let card = failed_legacy.failure.unwrap();
@@ -1653,48 +1620,109 @@ mod tests {
     }
 
     #[test]
-    fn sheet_stack_keeps_the_parent_lease_and_retires_the_outgoing_hit_first() -> Result<()> {
+    fn pure_ts_route_sheets_mount_nested_relations_and_lightbox_cleanly() -> Result<()> {
         let (mut script, mut engine, root, mut state) = scene()?;
-        let mut parent =
-            json!({"widget":"relations","id":"18446744073709551611","phase":"current","own":true});
+        state["sheets"] = json!([]);
+        let _warm = script.update(&mut engine, TEST_VP, root, &state)?;
+        let base_stats = script.resource_stats();
+        let mut parent = json!({
+            "widget": "relations",
+            "id": "18446744073709551611",
+            "phase": "current",
+            "own": true,
+            "spaceData": {
+                "mid": 10001,
+                "isSelf": true,
+                "isAuthenticated": true,
+                "activeTab": "following",
+                "profile": {
+                    "mid": 10001,
+                    "name": "Tester",
+                    "sign": "",
+                    "avatarAsset": null,
+                    "bannerAsset": null,
+                    "followingCount": 2,
+                    "followerCount": 1,
+                    "isFollowed": false,
+                    "isBlocked": false,
+                    "isSelf": true
+                },
+                "profileBlocked": false,
+                "profileError": false,
+                "feedError": false,
+                "privacyHidden": false,
+                "limitedByPrivacy": false,
+                "standalone": false,
+                "relationsKind": "following",
+                "searchQuery": "",
+                "clips": [],
+                "dynamics": [],
+                "folders": [],
+                "relations": [{
+                    "mid": 20002,
+                    "name": "Friend",
+                    "sign": "hi",
+                    "avatarAsset": null,
+                    "isFollowed": true,
+                    "isMutual": false
+                }],
+                "hasMore": false,
+                "loading": false,
+                "pending": false,
+                "appending": false,
+                "coarse": false,
+                "initialScrollY": 0,
+                "scrollResetToken": 0,
+                "loadFailure": null
+            }
+        });
         state["sheets"] = json!([parent]);
-        let first = script.update(&mut engine, TEST_VP, root, &state)?;
-        let lease = first.sheets[0].node;
-        assert!(first.sheets[0].interactive && first.sheets[0].scrim);
-        assert_eq!(first.sheets[0].title, "我的关注与粉丝");
-        let child =
-            engine.create_node(TEST_VP, engine.style(lease)?.clone(), Default::default())?;
-        engine.append_child(lease, child)?;
+        let _first = script.update(&mut engine, TEST_VP, root, &state)?;
+        let with_relations = script.resource_stats();
+        assert_eq!(script.scroll_store().borrow().len(), 1);
+        assert!(with_relations.pictures > base_stats.pictures);
+
         parent["phase"] = json!("parent");
-        let mut photo =
-            json!({"widget":"lightbox","id":"18446744073709551612","phase":"enter","own":false});
+        let mut photo = json!({
+            "widget": "lightbox",
+            "id": "18446744073709551612",
+            "phase": "enter",
+            "own": false,
+            "imageViewerData": {
+                "index": 0,
+                "count": 1,
+                "slides": [{
+                    "index": 0,
+                    "assetKey": "k0",
+                    "width": 800,
+                    "height": 600,
+                    "caption": "pic"
+                }],
+                "anchored": false,
+                "originalFailed": false,
+                "hasDownloadUrl": true,
+                "hasPostTarget": false,
+                "coarse": false
+            }
+        });
         state["sheets"] = json!([parent, photo]);
-        let nested = script.update(&mut engine, TEST_VP, root, &state)?;
-        assert_eq!(nested.sheets[0].node, lease);
-        assert_eq!(engine.children(lease)?, &[child]);
-        assert!(nested.sheets[0].scrim && !nested.sheets[0].interactive);
-        let bound = &nested.sheets[1];
-        assert!(bound.interactive && bound.photo.is_some() && !bound.scrim);
+        let _nested = script.update(&mut engine, TEST_VP, root, &state)?;
+        assert_eq!(script.gallery_surface().borrow().len(), 1);
+
         parent["phase"] = json!("current");
         photo["phase"] = json!("leave");
         state["sheets"] = json!([parent, photo]);
-        let back = script.update(&mut engine, TEST_VP, root, &state)?;
-        assert_eq!(back.sheets[1].node, bound.node);
-        assert!(back.sheets[0].interactive && !back.sheets[1].interactive);
+        let _back = script.update(&mut engine, TEST_VP, root, &state)?;
+
         state["sheets"] = json!([parent]);
-        let done = script.update(&mut engine, TEST_VP, root, &state)?;
-        assert_eq!(done.sheets[0].node, lease);
-        assert_eq!(engine.children(lease)?, &[child]);
-        assert!(!engine.contains_node(bound.node));
-        engine.remove_node(child)?;
+        let _done = script.update(&mut engine, TEST_VP, root, &state)?;
+        assert_eq!(script.gallery_surface().borrow().len(), 0);
+
         state["sheets"] = json!([]);
-        assert!(
-            script
-                .update(&mut engine, TEST_VP, root, &state)?
-                .sheets
-                .is_empty()
-        );
-        assert!(!engine.contains_node(lease));
+        let _empty = script.update(&mut engine, TEST_VP, root, &state)?;
+        assert_eq!(script.scroll_store().borrow().len(), 0);
+        assert_eq!(script.resource_stats(), base_stats);
+
         script.unmount(&mut engine)?;
         assert_eq!(engine.slot_count(), 0);
         Ok(())
@@ -2083,7 +2111,7 @@ mod tests {
         assert_eq!(script.scroll_store().borrow().len(), 1);
         // Navigating to a legacy route releases all native-page ScrollViews and page motion controllers cleanly.
         let mut legacy = away.clone();
-        legacy["route"] = json!("following");
+        legacy["route"] = json!("live");
         legacy["generation"] = json!("3");
         script.present(&mut engine, &legacy)?;
         assert_eq!(script.scroll_store().borrow().len(), 0);

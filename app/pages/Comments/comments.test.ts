@@ -1,0 +1,919 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { flushAll, mountLimApp, signal, type MountedLimApp } from '@lim/signals-runtime';
+import type { LimCoreGlobal, NodeHandle, ReactivePictureHandle } from '@lim/ui-core';
+import {
+  A11yRole,
+  InteractionRegistry,
+  resetA11yRegistry,
+  type LimA11yGlobal,
+  type LimA11yNodeSpec,
+  type LimHostIoGlobal,
+} from '@lim/signals-widgets';
+import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
+import type {
+  CommentItemProjection,
+  DiscussionProjection,
+  EmotePackageProjection,
+} from '../../contracts/discussion';
+import type { PageFrame } from '../../contracts/page';
+import {
+  applyAtomicEmoteBackspaceOnDiff,
+  computeAtomicEmoteBackspaceRange,
+} from '../../features/discussion/CommentComposer';
+import { CommentListPanel } from '../../features/discussion/CommentListPanel';
+import type { TsOverlayHostHandle } from '../../layouts/TsOverlayHost';
+import type { LimMediaImageGlobal } from '../../native/mediaImage';
+import type { LimMotionGlobal } from '../../native/motion';
+import {
+  clearPrimaryScrolls,
+  clearScrollOffsetObservers,
+  getPrimaryScrollId,
+  type LimScrollGlobal,
+} from '../../native/scroll';
+import {
+  clearTextInputHostListeners,
+  dispatchTextInputHostEvent,
+  type LimTextInputGlobal,
+  type TextEditingSnapshot,
+  type TextInputHostFocusOptions,
+} from '../../native/textInput';
+import type { UiIntent, UiIntentEmitResult } from '../../native/uiIntents';
+import { createDiscussionStore } from '../../stores/discussion';
+import { createTsOverlayStore } from '../../stores/overlay';
+import { resolvePalette } from '../../theme/tokens';
+import { mountCommentsPage, type CommentsPageAddress } from './view';
+
+interface TestGlobals {
+  __lim_core?: LimCoreGlobal | undefined;
+  __lim_host_io?: LimHostIoGlobal | undefined;
+  __lim_a11y?: LimA11yGlobal | undefined;
+  __lim_scroll?: LimScrollGlobal | undefined;
+  __lim_motion?: LimMotionGlobal | undefined;
+  __lim_media_image?: LimMediaImageGlobal | undefined;
+  __lim_text_input?: LimTextInputGlobal | undefined;
+}
+
+const g = globalThis as unknown as TestGlobals;
+
+interface FocusCallRecord {
+  readonly id: number;
+  readonly node: NodeHandle;
+  readonly options: TextInputHostFocusOptions;
+}
+
+interface TestHarness {
+  readonly mock: ReturnType<typeof createStrictMockLimCore>;
+  readonly root: NodeHandle;
+  readonly interactions: InteractionRegistry;
+  readonly a11yNodes: Map<NodeHandle, LimA11yNodeSpec>;
+  readonly activeScrolls: Set<number>;
+  readonly activeMediaBindings: Map<number, { readonly assetKey: string; readonly role: string }>;
+  readonly focusCalls: FocusCallRecord[];
+  readonly controllerTexts: Map<number, string>;
+  findA11yNodes(predicate: (spec: LimA11yNodeSpec) => boolean): NodeHandle[];
+  cleanup(): void;
+}
+
+function setupHarness(width = 412, height = 860): TestHarness {
+  const mock = createStrictMockLimCore();
+  g.__lim_core = mock.core;
+  const root = mock.core.engine.createViewport(1, { width, height }, 2);
+
+  const a11yNodes = new Map<NodeHandle, LimA11yNodeSpec>();
+  const activeScrolls = new Set<number>();
+  const activeMediaBindings = new Map<
+    number,
+    { readonly assetKey: string; readonly role: string }
+  >();
+  const focusCalls: FocusCallRecord[] = [];
+  const controllerTexts = new Map<number, string>();
+  const controllerSelections = new Map<number, [number, number]>();
+
+  let nextScrollId = 1;
+  let nextSpringId = 1;
+  let nextElasticId = 1;
+  let nextMediaId = 1;
+  let nextTextId = 1;
+
+  g.__lim_host_io = {
+    setNodeCapabilities() {},
+    clearNodeCapabilities() {},
+  };
+
+  g.__lim_a11y = {
+    setNode(node, spec) {
+      a11yNodes.set(node, spec);
+    },
+    removeNode(node) {
+      a11yNodes.delete(node);
+    },
+    setFocus() {},
+    setTitle() {},
+    announce() {},
+    isActive: () => true,
+    nodeCount: () => a11yNodes.size,
+    setActionHandler() {},
+  };
+
+  g.__lim_scroll = {
+    create() {
+      const id = nextScrollId++;
+      activeScrolls.add(id);
+      return id;
+    },
+    setBounds() {},
+    scrollTo() {},
+    animateTo() {},
+    cancel() {},
+    offset: () => [0, 0],
+    destroy(id) {
+      activeScrolls.delete(id);
+    },
+  };
+
+  g.__lim_motion = {
+    createSpring(slot, params) {
+      const id = nextSpringId++;
+      mock.core.engine.setSlot(slot, params.initial ?? 0);
+      return id;
+    },
+    setSpringTarget() {},
+    snapSpring() {},
+    impulseSpring() {},
+    destroySpring() {},
+    createLiquidLens: () => 0,
+    setLensTarget() {},
+    snapLens() {},
+    impulseLens() {},
+    destroyLiquidLens() {},
+    createHero: () => 0,
+    setHeroState() {},
+    impulseHero() {},
+    destroyHero() {},
+    createElastic() {
+      return nextElasticId++;
+    },
+    setElasticTarget() {},
+    impulseElastic() {},
+    snapElastic() {},
+    destroyElastic() {},
+    createClock: () => 0,
+    setClockRunning() {},
+    destroyClock() {},
+    isActive: () => false,
+    hasActiveAnimations: () => false,
+  };
+
+  g.__lim_media_image = {
+    bind(_node, assetKey, role) {
+      const id = nextMediaId++;
+      activeMediaBindings.set(id, { assetKey, role });
+      const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
+      return { id, picture };
+    },
+    update(id, assetKey, role) {
+      if (!activeMediaBindings.has(id)) return false;
+      activeMediaBindings.set(id, { assetKey, role });
+      return true;
+    },
+    unbind(id) {
+      return activeMediaBindings.delete(id);
+    },
+  };
+
+  const makeSnap = (id: number): TextEditingSnapshot => {
+    const text = controllerTexts.get(id) ?? '';
+    const [base, extent] = controllerSelections.get(id) ?? [text.length, text.length];
+    return {
+      text,
+      selectionBase: base,
+      selectionExtent: extent,
+      affinity: 'downstream',
+      composingStart: null,
+      composingEnd: null,
+      scrollX: 0,
+      canUndo: false,
+      canRedo: false,
+      revision: 1,
+    };
+  };
+
+  const emptyEffects = {
+    textChanged: false,
+    selectionChanged: false,
+    composingChanged: false,
+    syncToIme: false,
+    clipboardWrite: null,
+    requestPaste: false,
+  };
+
+  g.__lim_text_input = {
+    create() {
+      const id = nextTextId++;
+      controllerTexts.set(id, '');
+      controllerSelections.set(id, [0, 0]);
+      return id;
+    },
+    destroy(id) {
+      controllerTexts.delete(id);
+      controllerSelections.delete(id);
+      return true;
+    },
+    value: makeSnap,
+    setText(id, text) {
+      controllerTexts.set(id, text);
+      controllerSelections.set(id, [text.length, text.length]);
+      return { ...emptyEffects, textChanged: true, selectionChanged: true };
+    },
+    setValue(id, text, base, extent) {
+      controllerTexts.set(id, text);
+      controllerSelections.set(id, [base, extent]);
+      return { ...emptyEffects, textChanged: true, selectionChanged: true };
+    },
+    applyImeValue(id, text, base, extent) {
+      controllerTexts.set(id, text);
+      controllerSelections.set(id, [base, extent]);
+      return { ...emptyEffects, textChanged: true, selectionChanged: true };
+    },
+    applyAction(id, actionName, payload) {
+      const cur = controllerTexts.get(id) ?? '';
+      const [base, extent] = controllerSelections.get(id) ?? [cur.length, cur.length];
+      const lo = Math.min(base, extent);
+      const hi = Math.max(base, extent);
+      if (actionName === 'deleteBackward') {
+        if (lo < hi) {
+          const next = cur.slice(0, lo) + cur.slice(hi);
+          controllerTexts.set(id, next);
+          controllerSelections.set(id, [lo, lo]);
+          return { ...emptyEffects, textChanged: true, selectionChanged: true };
+        }
+        if (lo > 0) {
+          const next = cur.slice(0, lo - 1) + cur.slice(lo);
+          controllerTexts.set(id, next);
+          controllerSelections.set(id, [lo - 1, lo - 1]);
+          return { ...emptyEffects, textChanged: true, selectionChanged: true };
+        }
+      } else if (actionName === 'insertText' && typeof payload === 'string') {
+        const next = cur.slice(0, lo) + payload + cur.slice(hi);
+        const caret = lo + payload.length;
+        controllerTexts.set(id, next);
+        controllerSelections.set(id, [caret, caret]);
+        return { ...emptyEffects, textChanged: true, selectionChanged: true };
+      }
+      return emptyEffects;
+    },
+    selectPosition(id, offset) {
+      controllerSelections.set(id, [offset, offset]);
+      return { ...emptyEffects, selectionChanged: true };
+    },
+    selectWord: () => emptyEffects,
+    beginSelectionDrag: () => emptyEffects,
+    beginWordSelectionDrag: () => emptyEffects,
+    updateSelectionDrag: () => emptyEffects,
+    endSelectionDrag: () => emptyEffects,
+    beginHandleDrag: () => emptyEffects,
+    updateHandleDrag: () => emptyEffects,
+    endHandleDrag: () => emptyEffects,
+    clampViewportScroll: () => ({ changed: false, scrollX: 0 }),
+    panViewportScroll: () => ({ changed: false, scrollX: 0 }),
+    autoScrollVelocity: () => 0,
+    stepAutoScroll: () => ({ changed: false, scrollX: 0 }),
+    focus(id, node, options) {
+      focusCalls.push({ id, node, options });
+    },
+    blur() {},
+    detach() {},
+    notifyProgrammaticSync() {},
+    usesNativeEditor: () => false,
+  };
+
+  const interactions = new InteractionRegistry();
+
+  function findA11yNodes(predicate: (spec: LimA11yNodeSpec) => boolean): NodeHandle[] {
+    const matches: NodeHandle[] = [];
+    for (const [node, spec] of a11yNodes) {
+      if (!mock.core.engine.containsNode(node)) continue;
+      if (predicate(spec)) matches.push(node);
+    }
+    return matches;
+  }
+
+  function cleanup(): void {
+    clearPrimaryScrolls();
+    clearScrollOffsetObservers();
+    clearTextInputHostListeners();
+    interactions.clearAll();
+    resetA11yRegistry();
+    g.__lim_text_input = undefined;
+    g.__lim_media_image = undefined;
+    g.__lim_motion = undefined;
+    g.__lim_scroll = undefined;
+    g.__lim_a11y = undefined;
+    g.__lim_host_io = undefined;
+    g.__lim_core = undefined;
+  }
+
+  return {
+    mock,
+    root,
+    interactions,
+    a11yNodes,
+    activeScrolls,
+    activeMediaBindings,
+    focusCalls,
+    controllerTexts,
+    findA11yNodes,
+    cleanup,
+  };
+}
+
+function makeComment(overrides: Partial<CommentItemProjection> = {}): CommentItemProjection {
+  return {
+    rpid: '101',
+    memberMid: '2001',
+    memberName: '测试用户',
+    memberAvatarAsset: 'm:avatar-1',
+    message: '这是一条测试评论 [doge]',
+    emotes: [{ text: '[doge]', assetKey: 'm:emote-doge', size: 1 }],
+    mentions: { UP主: '3001' },
+    pictures: [{ assetKey: 'm:pic-1', width: 800, height: 600 }],
+    ctime: Math.floor(Date.now() / 1000) - 120,
+    location: 'IP属地：上海',
+    liked: false,
+    likeCount: 15,
+    upLiked: true,
+    pinned: false,
+    replyCount: 3,
+    repliesPreview: [
+      {
+        rpid: '1001',
+        memberMid: '2002',
+        memberName: '路人甲',
+        message: '楼中楼预览回复',
+        hasPictures: false,
+      },
+    ],
+    canDelete: false,
+    ...overrides,
+  };
+}
+
+const SAMPLE_EMOTE_PACKAGES: readonly EmotePackageProjection[] = [
+  {
+    name: '小黄脸',
+    iconAsset: 'm:pack-yellow',
+    emotes: [
+      { text: '[doge]', assetKey: 'm:emote-doge', size: 1, isText: false },
+      { text: '[微笑]', assetKey: 'm:emote-smile', size: 1, isText: false },
+    ],
+  },
+  {
+    name: '颜文字',
+    iconAsset: '',
+    emotes: [{ text: '(^_^)', assetKey: '', size: 1, isText: true }],
+  },
+];
+
+function makeFrame(width = 412, height = 860): PageFrame {
+  return {
+    x: 0,
+    y: 44,
+    width: Math.min(width, 780),
+    height: height - 44,
+    top: 44,
+    bottom: 0,
+  };
+}
+
+function makeProjection(overrides: Partial<DiscussionProjection> = {}): DiscussionProjection {
+  return {
+    frame: makeFrame(),
+    targetKey: '987654321:17',
+    authenticated: true,
+    showCommentBadges: true,
+    sort: 'hot',
+    total: 42,
+    closed: false,
+    commentsError: null,
+    commentsMoreError: null,
+    pinned: null,
+    items: [
+      makeComment({ rpid: '101', memberMid: '2001', canDelete: false }),
+      makeComment({ rpid: '102', memberMid: '9999', memberName: '我自己', canDelete: true }),
+    ],
+    loading: false,
+    pending: false,
+    appending: false,
+    hasMore: true,
+    focused: null,
+    thread: null,
+    emotes: {
+      packages: SAMPLE_EMOTE_PACKAGES,
+      recent: [{ text: '[doge]', assetKey: 'm:emote-doge', size: 1, isText: false }],
+      loading: false,
+      error: false,
+    },
+    postStatus: 'idle',
+    postSeq: 0,
+    issues: [],
+    ...overrides,
+  };
+}
+
+function makeAddress(
+  proj: DiscussionProjection,
+  overrides: Partial<CommentsPageAddress> = {},
+): CommentsPageAddress {
+  return {
+    w: 412,
+    h: 860,
+    viewportHeight: 860,
+    dpr: 2,
+    top: 44,
+    bottom: 0,
+    mini: 0,
+    route: 'comments',
+    params: { oidStr: '987654321', replyType: 17 },
+    settings: null,
+    systemDark: false,
+    fullscreen: false,
+    reduced: true,
+    loading: false,
+    coarse: false,
+    failed: false,
+    generation: '1',
+    snapshot: {
+      empty: proj.items.length === 0,
+      hasGrid: false,
+      next: proj.hasMore,
+      pending: proj.loading,
+      authenticated: proj.authenticated,
+      userId: '9999',
+      frame: proj.frame,
+      commentsData: proj,
+    },
+    ...overrides,
+  };
+}
+
+let activeApp: MountedLimApp | null = null;
+let activeHarness: TestHarness | null = null;
+
+afterEach(() => {
+  if (activeApp !== null) {
+    activeApp.unmount();
+    activeApp = null;
+  }
+  if (activeHarness !== null) {
+    activeHarness.cleanup();
+    activeHarness = null;
+  }
+});
+
+describe('DiscussionStore drafts, menu/confirm modals, and postSeq clearing', () => {
+  test('isolates drafts per targetKey and clears submitted draft when postSeq advances with sent', () => {
+    const intents: UiIntent[] = [];
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const store = createDiscussionStore({
+      emitIntent: (i): UiIntentEmitResult => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+
+    store.sync(makeProjection({ targetKey: 'oid:1', postStatus: 'idle', postSeq: 1 }));
+    store.setDraft('oid:1', '主评论草稿');
+    store.setDraft('oid:1:reply:101', '回复101的草稿');
+    expect(store.getDraft('oid:1')).toBe('主评论草稿');
+    expect(store.getDraft('oid:1:reply:101')).toBe('回复101的草稿');
+
+    store.setActiveComposerTarget({
+      targetKey: 'oid:1:reply:101',
+      rootRpid: '101',
+      parentRpid: '101',
+    });
+    store.postComment('回复101的草稿', '101', '101');
+    expect(intents[intents.length - 1]).toEqual({
+      kind: 'discussionAction',
+      op: 'postComment',
+      message: '回复101的草稿',
+      rootRpid: '101',
+      parentRpid: '101',
+    });
+
+    // Host confirms sent with incremented postSeq -> clears only reply draft, preserves main draft
+    store.sync(makeProjection({ targetKey: 'oid:1', postStatus: 'sent', postSeq: 2 }));
+    expect(store.getDraft('oid:1:reply:101')).toBe('');
+    expect(store.getDraft('oid:1')).toBe('主评论草稿');
+  });
+
+  test('openCommentMenu gates delete behind canDelete and double-confirms via overlay.openConfirm', () => {
+    const intents: UiIntent[] = [];
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const store = createDiscussionStore({
+      emitIntent: (i): UiIntentEmitResult => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+
+    // Non-owned comment: only copy option
+    const foreign = makeComment({ rpid: '101', canDelete: false });
+    store.openCommentMenu(foreign, [10, 20, 44, 44]);
+    const foreignMenu = overlay.active();
+    expect(foreignMenu?.kind).toBe('menu');
+    if (foreignMenu?.kind === 'menu') {
+      expect(foreignMenu.items.map((x) => x.label)).toEqual(['复制评论']);
+    }
+    overlay.selectMenu(0);
+    expect(intents).toContainEqual({ kind: 'discussionAction', op: 'copyComment', rpid: '101' });
+
+    // Owned comment: copy + delete -> delete opens confirm dialog before emitting deleteComment
+    intents.length = 0;
+    const own = makeComment({ rpid: '102', canDelete: true });
+    store.openCommentMenu(own, [10, 20, 44, 44]);
+    const ownMenu = overlay.active();
+    expect(ownMenu?.kind).toBe('menu');
+    if (ownMenu?.kind === 'menu') {
+      expect(ownMenu.items.map((x) => x.label)).toEqual(['复制评论', '删除评论']);
+    }
+    overlay.selectMenu(1);
+    expect(overlay.activeKind()).toBe('confirm');
+    expect(intents.filter((i) => i.kind === 'discussionAction')).toHaveLength(0);
+
+    overlay.confirmActive();
+    expect(intents).toContainEqual({ kind: 'discussionAction', op: 'deleteComment', rpid: '102' });
+  });
+});
+
+describe('Atomic [emote] deletion helpers', () => {
+  test('deletes complete [emote] token atomically on caret erase and single-] diff', () => {
+    const known = new Set(['[doge]', '[微笑]']);
+    expect(computeAtomicEmoteBackspaceRange('你好[doge]', 8, known)).toEqual([2, 8]);
+    expect(computeAtomicEmoteBackspaceRange('你好[doge]世界', 8, known)).toEqual([2, 8]);
+    expect(computeAtomicEmoteBackspaceRange('普通文本', 4, known)).toBeNull();
+
+    // Native keyboard deletes single `]` from `你好[doge]啊` -> `你好[doge啊`
+    expect(applyAtomicEmoteBackspaceOnDiff('你好[doge]啊', '你好[doge啊', known)).toEqual({
+      text: '你好啊',
+      caret: 2,
+    });
+    // Non-emote single-char deletion returns null
+    expect(applyAtomicEmoteBackspaceOnDiff('你好世界', '你好世', known)).toBeNull();
+  });
+});
+
+describe('Comments page, CommentListPanel, CommentThreadPanel & CommentComposer IME', () => {
+  test('renders comments, switches sort, opens thread with primaryScroll, and handles closed state', () => {
+    const harness = setupHarness();
+    activeHarness = harness;
+
+    const intents: UiIntent[] = [];
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const store = createDiscussionStore({
+      emitIntent: (i): UiIntentEmitResult => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+
+    const proj = makeProjection();
+    const addr = signal<CommentsPageAddress>(makeAddress(proj));
+    const dark = signal(false);
+    const reduced = signal(true);
+
+    let mountedSync: ((a: CommentsPageAddress) => void) | null = null;
+    activeApp = mountLimApp(
+      (scope) => {
+        const page = mountCommentsPage(scope, {
+          address: addr,
+          dark,
+          reduced,
+          interactions: harness.interactions,
+          stores: { discussion: store, overlay },
+        });
+        mountedSync = page.sync;
+        return page.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // Standalone Comments registers primaryScroll
+    expect(getPrimaryScrollId()).not.toBeNull();
+    expect(harness.activeScrolls.size).toBeGreaterThan(0);
+
+    // Switch sort to 最新
+    const timeTab = harness.findA11yNodes((s) => s.role === A11yRole.Tab && s.label === '最新');
+    expect(timeTab).toHaveLength(1);
+    expect(harness.interactions.dispatchClick(timeTab[0]!)).toBeTrue();
+    expect(intents).toContainEqual({ kind: 'discussionAction', op: 'setSort', sort: 'time' });
+
+    // Click replies preview card to open thread
+    const previewBtns = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && (s.label ?? '').includes('查看全部 3 条回复'),
+    );
+    expect(previewBtns.length).toBeGreaterThanOrEqual(1);
+    expect(harness.interactions.dispatchClick(previewBtns[0]!)).toBeTrue();
+    expect(intents).toContainEqual({ kind: 'discussionAction', op: 'openThread', rootRpid: '101' });
+
+    // Sync thread projection -> mounts CommentThreadPanel with back button & primaryScroll
+    const threadProj = makeProjection({
+      thread: {
+        rootRpid: '101',
+        root: makeComment({ rpid: '101', message: '根评论内容' }),
+        items: [makeComment({ rpid: '501', memberName: '楼中楼作者', message: '高亮回复' })],
+        total: 1,
+        loading: false,
+        hasMore: false,
+        error: null,
+        highlightRpid: '501',
+      },
+    });
+    const nextAddr = makeAddress(threadProj);
+    addr(nextAddr);
+    mountedSync!(nextAddr);
+    flushAll();
+
+    expect(getPrimaryScrollId()).not.toBeNull();
+    const backBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '返回评论列表',
+    );
+    expect(backBtn).toHaveLength(1);
+    expect(harness.interactions.dispatchClick(backBtn[0]!)).toBeTrue();
+    expect(intents).toContainEqual({ kind: 'discussionAction', op: 'closeThread' });
+
+    // Closed comment section hides composer trigger bar
+    const closedProj = makeProjection({
+      thread: null,
+      closed: true,
+      commentsError: 'UP主已关闭评论区',
+      items: [],
+    });
+    const closedAddr = makeAddress(closedProj);
+    addr(closedAddr);
+    mountedSync!(closedAddr);
+    flushAll();
+
+    expect(
+      harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '发表评论'),
+    ).toHaveLength(0);
+
+    activeApp.unmount();
+    activeApp = null;
+    expect(harness.activeScrolls.size).toBe(0);
+    expect(harness.activeMediaBindings.size).toBe(0);
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.livePictureCount()).toBe(0);
+    expect(harness.mock.liveReactiveCount()).toBe(0);
+    expect(harness.mock.liveEffectCount()).toBe(0);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+  });
+
+  test('renders RetryState on initial loadFailure and triggers refresh on retry click', () => {
+    const harness = setupHarness();
+    activeHarness = harness;
+
+    const intents: UiIntent[] = [];
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const store = createDiscussionStore({
+      emitIntent: (i): UiIntentEmitResult => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+
+    const emptyProj = makeProjection({ items: [], pinned: null, loading: false });
+    const addr = signal<CommentsPageAddress>(
+      makeAddress(emptyProj, {
+        failed: true,
+        loadFailure: { phase: 'initial', message: '网络异常，无法加载评论', retryable: true },
+      }),
+    );
+
+    activeApp = mountLimApp(
+      (scope) =>
+        mountCommentsPage(scope, {
+          address: addr,
+          dark: signal(false),
+          reduced: signal(true),
+          interactions: harness.interactions,
+          stores: { discussion: store, overlay },
+        }).node,
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    const retryBtns = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    );
+    expect(retryBtns).toHaveLength(1);
+    expect(harness.interactions.dispatchClick(retryBtns[0]!)).toBeTrue();
+    expect(intents).toContainEqual({ kind: 'discussionAction', op: 'refresh' });
+
+    activeApp.unmount();
+    activeApp = null;
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+  });
+
+  test('CommentListPanel embedded mode mounts without nested VirtualList scroll container', () => {
+    const harness = setupHarness();
+    activeHarness = harness;
+
+    const overlay = createTsOverlayStore(() => {});
+    const store = createDiscussionStore({
+      emitIntent: (): UiIntentEmitResult => ({ ok: true }),
+      overlay,
+    });
+    store.sync(makeProjection());
+
+    activeApp = mountLimApp(
+      (scope) =>
+        CommentListPanel(scope, {
+          store,
+          overlay,
+          width: signal(400),
+          narrow: signal(true),
+          coarse: signal(true),
+          palette: signal(resolvePalette(false)),
+          reduced: signal(true),
+          interactions: harness.interactions,
+          embedded: true,
+          showComposerBar: false,
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    expect(harness.activeScrolls.size).toBe(0);
+    expect(getPrimaryScrollId()).toBeNull();
+  });
+
+  test('CommentComposer opens in TsOverlayHost, toggles suppressSoftKeyboard, inserts/erases emotes, and clears draft on sent', async () => {
+    const harness = setupHarness();
+    activeHarness = harness;
+    const { TsOverlayHost } = await import('../../layouts/TsOverlayHost');
+
+    const intents: UiIntent[] = [];
+    let forceTooLong = false;
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const store = createDiscussionStore({
+      emitIntent: (i): UiIntentEmitResult => {
+        intents.push(i);
+        if (forceTooLong && i.kind === 'discussionAction' && i.op === 'postComment') {
+          return { ok: false, code: 'TOO_LONG', field: 'message', maxChars: 1000 };
+        }
+        return { ok: true };
+      },
+      overlay,
+    });
+
+    const proj = makeProjection({ postStatus: 'idle', postSeq: 5 });
+    const addr = signal<CommentsPageAddress>(makeAddress(proj));
+    const dark = signal(false);
+    const reduced = signal(true);
+
+    let overlayHandle: TsOverlayHostHandle | null = null;
+    let mountedSync: ((a: CommentsPageAddress) => void) | null = null;
+
+    activeApp = mountLimApp(
+      (scope) => {
+        const page = mountCommentsPage(scope, {
+          address: addr,
+          dark,
+          reduced,
+          interactions: harness.interactions,
+          stores: { discussion: store, overlay },
+        });
+        mountedSync = page.sync;
+        overlayHandle = TsOverlayHost(scope, {
+          store: overlay,
+          width: () => addr().w,
+          height: () => addr().h,
+          safeArea: () => ({ top: 44, right: 0, bottom: 0, left: 0 }),
+          coarse: () => false,
+          dark,
+          reduced,
+          interactions: harness.interactions,
+        });
+        return [page.node, overlayHandle.node];
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // 1. Open composer via bottom trigger bar -> mounts inside TsOverlayHost 'composer' modal root
+    const triggerBtns = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '发表评论',
+    );
+    expect(triggerBtns).toHaveLength(1);
+    expect(harness.interactions.dispatchClick(triggerBtns[0]!)).toBeTrue();
+    flushAll();
+
+    expect(overlay.activeKind()).toBe('composer');
+    expect(overlayHandle!.modalRoot()).not.toBeNull();
+    expect(harness.focusCalls.length).toBeGreaterThanOrEqual(1);
+    expect(harness.focusCalls[harness.focusCalls.length - 1]!.options.suppressSoftKeyboard).toBe(
+      false,
+    );
+    expect(harness.focusCalls[harness.focusCalls.length - 1]!.options.multiline).toBe(true);
+    const activeControllerId = harness.focusCalls[harness.focusCalls.length - 1]!.id;
+
+    // 2. Toggle emote grid -> suppressSoftKeyboard switches to true & emits loadEmotes
+    const emoteToggleBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '选择表情',
+    );
+    expect(emoteToggleBtn).toHaveLength(1);
+    expect(harness.interactions.dispatchClick(emoteToggleBtn[0]!)).toBeTrue();
+    flushAll();
+
+    expect(store.composerGridOpen()).toBeTrue();
+    expect(intents).toContainEqual({ kind: 'discussionAction', op: 'loadEmotes' });
+    expect(harness.focusCalls[harness.focusCalls.length - 1]!.options.suppressSoftKeyboard).toBe(
+      true,
+    );
+
+    // 3. Insert emote `[doge]` -> updates draft & records recent emote
+    const dogeBtns = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '插入表情 [doge]',
+    );
+    expect(dogeBtns.length).toBeGreaterThanOrEqual(1);
+    expect(harness.interactions.dispatchClick(dogeBtns[0]!)).toBeTrue();
+    flushAll();
+
+    expect(store.getDraft('987654321:17')).toBe('[doge]');
+    expect(intents).toContainEqual({
+      kind: 'discussionAction',
+      op: 'recordRecentEmote',
+      text: '[doge]',
+    });
+
+    // Insert `[微笑]` too -> `[doge][微笑]`
+    const smileBtns = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '插入表情 [微笑]',
+    );
+    expect(smileBtns).toHaveLength(1);
+    expect(harness.interactions.dispatchClick(smileBtns[0]!)).toBeTrue();
+    flushAll();
+    expect(store.getDraft('987654321:17')).toBe('[doge][微笑]');
+
+    // 4. Atomic backspace button deletes entire `[微笑]` token in one tap
+    const eraseBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '删除字符或表情',
+    );
+    expect(eraseBtn).toHaveLength(1);
+    expect(harness.interactions.dispatchClick(eraseBtn[0]!)).toBeTrue();
+    flushAll();
+    expect(store.getDraft('987654321:17')).toBe('[doge]');
+
+    // 5. Native host focus event triggers onSoftKeyboardRequest -> closes emote grid & restores soft keyboard
+    expect(
+      dispatchTextInputHostEvent({ kind: 'focus', controllerId: activeControllerId }),
+    ).toBeTrue();
+    flushAll();
+    expect(store.composerGridOpen()).toBeFalse();
+    expect(harness.focusCalls[harness.focusCalls.length - 1]!.options.suppressSoftKeyboard).toBe(
+      false,
+    );
+
+    // 6. TOO_LONG response surfaces inline error without closing composer
+    forceTooLong = true;
+    const sendBtn = harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '发送');
+    expect(sendBtn).toHaveLength(1);
+    expect(harness.interactions.dispatchClick(sendBtn[0]!)).toBeTrue();
+    flushAll();
+    expect(overlay.activeKind()).toBe('composer');
+
+    // 7. Successful post + host postSeq increment -> clears draft & auto-dismisses modal
+    forceTooLong = false;
+    expect(harness.interactions.dispatchClick(sendBtn[0]!)).toBeTrue();
+    flushAll();
+    expect(intents).toContainEqual({
+      kind: 'discussionAction',
+      op: 'postComment',
+      message: '[doge]',
+    });
+
+    const sentProj = makeProjection({ postStatus: 'sent', postSeq: 6 });
+    const sentAddr = makeAddress(sentProj);
+    addr(sentAddr);
+    mountedSync!(sentAddr);
+    flushAll();
+
+    expect(store.getDraft('987654321:17')).toBe('');
+    expect(overlay.activeKind()).toBeNull();
+
+    activeApp.unmount();
+    activeApp = null;
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.livePictureCount()).toBe(0);
+    expect(harness.mock.liveReactiveCount()).toBe(0);
+    expect(harness.mock.liveEffectCount()).toBe(0);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+  });
+});

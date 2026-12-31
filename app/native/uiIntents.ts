@@ -470,6 +470,232 @@ export type WatchLaterActionIntent =
     }
   | { readonly kind: 'watchLaterAction'; readonly op: 'openAuthor'; readonly mid: string };
 
+export type DynamicCardActionOp =
+  | {
+      readonly op: 'openDynamic' | 'openDynamicComments' | 'copyDynamicLink';
+      readonly dynamicId: string;
+    }
+  | {
+      readonly op: 'openDynamicVideo';
+      readonly dynamicId: string;
+      readonly orig?: boolean | undefined;
+    }
+  | {
+      readonly op: 'openDynamicImage';
+      readonly dynamicId: string;
+      readonly index: number;
+      readonly orig?: boolean | undefined;
+    }
+  | {
+      readonly op: 'openDynamicRichLink';
+      readonly dynamicId: string;
+      readonly urlIndex: number;
+      readonly orig?: boolean | undefined;
+    }
+  | {
+      readonly op: 'openDynamicAttachment';
+      readonly dynamicId: string;
+      readonly attachmentIndex: number;
+      readonly orig?: boolean | undefined;
+    }
+  | {
+      readonly op: 'toggleDynamicLike';
+      readonly dynamicId: string;
+      readonly liked: boolean;
+    };
+
+export type FollowingActionIntent =
+  | { readonly kind: 'followingAction'; readonly op: 'selectCreator'; readonly hostMid: string }
+  | {
+      readonly kind: 'followingAction';
+      readonly op: 'selectFeedType';
+      readonly feedType: 'video' | 'all' | 'draw';
+    }
+  | { readonly kind: 'followingAction'; readonly op: 'openVideo'; readonly index: number }
+  | { readonly kind: 'followingAction'; readonly op: 'openAuthor'; readonly mid: string }
+  | ({ readonly kind: 'followingAction' } & CardMenuActionOp)
+  | ({ readonly kind: 'followingAction' } & DynamicCardActionOp)
+  | { readonly kind: 'followingAction'; readonly op: 'loadMore' | 'refresh' | 'goLogin' };
+
+export type SpaceActionIntent =
+  | {
+      readonly kind: 'spaceAction';
+      readonly op: 'selectTab';
+      readonly tab:
+        | 'videos'
+        | 'collections'
+        | 'favorites'
+        | 'dynamics'
+        | 'coins'
+        | 'likes'
+        | 'followings'
+        | 'followers';
+    }
+  | {
+      readonly kind: 'spaceAction';
+      readonly op: 'setOrder';
+      readonly order: 'pubdate' | 'click' | 'stow';
+    }
+  | { readonly kind: 'spaceAction'; readonly op: 'setKeyword'; readonly keyword: string }
+  | {
+      readonly kind: 'spaceAction';
+      readonly op: 'toggleFollow';
+      readonly mid: string;
+      readonly follow: boolean;
+    }
+  | {
+      readonly kind: 'spaceAction';
+      readonly op: 'toggleBlock';
+      readonly mid: string;
+      readonly block: boolean;
+    }
+  | { readonly kind: 'spaceAction'; readonly op: 'openGroups' | 'openAuthor'; readonly mid: string }
+  | {
+      readonly kind: 'spaceAction';
+      readonly op: 'openRelations';
+      readonly tab: 'followings' | 'followers';
+      readonly standalone?: boolean | undefined;
+    }
+  | {
+      readonly kind: 'spaceAction';
+      readonly op: 'openVideo' | 'openFolder';
+      readonly index: number;
+    }
+  | ({ readonly kind: 'spaceAction' } & CardMenuActionOp)
+  | ({ readonly kind: 'spaceAction' } & DynamicCardActionOp)
+  | {
+      readonly kind: 'spaceAction';
+      readonly op: 'loadMore' | 'refresh' | 'retryProfile' | 'retryFeed' | 'goLogin' | 'back';
+    };
+
+export type CollectionActionIntent =
+  | { readonly kind: 'collectionAction'; readonly op: 'openVideo'; readonly index: number }
+  | { readonly kind: 'collectionAction'; readonly op: 'openAuthor'; readonly mid: string }
+  | ({ readonly kind: 'collectionAction' } & CardMenuActionOp)
+  | {
+      readonly kind: 'collectionAction';
+      readonly op: 'playAll' | 'enqueueAll' | 'loadMore' | 'refresh';
+    };
+
+export type GroupsActionIntent =
+  | {
+      readonly kind: 'groupsAction';
+      readonly op: 'openGroup' | 'deleteGroup';
+      readonly tagId: string;
+    }
+  | { readonly kind: 'groupsAction'; readonly op: 'openUser' | 'openAssign'; readonly mid: string }
+  | { readonly kind: 'groupsAction'; readonly op: 'createGroup'; readonly name: string }
+  | {
+      readonly kind: 'groupsAction';
+      readonly op: 'renameGroup';
+      readonly tagId: string;
+      readonly name: string;
+    }
+  | {
+      readonly kind: 'groupsAction';
+      readonly op: 'setUserTags';
+      readonly fid: string;
+      readonly tagIds: readonly string[];
+    }
+  | { readonly kind: 'groupsAction'; readonly op: 'loadMore' | 'refresh' | 'goLogin' | 'back' };
+
+export type DiscussionActionIntent =
+  | { readonly kind: 'discussionAction'; readonly op: 'setSort'; readonly sort: 'hot' | 'time' }
+  | { readonly kind: 'discussionAction'; readonly op: 'openAuthor'; readonly mid: string }
+  | {
+      readonly kind: 'discussionAction';
+      readonly op: 'openThread';
+      readonly rootRpid: string;
+      readonly highlightRpid?: string | undefined;
+    }
+  | {
+      readonly kind: 'discussionAction';
+      readonly op: 'toggleLike';
+      readonly rpid: string;
+      readonly liked: boolean;
+    }
+  | {
+      readonly kind: 'discussionAction';
+      readonly op: 'deleteComment' | 'copyComment';
+      readonly rpid: string;
+    }
+  | {
+      readonly kind: 'discussionAction';
+      readonly op: 'openPicture';
+      readonly rpid: string;
+      readonly index: number;
+    }
+  | {
+      readonly kind: 'discussionAction';
+      readonly op: 'openRichLink';
+      readonly rpid: string;
+      readonly urlIndex: number;
+    }
+  | {
+      readonly kind: 'discussionAction';
+      readonly op: 'postComment';
+      readonly message: string;
+      readonly rootRpid?: string | undefined;
+      readonly parentRpid?: string | undefined;
+    }
+  | {
+      readonly kind: 'discussionAction';
+      readonly op: 'recordRecentEmote';
+      readonly text: string;
+    }
+  | {
+      readonly kind: 'discussionAction';
+      readonly op:
+        | 'closeThread'
+        | 'loadEmotes'
+        | 'loadMore'
+        | 'loadThreadMore'
+        | 'retryComments'
+        | 'retryThread'
+        | 'retryFocused'
+        | 'refresh'
+        | 'goLogin';
+    };
+
+export type DynamicActionIntent =
+  | { readonly kind: 'dynamicAction'; readonly op: 'openAuthor'; readonly mid: string }
+  | {
+      readonly kind: 'dynamicAction';
+      readonly op: 'toggleFollowAuthor';
+      readonly follow: boolean;
+    }
+  | { readonly kind: 'dynamicAction'; readonly op: 'toggleLike'; readonly liked: boolean }
+  | {
+      readonly kind: 'dynamicAction';
+      readonly op: 'openImage';
+      readonly index: number;
+      readonly orig?: boolean | undefined;
+    }
+  | {
+      readonly kind: 'dynamicAction';
+      readonly op: 'openAttachment';
+      readonly attachmentIndex: number;
+      readonly orig?: boolean | undefined;
+    }
+  | {
+      readonly kind: 'dynamicAction';
+      readonly op: 'openRichLink';
+      readonly blockIndex: number;
+      readonly urlIndex: number;
+      readonly orig?: boolean | undefined;
+    }
+  | {
+      readonly kind: 'dynamicAction';
+      readonly op: 'copyLink' | 'openOrig' | 'refresh' | 'goLogin' | 'back';
+    };
+
+export type ImageViewerActionIntent =
+  | { readonly kind: 'imageViewerAction'; readonly op: 'step'; readonly delta: -1 | 1 }
+  | {
+      readonly kind: 'imageViewerAction';
+      readonly op: 'copyLink' | 'copyPostLink' | 'retryOriginal' | 'close';
+    };
+
 export type UiIntent =
   | {
       readonly kind: 'go';
@@ -500,7 +726,14 @@ export type UiIntent =
   | SearchActionIntent
   | FavoritesActionIntent
   | HistoryActionIntent
-  | WatchLaterActionIntent;
+  | WatchLaterActionIntent
+  | FollowingActionIntent
+  | SpaceActionIntent
+  | CollectionActionIntent
+  | GroupsActionIntent
+  | DiscussionActionIntent
+  | DynamicActionIntent
+  | ImageViewerActionIntent;
 
 /**
  * Unicode scalar character limits mirrored 1:1 with `src/bindings/ui_intents.rs`.
@@ -518,6 +751,8 @@ export const UI_INTENT_LIMITS = Object.freeze({
   blockKeyword: 256,
   folderName: 128,
   folderIntro: 512,
+  commentText: 1000,
+  tagName: 64,
   diagnosticsText: 1024,
   graphJson: 32768,
 } as const);

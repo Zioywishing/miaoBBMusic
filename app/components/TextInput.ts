@@ -85,6 +85,8 @@ export interface TextInputProps {
   readonly onClear?: (() => void) | undefined;
   readonly imeAction?: 'done' | 'search' | undefined;
   readonly multiline?: boolean | undefined;
+  readonly suppressSoftKeyboard?: MaybeProp<boolean | undefined> | undefined;
+  readonly onSoftKeyboardRequest?: (() => void) | undefined;
   readonly readOnly?: MaybeProp<boolean | undefined> | undefined;
   readonly disabled?: MaybeProp<boolean | undefined> | undefined;
   readonly obscure?: boolean | undefined;
@@ -396,6 +398,7 @@ function hostFocusOptionsEqual(
     a !== null &&
     a.multiline === b.multiline &&
     a.search === b.search &&
+    Boolean(a.suppressSoftKeyboard) === Boolean(b.suppressSoftKeyboard) &&
     a.placeholder === b.placeholder &&
     a.fontSize === b.fontSize &&
     a.inkArgb === b.inkArgb &&
@@ -474,11 +477,15 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     return Math.max(0, (vpH - resolvedLineHeight()) * 0.5);
   };
 
-  const syncScrollMatrix = (scrollX: number): void => {
+  const syncScrollMatrix = (scrollX: number, scrollY = 0): void => {
     const nextMatrix =
-      scrollX > 0 ? skia().Matrix.translate(-scrollX, 0) : skia().Matrix.identity();
+      scrollX > 0 || scrollY > 0
+        ? skia().Matrix.translate(-scrollX, -scrollY)
+        : skia().Matrix.identity();
     scrollMatrixSlot.set(nextMatrix);
   };
+
+  let multilineScrollY = 0;
 
   const textHandleSig = signal<LimTextHandle | null>(null);
   const paragraphRevision = signal(0);
@@ -489,6 +496,59 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
   let syncSource: 'none' | 'host' | 'programmatic' = 'none';
   let lastHostFocusOpts: TextInputHostFocusOptions | null = null;
   let unregisterHostListener: (() => void) | undefined;
+
+  const computeMultilineScrollY = (cur: TextEditingSnapshot): number => {
+    const measured = untrack(viewportBox);
+    const vpH =
+      measured !== null && measured.height > 0 ? measured.height : untrack(resolvedContainerHeight);
+    if (vpH <= 0 || cur.text.length === 0) {
+      multilineScrollY = 0;
+      return 0;
+    }
+    const fSize = untrack(resolvedFontSize);
+    const lineH = untrack(resolvedLineHeight);
+    let caretTop: number;
+    let caretBottom: number;
+    if (textHandle !== null && !obscure) {
+      const cRect = textHandle.caretRect(cur.selectionExtent, toWidgetAffinity(cur.affinity));
+      if (cRect !== null && Number.isFinite(cRect[1])) {
+        caretTop = cRect[1];
+        caretBottom = cRect[1] + (Number.isFinite(cRect[3]) && cRect[3] > 0 ? cRect[3] : lineH);
+      } else {
+        const pos = caretCoordsForUtf16(
+          cur.text,
+          cur.selectionExtent,
+          fSize,
+          lineH,
+          0,
+          obscure,
+          true,
+        );
+        caretTop = pos.y;
+        caretBottom = pos.y + lineH;
+      }
+    } else {
+      const pos = caretCoordsForUtf16(
+        cur.text,
+        cur.selectionExtent,
+        fSize,
+        lineH,
+        0,
+        obscure,
+        true,
+      );
+      caretTop = pos.y;
+      caretBottom = pos.y + lineH;
+    }
+    let nextY = multilineScrollY;
+    if (caretBottom + 2 > nextY + vpH) {
+      nextY = caretBottom + 2 - vpH;
+    } else if (caretTop < nextY) {
+      nextY = caretTop;
+    }
+    multilineScrollY = Math.max(0, nextY);
+    return multilineScrollY;
+  };
 
   const refreshSnapshotAndScroll = (clampCaret: boolean): TextEditingSnapshot => {
     let cur = controller.value();
@@ -521,11 +581,11 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
       if (res.changed) {
         cur = controller.value();
       }
-      syncScrollMatrix(cur.scrollX);
+      syncScrollMatrix(cur.scrollX, 0);
     } else if (multiline) {
-      syncScrollMatrix(0);
+      syncScrollMatrix(0, computeMultilineScrollY(cur));
     } else {
-      syncScrollMatrix(cur.scrollX);
+      syncScrollMatrix(cur.scrollX, 0);
     }
     snapshot(cur);
     return cur;
@@ -550,6 +610,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     return {
       multiline,
       search: props.imeAction === 'search',
+      suppressSoftKeyboard: resolveMaybeProp(props.suppressSoftKeyboard) === true,
       placeholder: resolveMaybeProp(props.placeholder) ?? '',
       fontSize: resolvedFontSize(),
       inkArgb: hexToArgbInt(palette.ink),
@@ -620,6 +681,9 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
           props.onBlur?.();
         }
       },
+      onHostFocus: () => {
+        props.onSoftKeyboardRequest?.();
+      },
     });
   }
 
@@ -656,12 +720,13 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     }
   });
 
-  // Refresh host editor metadata (theme palette / placeholder / fontSize) while focused.
+  // Refresh host editor metadata (theme palette / placeholder / fontSize / soft keyboard suppression) while focused.
   watch(
     scope,
     () => {
       const palette = props.palette();
       return [
+        resolveMaybeProp(props.suppressSoftKeyboard) === true,
         resolveMaybeProp(props.placeholder) ?? '',
         resolvedFontSize(),
         palette.ink,
@@ -864,12 +929,12 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
           fallbackHeight: untrack(resolvedContainerHeight),
         });
         paraX = Math.max(0, vpPos[0] - vpRect[0] + cur.scrollX);
-        paraY = multiline ? Math.max(0, vpPos[1] - vpRect[1]) : lineH * 0.5;
+        paraY = multiline ? Math.max(0, vpPos[1] - vpRect[1] + multilineScrollY) : lineH * 0.5;
       } else if (pointer.localPos !== null) {
         const hPad = variant === 'ghost' ? 4 : 12;
         const leadingOffset = resolveMaybeProp(props.leadingIcon) !== undefined ? 24 : 0;
         paraX = Math.max(0, pointer.localPos[0] - hPad - leadingOffset + cur.scrollX);
-        paraY = multiline ? Math.max(0, pointer.localPos[1] - 8) : lineH * 0.5;
+        paraY = multiline ? Math.max(0, pointer.localPos[1] - 8 + multilineScrollY) : lineH * 0.5;
       } else {
         return;
       }

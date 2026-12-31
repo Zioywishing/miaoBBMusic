@@ -1,3 +1,13 @@
+/**
+ * Pure-TS Signals route sheet host (`RouteSheets`) rendering stacked modal drawers
+ * (`SpaceRelationsPanel`) and full-screen image lightboxes (`ImageViewerPanel`) with
+ * zero `NativePart` bindings.
+ *
+ * Keeps native Rust `SheetSlots` (`enterMatrix`/`enterOpacity`/`leaveMatrix`/`leaveOpacity`)
+ * and `sheetMotionMeta()` so 60/120fps enter/leave slides run purely in Rust `transition_motion`
+ * with zero per-frame JS re-entry.
+ */
+
 import {
   computed,
   createSlot,
@@ -11,31 +21,32 @@ import {
   type Scope,
 } from '@lim/signals-runtime';
 import {
+  ClipScope,
   HitMode,
   skia,
   SlotKind,
+  taffy,
   type Matrix3,
-  type NodeHandle,
+  type TaffyStyle,
   type VisualSpec,
 } from '@lim/ui-core';
 import { useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
-import { photoControls } from '../features/community/photo';
+import { ImageViewerPanel } from '../features/community/ImageViewerPanel';
+import { SpaceRelationsPanel } from '../features/community/SpaceRelationsPanel';
 import { emitUiIntent } from '../native/uiIntents';
-import { relationsHeading } from '../router/pages';
 import type { SheetResource } from '../contracts/sections';
+import type { DomainStores } from '../stores/domains';
 import { screen } from '../theme/layout';
 import { DURATION, easeCurve } from '../theme/motion';
-import { color4f, resolvePalette } from '../theme/tokens';
-import { NativePart } from './NativePart';
+import { RADIUS, color4f, resolvePalette } from '../theme/tokens';
 
-export function sheetPlan(list: readonly SheetResource[], width: number, coarse: boolean) {
+export function sheetPlan(list: readonly SheetResource[], _width: number, _coarse: boolean) {
   return list.map((r, index) => ({
     key: r.widget + '/' + r.id + '/' + index,
     ...r,
-    photo: r.widget === 'lightbox' ? photoControls(width, coarse) : null,
+    isGallery: r.widget === 'lightbox',
     scrim: index === 0 && r.widget === 'relations',
     interactive: r.phase === 'current' || r.phase === 'enter',
-    ...(r.widget === 'relations' ? relationsHeading(r.own) : { title: '', placeholder: '' }),
   }));
 }
 
@@ -65,19 +76,25 @@ export interface SheetMotionMeta {
   readonly height: number;
 }
 
-export function RouteSheets(
-  scope: Scope,
-  props: {
-    readonly dark: Accessor<boolean>;
-    readonly interactions: InteractionRegistry;
-  },
-) {
+export interface RouteSheetsProps {
+  readonly dark: Accessor<boolean>;
+  readonly reduced?: Accessor<boolean> | undefined;
+  readonly safeArea?: Accessor<readonly [number, number, number, number]> | undefined;
+  readonly interactions: InteractionRegistry;
+  readonly stores?: Pick<DomainStores, 'space' | 'imageViewer'> | undefined;
+}
+
+export function RouteSheets(scope: Scope, props: RouteSheetsProps) {
+  const t = taffy();
   const list = signal<readonly SheetResource[]>(empty);
   const width = signal(0);
+  const height = signal(0);
   const coarse = signal(false);
   const ordered = computed(() => sheetPlan(list(), width(), coarse()));
   const palette = computed(() => resolvePalette(props.dark()));
-  const mounts = new Map<string, NodeHandle>();
+  const reducedAcc: Accessor<boolean> = props.reduced ?? (() => false);
+  const safeTop = computed(() => props.safeArea?.()[0] ?? 0);
+  const safeBottom = computed(() => props.safeArea?.()[2] ?? 0);
 
   // Dual independent slot pairs so nested returns keep the parent sheet
   // completely opaque and static while only the departing child slides out.
@@ -102,7 +119,6 @@ export function RouteSheets(
     each: ordered,
     key: (row) => row.key,
     children: (rowScope, row) => {
-      const key = row().key;
       const scrimInteractive = useInteractive(rowScope, props.interactions, {
         onClick: () => {
           if (!untrack(() => row().interactive)) return;
@@ -114,20 +130,19 @@ export function RouteSheets(
 
       const contentVisual = (): VisualSpec => {
         const cur = row();
-        const isGallery = cur.photo !== null;
         const hit = cur.interactive ? HitMode.PassThroughSelf : HitMode.IgnoreSubtree;
         if (cur.phase === 'enter') {
           return {
             hit,
             transform: enterMatrix.handle,
-            ...(isGallery ? { layer: { opacity: enterOpacity.handle } } : {}),
+            ...(cur.isGallery ? { layer: { opacity: enterOpacity.handle } } : {}),
           };
         }
         if (cur.phase === 'leave') {
           return {
             hit,
             transform: leaveMatrix.handle,
-            ...(isGallery ? { layer: { opacity: leaveOpacity.handle } } : {}),
+            ...(cur.isGallery ? { layer: { opacity: leaveOpacity.handle } } : {}),
           };
         }
         return { hit };
@@ -148,13 +163,71 @@ export function RouteSheets(
         };
       };
 
+      const isMobileSheet = computed(() => width() <= 600);
+      const sheetW = computed(() => {
+        const w = Math.max(1, width());
+        return isMobileSheet() ? w : Math.min(w * 0.9, 416);
+      });
+      const sheetH = computed(() => {
+        const h = Math.max(1, height());
+        return isMobileSheet() ? Math.min(h * 0.82, h) : h;
+      });
+      const relationsPanelStyle = computed<TaffyStyle>(() => {
+        const w = Math.max(1, width());
+        const h = Math.max(1, height());
+        const sw = sheetW();
+        const sh = sheetH();
+        return {
+          position: t.Position.Absolute,
+          inset: {
+            left: t.LengthPercentageAuto.length(Math.max(0, w - sw)),
+            top: t.LengthPercentageAuto.length(Math.max(0, h - sh)),
+          },
+          size: {
+            width: t.Dimension.length(sw),
+            height: t.Dimension.length(sh),
+          },
+          display: t.Display.Flex,
+          flexDirection: t.FlexDirection.Column,
+        };
+      });
+
+      const relationsPanelVisual = computed<VisualSpec>(() => {
+        const cur = row();
+        const p = palette();
+        const radius = isMobileSheet() ? RADIUS.dialog : 0;
+        return {
+          hit: cur.interactive ? HitMode.SelfOnly : HitMode.IgnoreSubtree,
+          clip: ClipScope.Children,
+          shape: radius > 0 ? { kind: 'SelfRRect', radius } : { kind: 'SelfBox' },
+          underlay: [
+            {
+              op: 'shape',
+              paint: { color: color4f(p.surface), antiAlias: true },
+            },
+          ],
+          overlay: [
+            {
+              op: 'shape',
+              paint: {
+                color: color4f(p.line),
+                style: 'Stroke',
+                strokeWidth: 1,
+                antiAlias: true,
+              },
+            },
+          ],
+        };
+      });
+
       return LimNode(
         {
           style: fixed(screen),
           visual: fixed({ hit: HitMode.PassThroughSelf }),
         },
+        // Explicit HitMode.SelfOnly backdrop scrim blocks pointer/wheel penetration to backing page.
         Show({
-          when: () => row().photo === null && (row().scrim || row().interactive),
+          when: () => !row().isGallery && (row().scrim || row().interactive),
           children: () =>
             LimNode({
               style: fixed(screen),
@@ -170,12 +243,44 @@ export function RouteSheets(
             style: fixed(screen),
             visual: contentVisual,
           },
-          NativePart((handle) => {
-            if (mounts.has(key)) throw new Error('Duplicate sheet lease');
-            mounts.set(key, handle);
-            return () => {
-              if (mounts.get(key) === handle) mounts.delete(key);
-            };
+          Show({
+            when: () => row().widget === 'relations' && props.stores !== undefined,
+            children: (relScope) =>
+              LimNode(
+                {
+                  style: relationsPanelStyle,
+                  visual: relationsPanelVisual,
+                },
+                SpaceRelationsPanel(relScope, {
+                  data: () => row().spaceData ?? null,
+                  store: props.stores!.space,
+                  width: sheetW,
+                  height: sheetH,
+                  safeBottom,
+                  coarse,
+                  palette,
+                  reduced: reducedAcc,
+                  interactions: props.interactions,
+                  asSheet: true,
+                  onClose: () => emitUiIntent({ kind: 'back' }),
+                }),
+              ),
+          }),
+          Show({
+            when: () => row().widget === 'lightbox' && props.stores !== undefined,
+            children: (imgScope) =>
+              ImageViewerPanel(imgScope, {
+                data: () => row().imageViewerData ?? null,
+                store: props.stores!.imageViewer,
+                width,
+                height,
+                safeTop,
+                safeBottom,
+                palette,
+                reduced: reducedAcc,
+                interactions: props.interactions,
+                onClose: () => emitUiIntent({ kind: 'back' }),
+              }),
           }),
         ),
       );
@@ -192,9 +297,21 @@ export function RouteSheets(
     reduced?: boolean,
   ): void {
     width(w);
+    height(h);
     coarse(touch);
     const nextRows = rows?.length ? rows : empty;
     list(nextRows);
+
+    // Sync active sheet store projection so button handlers (like openMoreMenu) read fresh state.
+    if (props.stores !== undefined) {
+      const activeRow =
+        nextRows.find((r) => r.phase === 'current' || r.phase === 'enter') ?? nextRows[0];
+      if (activeRow?.widget === 'relations' && activeRow.spaceData) {
+        props.stores.space.sync(activeRow.spaceData);
+      } else if (activeRow?.widget === 'lightbox' && activeRow.imageViewerData) {
+        props.stores.imageViewer.sync(activeRow.imageViewerData);
+      }
+    }
 
     if (nextRows.length === 0) {
       motionMeta = {
@@ -219,7 +336,7 @@ export function RouteSheets(
       return;
     }
 
-    const t =
+    const tVal =
       reduced || elapsedMs === undefined
         ? 1
         : easeCurve(Math.max(0, Math.min(1, elapsedMs / DURATION.standard)));
@@ -239,7 +356,7 @@ export function RouteSheets(
     };
 
     if (enterRow) {
-      const a = enterGallery && viewerAnchored ? 1 : t;
+      const a = enterGallery && viewerAnchored ? 1 : tVal;
       enterMatrix.set(sheetMatrix(w, h, a, enterGallery));
       enterOpacity.set(a);
       enterDirty = true;
@@ -250,7 +367,7 @@ export function RouteSheets(
     }
 
     if (leaveRow) {
-      const a = leaveGallery && viewerAnchored ? 1 : 1 - t;
+      const a = leaveGallery && viewerAnchored ? 1 : 1 - tVal;
       leaveMatrix.set(sheetMatrix(w, h, a, leaveGallery));
       leaveOpacity.set(a);
       leaveDirty = true;
@@ -264,21 +381,12 @@ export function RouteSheets(
   return {
     node,
     present,
-    bindings() {
-      return ordered().map(
-        ({ key, widget, interactive, scrim, title, placeholder, phase, photo }) => {
-          const mount = mounts.get(key);
-          if (!mount) throw new Error('Unbound sheet');
-          return { mount, widget, interactive, scrim, title, placeholder, phase, photo };
-        },
-      );
-    },
     slots: () => ({
       enterMatrix: enterMatrix.handle,
       enterOpacity: enterOpacity.handle,
       leaveMatrix: leaveMatrix.handle,
       leaveOpacity: leaveOpacity.handle,
     }),
-    sheetMotionMeta: (): SheetMotionMeta => motionMeta,
+    sheetMotionMeta: () => motionMeta,
   };
 }

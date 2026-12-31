@@ -1321,6 +1321,7 @@ describe('TextInput host focus/IME bridge', () => {
       options: {
         multiline: false,
         search: true,
+        suppressSoftKeyboard: false,
         placeholder: '搜索视频',
         fontSize: 15,
         inkArgb: hexToArgbInt(LIGHT_PALETTE.ink),

@@ -1,16 +1,19 @@
 //! Retained gallery geometry and input. Only the selected index belongs to
 //! the route. One gesture session owns all contacts until the last lift.
-use crate::{
-    image_view::CustomImageGeometry,
-    motion::{self, Curve, SPATIAL, STANDARD, ScalarMotion},
-};
+#[cfg(test)]
+use crate::image_view::CustomImageGeometry;
+use crate::motion::{self, Curve, SPATIAL, STANDARD, ScalarMotion};
 use lim_gestures::{
     DoubleTapConfig, DoubleTapEvent, DoubleTapRecognizer, GestureArenaManager, GestureError,
     PointerEventKind as Kind, PointerId, PointerSample, ScaleConfig, ScaleEvent, ScaleRecognizer,
     TapConfig, TapEvent, TapRecognizer,
 };
-use lim_ui_core::{NodeShape, Reactive, Slot, UiEngine};
-use skia_safe::{Image, RRect, Rect};
+#[cfg(test)]
+use lim_ui_core::{NodeShape, Reactive};
+use lim_ui_core::{Slot, UiEngine};
+#[cfg(test)]
+use skia_safe::RRect;
+use skia_safe::{Image, Rect};
 
 const IDENTITY: [f32; 4] = [1., 0., 0., 0.]; // zoom, pan x/y, slide
 const SLOP: f32 = 6.;
@@ -40,7 +43,7 @@ impl Frame {
         )
     }
 
-    fn layout(
+    pub(crate) fn layout(
         self,
         image: Option<&Image>,
         pose: [f32; 4],
@@ -86,6 +89,7 @@ impl Frame {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(crate) struct Slide {
     pub frame: Frame,
@@ -95,6 +99,7 @@ pub(crate) struct Slide {
     anchor: Option<Rect>,
 }
 
+#[cfg(test)]
 impl Slide {
     pub fn geometry(self, image: Slot<Option<Image>>) -> CustomImageGeometry {
         let deps = [image.into(), self.pose.into(), self.phase.into()];
@@ -215,6 +220,7 @@ impl Viewer {
         self.index = Some(index);
         self.count = count;
     }
+    #[cfg(test)]
     pub fn slide(&self, intrinsic: [f32; 2], index: usize) -> Slide {
         Slide {
             frame: Frame {
@@ -229,6 +235,15 @@ impl Viewer {
     }
     pub fn zoom(&self) -> f32 {
         self.motion[0].value
+    }
+    pub fn pose_value(&self) -> [f32; 4] {
+        self.motion.map(|m| m.value)
+    }
+    pub fn alpha_value(&self) -> f32 {
+        self.phase.value
+    }
+    pub fn anchor_rect(&self) -> Option<Rect> {
+        self.anchor
     }
     pub fn tracking(&self) -> bool {
         !self.gesture.contacts.is_empty()

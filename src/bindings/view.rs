@@ -70,11 +70,6 @@ pub(crate) enum Surface {
     Stream,
     Discussion,
 }
-#[derive(Deserialize, Debug, PartialEq, Eq, Clone, Copy)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum Header {
-    Creators,
-}
 /// Handles are extracted using the active EngineHandle, never reconstructed
 /// from integer indices. The Signals scope owns the viewport and scroll slot.
 pub(crate) struct Mounted {
@@ -110,9 +105,13 @@ pub(crate) struct Composition {
     pub fade: bool,
     #[serde(default)]
     pub keyboard: bool,
-    pub pinned: Option<Header>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub pinned: Option<Value>,
+    #[allow(dead_code)]
     #[serde(default)]
     pub spacing: f32,
+    #[allow(dead_code)]
     #[serde(default, rename = "headerHeight")]
     pub header_height: f32,
     pub rows: Vec<Row>,
@@ -123,58 +122,12 @@ pub(crate) enum Row {
     Gap {
         height: f32,
     },
-    Activity,
-    ProfileHeader {
-        moderation: Option<Moderation>,
-    },
-    ProfileTabs,
-    ProfileNotice {
-        field: crate::social_ui::NoticeField,
-        title: String,
-        retry: String,
-    },
-    ProfileLogin,
-    ProfileOrder {
-        placeholder: String,
-        label: String,
-    },
-    ProfilePrivacy {
-        title: String,
-        hint: String,
-    },
-    ProfilePosts {
-        empty: String,
-    },
-    ProfileFolders {
-        favorites: bool,
-        empty: String,
-        pending: bool,
-        footer: String,
-    },
-    ProfileClips {
-        order: bool,
-        placeholders: usize,
-        empty: String,
-        footer: String,
-        gap: f32,
-    },
-    CollectionVideos,
-    Relations,
-    FeedGate,
-    Errors,
-    GroupList {
-        widget: GroupWidget,
-        width: f32,
-    },
     LiveTabs,
     LiveAreas {
         strip: AreaStrip,
     },
     LiveRooms,
     LiveGate,
-    Lightbox {
-        controls: crate::social_ui::PhotoControls,
-    },
     VideoAnchor {
         #[serde(rename = "box")]
         rect: [f32; 4],
@@ -208,43 +161,7 @@ pub(crate) enum Row {
     RoomChat {
         #[serde(rename = "box")]
         rect: [f32; 4],
-        panel: crate::social_ui::ChatPanel,
-    },
-    ArticleBody {
-        #[serde(rename = "box")]
-        rect: [f32; 4],
-        offset: f32,
-        edge: f32,
-        #[serde(rename = "maxWidth")]
-        max_width: f32,
-    },
-    DiscussionBar {
-        #[serde(rename = "box")]
-        rect: [f32; 4],
-        title: String,
-        menu: bool,
-    },
-    DiscussionRail {
-        #[serde(rename = "box")]
-        rect: [f32; 4],
-        side: bool,
-        pad: f32,
-    },
-    MobileThread {
-        #[serde(rename = "box")]
-        rect: [f32; 4],
-        pad: f32,
-    },
-    MobileFlow {
-        #[serde(rename = "box")]
-        rect: [f32; 4],
-        pad: f32,
-        footer: f32,
-    },
-    ReplyBar {
-        #[serde(rename = "box")]
-        rect: [f32; 4],
-        pad: f32,
+        panel: crate::live_ui::ChatPanel,
     },
 }
 #[derive(Deserialize, Debug)]
@@ -304,13 +221,6 @@ pub(crate) struct PostBinding {
 }
 
 #[derive(Deserialize, Debug)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub(crate) enum Moderation {
-    Block { label: String, confirm: String },
-    Unblock { label: String, message: String },
-}
-
-#[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AreaStrip {
     pub label: String,
@@ -319,64 +229,4 @@ pub(crate) struct AreaStrip {
     pub children: bool,
     pub all_children: bool,
     pub child: isize,
-}
-
-#[derive(Deserialize, Debug)]
-pub(crate) struct GroupEntry {
-    pub id: String,
-    pub active: bool,
-    pub editable: bool,
-}
-#[derive(Deserialize, Debug)]
-pub(crate) struct CreateGroup {
-    pub label: String,
-    pub prompt: String,
-}
-#[derive(Debug, Deserialize)]
-#[serde(tag = "part", rename_all = "camelCase")]
-pub(crate) enum GroupWidget {
-    AssignmentHeading {
-        label: String,
-        named: String,
-        hint: String,
-    },
-    MembersHeading {
-        fallback: String,
-        unit: String,
-    },
-    AssignmentPlaceholder,
-    TagsPlaceholder,
-    PeoplePlaceholder,
-    Empty {
-        message: String,
-    },
-    Switches {
-        rows: Vec<GroupEntry>,
-        unit: String,
-    },
-    Submit {
-        create: CreateGroup,
-        save: Option<Vec<String>>,
-        commit: String,
-        reset: String,
-        done: String,
-    },
-    People {
-        assign: String,
-    },
-    Append {
-        label: String,
-    },
-    Create {
-        label: String,
-        prompt: String,
-    },
-    Tags {
-        rows: Vec<GroupEntry>,
-        unit: String,
-        rename: String,
-        prompt: String,
-        remove: String,
-        confirm: String,
-    },
 }

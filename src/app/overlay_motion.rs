@@ -325,7 +325,6 @@ mod tests {
             h: 640.,
             route: &Route::root("player"),
             settings: &Value::Null,
-            following: None,
             discussion: None,
             auth: &Value::Null,
             loading: false,

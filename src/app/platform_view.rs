@@ -35,6 +35,10 @@ impl App {
             if !focused {
                 return self.blur_ts_text_input(engine);
             }
+            if target.suppress_soft_keyboard {
+                let _ = self.dispatch_ts_text_host_event(engine, "focus", target.controller_id);
+                return true;
+            }
             return false;
         }
         let event = json!({
@@ -536,7 +540,7 @@ mod presentation {
                     search,
                     multiline,
                     comment: false,
-                    grid: false,
+                    grid: target.suppress_soft_keyboard,
                     sending: false,
                 },
                 initial_text,

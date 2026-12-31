@@ -34,6 +34,10 @@ const MAX_QUERY_TEXT_CHARS: usize = 512;
 const MAX_BLOCK_KEYWORD_CHARS: usize = 256;
 const MAX_FOLDER_NAME_CHARS: usize = 128;
 const MAX_FOLDER_INTRO_CHARS: usize = 512;
+const MAX_COMMENT_CHARS: usize = 1000;
+const MAX_TAG_NAME_CHARS: usize = 64;
+const MAX_TAG_ASSIGN_IDS: usize = 64;
+const MAX_EMOTE_TOKEN_CHARS: usize = 64;
 const MAX_DIAGNOSTICS_TEXT_CHARS: usize = 1024;
 const MAX_GRAPH_JSON_CHARS: usize = 32_768;
 
@@ -355,6 +359,192 @@ pub(crate) enum WatchLaterActionOp {
     GoLogin,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum DynamicCardOp {
+    OpenDynamic {
+        dynamic_id: String,
+    },
+    OpenDynamicVideo {
+        dynamic_id: String,
+        orig: bool,
+    },
+    OpenDynamicImage {
+        dynamic_id: String,
+        index: usize,
+        orig: bool,
+    },
+    OpenDynamicRichLink {
+        dynamic_id: String,
+        url_index: usize,
+        orig: bool,
+    },
+    OpenDynamicAttachment {
+        dynamic_id: String,
+        attachment_index: usize,
+        orig: bool,
+    },
+    OpenDynamicComments {
+        dynamic_id: String,
+    },
+    ToggleDynamicLike {
+        dynamic_id: String,
+        liked: bool,
+    },
+    CopyDynamicLink {
+        dynamic_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum FollowingActionOp {
+    SelectCreator { host_mid: String },
+    SelectFeedType { feed_type: &'static str },
+    OpenVideo { index: usize },
+    OpenAuthor { mid: String },
+    CardMenu(CardMenuOp),
+    DynamicCard(DynamicCardOp),
+    LoadMore,
+    Refresh,
+    GoLogin,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum SpaceActionOp {
+    SelectTab { tab: &'static str },
+    SetOrder { order: &'static str },
+    SetKeyword { keyword: String },
+    ToggleFollow { mid: String, follow: bool },
+    ToggleBlock { mid: String, block: bool },
+    OpenGroups { mid: String },
+    OpenRelations { tab: &'static str, standalone: bool },
+    OpenVideo { index: usize },
+    OpenAuthor { mid: String },
+    OpenFolder { index: usize },
+    CardMenu(CardMenuOp),
+    DynamicCard(DynamicCardOp),
+    LoadMore,
+    Refresh,
+    RetryProfile,
+    RetryFeed,
+    GoLogin,
+    Back,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum CollectionActionOp {
+    OpenVideo { index: usize },
+    OpenAuthor { mid: String },
+    CardMenu(CardMenuOp),
+    PlayAll,
+    EnqueueAll,
+    LoadMore,
+    Refresh,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum GroupsActionOp {
+    OpenGroup { tag_id: i64 },
+    OpenUser { mid: String },
+    OpenAssign { mid: String },
+    CreateGroup { name: String },
+    RenameGroup { tag_id: i64, name: String },
+    DeleteGroup { tag_id: i64 },
+    SetUserTags { fid: String, tag_ids: Vec<i64> },
+    LoadMore,
+    Refresh,
+    GoLogin,
+    Back,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum DiscussionActionOp {
+    SetSort {
+        sort: &'static str,
+    },
+    OpenAuthor {
+        mid: String,
+    },
+    OpenThread {
+        root_rpid: u64,
+        highlight_rpid: Option<u64>,
+    },
+    CloseThread,
+    ToggleLike {
+        rpid: u64,
+        liked: bool,
+    },
+    DeleteComment {
+        rpid: u64,
+    },
+    CopyComment {
+        rpid: u64,
+    },
+    OpenPicture {
+        rpid: u64,
+        index: usize,
+    },
+    OpenRichLink {
+        rpid: u64,
+        url_index: usize,
+    },
+    LoadEmotes,
+    PostComment {
+        message: String,
+        root_rpid: Option<u64>,
+        parent_rpid: Option<u64>,
+    },
+    RecordRecentEmote {
+        text: String,
+    },
+    LoadMore,
+    LoadThreadMore,
+    RetryComments,
+    RetryThread,
+    RetryFocused,
+    Refresh,
+    GoLogin,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum DynamicActionOp {
+    OpenAuthor {
+        mid: String,
+    },
+    ToggleFollowAuthor {
+        follow: bool,
+    },
+    ToggleLike {
+        liked: bool,
+    },
+    CopyLink,
+    OpenImage {
+        index: usize,
+        orig: bool,
+    },
+    OpenAttachment {
+        attachment_index: usize,
+        orig: bool,
+    },
+    OpenOrig,
+    OpenRichLink {
+        block_index: usize,
+        url_index: usize,
+        orig: bool,
+    },
+    Refresh,
+    GoLogin,
+    Back,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ImageViewerActionOp {
+    Step { delta: i32 },
+    CopyLink,
+    CopyPostLink,
+    RetryOriginal,
+    Close,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum LoadFailurePhase {
@@ -378,6 +568,13 @@ pub(crate) enum UiIntent {
     FavoritesAction(FavoritesActionOp),
     HistoryAction(HistoryActionOp),
     WatchLaterAction(WatchLaterActionOp),
+    FollowingAction(FollowingActionOp),
+    SpaceAction(SpaceActionOp),
+    CollectionAction(CollectionActionOp),
+    GroupsAction(GroupsActionOp),
+    DiscussionAction(DiscussionActionOp),
+    DynamicAction(DynamicActionOp),
+    ImageViewerAction(ImageViewerActionOp),
 }
 
 /// Bounded owner-thread queue of validated UI navigation and whitelisted
@@ -1759,6 +1956,13 @@ fn parse_intent(val: &JsValue<'_>) -> Result<UiIntent, ParseError> {
         "favoritesAction" => parse_favorites_action(obj),
         "historyAction" => parse_history_action(obj),
         "watchLaterAction" => parse_watch_later_action(obj).map_err(ParseError::from),
+        "followingAction" => parse_following_action(obj),
+        "spaceAction" => parse_space_action(obj),
+        "collectionAction" => parse_collection_action(obj),
+        "groupsAction" => parse_groups_action(obj),
+        "discussionAction" => parse_discussion_action(obj),
+        "dynamicAction" => parse_dynamic_action(obj),
+        "imageViewerAction" => parse_image_viewer_action(obj).map_err(ParseError::from),
         _ => Err(format!("InvalidIntent: unsupported intent kind '{kind}'").into()),
     }
 }
@@ -2306,6 +2510,723 @@ fn parse_watch_later_action(obj: &Object<'_>) -> Result<UiIntent, String> {
         }
         other => Err(format!(
             "InvalidIntent: unsupported watchLaterAction op '{other}'"
+        )),
+    }
+}
+
+fn parse_signed_tag_id_val(val: &JsValue<'_>, field: &str) -> Result<i64, String> {
+    if let Some(i) = val.as_int() {
+        return Ok(i64::from(i));
+    }
+    if let Some(f) = val.as_float() {
+        if !f.is_finite() || f.fract() != 0.0 || f < -(MAX_JS_SAFE_INTEGER as f64) || f > (MAX_JS_SAFE_INTEGER as f64) {
+            return Err(format!("InvalidParams: '{field}' must be a valid integer"));
+        }
+        return Ok(f as i64);
+    }
+    if let Some(s) = val.as_string() {
+        let raw = s.to_string().map_err(|e| format!("JsError: {e}"))?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 24 {
+            return Err(format!("InvalidParams: invalid '{field}'"));
+        }
+        return trimmed
+            .parse::<i64>()
+            .map_err(|_| format!("InvalidParams: '{field}' must be an integer string"));
+    }
+    Err(format!("TypeMismatch: '{field}' must be an integer or string"))
+}
+
+fn parse_signed_tag_id(obj: &Object<'_>, field: &str) -> Result<i64, String> {
+    let val: JsValue<'_> = obj.get(field).map_err(|e| format!("JsError: {e}"))?;
+    parse_signed_tag_id_val(&val, field)
+}
+
+fn parse_opt_decimal_u64_field(obj: &Object<'_>, field: &str) -> Result<Option<u64>, String> {
+    let val: JsValue<'_> = obj.get(field).map_err(|e| format!("JsError: {e}"))?;
+    if val.is_undefined() || val.is_null() {
+        return Ok(None);
+    }
+    let raw = req_str_val(&val, field, 32)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("InvalidParams: '{field}' must be decimal digits"));
+    }
+    trimmed
+        .parse::<u64>()
+        .ok()
+        .filter(|&n| n > 0)
+        .map(Some)
+        .ok_or_else(|| format!("InvalidParams: invalid '{field}'"))
+}
+
+fn parse_dynamic_card_op(
+    obj: &Object<'_>,
+    scope_name: &str,
+    op: &str,
+) -> Option<Result<DynamicCardOp, ParseError>> {
+    let res = match op {
+        "openDynamic" | "openDynamicComments" | "copyDynamicLink" => (|| {
+            check_allowed_keys(obj, scope_name, &["kind", "op", "dynamicId"])?;
+            let dynamic_id = req_nonempty_str(obj, "dynamicId", MAX_SHORT_ID_LEN)?;
+            Ok(match op {
+                "openDynamic" => DynamicCardOp::OpenDynamic { dynamic_id },
+                "openDynamicComments" => DynamicCardOp::OpenDynamicComments { dynamic_id },
+                "copyDynamicLink" => DynamicCardOp::CopyDynamicLink { dynamic_id },
+                _ => unreachable!(),
+            })
+        })(),
+        "openDynamicVideo" => (|| {
+            check_allowed_keys(obj, scope_name, &["kind", "op", "dynamicId", "orig"])?;
+            let dynamic_id = req_nonempty_str(obj, "dynamicId", MAX_SHORT_ID_LEN)?;
+            let orig = opt_bool(obj, "orig")?.unwrap_or(false);
+            Ok(DynamicCardOp::OpenDynamicVideo { dynamic_id, orig })
+        })(),
+        "openDynamicImage" => (|| {
+            check_allowed_keys(
+                obj,
+                scope_name,
+                &["kind", "op", "dynamicId", "index", "orig"],
+            )?;
+            let dynamic_id = req_nonempty_str(obj, "dynamicId", MAX_SHORT_ID_LEN)?;
+            let index = req_usize(obj, "index", 256)?;
+            let orig = opt_bool(obj, "orig")?.unwrap_or(false);
+            Ok(DynamicCardOp::OpenDynamicImage {
+                dynamic_id,
+                index,
+                orig,
+            })
+        })(),
+        "openDynamicRichLink" => (|| {
+            check_allowed_keys(
+                obj,
+                scope_name,
+                &["kind", "op", "dynamicId", "urlIndex", "orig"],
+            )?;
+            let dynamic_id = req_nonempty_str(obj, "dynamicId", MAX_SHORT_ID_LEN)?;
+            let url_index = req_usize(obj, "urlIndex", 256)?;
+            let orig = opt_bool(obj, "orig")?.unwrap_or(false);
+            Ok(DynamicCardOp::OpenDynamicRichLink {
+                dynamic_id,
+                url_index,
+                orig,
+            })
+        })(),
+        "openDynamicAttachment" => (|| {
+            check_allowed_keys(
+                obj,
+                scope_name,
+                &["kind", "op", "dynamicId", "attachmentIndex", "orig"],
+            )?;
+            let dynamic_id = req_nonempty_str(obj, "dynamicId", MAX_SHORT_ID_LEN)?;
+            let attachment_index = req_usize(obj, "attachmentIndex", 32)?;
+            let orig = opt_bool(obj, "orig")?.unwrap_or(false);
+            Ok(DynamicCardOp::OpenDynamicAttachment {
+                dynamic_id,
+                attachment_index,
+                orig,
+            })
+        })(),
+        "toggleDynamicLike" => (|| {
+            check_allowed_keys(obj, scope_name, &["kind", "op", "dynamicId", "liked"])?;
+            let dynamic_id = req_nonempty_str(obj, "dynamicId", MAX_SHORT_ID_LEN)?;
+            let liked = req_bool(obj, "liked")?;
+            Ok(DynamicCardOp::ToggleDynamicLike { dynamic_id, liked })
+        })(),
+        _ => return None,
+    };
+    Some(res)
+}
+
+fn parse_following_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
+    let op = req_nonempty_str(obj, "op", 32)?;
+    if let Some(card_op) = parse_card_menu_op(obj, "followingAction.cardMenu", op.as_str()) {
+        return card_op.map(|c| UiIntent::FollowingAction(FollowingActionOp::CardMenu(c)));
+    }
+    if let Some(dyn_op) = parse_dynamic_card_op(obj, "followingAction.dynamicCard", op.as_str()) {
+        return dyn_op.map(|d| UiIntent::FollowingAction(FollowingActionOp::DynamicCard(d)));
+    }
+    match op.as_str() {
+        "selectCreator" => {
+            check_allowed_keys(
+                obj,
+                "followingAction.selectCreator",
+                &["kind", "op", "hostMid"],
+            )?;
+            let val: JsValue<'_> = obj.get("hostMid").map_err(|e| format!("JsError: {e}"))?;
+            let raw = req_str_val(&val, "hostMid", 32)?;
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("InvalidParams: hostMid must be empty or decimal digits"
+                    .to_string()
+                    .into());
+            }
+            Ok(UiIntent::FollowingAction(FollowingActionOp::SelectCreator {
+                host_mid: trimmed.to_owned(),
+            }))
+        }
+        "selectFeedType" => {
+            check_allowed_keys(
+                obj,
+                "followingAction.selectFeedType",
+                &["kind", "op", "feedType"],
+            )?;
+            let raw = req_nonempty_str(obj, "feedType", 16)?;
+            let feed_type = match raw.as_str() {
+                "video" => "video",
+                "all" => "all",
+                "draw" => "draw",
+                other => {
+                    return Err(format!("InvalidParams: invalid feedType '{other}'").into());
+                }
+            };
+            Ok(UiIntent::FollowingAction(
+                FollowingActionOp::SelectFeedType { feed_type },
+            ))
+        }
+        "openVideo" => {
+            check_allowed_keys(obj, "followingAction.openVideo", &["kind", "op", "index"])?;
+            let index = req_usize(obj, "index", 20_000)?;
+            Ok(UiIntent::FollowingAction(FollowingActionOp::OpenVideo {
+                index,
+            }))
+        }
+        "openAuthor" => {
+            check_allowed_keys(obj, "followingAction.openAuthor", &["kind", "op", "mid"])?;
+            let mid = parse_decimal_mid(obj)?;
+            Ok(UiIntent::FollowingAction(FollowingActionOp::OpenAuthor {
+                mid,
+            }))
+        }
+        "loadMore" | "refresh" | "goLogin" => {
+            check_allowed_keys(obj, "followingAction.unit", &["kind", "op"])?;
+            let action = match op.as_str() {
+                "loadMore" => FollowingActionOp::LoadMore,
+                "refresh" => FollowingActionOp::Refresh,
+                "goLogin" => FollowingActionOp::GoLogin,
+                _ => unreachable!(),
+            };
+            Ok(UiIntent::FollowingAction(action))
+        }
+        other => Err(format!("InvalidIntent: unsupported followingAction op '{other}'").into()),
+    }
+}
+
+fn parse_space_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
+    let op = req_nonempty_str(obj, "op", 32)?;
+    if let Some(card_op) = parse_card_menu_op(obj, "spaceAction.cardMenu", op.as_str()) {
+        return card_op.map(|c| UiIntent::SpaceAction(SpaceActionOp::CardMenu(c)));
+    }
+    if let Some(dyn_op) = parse_dynamic_card_op(obj, "spaceAction.dynamicCard", op.as_str()) {
+        return dyn_op.map(|d| UiIntent::SpaceAction(SpaceActionOp::DynamicCard(d)));
+    }
+    match op.as_str() {
+        "selectTab" => {
+            check_allowed_keys(obj, "spaceAction.selectTab", &["kind", "op", "tab"])?;
+            let raw = req_nonempty_str(obj, "tab", 24)?;
+            let tab = match raw.as_str() {
+                "videos" => "videos",
+                "collections" => "collections",
+                "favorites" => "favorites",
+                "dynamics" => "dynamics",
+                "coins" => "coins",
+                "likes" => "likes",
+                "followings" => "followings",
+                "followers" => "followers",
+                other => return Err(format!("InvalidParams: invalid space tab '{other}'").into()),
+            };
+            Ok(UiIntent::SpaceAction(SpaceActionOp::SelectTab { tab }))
+        }
+        "setOrder" => {
+            check_allowed_keys(obj, "spaceAction.setOrder", &["kind", "op", "order"])?;
+            let raw = req_nonempty_str(obj, "order", 16)?;
+            let order = match raw.as_str() {
+                "pubdate" => "pubdate",
+                "click" => "click",
+                "stow" => "stow",
+                other => {
+                    return Err(format!("InvalidParams: invalid space order '{other}'").into());
+                }
+            };
+            Ok(UiIntent::SpaceAction(SpaceActionOp::SetOrder { order }))
+        }
+        "setKeyword" => {
+            check_allowed_keys(obj, "spaceAction.setKeyword", &["kind", "op", "keyword"])?;
+            let val: JsValue<'_> = obj.get("keyword").map_err(|e| format!("JsError: {e}"))?;
+            let keyword = req_user_text_val(&val, "keyword", MAX_QUERY_TEXT_CHARS)?;
+            Ok(UiIntent::SpaceAction(SpaceActionOp::SetKeyword { keyword }))
+        }
+        "toggleFollow" => {
+            check_allowed_keys(
+                obj,
+                "spaceAction.toggleFollow",
+                &["kind", "op", "mid", "follow"],
+            )?;
+            let mid = parse_decimal_mid(obj)?;
+            let follow = req_bool(obj, "follow")?;
+            Ok(UiIntent::SpaceAction(SpaceActionOp::ToggleFollow {
+                mid,
+                follow,
+            }))
+        }
+        "toggleBlock" => {
+            check_allowed_keys(
+                obj,
+                "spaceAction.toggleBlock",
+                &["kind", "op", "mid", "block"],
+            )?;
+            let mid = parse_decimal_mid(obj)?;
+            let block = req_bool(obj, "block")?;
+            Ok(UiIntent::SpaceAction(SpaceActionOp::ToggleBlock {
+                mid,
+                block,
+            }))
+        }
+        "openGroups" | "openAuthor" => {
+            check_allowed_keys(obj, "spaceAction.mid", &["kind", "op", "mid"])?;
+            let mid = parse_decimal_mid(obj)?;
+            let action = if op == "openGroups" {
+                SpaceActionOp::OpenGroups { mid }
+            } else {
+                SpaceActionOp::OpenAuthor { mid }
+            };
+            Ok(UiIntent::SpaceAction(action))
+        }
+        "openRelations" => {
+            check_allowed_keys(
+                obj,
+                "spaceAction.openRelations",
+                &["kind", "op", "tab", "standalone"],
+            )?;
+            let raw = req_nonempty_str(obj, "tab", 24)?;
+            let tab = match raw.as_str() {
+                "followings" => "followings",
+                "followers" => "followers",
+                other => {
+                    return Err(format!("InvalidParams: invalid relations tab '{other}'").into());
+                }
+            };
+            let standalone = opt_bool(obj, "standalone")?.unwrap_or(false);
+            Ok(UiIntent::SpaceAction(SpaceActionOp::OpenRelations {
+                tab,
+                standalone,
+            }))
+        }
+        "openVideo" | "openFolder" => {
+            check_allowed_keys(obj, "spaceAction.index", &["kind", "op", "index"])?;
+            let index = req_usize(obj, "index", 20_000)?;
+            let action = if op == "openVideo" {
+                SpaceActionOp::OpenVideo { index }
+            } else {
+                SpaceActionOp::OpenFolder { index }
+            };
+            Ok(UiIntent::SpaceAction(action))
+        }
+        "loadMore" | "refresh" | "retryProfile" | "retryFeed" | "goLogin" | "back" => {
+            check_allowed_keys(obj, "spaceAction.unit", &["kind", "op"])?;
+            let action = match op.as_str() {
+                "loadMore" => SpaceActionOp::LoadMore,
+                "refresh" => SpaceActionOp::Refresh,
+                "retryProfile" => SpaceActionOp::RetryProfile,
+                "retryFeed" => SpaceActionOp::RetryFeed,
+                "goLogin" => SpaceActionOp::GoLogin,
+                "back" => SpaceActionOp::Back,
+                _ => unreachable!(),
+            };
+            Ok(UiIntent::SpaceAction(action))
+        }
+        other => Err(format!("InvalidIntent: unsupported spaceAction op '{other}'").into()),
+    }
+}
+
+fn parse_collection_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
+    let op = req_nonempty_str(obj, "op", 32)?;
+    if let Some(card_op) = parse_card_menu_op(obj, "collectionAction.cardMenu", op.as_str()) {
+        return card_op.map(|c| UiIntent::CollectionAction(CollectionActionOp::CardMenu(c)));
+    }
+    match op.as_str() {
+        "openVideo" => {
+            check_allowed_keys(obj, "collectionAction.openVideo", &["kind", "op", "index"])?;
+            let index = req_usize(obj, "index", 20_000)?;
+            Ok(UiIntent::CollectionAction(CollectionActionOp::OpenVideo {
+                index,
+            }))
+        }
+        "openAuthor" => {
+            check_allowed_keys(obj, "collectionAction.openAuthor", &["kind", "op", "mid"])?;
+            let mid = parse_decimal_mid(obj)?;
+            Ok(UiIntent::CollectionAction(CollectionActionOp::OpenAuthor {
+                mid,
+            }))
+        }
+        "playAll" | "enqueueAll" | "loadMore" | "refresh" => {
+            check_allowed_keys(obj, "collectionAction.unit", &["kind", "op"])?;
+            let action = match op.as_str() {
+                "playAll" => CollectionActionOp::PlayAll,
+                "enqueueAll" => CollectionActionOp::EnqueueAll,
+                "loadMore" => CollectionActionOp::LoadMore,
+                "refresh" => CollectionActionOp::Refresh,
+                _ => unreachable!(),
+            };
+            Ok(UiIntent::CollectionAction(action))
+        }
+        other => Err(format!("InvalidIntent: unsupported collectionAction op '{other}'").into()),
+    }
+}
+
+fn parse_groups_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
+    let op = req_nonempty_str(obj, "op", 32)?;
+    match op.as_str() {
+        "openGroup" => {
+            check_allowed_keys(obj, "groupsAction.openGroup", &["kind", "op", "tagId"])?;
+            let tag_id = parse_signed_tag_id(obj, "tagId")?;
+            Ok(UiIntent::GroupsAction(GroupsActionOp::OpenGroup { tag_id }))
+        }
+        "openUser" | "openAssign" => {
+            check_allowed_keys(obj, "groupsAction.mid", &["kind", "op", "mid"])?;
+            let mid = parse_decimal_mid(obj)?;
+            let action = if op == "openUser" {
+                GroupsActionOp::OpenUser { mid }
+            } else {
+                GroupsActionOp::OpenAssign { mid }
+            };
+            Ok(UiIntent::GroupsAction(action))
+        }
+        "createGroup" => {
+            check_allowed_keys(obj, "groupsAction.createGroup", &["kind", "op", "name"])?;
+            let name = req_nonempty_user_text(obj, "name", MAX_TAG_NAME_CHARS)?;
+            Ok(UiIntent::GroupsAction(GroupsActionOp::CreateGroup { name }))
+        }
+        "renameGroup" => {
+            check_allowed_keys(
+                obj,
+                "groupsAction.renameGroup",
+                &["kind", "op", "tagId", "name"],
+            )?;
+            let tag_id = parse_signed_tag_id(obj, "tagId")?;
+            if tag_id <= 0 {
+                return Err("InvalidParams: renameGroup requires tagId > 0"
+                    .to_string()
+                    .into());
+            }
+            let name = req_nonempty_user_text(obj, "name", MAX_TAG_NAME_CHARS)?;
+            Ok(UiIntent::GroupsAction(GroupsActionOp::RenameGroup {
+                tag_id,
+                name,
+            }))
+        }
+        "deleteGroup" => {
+            check_allowed_keys(obj, "groupsAction.deleteGroup", &["kind", "op", "tagId"])?;
+            let tag_id = parse_signed_tag_id(obj, "tagId")?;
+            if tag_id <= 0 {
+                return Err("InvalidParams: deleteGroup requires tagId > 0"
+                    .to_string()
+                    .into());
+            }
+            Ok(UiIntent::GroupsAction(GroupsActionOp::DeleteGroup {
+                tag_id,
+            }))
+        }
+        "setUserTags" => {
+            check_allowed_keys(
+                obj,
+                "groupsAction.setUserTags",
+                &["kind", "op", "fid", "tagIds"],
+            )?;
+            let fid_raw = req_nonempty_str(obj, "fid", 32)?;
+            let fid = fid_raw.trim();
+            if fid.is_empty() || !fid.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("InvalidParams: fid must be decimal digits"
+                    .to_string()
+                    .into());
+            }
+            let ids_val: JsValue<'_> = obj.get("tagIds").map_err(|e| format!("JsError: {e}"))?;
+            let Some(arr) = ids_val.as_array() else {
+                return Err("TypeMismatch: 'tagIds' must be an array".to_string().into());
+            };
+            if arr.len() > MAX_TAG_ASSIGN_IDS {
+                return Err(format!(
+                    "InvalidParams: 'tagIds' length exceeds {MAX_TAG_ASSIGN_IDS}"
+                )
+                .into());
+            }
+            let mut tag_ids = Vec::with_capacity(arr.len());
+            for item in arr.iter::<JsValue<'_>>() {
+                let v = item.map_err(|e| format!("JsError: {e}"))?;
+                tag_ids.push(parse_signed_tag_id_val(&v, "tagIds")?);
+            }
+            Ok(UiIntent::GroupsAction(GroupsActionOp::SetUserTags {
+                fid: fid.to_owned(),
+                tag_ids,
+            }))
+        }
+        "loadMore" | "refresh" | "goLogin" | "back" => {
+            check_allowed_keys(obj, "groupsAction.unit", &["kind", "op"])?;
+            let action = match op.as_str() {
+                "loadMore" => GroupsActionOp::LoadMore,
+                "refresh" => GroupsActionOp::Refresh,
+                "goLogin" => GroupsActionOp::GoLogin,
+                "back" => GroupsActionOp::Back,
+                _ => unreachable!(),
+            };
+            Ok(UiIntent::GroupsAction(action))
+        }
+        other => Err(format!("InvalidIntent: unsupported groupsAction op '{other}'").into()),
+    }
+}
+
+fn parse_discussion_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
+    let op = req_nonempty_str(obj, "op", 32)?;
+    match op.as_str() {
+        "setSort" => {
+            check_allowed_keys(obj, "discussionAction.setSort", &["kind", "op", "sort"])?;
+            let raw = req_nonempty_str(obj, "sort", 16)?;
+            let sort = match raw.as_str() {
+                "hot" => "hot",
+                "time" => "time",
+                other => {
+                    return Err(format!("InvalidParams: invalid comment sort '{other}'").into());
+                }
+            };
+            Ok(UiIntent::DiscussionAction(DiscussionActionOp::SetSort {
+                sort,
+            }))
+        }
+        "openAuthor" => {
+            check_allowed_keys(obj, "discussionAction.openAuthor", &["kind", "op", "mid"])?;
+            let mid = parse_decimal_mid(obj)?;
+            Ok(UiIntent::DiscussionAction(DiscussionActionOp::OpenAuthor {
+                mid,
+            }))
+        }
+        "openThread" => {
+            check_allowed_keys(
+                obj,
+                "discussionAction.openThread",
+                &["kind", "op", "rootRpid", "highlightRpid"],
+            )?;
+            let root_rpid = parse_decimal_u64_field(obj, "rootRpid")?;
+            let highlight_rpid = parse_opt_decimal_u64_field(obj, "highlightRpid")?;
+            Ok(UiIntent::DiscussionAction(DiscussionActionOp::OpenThread {
+                root_rpid,
+                highlight_rpid,
+            }))
+        }
+        "toggleLike" => {
+            check_allowed_keys(
+                obj,
+                "discussionAction.toggleLike",
+                &["kind", "op", "rpid", "liked"],
+            )?;
+            let rpid = parse_decimal_u64_field(obj, "rpid")?;
+            let liked = req_bool(obj, "liked")?;
+            Ok(UiIntent::DiscussionAction(DiscussionActionOp::ToggleLike {
+                rpid,
+                liked,
+            }))
+        }
+        "deleteComment" | "copyComment" => {
+            check_allowed_keys(obj, "discussionAction.rpid", &["kind", "op", "rpid"])?;
+            let rpid = parse_decimal_u64_field(obj, "rpid")?;
+            let action = if op == "deleteComment" {
+                DiscussionActionOp::DeleteComment { rpid }
+            } else {
+                DiscussionActionOp::CopyComment { rpid }
+            };
+            Ok(UiIntent::DiscussionAction(action))
+        }
+        "openPicture" => {
+            check_allowed_keys(
+                obj,
+                "discussionAction.openPicture",
+                &["kind", "op", "rpid", "index"],
+            )?;
+            let rpid = parse_decimal_u64_field(obj, "rpid")?;
+            let index = req_usize(obj, "index", 64)?;
+            Ok(UiIntent::DiscussionAction(
+                DiscussionActionOp::OpenPicture { rpid, index },
+            ))
+        }
+        "openRichLink" => {
+            check_allowed_keys(
+                obj,
+                "discussionAction.openRichLink",
+                &["kind", "op", "rpid", "urlIndex"],
+            )?;
+            let rpid = parse_decimal_u64_field(obj, "rpid")?;
+            let url_index = req_usize(obj, "urlIndex", 256)?;
+            Ok(UiIntent::DiscussionAction(
+                DiscussionActionOp::OpenRichLink { rpid, url_index },
+            ))
+        }
+        "postComment" => {
+            check_allowed_keys(
+                obj,
+                "discussionAction.postComment",
+                &["kind", "op", "message", "rootRpid", "parentRpid"],
+            )?;
+            let message = req_nonempty_user_text(obj, "message", MAX_COMMENT_CHARS)?;
+            let root_rpid = parse_opt_decimal_u64_field(obj, "rootRpid")?;
+            let parent_rpid = parse_opt_decimal_u64_field(obj, "parentRpid")?;
+            Ok(UiIntent::DiscussionAction(
+                DiscussionActionOp::PostComment {
+                    message,
+                    root_rpid,
+                    parent_rpid,
+                },
+            ))
+        }
+        "recordRecentEmote" => {
+            check_allowed_keys(
+                obj,
+                "discussionAction.recordRecentEmote",
+                &["kind", "op", "text"],
+            )?;
+            let text = req_nonempty_user_text(obj, "text", MAX_EMOTE_TOKEN_CHARS)?;
+            Ok(UiIntent::DiscussionAction(
+                DiscussionActionOp::RecordRecentEmote { text },
+            ))
+        }
+        "closeThread" | "loadEmotes" | "loadMore" | "loadThreadMore" | "retryComments"
+        | "retryThread" | "retryFocused" | "refresh" | "goLogin" => {
+            check_allowed_keys(obj, "discussionAction.unit", &["kind", "op"])?;
+            let action = match op.as_str() {
+                "closeThread" => DiscussionActionOp::CloseThread,
+                "loadEmotes" => DiscussionActionOp::LoadEmotes,
+                "loadMore" => DiscussionActionOp::LoadMore,
+                "loadThreadMore" => DiscussionActionOp::LoadThreadMore,
+                "retryComments" => DiscussionActionOp::RetryComments,
+                "retryThread" => DiscussionActionOp::RetryThread,
+                "retryFocused" => DiscussionActionOp::RetryFocused,
+                "refresh" => DiscussionActionOp::Refresh,
+                "goLogin" => DiscussionActionOp::GoLogin,
+                _ => unreachable!(),
+            };
+            Ok(UiIntent::DiscussionAction(action))
+        }
+        other => Err(format!("InvalidIntent: unsupported discussionAction op '{other}'").into()),
+    }
+}
+
+fn parse_dynamic_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
+    let op = req_nonempty_str(obj, "op", 32)?;
+    match op.as_str() {
+        "openAuthor" => {
+            check_allowed_keys(obj, "dynamicAction.openAuthor", &["kind", "op", "mid"])?;
+            let mid = parse_decimal_mid(obj)?;
+            Ok(UiIntent::DynamicAction(DynamicActionOp::OpenAuthor { mid }))
+        }
+        "toggleFollowAuthor" => {
+            check_allowed_keys(
+                obj,
+                "dynamicAction.toggleFollowAuthor",
+                &["kind", "op", "follow"],
+            )?;
+            let follow = req_bool(obj, "follow")?;
+            Ok(UiIntent::DynamicAction(
+                DynamicActionOp::ToggleFollowAuthor { follow },
+            ))
+        }
+        "toggleLike" => {
+            check_allowed_keys(obj, "dynamicAction.toggleLike", &["kind", "op", "liked"])?;
+            let liked = req_bool(obj, "liked")?;
+            Ok(UiIntent::DynamicAction(DynamicActionOp::ToggleLike {
+                liked,
+            }))
+        }
+        "openImage" => {
+            check_allowed_keys(
+                obj,
+                "dynamicAction.openImage",
+                &["kind", "op", "index", "orig"],
+            )?;
+            let index = req_usize(obj, "index", 256)?;
+            let orig = opt_bool(obj, "orig")?.unwrap_or(false);
+            Ok(UiIntent::DynamicAction(DynamicActionOp::OpenImage {
+                index,
+                orig,
+            }))
+        }
+        "openAttachment" => {
+            check_allowed_keys(
+                obj,
+                "dynamicAction.openAttachment",
+                &["kind", "op", "attachmentIndex", "orig"],
+            )?;
+            let attachment_index = req_usize(obj, "attachmentIndex", 32)?;
+            let orig = opt_bool(obj, "orig")?.unwrap_or(false);
+            Ok(UiIntent::DynamicAction(DynamicActionOp::OpenAttachment {
+                attachment_index,
+                orig,
+            }))
+        }
+        "openRichLink" => {
+            check_allowed_keys(
+                obj,
+                "dynamicAction.openRichLink",
+                &["kind", "op", "blockIndex", "urlIndex", "orig"],
+            )?;
+            let block_index = req_usize(obj, "blockIndex", 2048)?;
+            let url_index = req_usize(obj, "urlIndex", 256)?;
+            let orig = opt_bool(obj, "orig")?.unwrap_or(false);
+            Ok(UiIntent::DynamicAction(DynamicActionOp::OpenRichLink {
+                block_index,
+                url_index,
+                orig,
+            }))
+        }
+        "copyLink" | "openOrig" | "refresh" | "goLogin" | "back" => {
+            check_allowed_keys(obj, "dynamicAction.unit", &["kind", "op"])?;
+            let action = match op.as_str() {
+                "copyLink" => DynamicActionOp::CopyLink,
+                "openOrig" => DynamicActionOp::OpenOrig,
+                "refresh" => DynamicActionOp::Refresh,
+                "goLogin" => DynamicActionOp::GoLogin,
+                "back" => DynamicActionOp::Back,
+                _ => unreachable!(),
+            };
+            Ok(UiIntent::DynamicAction(action))
+        }
+        other => Err(format!("InvalidIntent: unsupported dynamicAction op '{other}'").into()),
+    }
+}
+
+fn parse_image_viewer_action(obj: &Object<'_>) -> Result<UiIntent, String> {
+    let op = req_nonempty_str(obj, "op", 32)?;
+    match op.as_str() {
+        "step" => {
+            check_allowed_keys(obj, "imageViewerAction.step", &["kind", "op", "delta"])?;
+            let d_val: JsValue<'_> = obj.get("delta").map_err(|e| format!("JsError: {e}"))?;
+            let delta = d_val
+                .as_int()
+                .or_else(|| {
+                    d_val
+                        .as_float()
+                        .filter(|f| *f == -1.0 || *f == 1.0)
+                        .map(|f| f as i32)
+                })
+                .filter(|d| *d == -1 || *d == 1)
+                .ok_or_else(|| "InvalidParams: delta must be -1 or 1".to_string())?;
+            Ok(UiIntent::ImageViewerAction(ImageViewerActionOp::Step {
+                delta,
+            }))
+        }
+        "copyLink" | "copyPostLink" | "retryOriginal" | "close" => {
+            check_allowed_keys(obj, "imageViewerAction.unit", &["kind", "op"])?;
+            let action = match op.as_str() {
+                "copyLink" => ImageViewerActionOp::CopyLink,
+                "copyPostLink" => ImageViewerActionOp::CopyPostLink,
+                "retryOriginal" => ImageViewerActionOp::RetryOriginal,
+                "close" => ImageViewerActionOp::Close,
+                _ => unreachable!(),
+            };
+            Ok(UiIntent::ImageViewerAction(action))
+        }
+        other => Err(format!(
+            "InvalidIntent: unsupported imageViewerAction op '{other}'"
         )),
     }
 }

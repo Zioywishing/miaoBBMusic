@@ -1,0 +1,716 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import {
+  flushAll,
+  flushDeferredDisposals,
+  mountLimApp,
+  signal,
+  type MountedLimApp,
+} from '@lim/signals-runtime';
+import type {
+  LimCoreGlobal,
+  Matrix3,
+  NodeHandle,
+  ReactivePictureHandle,
+  SlotHandle,
+} from '@lim/ui-core';
+import {
+  A11yRole,
+  InteractionRegistry,
+  resetA11yRegistry,
+  type LimA11yGlobal,
+  type LimA11yNodeSpec,
+  type LimHostIoGlobal,
+  type PointerDetail,
+} from '@lim/signals-widgets';
+import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
+import type { DynamicPostProjection } from '../../contracts/community';
+import type { FeedCardProjection } from '../../contracts/feed';
+import type { FollowingProjection, PortalCreatorProjection } from '../../contracts/following';
+import type { LoadFailure } from '../../contracts/loadFailure';
+import type { PageFrame } from '../../contracts/page';
+import { resetFeedCardMenuSession } from '../../features/videoCard/feedMenu';
+import type { LimMediaImageGlobal, MediaImageBindOptions } from '../../native/mediaImage';
+import { resetMockTweens, type LimMotionGlobal } from '../../native/motion';
+import {
+  clearPrimaryScrolls,
+  clearScrollOffsetObservers,
+  getPrimaryScrollId,
+  type LimScrollGlobal,
+} from '../../native/scroll';
+import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
+import { createFollowingStore } from '../../stores/following';
+import { createTsOverlayStore } from '../../stores/overlay';
+import { edgeMargin } from '../../theme/tokens';
+import {
+  FollowingView,
+  estimateDynamicCardHeight,
+  mountFollowingPage,
+  type FollowingPageAddress,
+} from './view';
+
+interface TestGlobals {
+  __lim_core?: LimCoreGlobal | undefined;
+  __lim_host_io?: LimHostIoGlobal | undefined;
+  __lim_a11y?: LimA11yGlobal | undefined;
+  __lim_scroll?: LimScrollGlobal | undefined;
+  __lim_motion?: LimMotionGlobal | undefined;
+  __lim_media_image?: LimMediaImageGlobal | undefined;
+}
+
+const g = globalThis as unknown as TestGlobals;
+
+function makeFrame(width: number, height: number): PageFrame {
+  const margin = edgeMargin(width);
+  const top = 48;
+  const bottom = width <= 750 ? 24 : 0;
+  return {
+    x: margin,
+    y: top,
+    width: Math.max(1, width - margin * 2),
+    height: Math.max(1, height - top - bottom),
+    top,
+    bottom,
+  };
+}
+
+function makeCreator(overrides: Partial<PortalCreatorProjection> = {}): PortalCreatorProjection {
+  return {
+    mid: '10001',
+    name: '音乐台',
+    avatarAsset: 'm:avatar-1',
+    isLive: false,
+    hasUpdate: false,
+    ...overrides,
+  };
+}
+
+function makeVideo(overrides: Partial<FeedCardProjection> = {}): FeedCardProjection {
+  const index = overrides.index ?? 0;
+  return {
+    index,
+    mediaKey: `BV1FOL0000${index}`,
+    aid: 1000 + index,
+    coverAsset: `m:cover-${index}`,
+    title: `关注视频标题 ${index}`,
+    author: `创作者 ${index}`,
+    authorId: `${20000 + index}`,
+    playCount: 45_600,
+    durationMs: 245_000,
+    publishTs: 1_700_000_000,
+    progress: null,
+    editorialNote: '',
+    rank: null,
+    canOpenMenu: true,
+    ...overrides,
+  };
+}
+
+function makeDynamic(overrides: Partial<DynamicPostProjection> = {}): DynamicPostProjection {
+  return {
+    id: '880001',
+    kind: 'draw',
+    title: '录音棚日记',
+    authorMid: '10001',
+    authorName: '音乐台',
+    authorAvatarAsset: 'm:avatar-1',
+    pubTimeLabel: '10分钟前',
+    pubTs: 1_700_000_000,
+    text: '分享今天录制的现场片段',
+    emotes: [],
+    mentions: {},
+    hasFullArticle: false,
+    images: [],
+    attachments: [],
+    orig: null,
+    liked: false,
+    likeCount: 12,
+    commentCount: 3,
+    forwardCount: 1,
+    canOpenCard: true,
+    canOpenComments: true,
+    canLike: true,
+    ...overrides,
+  };
+}
+
+function makeProjection(overrides: Partial<FollowingProjection> = {}): FollowingProjection {
+  return {
+    frame: makeFrame(1280, 800),
+    authenticated: true,
+    authKnown: true,
+    loginPrompt: false,
+    portalLoading: false,
+    feedType: 'video',
+    hostMid: '',
+    creators: [
+      makeCreator({ mid: '10001', name: '直播主播', isLive: true }),
+      makeCreator({ mid: '10002', name: '更新作者', hasUpdate: true }),
+    ],
+    videos: [makeVideo({ index: 0 }), makeVideo({ index: 1 })],
+    dynamics: [],
+    loading: false,
+    pending: false,
+    appending: false,
+    hasMore: true,
+    issues: [],
+    ...overrides,
+  };
+}
+
+function makeSecondaryPointer(x = 120, y = 200): PointerDetail {
+  return {
+    pointerId: 1,
+    device: 'mouse',
+    phase: 'up',
+    viewportPos: [x, y],
+    downPos: [x, y],
+    localPos: [10, 10],
+    timestampSecs: 1,
+    shift: false,
+    secondary: true,
+  };
+}
+
+interface TestHarness {
+  readonly mock: ReturnType<typeof createStrictMockLimCore>;
+  readonly root: NodeHandle;
+  readonly interactions: InteractionRegistry;
+  readonly a11yNodes: Map<NodeHandle, LimA11yNodeSpec>;
+  readonly activeScrolls: Set<number>;
+  readonly activeSprings: Set<number>;
+  readonly activeElastics: Set<number>;
+  readonly activeMediaBindings: Map<
+    number,
+    { readonly node: NodeHandle; readonly assetKey: string }
+  >;
+  findA11yNodes(predicate: (spec: LimA11yNodeSpec) => boolean): NodeHandle[];
+  clickNode(node: NodeHandle): void;
+  cleanup(): void;
+}
+
+function setupHarness(width = 1280, height = 800): TestHarness {
+  const mock = createStrictMockLimCore();
+  g.__lim_core = mock.core;
+  const root = mock.core.engine.createViewport(1, { width, height }, 2);
+
+  const a11yNodes = new Map<NodeHandle, LimA11yNodeSpec>();
+  const activeScrolls = new Set<number>();
+  const activeSprings = new Set<number>();
+  const activeElastics = new Set<number>();
+  const activeMediaBindings = new Map<
+    number,
+    {
+      readonly node: NodeHandle;
+      readonly assetKey: string;
+      readonly opts?: MediaImageBindOptions | undefined;
+    }
+  >();
+  const scrollOffsets = new Map<number, readonly [number, number]>();
+  const springSlots = new Map<number, SlotHandle<'scalar'>>();
+  const elasticSlots = new Map<number, SlotHandle<'matrix'>>();
+
+  let nextScrollId = 1;
+  let nextSpringId = 1;
+  let nextElasticId = 1;
+  let nextMediaId = 1;
+
+  g.__lim_host_io = {
+    setNodeCapabilities() {},
+    clearNodeCapabilities() {},
+  };
+
+  g.__lim_a11y = {
+    setNode(node, spec) {
+      a11yNodes.set(node, spec);
+    },
+    removeNode(node) {
+      a11yNodes.delete(node);
+    },
+    setFocus() {},
+    setTitle() {},
+    announce() {},
+    isActive: () => true,
+    nodeCount: () => a11yNodes.size,
+    setActionHandler() {},
+  };
+
+  g.__lim_scroll = {
+    create(_slot, config) {
+      const id = nextScrollId++;
+      activeScrolls.add(id);
+      scrollOffsets.set(id, config?.initialOffset ?? [0, 0]);
+      return id;
+    },
+    setBounds() {},
+    scrollTo(id, offset) {
+      scrollOffsets.set(id, offset);
+    },
+    animateTo(id, target) {
+      scrollOffsets.set(id, target);
+    },
+    cancel() {},
+    offset: (id) => scrollOffsets.get(id) ?? [0, 0],
+    destroy(id) {
+      activeScrolls.delete(id);
+      scrollOffsets.delete(id);
+    },
+  };
+
+  g.__lim_motion = {
+    createSpring(slot, params) {
+      const id = nextSpringId++;
+      activeSprings.add(id);
+      springSlots.set(id, slot);
+      mock.core.engine.setSlot(slot, params.initial ?? 0);
+      return id;
+    },
+    setSpringTarget(id, target) {
+      const slot = springSlots.get(id);
+      if (slot) mock.core.engine.setSlot(slot, target);
+    },
+    snapSpring(id, value) {
+      const slot = springSlots.get(id);
+      if (slot) mock.core.engine.setSlot(slot, value);
+    },
+    impulseSpring() {},
+    destroySpring(id) {
+      activeSprings.delete(id);
+      springSlots.delete(id);
+    },
+    createLiquidLens: () => 0,
+    setLensTarget() {},
+    snapLens() {},
+    impulseLens() {},
+    destroyLiquidLens() {},
+    createHero: () => 0,
+    setHeroState() {},
+    impulseHero() {},
+    destroyHero() {},
+    createElastic(matrixSlot) {
+      const id = nextElasticId++;
+      activeElastics.add(id);
+      elasticSlots.set(id, matrixSlot);
+      mock.core.engine.setSlot(matrixSlot, [1, 0, 0, 0, 1, 0, 0, 0, 1] as Matrix3);
+      return id;
+    },
+    setElasticTarget(id, sx, sy, tx, ty) {
+      const slot = elasticSlots.get(id);
+      if (slot) mock.core.engine.setSlot(slot, [sx, 0, tx, 0, sy, ty, 0, 0, 1] as Matrix3);
+    },
+    snapElastic(id, sx, sy, tx, ty) {
+      const slot = elasticSlots.get(id);
+      if (slot) mock.core.engine.setSlot(slot, [sx, 0, tx, 0, sy, ty, 0, 0, 1] as Matrix3);
+    },
+    impulseElastic() {},
+    destroyElastic(id) {
+      activeElastics.delete(id);
+      elasticSlots.delete(id);
+    },
+    createClock: () => 0,
+    setClockRunning() {},
+    destroyClock() {},
+    isActive: () => false,
+    hasActiveAnimations: () => false,
+  };
+
+  g.__lim_media_image = {
+    bind(node, assetKey, _role, _imageSlot, _alphaSlot, opts) {
+      const id = nextMediaId++;
+      activeMediaBindings.set(id, { node, assetKey, opts });
+      const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
+      return { id, picture };
+    },
+    update(id, assetKey, _role, opts) {
+      const existing = activeMediaBindings.get(id);
+      if (!existing) return false;
+      activeMediaBindings.set(id, { node: existing.node, assetKey, opts });
+      return true;
+    },
+    unbind(id) {
+      return activeMediaBindings.delete(id);
+    },
+  };
+
+  const interactions = new InteractionRegistry();
+
+  function findA11yNodes(predicate: (spec: LimA11yNodeSpec) => boolean): NodeHandle[] {
+    const out: NodeHandle[] = [];
+    for (const [node, spec] of a11yNodes.entries()) {
+      if (!mock.core.engine.containsNode(node)) continue;
+      if (predicate(spec)) out.push(node);
+    }
+    return out;
+  }
+
+  function clickNode(node: NodeHandle): void {
+    interactions.dispatchClick(node);
+    flushAll();
+  }
+
+  function cleanup(): void {
+    resetFeedCardMenuSession();
+    resetA11yRegistry();
+    clearPrimaryScrolls();
+    clearScrollOffsetObservers();
+    resetMockTweens();
+    setTestUiIntentSink(null);
+    g.__lim_core = undefined;
+    g.__lim_host_io = undefined;
+    g.__lim_a11y = undefined;
+    g.__lim_scroll = undefined;
+    g.__lim_motion = undefined;
+    g.__lim_media_image = undefined;
+  }
+
+  return {
+    mock,
+    root,
+    interactions,
+    a11yNodes,
+    activeScrolls,
+    activeSprings,
+    activeElastics,
+    activeMediaBindings,
+    findA11yNodes,
+    clickNode,
+    cleanup,
+  };
+}
+
+let activeApp: MountedLimApp | null = null;
+let activeHarness: TestHarness | null = null;
+
+afterEach(() => {
+  if (activeApp !== null) {
+    activeApp.unmount();
+    flushAll();
+    flushDeferredDisposals();
+    activeApp = null;
+  }
+  if (activeHarness !== null) {
+    activeHarness.cleanup();
+    activeHarness = null;
+  }
+});
+
+describe('FollowingStore', () => {
+  test('emits typed intents, opens feed card & dynamic menus, and guards guest likes', () => {
+    const intents: UiIntent[] = [];
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const store = createFollowingStore({
+      emitIntent: (i) => intents.push(i),
+      overlay,
+      queueVisible: () => true,
+    });
+
+    store.sync(makeProjection());
+    expect(store.feedType()).toBe('video');
+    expect(store.mode()).toBe('videos');
+    expect(store.showLoginGate()).toBe(false);
+
+    // Selecting valid creator & clearing creator.
+    store.selectCreator('10001');
+    store.selectCreator('');
+    store.selectCreator('0'); // ignored
+    store.selectCreator('abc'); // ignored
+    expect(intents).toEqual([
+      { kind: 'followingAction', op: 'selectCreator', hostMid: '10001' },
+      { kind: 'followingAction', op: 'selectCreator', hostMid: '' },
+    ]);
+
+    // Switching feed tab skips redundant current tab.
+    intents.length = 0;
+    store.selectFeedType('video');
+    store.selectFeedType('all');
+    expect(intents).toEqual([{ kind: 'followingAction', op: 'selectFeedType', feedType: 'all' }]);
+
+    // Video card menu opens via shared openFeedCardMenu & dispatches actions.
+    intents.length = 0;
+    const video = makeVideo({ index: 0 });
+    store.openCardMenu(video, [10, 20, 200, 120]);
+    expect(overlay.activeKind()).toBe('menu');
+    expect(intents.some((i) => i.kind === 'followingAction' && i.op === 'queryCardFacts')).toBe(
+      true,
+    );
+    const activeMenu = overlay.active();
+    expect(activeMenu?.kind).toBe('menu');
+    if (activeMenu?.kind === 'menu') {
+      const nextIdx = activeMenu.items.findIndex((item) => item.key === 'next');
+      expect(nextIdx).toBeGreaterThanOrEqual(0);
+      intents.length = 0;
+      overlay.selectMenu(nextIdx);
+      expect(intents).toEqual([
+        { kind: 'followingAction', op: 'queueNext', videoId: video.mediaKey },
+      ]);
+    }
+
+    // Dynamic menu opens via overlay.openMenu with copy/author/refresh.
+    intents.length = 0;
+    const post = makeDynamic({ id: '880001', authorMid: '10001' });
+    store.openDynamicMenu(post, [50, 60, 44, 44]);
+    const dynMenu = overlay.active();
+    expect(dynMenu?.kind).toBe('menu');
+    if (dynMenu?.kind === 'menu') {
+      expect(dynMenu.items.map((item) => item.key)).toEqual(['copy', 'author', 'refresh']);
+      intents.length = 0;
+      overlay.selectMenu(0);
+      expect(intents).toEqual([
+        { kind: 'followingAction', op: 'copyDynamicLink', dynamicId: '880001' },
+      ]);
+    }
+
+    // Authenticated like emits toggleDynamicLike; unauthenticated like redirects to login.
+    intents.length = 0;
+    store.toggleDynamicLike('880001', true);
+    expect(intents).toEqual([
+      { kind: 'followingAction', op: 'toggleDynamicLike', dynamicId: '880001', liked: true },
+    ]);
+
+    store.sync(makeProjection({ authenticated: false, authKnown: true }));
+    expect(store.showLoginGate()).toBe(true);
+    intents.length = 0;
+    store.toggleDynamicLike('880001', true);
+    expect(intents).toEqual([{ kind: 'followingAction', op: 'goLogin' }]);
+
+    // loadMore deduplicates while in-flight and respects append failures.
+    store.sync(makeProjection({ hasMore: true }));
+    intents.length = 0;
+    store.loadMore();
+    store.loadMore();
+    expect(intents).toEqual([{ kind: 'followingAction', op: 'loadMore' }]);
+
+    store.sync(makeProjection({ hasMore: true }), {
+      phase: 'append',
+      message: '网络错误',
+      retryable: true,
+    });
+    intents.length = 0;
+    store.loadMore();
+    expect(intents).toEqual([]);
+    store.retry('append');
+    expect(intents).toEqual([{ kind: 'retry', phase: 'append' }]);
+  });
+});
+
+describe('FollowingView & mountFollowingPage', () => {
+  test('mounts pinned UP strip + 3 tabs, registers primaryScroll, and handles creator/tab/card interactions cleanly', () => {
+    const h = setupHarness(1280, 800);
+    activeHarness = h;
+    const intents: UiIntent[] = [];
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const store = createFollowingStore({
+      emitIntent: (i) => intents.push(i),
+      overlay,
+      queueVisible: () => true,
+    });
+
+    const addressSig = signal<FollowingPageAddress>({
+      route: 'following',
+      w: 1280,
+      h: 800,
+      viewportHeight: 800,
+      dpr: 2,
+      top: 48,
+      bottom: 0,
+      mini: 0,
+      params: { feedType: 'video' },
+      settings: null,
+      systemDark: false,
+      fullscreen: false,
+      reduced: false,
+      loading: false,
+      failed: false,
+      generation: '1',
+      snapshot: {
+        empty: false,
+        hasGrid: true,
+        next: true,
+        pending: false,
+        authenticated: true,
+        userId: '42',
+        frame: makeFrame(1280, 800),
+        followingData: makeProjection(),
+      },
+    });
+
+    let mountedPage: ReturnType<typeof mountFollowingPage> | null = null;
+    activeApp = mountLimApp(
+      (scope) => {
+        mountedPage = mountFollowingPage(scope, {
+          address: addressSig,
+          dark: () => false,
+          reduced: () => false,
+          interactions: h.interactions,
+          stores: { following: store, overlay },
+        });
+        return mountedPage.node;
+      },
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    // Primary scroll is registered in video mode and tabs indicator elastic exists.
+    expect(getPrimaryScrollId()).not.toBeNull();
+    expect(h.activeElastics.size).toBeGreaterThan(0);
+
+    // Clicking live creator in UP strip selects hostMid.
+    const liveCreatorNodes = h.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label?.includes('直播主播') === true,
+    );
+    expect(liveCreatorNodes.length).toBe(1);
+    intents.length = 0;
+    h.clickNode(liveCreatorNodes[0]!);
+    expect(intents).toEqual([{ kind: 'followingAction', op: 'selectCreator', hostMid: '10001' }]);
+
+    // Syncing active hostMid='10001' and clicking the same creator toggles back to ''.
+    const filteredAddr: FollowingPageAddress = {
+      ...addressSig(),
+      snapshot: {
+        ...addressSig().snapshot!,
+        followingData: makeProjection({ hostMid: '10001' }),
+      },
+    };
+    addressSig(filteredAddr);
+    mountedPage!.sync(filteredAddr);
+    flushAll();
+    intents.length = 0;
+    h.clickNode(liveCreatorNodes[0]!);
+    expect(intents).toEqual([{ kind: 'followingAction', op: 'selectCreator', hostMid: '' }]);
+
+    // Clicking tab '综合动态' emits selectFeedType('all').
+    const allTabNodes = h.findA11yNodes((s) => s.role === A11yRole.Tab && s.label === '综合动态');
+    expect(allTabNodes.length).toBe(1);
+    intents.length = 0;
+    h.clickNode(allTabNodes[0]!);
+    expect(intents).toEqual([{ kind: 'followingAction', op: 'selectFeedType', feedType: 'all' }]);
+
+    // Right-clicking first VideoCard opens feed card menu via overlay.
+    const videoCardNodes = h.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '关注视频标题 0',
+    );
+    expect(videoCardNodes.length).toBe(1);
+    expect(h.interactions.dispatchClick(videoCardNodes[0]!, makeSecondaryPointer())).toBe(true);
+    flushAll();
+    expect(overlay.activeKind()).toBe('menu');
+    overlay.dismiss(true);
+
+    // Switching to dynamic mode mounts VirtualList with primaryScroll.
+    const dynAddr: FollowingPageAddress = {
+      ...addressSig(),
+      snapshot: {
+        ...addressSig().snapshot!,
+        followingData: makeProjection({
+          feedType: 'all',
+          videos: [],
+          dynamics: [makeDynamic()],
+        }),
+      },
+    };
+    addressSig(dynAddr);
+    mountedPage!.sync(dynAddr);
+    flushAll();
+    expect(getPrimaryScrollId()).not.toBeNull();
+    expect(estimateDynamicCardHeight(makeDynamic(), false)).toBeGreaterThan(120);
+
+    // Unmount cleanly releases every native resource.
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
+    flushDeferredDisposals();
+    expect(h.activeScrolls.size).toBe(0);
+    expect(h.activeSprings.size).toBe(0);
+    expect(h.activeElastics.size).toBe(0);
+    expect(h.activeMediaBindings.size).toBe(0);
+    expect(getPrimaryScrollId()).toBeNull();
+  });
+
+  test('renders RetryState on initial/refresh/append failures and login gate when unauthenticated', () => {
+    const h = setupHarness(390, 844);
+    activeHarness = h;
+    const intents: UiIntent[] = [];
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const store = createFollowingStore({
+      emitIntent: (i) => intents.push(i),
+      overlay,
+      queueVisible: () => true,
+    });
+
+    const initialErr: LoadFailure = {
+      phase: 'initial',
+      message: '网络连接超时',
+      retryable: true,
+    };
+    store.sync(makeProjection({ videos: [], loading: false }), initialErr);
+
+    activeApp = mountLimApp(
+      (scope) =>
+        FollowingView(scope, {
+          width: () => 390,
+          height: () => 844,
+          viewportHeight: () => 844,
+          frame: () => makeFrame(390, 844),
+          dark: () => false,
+          reduced: () => true,
+          store,
+          interactions: h.interactions,
+        }),
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    // Retry button emits retry('initial') and has >= 44 dp hit height.
+    const retryButtons = h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '重试');
+    expect(retryButtons.length).toBeGreaterThanOrEqual(1);
+    const retryMinH = (
+      h.mock.getNodeStyle(retryButtons[0]!)?.minSize?.height as
+        | { readonly tag?: string; readonly value?: number }
+        | undefined
+    )?.value;
+    expect(retryMinH).toBeGreaterThanOrEqual(44);
+    intents.length = 0;
+    h.clickNode(retryButtons[0]!);
+    expect(intents).toEqual([{ kind: 'retry', phase: 'initial' }]);
+
+    // Refresh & append failures + issues render inline retry CTAs.
+    store.sync(
+      makeProjection({
+        videos: [makeVideo({ index: 0 })],
+        issues: [{ label: '关注动态', detail: '接口限流' }],
+      }),
+      { phase: 'refresh', message: '刷新超时', retryable: true },
+    );
+    flushAll();
+    const refreshAndIssueRetries = h.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '重试',
+    );
+    expect(refreshAndIssueRetries.length).toBe(2);
+    intents.length = 0;
+    h.clickNode(refreshAndIssueRetries[0]!);
+    h.clickNode(refreshAndIssueRetries[1]!);
+    expect(intents.length).toBe(2);
+    expect(intents).toContainEqual({ kind: 'retry', phase: 'refresh' });
+    expect(intents).toContainEqual({ kind: 'followingAction', op: 'refresh' });
+
+    store.sync(makeProjection({ videos: [makeVideo({ index: 0 })], hasMore: true }), {
+      phase: 'append',
+      message: '翻页失败',
+      retryable: true,
+    });
+    flushAll();
+    const appendRetries = h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '重试');
+    expect(appendRetries.length).toBe(1);
+    intents.length = 0;
+    h.clickNode(appendRetries[0]!);
+    expect(intents).toEqual([{ kind: 'retry', phase: 'append' }]);
+
+    // Guest state displays login EmptyState and emits goLogin on click.
+    store.sync(makeProjection({ authenticated: false, authKnown: true, videos: [] }), null);
+    flushAll();
+    expect(getPrimaryScrollId()).not.toBeNull();
+    const loginButtons = h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '去登录');
+    expect(loginButtons.length).toBe(1);
+    intents.length = 0;
+    h.clickNode(loginButtons[0]!);
+    expect(intents).toEqual([{ kind: 'followingAction', op: 'goLogin' }]);
+  });
+});

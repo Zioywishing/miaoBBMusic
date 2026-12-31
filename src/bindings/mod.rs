@@ -9,6 +9,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::rc::Rc;
 
 pub(crate) mod extension_panel_host;
+pub(crate) mod gallery_surface;
 pub(crate) mod media_image;
 mod reply;
 pub(crate) use reply::{Controller, Decision};
@@ -42,7 +43,7 @@ impl Program {
     }
 
     #[cfg(test)]
-    entry!(resume, composition);
+    entry!(resume, composition, watch);
 
     entry!(
         player,
@@ -50,7 +51,6 @@ impl Program {
         session,
         platform,
         controls,
-        watch,
         drawer,
         composer,
         social_controls,

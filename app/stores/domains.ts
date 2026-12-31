@@ -8,10 +8,16 @@
  */
 
 import type { ChromeStore } from './chrome';
+import type { CollectionStore } from './collection';
+import type { DiscussionStore } from './discussion';
 import type { DownloadsPageStore } from './downloads';
+import type { DynamicDetailStore } from './dynamic';
 import type { FavoritesStore } from './favorites';
 import type { HomeStore, RankingStore } from './feed';
+import type { FollowingStore } from './following';
+import type { GroupsStore } from './groups';
 import type { HistoryStore } from './history';
+import type { ImageViewerStore } from './imageViewer';
 import type { LoginStore } from './login';
 import type { MeStore } from './me';
 import type { MessagesStore } from './messages';
@@ -19,6 +25,7 @@ import type { TsOverlayStore } from './overlay';
 import type { PluginDetailStore, PluginsCatalogStore } from './plugins';
 import type { SearchStore } from './search';
 import type { SettingsStore } from './settings';
+import type { SpaceStore } from './space';
 import type { WatchLaterStore } from './watchLater';
 
 export interface DomainStores {
@@ -37,4 +44,11 @@ export interface DomainStores {
   readonly favorites: FavoritesStore;
   readonly history: HistoryStore;
   readonly watchLater: WatchLaterStore;
+  readonly following: FollowingStore;
+  readonly space: SpaceStore;
+  readonly collection: CollectionStore;
+  readonly groups: GroupsStore;
+  readonly discussion: DiscussionStore;
+  readonly dynamic: DynamicDetailStore;
+  readonly imageViewer: ImageViewerStore;
 }
