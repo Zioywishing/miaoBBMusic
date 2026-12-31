@@ -16,6 +16,7 @@ pub(super) struct View {
     pub can_next: bool,
     pub can_prev: bool,
     pub playing: Option<Item>,
+    #[allow(dead_code)]
     pub live: bool,
     pub session: u64,
     pub finished: Option<u64>,

@@ -110,31 +110,9 @@ impl App {
     // Locate controls by their existing bindings. Only the measured point
     // escapes. Hit testing and activation still happen on pointer down/up.
     pub fn fixture_panel_center(&mut self, engine: &mut UiEngine) -> (f64, f64) {
-        use super::Action;
         assert!(self.fixture);
-        if let Some(id) = self
-            .scene
-            .order
-            .iter()
-            .copied()
-            .find(|node| match self.scene.actions.get(node) {
-                Some(Action::Go(r)) => r.name == "plugin" && r.params["id"] == "org.test.panel",
-                Some(Action::Run("extension.reload", target)) => {
-                    target["id"] == "org.test.panel" && target["revision"] == "rev1"
-                }
-                _ => false,
-            })
-        {
-            let point = self
-                .scene
-                .bounds(engine, id)
-                .expect("panel control layout")
-                .center();
-            return (f64::from(point.x * self.dpr), f64::from(point.y * self.dpr));
-        }
-
         // Pure TS Signals Plugins / Plugin detail pages register interactive nodes
-        // directly in `InteractionRegistry` (no legacy `scene.actions`).
+        // directly in `InteractionRegistry`.
         let mut clickable = Vec::new();
         let mut stack = vec![self.scene.root];
         let reg = self.scene.script.interaction_registry().borrow();
@@ -208,24 +186,43 @@ impl App {
         );
     }
 
-    // These cases exercise native editor corrections even while occluded,
-    // when there is no mounted emote grid to click.
+    // These cases exercise native editor corrections via the production pure-TS
+    // `CommentComposer` even while occluded, when there is no mounted emote grid to click.
     pub fn fixture_compose_reply(&mut self, engine: &mut UiEngine) {
         assert!(self.fixture);
-        self.run_command(
-            engine,
-            "watch.compose",
-            json!({"name": "同学", "payload": {"aid": 42, "root": 66, "parent": 68}}),
-        );
+        let payload = json!({"aid": 42, "root": 66, "parent": 68});
+        let opened = self
+            .scene
+            .script
+            .open_comment_composer_fixture(engine, "同学", &payload)
+            .expect("open production TS comment composer");
+        assert!(opened, "production TS comment composer must open");
+        self.flush_ts_intents(engine);
+        self.sync_ime_host(engine);
+        self.dirty = true;
     }
 
     pub fn fixture_insert_emote(&mut self, engine: &mut UiEngine) {
         assert!(self.fixture);
-        self.run_command(engine, "watch.emote", json!({"text": "[妙啊]"}));
+        let inserted = self
+            .scene
+            .script
+            .insert_composer_emote(engine, "[妙啊]")
+            .expect("insert composer emote");
+        assert!(inserted, "active TS comment composer must insert emote");
+        self.flush_ts_programmatic_sync(engine);
+        self.dirty = true;
     }
 
     pub fn fixture_erase_emote(&mut self, engine: &mut UiEngine) {
         assert!(self.fixture);
-        self.run_command(engine, "watch.erase", serde_json::Value::Null);
+        let erased = self
+            .scene
+            .script
+            .erase_composer_emote(engine)
+            .expect("erase composer emote");
+        assert!(erased, "active TS comment composer must erase emote");
+        self.flush_ts_programmatic_sync(engine);
+        self.dirty = true;
     }
 }

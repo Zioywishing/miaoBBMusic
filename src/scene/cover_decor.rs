@@ -1,60 +1,10 @@
-//! The card and the moving poster share the same recorded badges. Only the
-//! anchors move with the corners. Text is shaped once at its normal size.
+//! Shared cover decoration overlay (progress stripe, border, tint) during
+//! shared-element cover transitions.
 use super::{fill, scale_alpha};
 use skia_safe::{self as sk, Color, Rect};
 
-pub struct CoverBadge {
-    picture: sk::Picture,
-    width: f32,
-    height: f32,
-    inset: f32,
-    bottom: f32,
-}
-
-impl CoverBadge {
-    pub fn new(
-        size: (f32, f32),
-        insets: (f32, f32),
-        radius: f32,
-        shade: Color,
-        paint: impl FnOnce(&sk::Canvas),
-    ) -> Option<Self> {
-        let (width, height) = size;
-        let mut recorder = sk::PictureRecorder::new();
-        let rect = Rect::from_wh(width, height);
-        let canvas = recorder.begin_recording(rect, false);
-        canvas.draw_round_rect(rect, radius, radius, &fill(shade));
-        paint(canvas);
-        Some(Self {
-            picture: recorder.finish_recording_as_picture(None)?,
-            width,
-            height,
-            inset: insets.0,
-            bottom: insets.1,
-        })
-    }
-
-    fn draw(&self, c: &sk::Canvas, w: f32, h: f32, right: bool, alpha: f32) {
-        let x = if right {
-            w - self.width - self.inset
-        } else {
-            self.inset
-        };
-        let y = h - self.height - self.bottom;
-        let mut paint = sk::Paint::default();
-        paint.set_alpha_f(alpha);
-        c.draw_picture(
-            &self.picture,
-            Some(&sk::Matrix::translate((x, y))),
-            (alpha < 1.).then_some(&paint),
-        );
-    }
-}
-
 #[derive(Default)]
 pub struct CoverDecor {
-    pub left: Option<CoverBadge>,
-    pub right: Option<CoverBadge>,
     pub progress: Option<(f32, Color)>,
     pub border: Color,
     pub tint: Option<Color>,
@@ -84,12 +34,6 @@ impl CoverDecor {
                 );
             }
             c.restore();
-        }
-        if let Some(left) = &self.left {
-            left.draw(c, w, h, false, alpha);
-        }
-        if let Some(right) = &self.right {
-            right.draw(c, w, h, true, alpha);
         }
         border(c, w, h, radius, scale_alpha(self.border, alpha));
         if let Some(tint) = self.tint {

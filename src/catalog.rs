@@ -252,18 +252,6 @@ fn merge(base: &Value, changes: Value) -> Value {
     Value::Object(map)
 }
 
-/// Reset all page cursors when the user changes a filter. A comment offset
-/// is opaque and can contain data which is only meaningful for one sort.
-pub(crate) fn filter(route: &Route, changes: Value) -> Action {
-    let mut reset = json!({"page":null,"offset":null,"next":null,"cursor":null,"freshIdx":null});
-    if changes["board"].is_string() && changes["board"] != route.params["board"] {
-        reset["weeklyNumber"] = Value::Null;
-        reset["weeklyName"] = Value::Null;
-    }
-    let params = merge(&route.params, reset);
-    Action::Replace(Route::new(route.name, merge(&params, changes)))
-}
-
 // Keep the cursor opaque. The application chooses whether to advance and
 // returns a decimal index. No paging controls are fabricated for the list.
 async fn pager(

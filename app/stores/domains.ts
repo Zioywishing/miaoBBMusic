@@ -11,6 +11,7 @@ import type { ChromeStore } from './chrome';
 import type { CollectionStore } from './collection';
 import type { DiscussionStore } from './discussion';
 import type { DownloadsPageStore } from './downloads';
+import type { DrawerStore } from './drawer';
 import type { DynamicDetailStore } from './dynamic';
 import type { FavoritesStore } from './favorites';
 import type { HomeStore, RankingStore } from './feed';
@@ -18,14 +19,17 @@ import type { FollowingStore } from './following';
 import type { GroupsStore } from './groups';
 import type { HistoryStore } from './history';
 import type { ImageViewerStore } from './imageViewer';
+import type { LiveStore } from './live';
 import type { LoginStore } from './login';
 import type { MeStore } from './me';
 import type { MessagesStore } from './messages';
 import type { TsOverlayStore } from './overlay';
+import type { PlayerControlsStore } from './player/controls';
 import type { PluginDetailStore, PluginsCatalogStore } from './plugins';
 import type { SearchStore } from './search';
 import type { SettingsStore } from './settings';
 import type { SpaceStore } from './space';
+import type { WatchStore } from './watch';
 import type { WatchLaterStore } from './watchLater';
 
 export interface DomainStores {
@@ -51,4 +55,8 @@ export interface DomainStores {
   readonly discussion: DiscussionStore;
   readonly dynamic: DynamicDetailStore;
   readonly imageViewer: ImageViewerStore;
+  readonly watch: WatchStore;
+  readonly playerControls: PlayerControlsStore;
+  readonly drawer: DrawerStore;
+  readonly live: LiveStore;
 }

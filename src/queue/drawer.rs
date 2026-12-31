@@ -5,8 +5,6 @@ use super::{Action, Queue, Value, json};
 pub(crate) struct QueuePanel {
     pub extra: Value,
     pub session: u64,
-    pub playing: bool,
-    pub live: bool,
     pub updating: bool,
     pub resolving: bool,
     pub error: Option<(String, Action)>,
@@ -17,15 +15,6 @@ pub(crate) struct QueuePanel {
 impl QueuePanel {
     pub fn action(&self, op: &'static str) -> Action {
         Action::Run(op, json!({"session":self.session}))
-    }
-    pub fn row(&self, method: &'static str, index: usize) -> Action {
-        let Some(row) = self.extra["items"].get(index) else {
-            return Action::None;
-        };
-        Action::Run(
-            method,
-            json!({"index":index,"videoId":row["videoId"],"partId":row["partId"]}),
-        )
     }
 }
 
@@ -87,8 +76,6 @@ impl Queue {
         QueuePanel {
             extra: self.extra(),
             session: self.view.session,
-            playing: self.view.playing.is_some(),
-            live: self.view.live,
             updating: self.view.updating,
             resolving: self.lookup.is_some(),
             error: self.error.clone(),

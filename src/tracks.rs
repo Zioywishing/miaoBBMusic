@@ -1,8 +1,6 @@
 //! Tracks for the current on-demand video part. NativeHost owns fetching and
 //! storage. The app submits player preference changes via settings.update.
 mod controls;
-pub(crate) use controls::{TrackView, TrackWidget};
-mod panel;
 pub(crate) use danmaku::Style as DanmakuStyle;
 mod danmaku;
 mod data;
@@ -71,7 +69,6 @@ pub struct Tracks {
     offset_ms: i64,
     line_page: Option<usize>,
     dirty: bool,
-    panel: std::cell::OnceCell<Result<panel::Panel>>,
 }
 
 impl Tracks {
@@ -96,7 +93,6 @@ impl Tracks {
             offset_ms: 0,
             line_page: None,
             dirty: false,
-            panel: Default::default(),
         }
     }
 
@@ -169,7 +165,6 @@ impl Tracks {
         if previous == Some(&next) {
             return;
         }
-        self.panel.take();
         if let Err(message) = self.update_preferences(next) {
             self.settings = Load::Error(message);
         }
@@ -196,9 +191,6 @@ impl Tracks {
             for track in &mut catalog.tracks {
                 changed |= track.cues.poll();
             }
-        }
-        if changed {
-            self.panel.take();
         }
         if changed && let Err(message) = self.sync(catalog_changed) {
             self.settings = Load::Error(message);
@@ -274,5 +266,190 @@ impl Tracks {
         } else {
             Vec::new()
         }
+    }
+
+    pub(crate) fn chapters_list(&self) -> &[VideoChapter] {
+        self.chapters.get().map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn danmaku_style(&self) -> DanmakuStyle {
+        self.settings
+            .get()
+            .map_or_else(|| Style::read(&Value::Null), |prefs| prefs.style)
+    }
+
+    pub(crate) fn projection_json(&self) -> Value {
+        fn load_error<T>(load: &Load<T>) -> String {
+            match load {
+                Load::Error(err) => {
+                    let trimmed = err.trim();
+                    let lower = trimmed.to_ascii_lowercase();
+                    if lower.contains("://")
+                        || lower.contains("token=")
+                        || lower.contains("cookie")
+                        || lower.contains("authorization")
+                        || lower.contains("sessdata")
+                        || trimmed.contains('\\')
+                    {
+                        "load_failed".to_owned()
+                    } else {
+                        trimmed.chars().take(200).collect()
+                    }
+                }
+                _ => String::new(),
+            }
+        }
+        fn choice_key(choice: Option<Choice>) -> Option<String> {
+            match choice? {
+                Choice::Online(index) => Some(format!("remote:{index}")),
+                Choice::Lyrics => Some("lyrics".to_owned()),
+                Choice::Translation => Some("translation".to_owned()),
+            }
+        }
+
+        let cue_load = |choice: Option<Choice>| -> (&'static str, String) {
+            let Some(Choice::Online(index)) = choice else {
+                return ("idle", String::new());
+            };
+            let Some(remote) = self.catalog.get().and_then(|c| c.tracks.get(index)) else {
+                return ("idle", String::new());
+            };
+            (remote.cues.status(), load_error(&remote.cues))
+        };
+        let (primary_cue_status, primary_cue_error) = cue_load(self.primary);
+        let (secondary_cue_status, secondary_cue_error) = cue_load(self.secondary);
+
+        let local = self.local();
+        let mut choices = Vec::new();
+        if let Some(lyrics) = local {
+            choices.push(json!({
+                "id": "lyrics",
+                "kind": "lyrics",
+                "index": Value::Null,
+                "label": lyrics.label,
+                "activePrimary": self.primary == Some(Choice::Lyrics),
+                "activeSecondary": self.secondary == Some(Choice::Lyrics),
+            }));
+            if !lyrics.translation.lines.is_empty() {
+                choices.push(json!({
+                    "id": "translation",
+                    "kind": "translation",
+                    "index": Value::Null,
+                    "label": "",
+                    "activePrimary": self.primary == Some(Choice::Translation),
+                    "activeSecondary": self.secondary == Some(Choice::Translation),
+                }));
+            }
+        }
+        if let Some(catalog) = self.catalog.get() {
+            for (index, track) in catalog.tracks.iter().enumerate() {
+                choices.push(json!({
+                    "id": format!("remote:{index}"),
+                    "kind": "remote",
+                    "index": index,
+                    "label": track.label,
+                    "activePrimary": self.primary == Some(Choice::Online(index)),
+                    "activeSecondary": self.secondary == Some(Choice::Online(index)),
+                }));
+            }
+        }
+
+        let secondary_cues = self.cues(self.secondary);
+        let local_trans = local.map(|l| &l.translation);
+        let cues: Vec<Value> = self
+            .cues(self.primary)
+            .map(|primary| {
+                primary
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .map(|(index, line)| {
+                        let from_ms = line.from_ms.saturating_add_signed(self.offset_ms);
+                        let to_ms = line.to_ms.saturating_add_signed(self.offset_ms);
+                        let secondary_text =
+                            secondary_cues.map_or("", |track| track.paired_text(line));
+                        let local_translation = local_trans
+                            .and_then(|tr| {
+                                let start = tr.lines.partition_point(|l| l.from_ms < line.from_ms);
+                                tr.lines[start..]
+                                    .iter()
+                                    .take_while(|other| other.from_ms == line.from_ms)
+                                    .find(|item| {
+                                        item.from_ms == line.from_ms && item.to_ms == line.to_ms
+                                    })
+                            })
+                            .map_or("", |c| c.text.as_str());
+                        json!({
+                            "index": index,
+                            "fromMs": from_ms,
+                            "toMs": to_ms,
+                            "text": line.text,
+                            "secondaryText": secondary_text,
+                            "localTranslation": local_translation,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let chapters: Vec<Value> = self
+            .chapters_list()
+            .iter()
+            .enumerate()
+            .map(|(index, chapter)| {
+                json!({
+                    "id": format!("chapter:{index}"),
+                    "title": chapter.title,
+                    "fromMs": chapter.from_ms,
+                    "toMs": chapter.to_ms,
+                    "coverAsset": "",
+                })
+            })
+            .collect();
+
+        let local_lyrics = local.map(|l| {
+            json!({
+                "label": l.label,
+                "format": l.format,
+                "lineCount": l.primary.lines.len(),
+                "bilingual": !l.translation.lines.is_empty(),
+                "version": l.updated_at,
+            })
+        });
+
+        json!({
+            "hasVideo": !self.media.video_id.is_empty(),
+            "settingsStatus": self.settings.status(),
+            "settingsError": load_error(&self.settings),
+            "catalogStatus": self.catalog.status(),
+            "catalogError": load_error(&self.catalog),
+            "danmakuStatus": self.comments.status(),
+            "danmakuError": load_error(&self.comments),
+            "chaptersStatus": self.chapters.status(),
+            "chaptersError": load_error(&self.chapters),
+            "lyricsStatus": self.lyrics.status(),
+            "lyricsError": load_error(&self.lyrics),
+            "primaryCueStatus": primary_cue_status,
+            "primaryCueError": primary_cue_error,
+            "secondaryCueStatus": secondary_cue_status,
+            "secondaryCueError": secondary_cue_error,
+            "needLoginForSubtitles": self.catalog.get().is_some_and(|c| c.need_login),
+            "danmakuEnabled": self.danmaku_enabled(),
+            "subtitlesEnabled": self.subtitles_enabled(),
+            "chaptersEnabled": self.chapters_enabled(),
+            "danmakuCount": self.comments.get().map_or(0, Stream::len),
+            "danmakuStyle": self.danmaku_style(),
+            "primaryChoice": choice_key(self.primary),
+            "secondaryChoice": choice_key(self.secondary),
+            "choices": choices,
+            "offsetMs": self.offset_ms,
+            "cues": cues,
+            "chapters": chapters,
+            "localLyrics": local_lyrics,
+            "editorBusy": self.editor.busy(),
+            "editorNotice": self.editor.notice,
+            "editorError": self.editor.error_message(),
+            "editorRetryOp": self.editor.retry_op(),
+        })
     }
 }

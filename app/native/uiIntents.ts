@@ -699,6 +699,318 @@ export type ImageViewerActionIntent =
       readonly op: 'copyLink' | 'copyPostLink' | 'retryOriginal' | 'close';
     };
 
+export type WatchActionIntent =
+  | {
+      readonly kind: 'watchAction';
+      readonly op:
+        | 'playCurrent'
+        | 'openFavoritesPicker'
+        | 'toggleWatchLater'
+        | 'enqueueCurrent'
+        | 'restartFromZero'
+        | 'copyVideoLink'
+        | 'copyProgressLink'
+        | 'fetchAiSummary'
+        | 'queueClear'
+        | 'queueCycleMode'
+        | 'enqueueAllEpisodes'
+        | 'dismissResume'
+        | 'dismissFocus'
+        | 'retryFocus'
+        | 'retryRelated'
+        | 'retryDetail';
+    }
+  | { readonly kind: 'watchAction'; readonly op: 'selectPart'; readonly partId: string }
+  | { readonly kind: 'watchAction'; readonly op: 'selectEpisode'; readonly episodeId: string }
+  | { readonly kind: 'watchAction'; readonly op: 'selectSeason'; readonly seasonId: string }
+  | { readonly kind: 'watchAction'; readonly op: 'selectSection'; readonly sectionIndex: number }
+  | { readonly kind: 'watchAction'; readonly op: 'seekChapter'; readonly ms: number }
+  | {
+      readonly kind: 'watchAction';
+      readonly op: 'interact';
+      readonly action: 'like' | 'unlike' | 'coin' | 'triple';
+      readonly multiply?: 1 | 2 | undefined;
+      readonly selectLike?: boolean | undefined;
+    }
+  | { readonly kind: 'watchAction'; readonly op: 'followAuthor'; readonly follow: boolean }
+  | { readonly kind: 'watchAction'; readonly op: 'setPgcFollowStatus'; readonly status: 1 | 2 | 3 }
+  | { readonly kind: 'watchAction'; readonly op: 'followSeries'; readonly follow: boolean }
+  | {
+      readonly kind: 'watchAction';
+      readonly op: 'startInlineDownload';
+      readonly quality: number;
+      readonly audioOnly: boolean;
+    }
+  | { readonly kind: 'watchAction'; readonly op: 'toggleAutoNext'; readonly enabled: boolean }
+  | {
+      readonly kind: 'watchAction';
+      readonly op: 'queuePlay' | 'queueRemove';
+      readonly index: number;
+      readonly videoId: string;
+      readonly partId: string;
+    }
+  | {
+      readonly kind: 'watchAction';
+      readonly op: 'queueMove';
+      readonly index: number;
+      readonly to: number;
+      readonly videoId: string;
+      readonly partId: string;
+    }
+  | { readonly kind: 'watchAction'; readonly op: 'openRelated'; readonly index: number }
+  | { readonly kind: 'watchAction'; readonly op: 'openRelatedAuthor'; readonly mid: string }
+  | ({ readonly kind: 'watchAction' } & CardMenuActionOp)
+  | { readonly kind: 'watchAction'; readonly op: 'openAuthor'; readonly mid: string }
+  | {
+      readonly kind: 'watchAction';
+      readonly op: 'resumePlay';
+      readonly partIndex: number;
+      readonly positionMs: number;
+    }
+  | { readonly kind: 'watchAction'; readonly op: 'openDrawer'; readonly section: string }
+  | {
+      readonly kind: 'watchAction';
+      readonly op: 'selectTab';
+      readonly tab: 'comments' | 'queue' | 'related' | 'subtitles';
+    }
+  | {
+      readonly kind: 'watchAction';
+      readonly op: 'selectEpisodeListTab';
+      readonly tab: 'queue' | 'parts' | 'season' | 'chapters';
+    };
+
+export type PlayerActionIntent =
+  | {
+      readonly kind: 'playerAction';
+      readonly op:
+        | 'toggle'
+        | 'toggleMute'
+        | 'toggleFullscreen'
+        | 'togglePip'
+        | 'toggleLock'
+        | 'toggleDanmaku'
+        | 'toggleSubtitles'
+        | 'screenshot'
+        | 'retry'
+        | 'prev'
+        | 'next'
+        | 'confirmAutoNext'
+        | 'cancelAutoNext'
+        | 'clearLoop'
+        | 'closePlayer';
+    }
+  | { readonly kind: 'playerAction'; readonly op: 'seek'; readonly ms: number }
+  | { readonly kind: 'playerAction'; readonly op: 'seekRelative'; readonly deltaMs: number }
+  | { readonly kind: 'playerAction'; readonly op: 'scrubPreview'; readonly ms: number | null }
+  | { readonly kind: 'playerAction'; readonly op: 'setVolume'; readonly volume: number }
+  | { readonly kind: 'playerAction'; readonly op: 'setSpeed'; readonly speed: number }
+  | {
+      readonly kind: 'playerAction';
+      readonly op: 'setQuality' | 'setAudioQuality';
+      readonly quality: number;
+    }
+  | { readonly kind: 'playerAction'; readonly op: 'setLine'; readonly index: number }
+  | { readonly kind: 'playerAction'; readonly op: 'setControlsVisible'; readonly visible: boolean }
+  | { readonly kind: 'playerAction'; readonly op: 'setAudioFocus'; readonly enabled: boolean }
+  | { readonly kind: 'playerAction'; readonly op: 'openDrawer'; readonly section: string };
+
+export type DrawerActionIntent =
+  | {
+      readonly kind: 'drawerAction';
+      readonly op:
+        | 'close'
+        | 'setLoopA'
+        | 'setLoopB'
+        | 'clearLoop'
+        | 'tracksManual'
+        | 'queueClear'
+        | 'queueCycleMode'
+        | 'enqueueAllEpisodes';
+    }
+  | { readonly kind: 'drawerAction'; readonly op: 'selectSection'; readonly section: string }
+  | {
+      readonly kind: 'drawerAction';
+      readonly op: 'setAspect';
+      readonly ratio: 'fit' | 'fill' | '16:9' | '4:3';
+    }
+  | { readonly kind: 'drawerAction'; readonly op: 'setMirror'; readonly enabled: boolean }
+  | { readonly kind: 'drawerAction'; readonly op: 'setSleepMinutes'; readonly minutes: number }
+  | {
+      readonly kind: 'drawerAction';
+      readonly op: 'setSleepStopAt';
+      readonly mode: 'off' | 'end-of-track' | 'end-of-queue';
+    }
+  | { readonly kind: 'drawerAction'; readonly op: 'addBookmark'; readonly label: string }
+  | { readonly kind: 'drawerAction'; readonly op: 'removeBookmark'; readonly id: string }
+  | { readonly kind: 'drawerAction'; readonly op: 'seekBookmark'; readonly ms: number }
+  | {
+      readonly kind: 'drawerAction';
+      readonly op: 'tracksDanmaku' | 'tracksSubtitles' | 'tracksChapters';
+      readonly enabled: boolean;
+    }
+  | {
+      readonly kind: 'drawerAction';
+      readonly op: 'tracksStyleToggle';
+      readonly key: 'top' | 'bottom' | 'scroll' | 'overlap';
+      readonly value: boolean;
+    }
+  | {
+      readonly kind: 'drawerAction';
+      readonly op: 'tracksStyleNumber';
+      readonly key: 'opacity' | 'area' | 'fontSize' | 'speed';
+      readonly value: number;
+    }
+  | {
+      readonly kind: 'drawerAction';
+      readonly op: 'tracksPrimary' | 'tracksSecondary';
+      readonly track: string | null;
+    }
+  | { readonly kind: 'drawerAction'; readonly op: 'tracksOffset'; readonly ms: number }
+  | {
+      readonly kind: 'drawerAction';
+      readonly op: 'tracksRetry';
+      readonly target:
+        | 'settings'
+        | 'catalog'
+        | 'danmaku'
+        | 'chapters'
+        | 'lyrics'
+        | 'primary'
+        | 'secondary';
+    }
+  | {
+      readonly kind: 'drawerAction';
+      readonly op: 'tracksLyricOp';
+      readonly lyricOp:
+        | 'paste'
+        | 'file'
+        | 'export'
+        | 'rename'
+        | 'remove'
+        | 'line'
+        | 'translation'
+        | 'clearTranslation'
+        | 'time';
+      readonly line?: number | undefined;
+      readonly input?: string | undefined;
+      readonly version?: number | undefined;
+    }
+  | {
+      readonly kind: 'drawerAction';
+      readonly op: 'sendDanmaku';
+      readonly text: string;
+      readonly mode: 1 | 4 | 5;
+      readonly color: string;
+    }
+  | {
+      readonly kind: 'drawerAction';
+      readonly op: 'downloadStartBatch';
+      readonly quality: number;
+      readonly audioOnly: boolean;
+      readonly partIds: readonly string[];
+    }
+  | { readonly kind: 'drawerAction'; readonly op: 'sceneSave'; readonly name: string }
+  | {
+      readonly kind: 'drawerAction';
+      readonly op: 'sceneRestore' | 'sceneOverwrite' | 'sceneDelete';
+      readonly id: string;
+    }
+  | {
+      readonly kind: 'drawerAction';
+      readonly op: 'sceneRename' | 'sceneCopy';
+      readonly id: string;
+      readonly name: string;
+    }
+  | { readonly kind: 'drawerAction'; readonly op: 'pluginBypass'; readonly enabled: boolean }
+  | {
+      readonly kind: 'drawerAction';
+      readonly op: 'pluginMove';
+      readonly id: string;
+      readonly delta: -1 | 1;
+    }
+  | { readonly kind: 'drawerAction'; readonly op: 'openExtension'; readonly id: string }
+  | {
+      readonly kind: 'drawerAction';
+      readonly op: 'queuePlay' | 'queueRemove';
+      readonly index: number;
+      readonly videoId: string;
+      readonly partId: string;
+    }
+  | {
+      readonly kind: 'drawerAction';
+      readonly op: 'queueMove';
+      readonly index: number;
+      readonly to: number;
+      readonly videoId: string;
+      readonly partId: string;
+    }
+  | { readonly kind: 'drawerAction'; readonly op: 'queueToggleAutoNext'; readonly enabled: boolean }
+  | { readonly kind: 'drawerAction'; readonly op: 'selectPart'; readonly partId: string }
+  | { readonly kind: 'drawerAction'; readonly op: 'selectEpisode'; readonly episodeId: string }
+  | { readonly kind: 'drawerAction'; readonly op: 'selectSeason'; readonly seasonId: string }
+  | {
+      readonly kind: 'drawerAction';
+      readonly op: 'selectSectionIndex';
+      readonly sectionIndex: number;
+    }
+  | { readonly kind: 'drawerAction'; readonly op: 'seekChapter'; readonly ms: number };
+
+export type LiveActionIntent =
+  | { readonly kind: 'liveAction'; readonly op: 'selectTab'; readonly tab: 'popular' | 'followed' }
+  | {
+      readonly kind: 'liveAction';
+      readonly op: 'selectArea';
+      readonly parentAreaId: string;
+      readonly areaId: string;
+    }
+  | { readonly kind: 'liveAction'; readonly op: 'openRoom'; readonly roomId: number }
+  | { readonly kind: 'liveAction'; readonly op: 'openAuthor'; readonly mid: string }
+  | {
+      readonly kind: 'liveAction';
+      readonly op: 'followAnchor';
+      readonly mid: string;
+      readonly follow: boolean;
+    }
+  | { readonly kind: 'liveAction'; readonly op: 'sendDanmaku'; readonly msg: string }
+  | { readonly kind: 'liveAction'; readonly op: 'selectQuality'; readonly quality: number }
+  | { readonly kind: 'liveAction'; readonly op: 'selectLine'; readonly index: number }
+  | {
+      readonly kind: 'liveAction';
+      readonly op: 'toggleDanmaku' | 'refresh' | 'loadMore' | 'goLogin';
+    };
+
+export type PaletteActionIntent =
+  | {
+      readonly kind: 'paletteAction';
+      readonly op: 'executeRoute';
+      readonly route: Dest;
+      readonly params?: UiIntentParams | undefined;
+    }
+  | {
+      readonly kind: 'paletteAction';
+      readonly op: 'executeCommand';
+      readonly command:
+        | 'player.toggle'
+        | 'player.next'
+        | 'player.audioFocus'
+        | 'player.danmaku'
+        | 'player.subtitles'
+        | 'player.more'
+        | 'player.timer'
+        | 'player.timerEnd'
+        | 'player.pluginBypass'
+        | 'settings.update';
+      readonly param?: string | number | boolean | UiIntentParams | null | undefined;
+    }
+  | { readonly kind: 'paletteAction'; readonly op: 'directJump'; readonly query: string }
+  | {
+      readonly kind: 'paletteAction';
+      readonly op: 'literalSearch';
+      readonly query: string;
+      readonly tab: 'video' | 'user' | 'live';
+    }
+  | { readonly kind: 'paletteAction'; readonly op: 'openHelp' };
+
 export type UiIntent =
   | {
       readonly kind: 'go';
@@ -736,7 +1048,15 @@ export type UiIntent =
   | GroupsActionIntent
   | DiscussionActionIntent
   | DynamicActionIntent
-  | ImageViewerActionIntent;
+  | ImageViewerActionIntent
+  | WatchActionIntent
+  | PlayerActionIntent
+  | DrawerActionIntent
+  | LiveActionIntent
+  | PaletteActionIntent
+  | { readonly kind: 'retryMutation'; readonly seq: number }
+  | { readonly kind: 'actionBannerTrigger'; readonly ticket: number }
+  | { readonly kind: 'actionBannerDismiss' };
 
 /**
  * Unicode scalar character limits mirrored 1:1 with `src/bindings/ui_intents.rs`.
@@ -758,6 +1078,11 @@ export const UI_INTENT_LIMITS = Object.freeze({
   tagName: 64,
   diagnosticsText: 1024,
   graphJson: 32768,
+  danmakuText: 100,
+  liveDanmaku: 40,
+  sceneName: 64,
+  bookmarkLabel: 128,
+  lyricInput: 65536,
 } as const);
 
 export type UiIntentEmitResult =

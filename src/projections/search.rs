@@ -362,6 +362,7 @@ enum Submission {
     None,
 }
 
+#[cfg(test)]
 pub(crate) fn submit(program: &Program, route: &Route, draft: &str) -> anyhow::Result<Action> {
     selection(program, route, draft, jump(draft), false, true)
 }

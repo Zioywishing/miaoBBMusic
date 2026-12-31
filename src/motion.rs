@@ -85,11 +85,6 @@ pub(crate) fn ease_unit(t: f32) -> f32 {
     3.0 * u * (1.0 - u) * (0.8 + 0.2 * u) + u * u * u
 }
 
-/// Convenience helper for `160 ms` standard timing curve (takes milliseconds).
-pub(crate) fn ease(ms: f32) -> f32 {
-    ease_unit(ms / 160.0)
-}
-
 /// Spatial trajectory `cubic-bezier(0.22, 1, 0.36, 1)` on normalized `t ∈ [0, 1]`.
 pub(crate) fn cover(t: f32) -> f32 {
     if t <= 0.0 {

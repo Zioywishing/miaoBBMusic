@@ -1,32 +1,29 @@
 import { RouteSheets } from './layouts/RouteSheets';
 import { ActivityBar } from './layouts/ActivityBar';
+import { ActionBanner } from './layouts/ActionBanner';
 import { ToastLayer } from './layouts/ToastLayer';
 import { SessionBanner } from './layouts/SessionBanner';
-import { placePrompt } from './layouts/Chrome';
 import { NavigationBar } from './layouts/NavigationBar';
 import { MiniPlayer } from './layouts/MiniPlayer';
-import { GlobalMenu, type GlobalMenuState } from './layouts/GlobalMenu';
 import { UpdateModal, type UpdateModalState } from './layouts/UpdateModal';
-import { LegacyOverlayHost } from './layouts/LegacyOverlayHost';
 import { TsOverlayHost } from './layouts/TsOverlayHost';
+import { PlayerDrawerHost } from './features/drawer/PlayerDrawerHost';
+import {
+  eraseActiveCommentComposerEmote,
+  insertActiveCommentComposerEmote,
+  openCommentComposer,
+} from './features/discussion/CommentComposer';
 import { pagination } from './composables/pagination';
-import { Dialog } from './components/Dialog';
 import { loginEvent } from './pages/Login/login';
 import { sectionEvent } from './pages/Settings/sections';
 import { createOwners } from './createOwners';
 import { platformEvent } from './native/platform';
-import { controlsEvent } from './features/playback/controls';
-import { watchFromFacts, type WatchFacts } from './features/playback/watch';
-import { drawerEvent } from './features/playback/drawer';
-import { socialControls } from './features/community/controls';
-import { tileMenuEvent } from './features/videoCard/menu';
 import { setFeedMenuAuthenticated, syncFeedCardMenuFacts } from './features/videoCard/feedMenu';
-import { resumePrompt } from './features/playback/resume';
 import { keyboardEvent } from './features/commands/keyboard';
 import { commandEvent } from './features/commands';
-import { compose, nativePageComposition, resolveNativeRoute } from './router/pages';
 import { MainLayout } from './layouts/MainLayout';
 import { colors, fill, screen } from './theme/layout';
+import { resolvePalette } from './theme/tokens';
 import { createAppInteractions } from './native/interactions';
 import { markObservedLayoutsDirty, syncObservedLayouts } from './native/layoutMeasure';
 import { nativeLayers } from './native/attachments';
@@ -36,6 +33,7 @@ import { Capabilities } from './services/reads';
 import { discoveryEvent } from './pages/Search/requests';
 import { feedPlan } from './features/videoFeed/query';
 import { startupEvent } from './features/playback/startup';
+import type { ActionBannerProjection } from './contracts/player';
 import {
   engine,
   hexColor4f,
@@ -59,12 +57,7 @@ import {
   untrack,
   type Scope,
 } from '@lim/signals-runtime';
-import {
-  createShell,
-  type LegacyOverlayPayload,
-  type Shell,
-  type ShellState,
-} from './layouts/Shell';
+import { createShell, type Shell, type ShellState } from './layouts/Shell';
 
 const t = taffy();
 const px = t.Dimension.length;
@@ -134,21 +127,20 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       nowMs: 0,
     });
   }
-  const menuState = signal<GlobalMenuState | null>(initial.menu ?? null);
   const updateModalState = signal<UpdateModalState | null>(initial.updateModal ?? null);
-  const legacyOverlayState = signal<LegacyOverlayPayload | null>(initial.legacyOverlay ?? null);
+  const actionBannerState = signal<ActionBannerProjection | null>(initial.actionBanner ?? null);
+  let lastRetryConfirmSeq = 0;
 
   let banner!: ReturnType<typeof SessionBanner>;
   let activityBar!: ReturnType<typeof ActivityBar>;
   let toastLayer!: ReturnType<typeof ToastLayer>;
+  let actionBanner!: ReturnType<typeof ActionBanner>;
   let navigationBar!: ReturnType<typeof NavigationBar>;
   let miniPlayer!: ReturnType<typeof MiniPlayer>;
-  let globalMenu!: ReturnType<typeof GlobalMenu>;
   let updateModal!: ReturnType<typeof UpdateModal>;
-  let legacyOverlay!: ReturnType<typeof LegacyOverlayHost>;
-  let dialog!: ReturnType<typeof Dialog>;
   let tsOverlay!: ReturnType<typeof TsOverlayHost>;
   let sheets!: ReturnType<typeof RouteSheets>;
+  let drawerMounted = false;
   let incomingFrameOpacitySlot!: ReturnType<typeof createSlot<typeof SlotKind.Scalar>>;
   let incomingOpacitySlot!: ReturnType<typeof createSlot<typeof SlotKind.Scalar>>;
   let incomingTranslationSlot!: ReturnType<typeof createSlot<typeof SlotKind.Matrix>>;
@@ -193,6 +185,14 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       dark: ui.dark,
       reduced: ui.reduced,
     });
+    actionBanner = ActionBanner(scope, {
+      banner: actionBannerState,
+      width: ui.width,
+      bottom: ui.bottom,
+      dark: ui.dark,
+      reduced: ui.reduced,
+      interactions: interactions.registry,
+    });
     incomingFrameOpacitySlot = createSlot(scope, SlotKind.Scalar, 1);
     incomingOpacitySlot = createSlot(scope, SlotKind.Scalar, 1);
     incomingTranslationSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
@@ -215,22 +215,6 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       interactions: interactions.registry,
       stores: selectors.stores,
     });
-    legacyOverlay = LegacyOverlayHost(scope, {
-      state: legacyOverlayState,
-      width: ui.width,
-      height: ui.height,
-      dark: ui.dark,
-      reduced: ui.reduced,
-      interactions: interactions.registry,
-    });
-    globalMenu = GlobalMenu(scope, {
-      state: menuState,
-      width: ui.width,
-      height: ui.height,
-      dark: ui.dark,
-      reduced: ui.reduced,
-      interactions: interactions.registry,
-    });
     updateModal = UpdateModal(scope, {
       state: updateModalState,
       width: ui.width,
@@ -239,15 +223,6 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       dark: ui.dark,
       reduced: ui.reduced,
       interactions: interactions.registry,
-    });
-    dialog = Dialog(scope, {
-      frame: ui.dialog,
-      dark: ui.dark,
-      reduced: ui.reduced,
-      interactions: interactions.registry,
-      onDismiss: () => emitUiIntent({ kind: 'run', command: 'ui.dismiss' }),
-      labels: ['取消', '确定'],
-      placeholder: '请输入',
     });
     tsOverlay = TsOverlayHost(scope, {
       store: selectors.stores.overlay,
@@ -264,29 +239,41 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       reduced: ui.reduced,
       interactions: interactions.registry,
     });
+    const drawerNode = PlayerDrawerHost(scope, {
+      drawer: selectors.stores.drawer,
+      downloads: selectors.stores.downloads,
+      overlay: selectors.stores.overlay,
+      viewportWidth: ui.width,
+      viewportHeight: ui.height,
+      dark: ui.dark,
+      reduced: ui.reduced,
+      interactions: interactions.registry,
+      zIndex: 86,
+    });
+    drawerMounted = true;
     const readNavState = () => ({
       ...navigationBar.inspect(),
       navActive: navigationBar.active(),
       miniActive: miniPlayer.active(),
     });
-    const readShellMotionState = () => ({
-      navInspect: navigationBar.inspect(),
-      navActive: navigationBar.active(),
-      miniVisible: miniPlayer.visible(),
-      menuActive: globalMenu.active(),
-      menuClosing: globalMenu.isClosing(),
-      updateActive: updateModal.active(),
-      updateClosing: updateModal.isClosing(),
-      dialogActive: dialog.active(),
-      dialogClosing: dialog.isClosing(),
-      legacyOverlayActive: legacyOverlay.active(),
-      legacyOverlayClosing: legacyOverlay.isClosing(),
-      tsOverlayOpen: tsOverlay.isOpen(),
-      tsOverlayKind: tsOverlay.activeKind(),
-      tsOverlayActive: tsOverlay.active(),
-      tsOverlayClosing: tsOverlay.isClosing(),
-    });
-    interactions.setMenuKeyHandler((key) => tsOverlay.handleKey(key) || globalMenu.handleKey(key));
+    const readShellMotionState = () => {
+      const drawerProj = drawerMounted ? untrack(selectors.stores.drawer.projection) : null;
+      return {
+        navInspect: navigationBar.inspect(),
+        navActive: navigationBar.active(),
+        miniVisible: miniPlayer.visible(),
+        updateActive: updateModal.active(),
+        updateClosing: updateModal.isClosing(),
+        tsOverlayOpen: tsOverlay.isOpen(),
+        tsOverlayKind: tsOverlay.activeKind(),
+        tsOverlayActive: tsOverlay.active(),
+        tsOverlayClosing: tsOverlay.isClosing(),
+        drawerOpen: drawerProj?.open === true,
+        drawerSplit: drawerProj?.open === true && drawerProj.split === true,
+      };
+    };
+    interactions.setMenuKeyHandler((key) => tsOverlay.handleKey(key));
+    const paletteAcc = computed(() => resolvePalette(ui.dark()));
     interactions.setTsOverlayControl({
       readRoot: () => tsOverlay.modalRoot(),
       dismiss: (immediate) => {
@@ -294,6 +281,40 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
         return tsOverlay.dismiss(immediate);
       },
       submit: () => tsOverlay.submit(),
+      openPalette: (facts) => {
+        selectors.stores.overlay.openPalette(facts);
+      },
+      openHelp: () => {
+        selectors.stores.overlay.openHelp();
+      },
+      openCommentComposerFixture: (name, payload) => {
+        const rootId =
+          typeof payload.root === 'number' || typeof payload.root === 'string'
+            ? String(payload.root)
+            : undefined;
+        const parentId =
+          typeof payload.parent === 'number' || typeof payload.parent === 'string'
+            ? String(payload.parent)
+            : undefined;
+        const targetKey = `fixture:${payload.aid ?? 0}:${rootId ?? '0'}:${parentId ?? '0'}`;
+        openCommentComposer({
+          overlay: selectors.stores.overlay,
+          store: selectors.stores.discussion,
+          target: {
+            targetKey,
+            rootRpid: rootId,
+            parentRpid: parentId,
+            replyToName: name,
+          },
+          palette: paletteAcc,
+          reduced: ui.reduced,
+          coarse: ui.coarse,
+          interactions: interactions.registry,
+        });
+        return true;
+      },
+      insertComposerEmote: (text) => insertActiveCommentComposerEmote(text),
+      eraseComposerEmote: () => eraseActiveCommentComposerEmote(),
     });
     interactions.setNavInspectReader(readNavState);
     interactions.setShellMotionReader(readShellMotionState);
@@ -304,14 +325,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       ui.clearTransition();
       syncPageTransitionSlots(true);
     });
-    page = MainLayout(
-      scope,
-      ui.dark,
-      ui.reduced,
-      selectors.pageBinding,
-      interactions.registry,
-      selectors.stores,
-    );
+    page = MainLayout(scope, ui.dark, ui.reduced, interactions.registry, selectors.stores);
     const slotStyle = computed<TaffyStyle>(() => ({
       ...screen,
       size: { width: px(ui.width()), height: px(ui.height()) },
@@ -332,8 +346,6 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
         const hole = hidden();
         if (!hole) return { kind: 'SelfBox' };
         const [x, y, width, height] = hole.rect;
-        // Cover a full physical pixel of antialiasing on the page copy
-        // only. The moving shape keeps the measured radius and bounds.
         const bleed = hole.radius > 0 ? ui.pixelSize() : 0;
         const rect = {
           x: x - bleed,
@@ -341,8 +353,6 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
           width: width + 2 * bleed,
           height: height + 2 * bleed,
         };
-        // Mask just the static endpoint without altering any native child
-        // or permanently cutting a hole in the fallback page picture.
         return {
           kind: 'Path',
           fillType: 'evenOdd',
@@ -355,8 +365,6 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
         };
       });
       const foreground = computed(() => changingPage() && ui.animation().back === leaving);
-      // Native Rust `TransitionPlayback::apply_slots()` writes these slots directly
-      // during intermediate frames with zero JS re-entry; JS only seeds `t = 0` and settled state.
       const frameOpacity = leaving ? outgoingFrameOpacitySlot : incomingFrameOpacitySlot;
       const opacity = leaving ? outgoingOpacitySlot : incomingOpacitySlot;
       const translation = leaving ? outgoingTranslationSlot : incomingTranslationSlot;
@@ -390,9 +398,6 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       );
     }
 
-    // Only the current page has live sections. Outgoing is a frozen picture.
-    // Composite cover attaches inside `chrome` right beneath `navigationBar` so
-    // the sliding dock stays live above cached cover transitions with zero snapshots.
     return [
       PageFrame(ui, (node) => {
         content = node;
@@ -411,11 +416,10 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       miniPlayer.node,
       sheets.node,
       LimNode({ style: slotStyle, visual: fixed({ hit: pass }), attach: layers.attach('overlay') }),
-      legacyOverlay.node,
-      globalMenu.node,
+      drawerNode,
       updateModal.node,
-      dialog.node,
       tsOverlay.node,
+      actionBanner.node,
       toastLayer.node,
     ];
   }
@@ -429,16 +433,6 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
 
   function update(state: ShellState, now: number) {
     selectors.syncUiStores();
-    // Only publish a new dialog identity in the engine owner phase. Command
-    // delivery has no native engine lease and must never trigger a mount.
-    const placement = placePrompt(
-      state.prompt,
-      state.w,
-      state.coarse === true,
-      selectors.dialogPresentation(),
-    );
-    if (placement.dialog) state.dialog = placement.dialog;
-    else delete state.dialog;
 
     if (state.chrome) {
       chromeStore.sync({
@@ -462,12 +456,30 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
         nowMs: now,
       });
     }
-    const nextMenu = state.menu ?? null;
-    if (menuState() !== nextMenu) menuState(nextMenu);
     const nextUpdate = state.updateModal ?? null;
     if (updateModalState() !== nextUpdate) updateModalState(nextUpdate);
-    const nextLegacy = state.legacyOverlay ?? null;
-    if (legacyOverlayState() !== nextLegacy) legacyOverlayState(nextLegacy);
+
+    const nextBanner = state.actionBanner ?? null;
+    if (actionBannerState() !== nextBanner) actionBannerState(nextBanner);
+
+    if (state.drawerData !== undefined) {
+      selectors.stores.drawer.sync(state.drawerData ?? null);
+    }
+
+    const retry = state.retryConfirm ?? null;
+    if (retry !== null && retry.seq > lastRetryConfirmSeq) {
+      lastRetryConfirmSeq = retry.seq;
+      const seq = retry.seq;
+      selectors.stores.overlay.openConfirm({
+        title: retry.kind === 'confirm' ? '确认操作' : '操作失败',
+        message: retry.message,
+        confirmLabel: retry.kind === 'confirm' ? '确认' : '重试',
+        cancelLabel: '取消',
+        onConfirm: () => {
+          emitUiIntent({ kind: 'retryMutation', seq });
+        },
+      });
+    }
 
     sheets.present(
       state.w,
@@ -480,14 +492,11 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
     );
     banner.present(state, selectors.expiration(), now);
     ui.update(state, now);
+    flushAll();
     syncPageTransitionSlots();
 
-    // withSpatial synchronizes dirty Taffy layout. Read once after the signal
-    // batch, before the host repopulates its native children for this frame.
     const frame = ui.frame();
     if (measuredFrame !== frame) {
-      // PageFrame starts at (0, 0). Its child's local box also preserves
-      // the non-empty axis when a window is temporarily shorter than chrome.
       rect = engine().withSpatial(viewport, () => engine().layout(content));
       markObservedLayoutsDirty();
       measuredFrame = frame;
@@ -496,9 +505,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       syncObservedLayouts(viewport);
     }
 
-    // All shell/overlay/transition animations run purely in Rust (`lim-motion` or
-    // `TransitionPlayback`), so per-frame JS re-entry is strictly disabled.
-    const shellAnimating = false;
+    const drawerProj = drawerMounted ? untrack(selectors.stores.drawer.projection) : null;
 
     return {
       body: page.foreground(),
@@ -519,32 +526,27 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       sheetSlots: sheets.slots(),
       sheetMotionMeta: sheets.sheetMotionMeta(),
       overlay: layers.get('overlay'),
-      legacyOverlay: legacyOverlay.nodeHandle(),
-      dialog: dialog.current(),
-      editor: placement.editor,
       rect,
       dark: ui.dark(),
       view: ui.view(),
-      animating: shellAnimating,
+      animating: false,
       navInspect: navigationBar.inspect(),
       navActive: navigationBar.active(),
       navShiftSlot: navigationBar.navShiftSlot,
       miniShiftSlot: navigationBar.miniShiftSlot,
       miniMatrixSlot: miniPlayer.miniMatrixSlot,
       miniVisible: miniPlayer.visible(),
-      menuActive: globalMenu.active(),
-      menuClosing: globalMenu.isClosing(),
       updateActive: updateModal.active(),
       updateClosing: updateModal.isClosing(),
-      dialogActive: dialog.active(),
-      dialogClosing: dialog.isClosing(),
-      legacyOverlayActive: legacyOverlay.active(),
-      legacyOverlayClosing: legacyOverlay.isClosing(),
       tsOverlayOpen: tsOverlay.isOpen(),
       tsOverlayKind: tsOverlay.activeKind(),
       tsOverlayActive: tsOverlay.active(),
       tsOverlayClosing: tsOverlay.isClosing(),
       tsOverlayRoot: tsOverlay.modalRoot(),
+      drawerOpen: drawerProj?.open === true,
+      drawerSplit: drawerProj?.open === true && drawerProj.split === true,
+      actionBannerActive: actionBanner.active(),
+      actionBannerClosing: actionBanner.isClosing(),
       toastActive: toastLayer.active(),
       toastClosing: toastLayer.isClosing(),
       activityActive: activityBar.active(),
@@ -574,67 +576,18 @@ export const bridge = {
   ...owners,
   keyboard: keyboardEvent,
   platform: platformEvent,
-  controls: controlsEvent,
-  watch: (facts: WatchFacts) => watchFromFacts(facts, selectors.reading()),
-  drawer: drawerEvent,
-  social_controls: socialControls,
-  resume: resumePrompt,
   command: commandEvent,
-  composition(state: ShellState) {
-    const native = resolveNativeRoute(state);
-    if (native !== null) {
-      return nativePageComposition(native, state);
-    }
-    const binding = selectors.pageBinding();
-    binding?.receive?.(state.snapshot);
-    return compose({ ...state, ...binding?.project(), queueVisible: selectors.queueVisible });
-  },
-  present(input: Parameters<ReturnType<typeof MainLayout>['present']>[0] & { video?: WatchFacts }) {
+  present(input: Parameters<ReturnType<typeof MainLayout>['present']>[0]) {
     if (!app) throw new Error('Missing application mount');
-    const { video, ...address } = input;
-    const model = video && selectors.presentation();
-    const summary = video && selectors.queue();
-    const media =
-      video &&
-      watchFromFacts(
-        {
-          ...video,
-          selected: model?.selected ?? video.selected,
-          expanded: model?.expanded ?? video.expanded,
-          description: model?.description ?? video.description,
-          summaryClosed: model?.summaryClosed ?? video.summaryClosed,
-          queue: {
-            ...video.queue,
-            ...summary,
-            selected: model?.queue ?? video.queue.selected,
-            editing: model?.editing ?? video.queue.editing,
-          },
-        },
-        selectors.reading(),
-      );
-    const reading = media && {
-      active: media.active,
-      loaded: !media.loading,
-      failed: media.error !== null,
-      tabs: media.tabs.length > 0,
-      thread: media.discussion.thread,
-      compose: media.discussion.compose,
-    };
-    if (address.snapshot?.authenticated !== undefined) {
-      setFeedMenuAuthenticated(address.snapshot.authenticated === true);
+    if (input.snapshot?.authenticated !== undefined) {
+      setFeedMenuAuthenticated(input.snapshot.authenticated === true);
     }
-    syncFeedCardMenuFacts(address.snapshot?.tileMenuFacts);
-    const page = app.present({
-      ...address,
-      reading,
-      queueVisible: selectors.queueVisible,
-    });
-    return { ...page, media };
+    syncFeedCardMenuFacts(input.snapshot?.tileMenuFacts);
+    return app.present(input);
   },
   login: loginEvent,
   preference_page: sectionEvent,
   pagination,
-  tile_menu: tileMenuEvent,
   discovery: discoveryEvent,
   feed: feedPlan,
   startup: startupEvent,

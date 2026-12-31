@@ -1,5 +1,5 @@
 import { batch, signal } from '@lim/signals-runtime';
-import { plans, type PageControls } from './pages';
+import { routeScopeFor, type ScopeControls } from './pages';
 import type { Route } from './routes';
 import type { Intent } from '../contracts/controls';
 import type { createMediaTray } from '../features/playback/trayOwner';
@@ -12,7 +12,7 @@ function defined(values: object | undefined) {
     Object.entries(values ?? {}).filter(([, value]) => value !== undefined),
   );
 }
-type Screen = { key: string; controls: PageControls | undefined };
+type Screen = { key: string; controls: ScopeControls | undefined };
 export class PageScopes {
   private readonly active = signal<Screen | undefined>(undefined);
   private get present() {
@@ -40,9 +40,9 @@ export class PageScopes {
   enter(route: Route) {
     this.next = undefined;
     this.suspended = false;
-    const page = plans[route.name];
-    const key = JSON.stringify([route.name, page?.identity?.(route)]);
-    if (this.present?.key !== key) this.present = { key, controls: page?.model?.(route) };
+    const spec = routeScopeFor(route);
+    const key = JSON.stringify([route.name, spec.identity]);
+    if (this.present?.key !== key) this.present = { key, controls: spec.createControls() };
   }
   replace() {
     this.present = undefined;

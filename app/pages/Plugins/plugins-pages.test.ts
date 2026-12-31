@@ -60,7 +60,7 @@ import {
   ExtensionPanelSurface,
   computePanelSliderRatio,
   isValidPanelHitRect,
-} from '../Plugin/ExtensionPanelSurface';
+} from '../../features/plugins/ExtensionPanelSurface';
 import {
   PLUGIN_DETAIL_MAX_CONTENT_WIDTH,
   PLUGIN_PANEL_SKELETON_HEIGHT,

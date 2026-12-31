@@ -90,7 +90,6 @@ impl App {
     pub(super) fn publish_suggestions(&mut self, page: u64, term: &str, items: Value) {
         let active_text = self.active_input_text();
         let text_matches = active_text.as_deref() == Some(term)
-            || (self.editor.active && self.editor.text == term)
             || (!self.search_suggest_query.is_empty() && self.search_suggest_query == term);
         if page == self.generation
             && self.screen.route.name == "search"
@@ -112,10 +111,9 @@ impl App {
         self.release_document();
         self.media.downloads = Value::Null;
         self.live_chat.disconnect();
-        self.scene.chat_scroll = None;
+        let _ = &self.live_chat;
         self.following.clear();
         self.discussion.release_account();
-        self.scene.discussion_plan = Default::default();
         self.suggest_at = None;
         self.search_suggest_query.clear();
         self.search_suggest_composing = false;

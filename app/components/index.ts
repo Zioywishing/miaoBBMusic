@@ -133,3 +133,6 @@ export type { ThumbnailStripProps, ThumbnailItem } from './ThumbnailStrip';
 
 export { UserListRow } from './UserListRow';
 export type { UserListRowProps } from './UserListRow';
+
+export { Slider } from './Slider';
+export type { SliderProps } from './Slider';

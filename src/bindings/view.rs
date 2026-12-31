@@ -40,6 +40,7 @@ impl<T> Projection<T> {
     pub(crate) fn invalidate(&mut self) {
         self.1 = true;
     }
+    #[cfg(test)]
     pub(crate) fn peek(&self) -> Option<&T> {
         self.0.as_ref().map(|(_, value)| value.as_ref())
     }
@@ -70,107 +71,37 @@ pub(crate) enum Surface {
     Stream,
     Discussion,
 }
-/// Handles are extracted using the active EngineHandle, never reconstructed
-/// from integer indices. The Signals scope owns the viewport and scroll slot.
+
+/// Handles extracted from the active `EngineHandle` for the pure TS Signals page shell.
 pub(crate) struct Mounted {
-    pub media: Option<Rc<crate::watch::Plan>>,
     pub view: Composition,
-    pub outlets: std::collections::HashMap<String, lim_ui_core::NodeId>,
-    pub viewport: lim_ui_core::NodeId,
-    pub offset: lim_ui_core::Slot<[f32; 2]>,
     pub backdrop: lim_ui_core::NodeId,
     pub foreground: lim_ui_core::NodeId,
-    pub failure: Option<Failure>,
-    pub children: Vec<lim_ui_core::NodeId>,
 }
-#[derive(Debug)]
-pub(crate) struct Failure {
-    pub button: lim_ui_core::NodeId,
-    pub message: lim_ui_core::NodeId,
-    pub offset: lim_ui_core::Slot<skia_safe::Matrix>,
-}
+
 impl std::ops::Deref for Mounted {
     type Target = Composition;
     fn deref(&self) -> &Self::Target {
         &self.view
     }
 }
+
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Composition {
+    #[allow(dead_code)]
     pub surface: Surface,
     #[allow(dead_code)]
     pub title: String,
     #[allow(dead_code)]
     pub fade: bool,
+    #[allow(dead_code)]
     #[serde(default)]
     pub keyboard: bool,
-    #[allow(dead_code)]
-    #[serde(default)]
-    pub pinned: Option<Value>,
-    #[allow(dead_code)]
-    #[serde(default)]
-    pub spacing: f32,
-    #[allow(dead_code)]
-    #[serde(default, rename = "headerHeight")]
-    pub header_height: f32,
-    pub rows: Vec<Row>,
 }
-#[derive(Deserialize, Debug)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub(crate) enum Row {
-    Gap {
-        height: f32,
-    },
-    LiveTabs,
-    LiveAreas {
-        strip: AreaStrip,
-    },
-    LiveRooms,
-    LiveGate,
-    VideoAnchor {
-        #[serde(rename = "box")]
-        rect: [f32; 4],
-        safe: bool,
-        back: bool,
-    },
-    VideoError,
-    Reading(crate::watch::Reading),
-    VideoThread {
-        #[serde(rename = "box")]
-        rect: [f32; 4],
-        pad: f32,
-        bottom: f32,
-    },
-    VideoReply {
-        #[serde(rename = "box")]
-        rect: [f32; 4],
-        pad: f32,
-        skeleton: bool,
-    },
-    RoomStage {
-        #[serde(rename = "box")]
-        rect: [f32; 4],
-        online: bool,
-        back: bool,
-        safe: bool,
-        offline: String,
-        refresh: String,
-        author: String,
-    },
-    RoomChat {
-        #[serde(rename = "box")]
-        rect: [f32; 4],
-        panel: crate::live_ui::ChatPanel,
-    },
-}
-#[derive(Deserialize, Debug)]
-pub(crate) struct Link {
-    pub label: String,
-    pub dest: Destination,
-}
+
 #[derive(Debug)]
-pub(crate) struct Destination(pub &'static str);
+pub(crate) struct Destination(#[allow(dead_code)] pub &'static str);
 impl<'de> Deserialize<'de> for Destination {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         use serde::de::Error;
@@ -180,6 +111,24 @@ impl<'de> Deserialize<'de> for Destination {
             .map_err(D::Error::custom)
     }
 }
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum PostLink {
+    None,
+    Video,
+    Dynamic,
+    VideoComments,
+    TypedComments,
+    AidComments,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub(crate) struct PostBinding {
+    pub card: PostLink,
+    pub discussion: PostLink,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,31 +151,4 @@ mod tests {
         view = Projection::default();
         assert_eq!(*view.read(b, |_| Ok(4)).unwrap(), 4);
     }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum PostLink {
-    None,
-    Video,
-    Dynamic,
-    VideoComments,
-    TypedComments,
-    AidComments,
-}
-#[derive(Clone, Copy, Debug, Deserialize)]
-pub(crate) struct PostBinding {
-    pub card: PostLink,
-    pub discussion: PostLink,
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct AreaStrip {
-    pub label: String,
-    pub parent: isize,
-    pub all_parents: bool,
-    pub children: bool,
-    pub all_children: bool,
-    pub child: isize,
 }

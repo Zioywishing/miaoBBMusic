@@ -1106,7 +1106,7 @@ impl Overlay {
         let paragraph = |paint: &sk::Paint| {
             let mut text_style = TextStyle::new();
             text_style
-                .set_font_families(crate::ui::FONT_FAMILIES)
+                .set_font_families(crate::bindings::stage_surface::FONT_FAMILIES)
                 .set_font_style(sk::FontStyle::new(
                     600.into(),
                     sk::font_style::Width::NORMAL,

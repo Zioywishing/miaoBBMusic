@@ -1,4 +1,3 @@
-import { areaStrip } from './live';
 import { expect, test } from 'bun:test';
 import { socialEvent as decide } from './index';
 
@@ -479,29 +478,6 @@ test('live sources reuse categories and clear stale subarea filters', () => {
       blocked: [true, false, true, false],
     }),
   ).toEqual({ visible: [1, 3] });
-  const input = { parent: big, area: '86', parents: [big], children: ['85', '86'] };
-  expect(areaStrip(input)).toEqual({
-    label: '全部',
-    parent: 0,
-    allParents: false,
-    children: true,
-    allChildren: false,
-    child: 1,
-  });
-  expect(areaStrip({ ...input, parent: '', area: '' })).toEqual({
-    label: '全部',
-    parent: -1,
-    allParents: true,
-    children: false,
-    allChildren: true,
-    child: -1,
-  });
-  expect(areaStrip({ ...input, parent: '9007199254740992' })).toMatchObject({
-    parent: -1,
-    children: false,
-    child: -1,
-    allParents: false,
-  });
   expect(decide({ type: 'liveRoom', live: false, follow: true })).toEqual({
     play: false,
     follow: true,

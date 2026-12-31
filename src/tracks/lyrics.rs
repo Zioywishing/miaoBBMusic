@@ -2,16 +2,20 @@
 //! input/confirmation is bound to the part and stored revision it opened on.
 use super::planner::{Selection, token};
 use super::{Choice, Host, Load, Lyrics, Result, Target, Tracks, call, format};
-use super::{TrackWidget, panel::LyricBinding};
-use crate::model::{Action, Button};
+use crate::model::Action;
 use miaobb_native_core::domain::catalog::SubtitleCue;
 use miaobb_native_core::infrastructure::storage::sqlite::MAX_LOCAL_LYRICS_LABEL_CHARS;
 use serde_json::{Value, json};
 
 #[derive(serde::Deserialize)]
+struct LyricRetrySpec {
+    op: String,
+}
+
+#[derive(serde::Deserialize)]
 struct Intent {
     op: Option<String>,
-    retry: Option<LyricBinding>,
+    retry: Option<LyricRetrySpec>,
     selection: Option<Selection>,
     error: Option<String>,
     notice: Option<String>,
@@ -38,14 +42,24 @@ pub(super) struct Editor {
 }
 
 impl Editor {
-    pub(super) fn status(&self) -> &'static str {
-        self.job.status()
+    pub(super) fn error_message(&self) -> &str {
+        match &self.job {
+            Load::Error(reason) => reason.as_str(),
+            _ => "",
+        }
     }
-    pub(super) fn failure(&self) -> Option<(&str, Action)> {
-        let Load::Error(reason) = &self.job else {
+    pub(super) fn retry_op(&self) -> Option<&str> {
+        let Some(Action::Run("tracks.lyrics", payload)) = &self.retry else {
             return None;
         };
-        Some((reason, self.retry.clone().unwrap_or(Action::None)))
+        payload["op"].as_str()
+    }
+    #[cfg(test)]
+    pub(super) fn error_input(&self) -> Option<&str> {
+        let Some(Action::Run("tracks.lyrics", payload)) = &self.retry else {
+            return None;
+        };
+        payload["input"].as_str()
     }
     pub fn busy(&self) -> bool {
         matches!(self.job, Load::Loading(_))
@@ -63,73 +77,17 @@ impl Tracks {
             Some(Ok(()))
         }
     }
-    fn lyric_action(&self, spec: &LyricBinding, line: Option<usize>, initial: &str) -> Action {
+    fn lyric_retry_action(&self, op: &str, line: Option<usize>, input: &str) -> Action {
         let mut params = self.media.payload();
-        params["op"] = json!(spec.op);
+        params["op"] = json!(op);
         params["version"] = json!(self.local().map(|l| l.updated_at));
         if let Some(line) = line {
-            params["line"] = json!(line)
+            params["line"] = json!(line);
         }
-        let action = if let Some(label) = &spec.input {
-            params["input"] = json!("$input");
-            Action::Input {
-                label: label.clone(),
-                initial: initial.into(),
-                submit: Box::new(Action::Run("tracks.lyrics", params)),
-            }
-        } else {
-            Action::Run("tracks.lyrics", params)
-        };
-        match &spec.confirm {
-            Some(message) => Action::Confirm(message.clone(), Box::new(action)),
-            None => action,
+        if !input.is_empty() {
+            params["input"] = json!(input);
         }
-    }
-    pub(super) fn lyric_button(
-        &self,
-        spec: &LyricBinding,
-        index: Option<usize>,
-        initial: &str,
-    ) -> Button {
-        Button::new(&spec.label, self.lyric_action(spec, index, initial))
-    }
-    pub(super) fn line_controls(
-        &self,
-        row: &mut TrackWidget,
-        index: usize,
-        cue: &SubtitleCue,
-        actions: &[LyricBinding],
-    ) {
-        let TrackWidget::Row { buttons, .. } = row else {
-            return;
-        };
-        // Editing always targets the locally stored pair, even if the user
-        // is displaying a different secondary track or has hidden it.
-        let translation = self
-            .local()
-            .and_then(|l| {
-                let lines = &l.translation.lines;
-                let start = lines.partition_point(|line| line.from_ms < cue.from_ms);
-                lines[start..]
-                    .iter()
-                    .take_while(|other| other.from_ms == cue.from_ms)
-                    .find(|item| same_interval(item, cue))
-            })
-            .map_or("", |c| c.text.as_str());
-        let range = format!(
-            "{} --> {}",
-            format::srt_stamp(cue.from_ms),
-            format::srt_stamp(cue.to_ms)
-        );
-        for spec in actions {
-            let initial = match spec.op.as_str() {
-                "line" => cue.text.as_str(),
-                "translation" => translation,
-                "time" => &range,
-                _ => continue,
-            };
-            buttons.push(self.lyric_button(spec, Some(index), initial));
-        }
+        Action::Run("tracks.lyrics", params)
     }
     pub(super) fn edit_lyrics(&mut self, payload: Value) -> Result<()> {
         let input = payload["input"].as_str();
@@ -177,7 +135,7 @@ impl Tracks {
             None
         };
         let retry = intent.retry.ok_or("缺少歌词重试操作")?;
-        self.editor.retry = Some(self.lyric_action(&retry, index, input));
+        self.editor.retry = Some(self.lyric_retry_action(&retry.op, index, input));
         self.editor.notice = intent.notice.ok_or("缺少歌词处理状态")?;
         self.editor.job = self.start_load(apply(
             self.host.clone(),

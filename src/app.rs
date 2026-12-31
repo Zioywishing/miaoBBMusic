@@ -19,15 +19,13 @@ mod gpu_warmup;
 pub mod test_driver;
 pub(crate) use discussion::{Discussion, FocusedComment, TsAutoReply};
 pub(crate) use following::Following;
-#[cfg(test)]
-pub(crate) use navigation::detail_later_button;
 mod gesture;
 mod ime;
 mod inbox;
 mod input;
+pub(crate) mod layout_metrics;
 mod media;
 mod navigation;
-mod overlay_motion;
 mod overlays;
 mod platform_view;
 mod reactions;
@@ -44,18 +42,17 @@ use crate::{
     catalog,
     images::Images,
     library,
-    model::{Action, Button, Host, Page, Route, call},
+    model::{Action, Host, Page, Route, call},
     platform::{PlatformBridge, PlatformCommand, PlatformEvent},
     playback::Playback,
     queue::Queue,
-    scene::{CoverAnchor, Offsets, Scene, Target, media_key},
+    scene::{CoverAnchor, Offsets, Scene, media_key},
     tracks::Tracks,
-    ui::{Palette, Ui},
     wakeup::WakeupHub,
 };
 use anyhow::Result;
 pub use input::Key;
-use input::{Editor, Pointer};
+use input::Pointer;
 use lim_host::{
     Brightness, EventResult, FrameTiming, GpuImportContext, HostApp, HostCursor, HostError,
     HostEvent, HostImeCommand, HostIo, HostScheduleHint, HostTextMenuCommand, HostWakeup,
@@ -66,7 +63,23 @@ use media::Media;
 use miaobb_native_host::HostConfig;
 #[cfg(not(target_os = "android"))]
 use miaobb_native_host::NativeHost;
-use navigation::{Event, Modal, Screen};
+use navigation::{Event, Screen};
+
+pub(super) fn canvas_bg(dark: bool) -> sk::Color {
+    if dark {
+        sk::Color::from_rgb(0x12, 0x14, 0x17)
+    } else {
+        sk::Color::from_rgb(0xF0, 0xF0, 0xE7)
+    }
+}
+
+pub(super) fn focus_ring_color(dark: bool) -> sk::Color {
+    if dark {
+        sk::Color::from_rgb(0xFF, 0x7A, 0xA8)
+    } else {
+        sk::Color::from_rgb(0xFB, 0x72, 0x99)
+    }
+}
 use serde_json::{Value, json};
 pub use shortcuts::vendor_keys;
 use skia_safe::{self as sk, Rect};
@@ -643,15 +656,19 @@ pub struct App {
     refresh: Option<Instant>,
     tray_stamp: u64,
     tray_view: Value,
-    drawer_parent: Option<(String, Offsets)>,
     notice: Option<Notice>,
     toast_ticket: u64,
-    closing_notice: Option<Notice>,
     error: Option<String>,
     error_phase: Option<crate::bindings::ui_intents::LoadFailurePhase>,
     retry: Option<Action>,
     toast: Option<(String, Instant)>,
-    modal: Option<Modal>,
+    updater_modal: Option<update::UpdateDialog>,
+    active_drawer: Option<String>,
+    drawer_from_hub: bool,
+    drawer_anchor: Option<[f32; 4]>,
+    retry_confirm_seq: u64,
+    retry_confirm: Option<(u64, Action, String, bool)>,
+    palette_open_seq: u64,
     pending_ts_overlay_dismiss: bool,
     build_info: crate::updater::BuildInfo,
     fixture: bool,
@@ -673,16 +690,12 @@ pub struct App {
     pub(crate) h: f32,
     dpr: f32,
     renderer_is_gpu: bool,
-    raster_color_type: Option<sk::ColorType>,
     override_dark: bool,
     system_dark: bool,
     reduced: bool,
     coarse: bool,
-    closing_modal: overlays::ClosingModal,
-    overlays: overlay_motion::OverlayMotion,
-    menu_id: u64,
     animation: Option<render::Animation>,
-    retained: Option<(Palette, f32)>,
+    retained: Option<(sk::Color, bool, f32)>,
     dirty: bool,
     rebuild: bool,
     scan: bool,
@@ -695,16 +708,16 @@ pub struct App {
     active_contact: Option<(u64, u64)>,
     pointer: Option<Pointer>,
     mouse: (f32, f32),
-    hover: Option<Target>,
+    hover: Option<NodeId>,
     ts_hover: Option<NodeId>,
     last_ts_click_node: Option<NodeId>,
     ts_scroll_animating: bool,
     scroll_reset_token: u64,
     focus: Option<NodeId>,
-    editor: Editor,
     pending_ts_text_host_sync: Option<u32>,
     pending_ts_text_blur: Option<u32>,
     ts_input_text_cache: Option<String>,
+    search_focus_pending: bool,
     search_suggest_query: String,
     search_suggest_composing: bool,
     search_suggest_synced: bool,
@@ -823,9 +836,6 @@ impl App {
             controllers: Default::default(),
             following: Following::new(),
             discussion: Discussion::new(engine),
-            closing_modal: overlays::ClosingModal::default(),
-            overlays: overlay_motion::OverlayMotion::new(engine),
-            menu_id: 0,
             animation: None,
             gpu_warmup: gpu_warmup::GpuWarmup::new(),
             prepared_page: None,
@@ -866,15 +876,19 @@ impl App {
             refresh: None,
             tray_stamp: 0,
             tray_view: Value::Null,
-            drawer_parent: None,
             notice: None,
             toast_ticket: 0,
-            closing_notice: None,
             error: None,
             error_phase: None,
             retry: None,
             toast: None,
-            modal: None,
+            updater_modal: None,
+            active_drawer: None,
+            drawer_from_hub: false,
+            drawer_anchor: None,
+            retry_confirm_seq: 0,
+            retry_confirm: None,
+            palette_open_seq: 0,
             pending_ts_overlay_dismiss: false,
             build_info: options.build_info,
             fixture: options.fixture,
@@ -894,7 +908,6 @@ impl App {
             h: 1.,
             dpr: 1.,
             renderer_is_gpu: options.renderer_is_gpu,
-            raster_color_type: options.raster_color_type,
             override_dark: options.force_dark,
             system_dark: false,
             reduced: options.reduced_motion,
@@ -918,10 +931,10 @@ impl App {
             ts_scroll_animating: false,
             scroll_reset_token: 0,
             focus: None,
-            editor: Editor::default(),
             pending_ts_text_host_sync: None,
             pending_ts_text_blur: None,
             ts_input_text_cache: None,
+            search_focus_pending: false,
             search_suggest_query: String::new(),
             search_suggest_composing: false,
             search_suggest_synced: false,
@@ -1111,10 +1124,7 @@ impl App {
 
     pub(crate) fn background_color(&self) -> sk::Color4f {
         self.retained
-            .map_or_else(
-                || Palette::new(self.override_dark || self.system_dark).bg,
-                |v| v.0.bg,
-            )
+            .map_or_else(|| canvas_bg(self.override_dark || self.system_dark), |v| v.0)
             .into()
     }
 
@@ -1123,10 +1133,6 @@ impl App {
         for cmd in self.player.drain_commands() {
             self.platform.push_command(cmd);
         }
-    }
-
-    pub(crate) fn has_active_modal(&self) -> bool {
-        self.modal.is_some() || self.scene.script.ts_overlay_open()
     }
 
     fn sync_host_outputs(&mut self, engine: &mut UiEngine) {
@@ -1166,9 +1172,6 @@ impl App {
                     self.dirty = true;
                 }
             }
-            if self.keyboard.height > 0.0 {
-                self.discussion.waiting_ime = None;
-            }
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -1179,7 +1182,6 @@ impl App {
                 self.keyboard.last = ime_height;
             }
             if (ime_height - prev_ime).abs() > 1e-3 {
-                self.discussion.waiting_ime = None;
                 if self.screen.route.name == "search" || self.has_active_modal() {
                     self.invalidate();
                 } else {
@@ -1390,8 +1392,6 @@ impl App {
         let _ = self.scene.teardown(engine);
         self.following.clear();
         let _ = self.discussion.teardown(engine);
-        self.closing_modal.cancel();
-        let _ = self.overlays.teardown(engine);
     }
 
     fn invalidate(&mut self) {
@@ -1412,7 +1412,6 @@ impl App {
             return;
         };
         self.toast = None;
-        self.closing_notice = None;
         self.notice = Some(Notice {
             ticket,
             text: text.into(),
@@ -1420,20 +1419,7 @@ impl App {
             action,
             expires: crate::motion::now() + Duration::from_millis(lifetime),
         });
-        self.scene.sync_notice(true);
         self.invalidate()
-    }
-    fn dismiss_notice(&mut self) {
-        if let Some(old) = self.notice.take() {
-            self.overlay::<bool>(json!({"op":"dismiss","ticket":old.ticket}));
-            if !self.reduced {
-                self.closing_notice = Some(old);
-            } else {
-                self.closing_notice = None;
-            }
-            self.scene.sync_notice(false);
-            self.invalidate();
-        }
     }
     fn notify(&mut self, text: impl Into<String>) {
         self.dismiss_notice();
@@ -1450,9 +1436,6 @@ impl App {
     }
     fn moved(&mut self) {
         self.prepared_page = None;
-        if self.scene.needs_window() {
-            self.invalidate()
-        }
         self.fills = 0;
         self.scan = true;
         self.dirty = true;
@@ -1469,8 +1452,8 @@ impl App {
             && self.dpr == dpr
             && self.previous.as_ref().is_some_and(|(from, _)| {
                 (self.screen.route.name == "search"
-                    && (from.name == "search" || crate::chrome_metrics::primary(from)))
-                    || (from.name == "search" && crate::chrome_metrics::primary(&self.screen.route))
+                    && (from.name == "search" || layout_metrics::primary(from)))
+                    || (from.name == "search" && layout_metrics::primary(&self.screen.route))
             });
         if self.w != w || self.dpr != dpr {
             self.search_background = None;
@@ -1479,7 +1462,6 @@ impl App {
         }
         if self.w != w {
             self.keyboard.last = self.keyboard.height;
-            self.discussion.waiting_ime = None;
         }
         self.w = w;
         self.h = h;
@@ -1544,17 +1526,13 @@ impl App {
     }
     pub fn settled(&self) -> bool {
         !self.scene.ui_motions_active()
-            && !self.discussion.tabs.active()
-            && !self.discussion.panel.active()
             && !(self.screen.route.name == "following" && self.following.loading)
             && self.discussion.thread.as_ref().is_none_or(|v| !v.loading)
             && self.discussion.focused.as_ref().is_none_or(|v| !v.loading)
-            && !(self.discussion.grid && self.discussion.emotes.pending)
             && !self.discussion.sending
             && !self.inbox.pending
             && self.previous.is_none()
-            && self.closing_modal.get().is_none()
-            && !self.overlays.active()
+            && !self.scene.script.overlay_active()
             && !self.fetching
             && self.operation.is_none()
             && !self.appending
@@ -1566,7 +1544,6 @@ impl App {
             && !self.scene.script.gallery_surface().borrow().animating()
             && self.media.transition.is_none()
             && !self.images.pending()
-            && !self.scene.images_animating()
             && !self.rebuild
     }
     pub fn set_coarse(&mut self, value: bool) {
@@ -1588,7 +1565,7 @@ impl App {
         self.media.fullscreen = false;
         self.media.locked = false;
         self.media.transition = None;
-        self.forget_drawer();
+        self.close_drawer();
         self.close_modal(true);
         self.media.show();
         self.invalidate()
@@ -1611,10 +1588,6 @@ impl App {
             self.leaving_dialog = None;
             self.leaving_search_bg = None;
             self.leaving_search_overlay = None;
-            self.closing_notice = None;
-            if value {
-                self.closing_modal.cancel();
-            }
             self.previous = None;
             self.animation = None;
             self.outgoing = None;
@@ -1632,24 +1605,19 @@ impl App {
         self.fullscreen()
             || self.pip
             || self.has_active_modal()
+            || self.active_drawer.is_some()
             || self.discussion.thread.is_some()
             || self.wants_text()
             || !self.retained_pages.is_empty()
     }
     pub(crate) fn animated(&self) -> bool {
         let fast = self.scene.ui_motions_active()
-            || self.discussion.tabs.active()
-            || self.discussion.panel.active()
-            || self.closing_modal.get().is_some()
-            || self.scene.clock.active()
-            || self.overlays.active()
+            || self.scene.script.overlay_active()
             || self.scene.script.animating()
             || self.ts_scroll_animating
             || self.scene.script.motion_store().borrow().wants_next_frame()
             || self.scene.script.media_images().borrow().animating()
             || self.scene.script.gallery_surface().borrow().animating()
-            || self.scene.lanes.values().any(|l| l.state.is_animating())
-            || self.scene.images_animating()
             || self.media.transition.is_some()
             || self.previous.is_some();
         let status = &self.player.status;
@@ -1688,7 +1656,6 @@ impl App {
         [
             self.suggest_at,
             refresh,
-            self.discussion.waiting_ime,
             self.notice.as_ref().map(|n| n.expires),
             self.toast.as_ref().map(|t| t.1),
             self.pointer_hold_deadline(),
@@ -1768,10 +1735,6 @@ impl App {
                 self.invalidate()
             }
         }
-        if self.discussion.waiting_ime.is_some_and(|end| now >= end) {
-            self.discussion.waiting_ime = None;
-            self.invalidate();
-        }
         if self.notice.as_ref().is_some_and(|n| now >= n.expires) {
             self.dismiss_notice();
         }
@@ -1817,7 +1780,6 @@ impl App {
         } else {
             self.audio_progress_at = None;
         }
-        self.page_discussion();
         self.poll_document();
         self.dirty || self.rebuild
     }
@@ -1831,28 +1793,14 @@ impl App {
             .min(0.1);
         self.last_tick = sample;
         self.tick_async(engine, sample);
-        if self.scene.finish_ui_motions()
-            | self.discussion.tabs.finish()
-            | self.discussion.panel.finish()
-        {
-            if !self.scene.notice_visible() {
-                self.closing_notice = None;
-            }
+        if self.scene.finish_ui_motions() {
             self.invalidate()
-        } else if self.scene.ui_motions_active()
-            || self.discussion.tabs.active()
-            || self.discussion.panel.active()
-        {
+        } else if self.scene.ui_motions_active() {
             self.dirty = true;
         }
         if let Some(message) = self.scene.glass_notice.take() {
             self.scene.glass_warned = true;
             self.notify(message);
-        }
-        if self.overlays.finished() {
-            self.invalidate()
-        } else if self.overlays.active() {
-            self.dirty = true;
         }
         let motion_step = self
             .scene
@@ -1888,20 +1836,8 @@ impl App {
                 Err(e) => self.scene.error = Some(e),
             }
         }
-        if self
-            .closing_modal
-            .clear_if_done(self.scene.script.overlay_closing())
-        {
-            self.discussion.closing = None;
-            if self.discussion.composer.is_none() {
-                self.discussion.grid = false;
-            }
-            self.invalidate();
-        } else if self.closing_modal.get().is_some() || self.scene.script.overlay_active() {
+        if self.scene.script.overlay_active() {
             self.dirty = true;
-        }
-        if self.scene.animate(engine, dt) {
-            self.moved()
         }
         let ts_scroll_active = match self
             .scene
@@ -1922,9 +1858,6 @@ impl App {
             self.moved();
         }
         self.flush_ts_scroll_events(engine);
-        if self.scene.animate_images(engine, sample) {
-            self.dirty = true;
-        }
         match self
             .scene
             .script
@@ -1960,7 +1893,7 @@ impl App {
                 Err(e) => self.scene.error = Some(e),
             }
         }
-        if self.scene.script.animating() || self.scene.clock.active() {
+        if self.scene.script.animating() {
             self.dirty = true
         }
         if let Some((_, at)) = &self.previous {
@@ -2008,24 +1941,14 @@ impl App {
         {
             return;
         }
-        let lane_id = if self.screen.route.name == "space" && router::is_drawer(&self.screen.route)
-        {
-            "space.relations"
-        } else {
-            "page"
-        };
-        let near_end = if let Some(lane) = self.scene.lanes.get(lane_id) {
-            lane.state.max_offset()[1] - lane.state.offset()[1] < 420.
-        } else {
-            self.primary_ts_scroll_id(engine).is_some_and(|sid| {
-                self.scene
-                    .script
-                    .scroll_store()
-                    .borrow()
-                    .get(sid)
-                    .is_some_and(|b| b.state.max_offset()[1] - b.state.offset()[1] < 420.)
-            })
-        };
+        let near_end = self.primary_ts_scroll_id(engine).is_some_and(|sid| {
+            self.scene
+                .script
+                .scroll_store()
+                .borrow()
+                .get(sid)
+                .is_some_and(|b| b.state.max_offset()[1] - b.state.offset()[1] < 420.)
+        });
         if near_end {
             self.fills += 1;
             self.append();

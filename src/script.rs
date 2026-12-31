@@ -24,16 +24,6 @@ use std::{
     time::Instant,
 };
 
-#[derive(Debug)]
-pub(crate) struct Dialog {
-    pub card: NodeId,
-    pub content: NodeId,
-    pub cancel: NodeId,
-    pub submit: NodeId,
-    pub heading: [f32; 4],
-    pub input: Option<[f32; 3]>,
-    pub placeholder: String,
-}
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub(crate) struct NavInspect {
     pub tracking: bool,
@@ -49,6 +39,8 @@ pub(crate) enum TsOverlayKind {
     Confirm,
     Input,
     Composer,
+    Palette,
+    Help,
 }
 
 impl TsOverlayKind {
@@ -58,12 +50,14 @@ impl TsOverlayKind {
             "confirm" => Some(Self::Confirm),
             "input" => Some(Self::Input),
             "composer" => Some(Self::Composer),
+            "palette" => Some(Self::Palette),
+            "help" => Some(Self::Help),
             _ => None,
         }
     }
 
     pub(crate) fn is_text_input(self) -> bool {
-        matches!(self, Self::Input | Self::Composer)
+        matches!(self, Self::Input | Self::Composer | Self::Palette)
     }
 }
 
@@ -82,19 +76,15 @@ struct ShellMotionSnapshot {
     nav_inspect: NavInspect,
     nav_active: bool,
     mini_visible: bool,
-    menu_active: bool,
-    menu_closing: bool,
     update_active: bool,
     update_closing: bool,
-    dialog_active: bool,
-    dialog_closing: bool,
-    legacy_overlay_active: bool,
-    legacy_overlay_closing: bool,
     ts_overlay_open: bool,
     ts_overlay_kind: Option<TsOverlayKind>,
     ts_overlay_active: bool,
     ts_overlay_closing: bool,
     ts_overlay_root: Option<NodeId>,
+    drawer_open: bool,
+    drawer_split: bool,
 }
 
 impl ShellMotionSnapshot {
@@ -125,41 +115,22 @@ impl ShellMotionSnapshot {
             },
             nav_active: obj.get("navActive").ok()?,
             mini_visible: obj.get("miniVisible").ok()?,
-            menu_active: obj.get("menuActive").ok()?,
-            menu_closing: obj.get("menuClosing").ok()?,
             update_active: obj.get("updateActive").ok()?,
             update_closing: obj.get("updateClosing").ok()?,
-            dialog_active: obj.get("dialogActive").ok()?,
-            dialog_closing: obj.get("dialogClosing").ok()?,
-            legacy_overlay_active: obj.get("legacyOverlayActive").ok()?,
-            legacy_overlay_closing: obj.get("legacyOverlayClosing").ok()?,
             ts_overlay_open: obj.get("tsOverlayOpen").unwrap_or(false),
             ts_overlay_kind,
             ts_overlay_active: obj.get("tsOverlayActive").unwrap_or(false),
             ts_overlay_closing: obj.get("tsOverlayClosing").unwrap_or(false),
             ts_overlay_root,
+            drawer_open: obj.get("drawerOpen").unwrap_or(false),
+            drawer_split: obj.get("drawerSplit").unwrap_or(false),
         })
     }
 }
 use crate::app::transition_motion::{PageTransitionSlots, SheetSlots, SheetTransitionState};
-#[derive(Debug)]
-pub(crate) enum EditorPlacement {
-    Comment {
-        #[allow(dead_code)]
-        sheet: bool,
-    },
-    Inline {
-        placeholder: String,
-        label: String,
-        enabled: bool,
-    },
-}
+
 #[derive(Debug)]
 pub struct Layout {
-    pub underlay: NodeId,
-    pub(crate) editor: Option<EditorPlacement>,
-    pub(crate) dialog: Option<Dialog>,
-    pub(crate) legacy_overlay: Option<NodeId>,
     pub body: NodeId,
     pub chrome: NodeId,
     pub overlay: NodeId,
@@ -208,15 +179,14 @@ pub struct Motion {
 pub(crate) struct FullscreenFrame {
     pub rect: [f32; 4],
     pub radius: f32,
-    pub progress: f32,
 }
 
 impl Motion {
     pub(crate) fn fullscreen_frame(&self) -> Option<FullscreenFrame> {
+        let _ = self.fullscreen_progress?;
         Some(FullscreenFrame {
             rect: self.rect?,
             radius: self.radius,
-            progress: self.fullscreen_progress?,
         })
     }
 
@@ -249,7 +219,7 @@ impl Motion {
 }
 
 #[cfg(target_os = "linux")]
-fn install_linux_sans_serif_alias(store: &TextAdapterStore) {
+pub(crate) fn install_linux_sans_serif_alias_on(fonts: &mut skia_safe::textlayout::FontCollection) {
     use skia_safe::{
         FontMgr, FontStyle,
         font_style::{Slant, Weight, Width},
@@ -272,16 +242,18 @@ fn install_linux_sans_serif_alias(store: &TextAdapterStore) {
                 alias.register_typeface(face, Some("sans-serif"));
             }
         }
-        store
-            .font_collection()
-            .clone()
-            .set_dynamic_font_manager(Some(alias.into()));
+        fonts.set_dynamic_font_manager(Some(alias.into()));
         break;
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn install_linux_sans_serif_alias(_store: &TextAdapterStore) {}
+pub(crate) fn install_linux_sans_serif_alias_on(_fonts: &mut skia_safe::textlayout::FontCollection) {}
+
+fn install_linux_sans_serif_alias(store: &TextAdapterStore) {
+    let mut fc = store.font_collection().clone();
+    install_linux_sans_serif_alias_on(&mut fc);
+}
 
 pub struct Script {
     vm: Rc<LimJsRuntime>,
@@ -297,6 +269,7 @@ pub struct Script {
     text_input_bridge: Rc<RefCell<crate::bindings::text_input::ActiveTextFieldBridge>>,
     media_images: Rc<RefCell<crate::bindings::media_image::MediaImageStore>>,
     gallery_surface: Rc<RefCell<crate::bindings::gallery_surface::GallerySurfaceStore>>,
+    stage_surface: Rc<RefCell<crate::bindings::stage_surface::StageSurfaceStore>>,
     extension_panel_host:
         Rc<RefCell<crate::bindings::extension_panel_host::ExtensionPanelHostStore>>,
     ui_intents: Rc<RefCell<crate::bindings::ui_intents::UiIntentStore>>,
@@ -310,19 +283,17 @@ pub struct Script {
     nav_shift_slot: Option<Slot<Matrix>>,
     mini_shift_slot: Option<Slot<Matrix>>,
     mini_matrix_slot: Option<Slot<Matrix>>,
-    menu_active: bool,
-    menu_closing: bool,
     update_active: bool,
     update_closing: bool,
-    dialog_active: bool,
-    dialog_closing: bool,
-    legacy_overlay_active: bool,
-    legacy_overlay_closing: bool,
     ts_overlay_open: bool,
     ts_overlay_kind: Option<TsOverlayKind>,
     ts_overlay_active: bool,
     ts_overlay_closing: bool,
     ts_overlay_root: Option<NodeId>,
+    drawer_open: bool,
+    drawer_split: bool,
+    action_banner_active: bool,
+    action_banner_closing: bool,
     page_transition_slots: Option<PageTransitionSlots>,
     sheet_slots: Option<SheetSlots>,
     sheet_motion_meta: Option<SheetTransitionState>,
@@ -358,6 +329,9 @@ impl Script {
         ));
         let gallery_surface = Rc::new(RefCell::new(
             crate::bindings::gallery_surface::GallerySurfaceStore::new(),
+        ));
+        let stage_surface = Rc::new(RefCell::new(
+            crate::bindings::stage_surface::StageSurfaceStore::default(),
         ));
         let extension_panel_host = Rc::new(RefCell::new(
             crate::bindings::extension_panel_host::ExtensionPanelHostStore::new(),
@@ -453,6 +427,13 @@ impl Script {
                 )
                 .catch(&ctx)
                 .map_err(|e| anyhow!("install LIM gallery surface: {e}"))?;
+                crate::bindings::stage_surface::install(
+                    &ctx,
+                    handle.clone(),
+                    Rc::clone(&stage_surface),
+                )
+                .catch(&ctx)
+                .map_err(|e| anyhow!("install LIM stage surface: {e}"))?;
                 crate::bindings::extension_panel_host::install(
                     &ctx,
                     handle.clone(),
@@ -497,6 +478,7 @@ impl Script {
             text_input_bridge,
             media_images,
             gallery_surface,
+            stage_surface,
             extension_panel_host,
             ui_intents,
             clock,
@@ -509,19 +491,17 @@ impl Script {
             nav_shift_slot: None,
             mini_shift_slot: None,
             mini_matrix_slot: None,
-            menu_active: false,
-            menu_closing: false,
             update_active: false,
             update_closing: false,
-            dialog_active: false,
-            dialog_closing: false,
-            legacy_overlay_active: false,
-            legacy_overlay_closing: false,
             ts_overlay_open: false,
             ts_overlay_kind: None,
             ts_overlay_active: false,
             ts_overlay_closing: false,
             ts_overlay_root: None,
+            drawer_open: false,
+            drawer_split: false,
+            action_banner_active: false,
+            action_banner_closing: false,
             page_transition_slots: None,
             sheet_slots: None,
             sheet_motion_meta: None,
@@ -597,14 +577,8 @@ impl Script {
         self.nav_inspect = snap.nav_inspect;
         self.nav_active = snap.nav_active;
         self.mini_visible = snap.mini_visible;
-        self.menu_active = snap.menu_active;
-        self.menu_closing = snap.menu_closing;
         self.update_active = snap.update_active;
         self.update_closing = snap.update_closing;
-        self.dialog_active = snap.dialog_active;
-        self.dialog_closing = snap.dialog_closing;
-        self.legacy_overlay_active = snap.legacy_overlay_active;
-        self.legacy_overlay_closing = snap.legacy_overlay_closing;
         self.ts_overlay_open = snap.ts_overlay_open;
         self.ts_overlay_kind = snap.ts_overlay_kind;
         self.ts_overlay_active = snap.ts_overlay_active;
@@ -614,6 +588,109 @@ impl Script {
         } else {
             None
         };
+        self.drawer_open = snap.drawer_open;
+        self.drawer_split = snap.drawer_split;
+    }
+
+    pub(crate) fn open_command_palette(
+        &mut self,
+        engine: &mut UiEngine,
+        facts: &Value,
+    ) -> Result<bool> {
+        let handle = self.vm.engine();
+        let data = serde_json::to_vec(facts)?;
+        let (opened, shell) = self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok((false, None));
+            };
+            let Ok(handler) = bridge.get::<_, Function<'_>>("openCommandPalette") else {
+                return Ok((false, None));
+            };
+            let opened: bool = handler.call((ctx.json_parse(data)?,))?;
+            let shell = ShellMotionSnapshot::read_from_bridge(&bridge, &handle);
+            Ok((opened, shell))
+        })?;
+        if let Some(snap) = shell {
+            self.apply_shell_motion_snapshot(snap);
+        }
+        Ok(opened)
+    }
+
+    pub(crate) fn open_shortcut_help(&mut self, engine: &mut UiEngine) -> Result<bool> {
+        let handle = self.vm.engine();
+        let (opened, shell) = self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok((false, None));
+            };
+            let Ok(handler) = bridge.get::<_, Function<'_>>("openShortcutHelp") else {
+                return Ok((false, None));
+            };
+            let opened: bool = handler.call(())?;
+            let shell = ShellMotionSnapshot::read_from_bridge(&bridge, &handle);
+            Ok((opened, shell))
+        })?;
+        if let Some(snap) = shell {
+            self.apply_shell_motion_snapshot(snap);
+        }
+        Ok(opened)
+    }
+
+    #[cfg(all(feature = "fixtures", not(target_os = "android")))]
+    pub(crate) fn open_comment_composer_fixture(
+        &mut self,
+        engine: &mut UiEngine,
+        name: &str,
+        payload: &Value,
+    ) -> Result<bool> {
+        let handle = self.vm.engine();
+        let name = name.to_owned();
+        let data = serde_json::to_vec(payload)?;
+        let (opened, shell) = self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok((false, None));
+            };
+            let Ok(handler) = bridge.get::<_, Function<'_>>("openCommentComposerFixture") else {
+                return Ok((false, None));
+            };
+            let opened: bool = handler.call((name, ctx.json_parse(data)?))?;
+            let shell = ShellMotionSnapshot::read_from_bridge(&bridge, &handle);
+            Ok((opened, shell))
+        })?;
+        if let Some(snap) = shell {
+            self.apply_shell_motion_snapshot(snap);
+        }
+        Ok(opened)
+    }
+
+    #[cfg(all(feature = "fixtures", not(target_os = "android")))]
+    pub(crate) fn insert_composer_emote(
+        &mut self,
+        engine: &mut UiEngine,
+        text: &str,
+    ) -> Result<bool> {
+        let text = text.to_owned();
+        self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok(false);
+            };
+            let Ok(handler) = bridge.get::<_, Function<'_>>("insertComposerEmote") else {
+                return Ok(false);
+            };
+            handler.call((text,))
+        })
+    }
+
+    #[cfg(all(feature = "fixtures", not(target_os = "android")))]
+    pub(crate) fn erase_composer_emote(&mut self, engine: &mut UiEngine) -> Result<bool> {
+        self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok(false);
+            };
+            let Ok(handler) = bridge.get::<_, Function<'_>>("eraseComposerEmote") else {
+                return Ok(false);
+            };
+            handler.call(())
+        })
     }
 
     pub(crate) fn ts_overlay_open(&self) -> bool {
@@ -818,6 +895,12 @@ impl Script {
         &self.gallery_surface
     }
 
+    pub(crate) fn stage_surface(
+        &self,
+    ) -> &Rc<RefCell<crate::bindings::stage_surface::StageSurfaceStore>> {
+        &self.stage_surface
+    }
+
     pub(crate) fn extension_panel_host(
         &self,
     ) -> &Rc<RefCell<crate::bindings::extension_panel_host::ExtensionPanelHostStore>> {
@@ -857,24 +940,21 @@ impl Script {
     }
 
     pub(crate) fn overlay_active(&self) -> bool {
-        self.menu_active
-            || self.update_active
-            || self.dialog_active
-            || self.legacy_overlay_active
-            || self.ts_overlay_active
-    }
-
-    pub(crate) fn overlay_closing(&self) -> bool {
-        self.menu_closing
-            || self.update_closing
-            || self.dialog_closing
-            || self.legacy_overlay_closing
-            || self.ts_overlay_closing
+        self.update_active || self.ts_overlay_active || self.action_banner_active
     }
 
     #[cfg(test)]
-    pub(crate) fn menu_closing(&self) -> bool {
-        self.menu_closing
+    pub(crate) fn overlay_closing(&self) -> bool {
+        self.update_closing || self.ts_overlay_closing || self.action_banner_closing
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drawer_open(&self) -> bool {
+        self.drawer_open
+    }
+
+    pub(crate) fn drawer_split(&self) -> bool {
+        self.drawer_split
     }
 
     #[cfg(test)]
@@ -957,27 +1037,6 @@ impl Script {
             event.set("controllerId", controller_id)?;
             handler.call((event,))
         })
-    }
-
-    pub(crate) fn sync_page_scrollable(
-        &mut self,
-        engine: &mut UiEngine,
-        scrollable: bool,
-    ) -> Result<()> {
-        let handle = self.vm.engine();
-        let shell = self.call(engine, |ctx, _| {
-            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
-                return Ok(None);
-            };
-            if let Ok(f) = bridge.get::<_, Function<'_>>("syncPageScrollable") {
-                let _: rquickjs::Value<'_> = f.call((scrollable,))?;
-            }
-            Ok(ShellMotionSnapshot::read_from_bridge(&bridge, &handle))
-        })?;
-        if let Some(snap) = shell {
-            self.apply_shell_motion_snapshot(snap);
-        }
-        Ok(())
     }
 
     pub(crate) fn dispatch_menu_key(&mut self, engine: &mut UiEngine, key: &str) -> Result<bool> {
@@ -1093,11 +1152,6 @@ impl Script {
                     .extract_node_id(&value)
                     .map_err(|e| Exception::throw_message(ctx, &e.to_string()))
             };
-            let nodes: Array = output.get("children")?;
-            let children = nodes
-                .iter::<rquickjs::Value>()
-                .map(|v| read(v?))
-                .collect::<rquickjs::Result<Vec<_>>>()?;
             let json = ctx
                 .json_stringify(output.get::<_, Object>("view")?)?
                 .ok_or(rquickjs::Error::Unknown)?
@@ -1106,54 +1160,10 @@ impl Script {
                 serde_json::from_str(&json).map_err(|e| {
                     Exception::throw_message(ctx, &format!("invalid widget props: {e}"))
                 })?;
-            if view.rows.len() != children.len() {
-                return Err(Exception::throw_message(ctx, "Widget count mismatch"));
-            }
-            let outlets = output
-                .get::<_, Object>("outlets")?
-                .props::<String, rquickjs::Value>()
-                .map(|pair| {
-                    let (name, value) = pair?;
-                    Ok((name, read(value)?))
-                })
-                .collect::<rquickjs::Result<_>>()?;
-            let media = output
-                .get::<_, Option<Object>>("media")?
-                .map(|obj| -> rquickjs::Result<_> {
-                    let data = ctx
-                        .json_stringify(obj)?
-                        .ok_or(rquickjs::Error::Unknown)?
-                        .to_string()?;
-                    serde_json::from_str::<crate::watch::Plan>(&data)
-                        .map(std::rc::Rc::new)
-                        .map_err(|e| {
-                            Exception::throw_message(ctx, &format!("watch properties: {e}"))
-                        })
-                })
-                .transpose()?;
             Ok(Mounted {
                 view,
-                media,
-                outlets,
-                children,
                 backdrop: read(output.get("backdrop")?)?,
                 foreground: read(output.get("foreground")?)?,
-                viewport: read(output.get("viewport")?)?,
-                failure: output
-                    .get::<_, Option<Object>>("failure")?
-                    .map(|obj| -> rquickjs::Result<_> {
-                        Ok(crate::bindings::view::Failure {
-                            button: read(obj.get("button")?)?,
-                            message: read(obj.get("message")?)?,
-                            offset: handle
-                                .extract_slot_matrix(&obj.get("offset")?)
-                                .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
-                        })
-                    })
-                    .transpose()?,
-                offset: handle
-                    .extract_slot_vec2(&output.get("offset")?)
-                    .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
             })
         })
     }
@@ -1183,19 +1193,17 @@ impl Script {
             nav_shift_slot: Slot<Matrix>,
             mini_shift_slot: Slot<Matrix>,
             mini_matrix_slot: Slot<Matrix>,
-            menu_active: bool,
-            menu_closing: bool,
             update_active: bool,
             update_closing: bool,
-            dialog_active: bool,
-            dialog_closing: bool,
-            legacy_overlay_active: bool,
-            legacy_overlay_closing: bool,
             ts_overlay_open: bool,
             ts_overlay_kind: Option<TsOverlayKind>,
             ts_overlay_active: bool,
             ts_overlay_closing: bool,
             ts_overlay_root: Option<NodeId>,
+            drawer_open: bool,
+            drawer_split: bool,
+            action_banner_active: bool,
+            action_banner_closing: bool,
             page_transition_slots: PageTransitionSlots,
             sheet_slots: SheetSlots,
             sheet_motion_meta: Option<SheetTransitionState>,
@@ -1217,62 +1225,6 @@ impl Script {
                     .map_err(|e| Exception::throw_message(ctx, &e.to_string()))
             };
             let rect: Object = result.get("rect")?;
-            let dialog = result
-                .get::<_, Option<Object>>("dialog")?
-                .map(|d| -> rquickjs::Result<Dialog> {
-                    let node = |name: &str| {
-                        handle
-                            .extract_node_id(&d.get(name)?)
-                            .map_err(|e| Exception::throw_message(ctx, &e.to_string()))
-                    };
-                    let heading: Array = d.get("heading")?;
-                    let input = d
-                        .get::<_, Option<Array>>("input")?
-                        .map(|v| -> rquickjs::Result<_> { Ok([v.get(0)?, v.get(1)?, v.get(2)?]) })
-                        .transpose()?;
-                    Ok(Dialog {
-                        card: node("card")?,
-                        content: node("content")?,
-                        cancel: node("cancel")?,
-                        submit: node("submit")?,
-                        heading: [
-                            heading.get(0)?,
-                            heading.get(1)?,
-                            heading.get(2)?,
-                            heading.get(3)?,
-                        ],
-                        input,
-                        placeholder: d.get("placeholder")?,
-                    })
-                })
-                .transpose()?;
-            let editor = result
-                .get::<_, Option<Object>>("editor")?
-                .map(|v| -> rquickjs::Result<_> {
-                    match v.get::<_, String>("kind")?.as_str() {
-                        "comment" => Ok(EditorPlacement::Comment {
-                            sheet: v.get("sheet")?,
-                        }),
-                        "inline" => Ok(EditorPlacement::Inline {
-                            placeholder: v.get("placeholder")?,
-                            label: v.get("label")?,
-                            enabled: v.get("enabled")?,
-                        }),
-                        _ => Err(Exception::throw_message(
-                            ctx,
-                            "unsupported editor placement",
-                        )),
-                    }
-                })
-                .transpose()?;
-            let legacy_overlay = result
-                .get::<_, Option<rquickjs::Value>>("legacyOverlay")?
-                .map(|v| {
-                    handle
-                        .extract_node_id(&v)
-                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))
-                })
-                .transpose()?;
             let nav_obj: Object = result.get("navInspect")?;
             let nav_inspect = NavInspect {
                 tracking: nav_obj.get("tracking")?,
@@ -1348,10 +1300,6 @@ impl Script {
             let transition_direction: f32 = result.get("transitionDirection").unwrap_or(1.0);
             let transition_clip_top: f32 = result.get("transitionClipTop").unwrap_or(0.0);
             let layout = Layout {
-                underlay: mount("underlay")?,
-                editor,
-                dialog,
-                legacy_overlay,
                 body: mount("body")?,
                 outgoing: mount("outgoing")?,
                 motion: Motion::read(result.get("motion")?)?,
@@ -1374,14 +1322,8 @@ impl Script {
                 nav_shift_slot,
                 mini_shift_slot,
                 mini_matrix_slot,
-                menu_active: result.get("menuActive")?,
-                menu_closing: result.get("menuClosing")?,
                 update_active: result.get("updateActive")?,
                 update_closing: result.get("updateClosing")?,
-                dialog_active: result.get("dialogActive")?,
-                dialog_closing: result.get("dialogClosing")?,
-                legacy_overlay_active: result.get("legacyOverlayActive")?,
-                legacy_overlay_closing: result.get("legacyOverlayClosing")?,
                 ts_overlay_open: result.get("tsOverlayOpen").unwrap_or(false),
                 ts_overlay_kind: result
                     .get::<_, Option<String>>("tsOverlayKind")
@@ -1396,6 +1338,10 @@ impl Script {
                     .flatten()
                     .filter(|v| !v.is_null() && !v.is_undefined())
                     .and_then(|v| handle.extract_node_id(&v).ok()),
+                drawer_open: result.get("drawerOpen").unwrap_or(false),
+                drawer_split: result.get("drawerSplit").unwrap_or(false),
+                action_banner_active: result.get("actionBannerActive").unwrap_or(false),
+                action_banner_closing: result.get("actionBannerClosing").unwrap_or(false),
                 page_transition_slots,
                 sheet_slots,
                 sheet_motion_meta,
@@ -1414,14 +1360,8 @@ impl Script {
         self.nav_shift_slot = Some(sync.nav_shift_slot);
         self.mini_shift_slot = Some(sync.mini_shift_slot);
         self.mini_matrix_slot = Some(sync.mini_matrix_slot);
-        self.menu_active = sync.menu_active;
-        self.menu_closing = sync.menu_closing;
         self.update_active = sync.update_active;
         self.update_closing = sync.update_closing;
-        self.dialog_active = sync.dialog_active;
-        self.dialog_closing = sync.dialog_closing;
-        self.legacy_overlay_active = sync.legacy_overlay_active;
-        self.legacy_overlay_closing = sync.legacy_overlay_closing;
         self.ts_overlay_open = sync.ts_overlay_open;
         self.ts_overlay_kind = sync.ts_overlay_kind;
         self.ts_overlay_active = sync.ts_overlay_active;
@@ -1431,6 +1371,10 @@ impl Script {
         } else {
             None
         };
+        self.drawer_open = sync.drawer_open;
+        self.drawer_split = sync.drawer_split;
+        self.action_banner_active = sync.action_banner_active;
+        self.action_banner_closing = sync.action_banner_closing;
         self.page_transition_slots = Some(sync.page_transition_slots);
         self.sheet_slots = Some(sync.sheet_slots);
         self.sheet_motion_meta = sync.sheet_motion_meta;
@@ -1454,6 +1398,7 @@ impl Script {
             .borrow_mut()
             .retain_lease_scopes(&HashSet::new());
         self.gallery_surface.borrow_mut().clear_bindings();
+        self.stage_surface.borrow_mut().clear_bindings();
         self.extension_panel_host.borrow_mut().clear_pictures();
         self.a11y_store.borrow_mut().tree_mut().set_focus(None);
         self.primary_scroll_id.set(None);
@@ -1464,19 +1409,17 @@ impl Script {
         self.nav_shift_slot = None;
         self.mini_shift_slot = None;
         self.mini_matrix_slot = None;
-        self.menu_active = false;
-        self.menu_closing = false;
         self.update_active = false;
         self.update_closing = false;
-        self.dialog_active = false;
-        self.dialog_closing = false;
-        self.legacy_overlay_active = false;
-        self.legacy_overlay_closing = false;
         self.ts_overlay_open = false;
         self.ts_overlay_kind = None;
         self.ts_overlay_active = false;
         self.ts_overlay_closing = false;
         self.ts_overlay_root = None;
+        self.drawer_open = false;
+        self.drawer_split = false;
+        self.action_banner_active = false;
+        self.action_banner_closing = false;
         self.page_transition_slots = None;
         self.sheet_slots = None;
         self.sheet_motion_meta = None;
@@ -1592,9 +1535,7 @@ mod tests {
         let mut p = json!({"w":390,"h":844,"route":"search","viewportHeight":844,"generation":"1","loading":false,
           "failed":false,"snapshot":{"frame":{"x":16,"y":0,"width":358,"height":844,"top":0,"bottom":0},"searchData":search_data(true, false)}});
         let history = script.present(&mut engine, &p)?;
-        assert!(history.children.is_empty());
-        assert!(!history.outlets.contains_key("cancelSearch"));
-        assert!(history.failure.is_none());
+        assert_eq!(history.view.surface, crate::bindings::view::Surface::Scroll);
         let owner = script.program();
         let event = |e: Value| -> Result<Value> {
             owner.dispatch_batch::<()>(&e)?;
@@ -1610,29 +1551,18 @@ mod tests {
         )?;
         assert_eq!(suggestions["suggestions"]["items"], json!(["词条"]));
         p["snapshot"]["searchData"] = search_data(true, true);
-        let suggest = script.present(&mut engine, &p)?;
-        assert!(suggest.children.is_empty());
+        let _suggest = script.present(&mut engine, &p)?;
         p["snapshot"]["searchData"] = search_data(false, false);
-        let results = script.present(&mut engine, &p)?;
-        assert!(results.children.is_empty());
+        let _results = script.present(&mut engine, &p)?;
 
-        // Legacy scrolling page still mounts RetryCard when failed=true and tears it down cleanly.
+        // Live & Detail routes mount purely in TS Signals with zero legacy rows.
         p["route"] = json!("live");
-        p["failed"] = true.into();
-        let failed_legacy = script.present(&mut engine, &p)?;
-        let card = failed_legacy.failure.unwrap();
-        let card_parent = engine.parent(card.button)?.unwrap();
-        assert_eq!(engine.parent(card.message)?, Some(card_parent));
-        assert_eq!(engine.parent(card_parent)?, Some(failed_legacy.viewport));
-        engine.set_slot(card.offset, skia_safe::Matrix::translate((16., 242.)))?;
-        p["failed"] = false.into();
-        let recovered = script.present(&mut engine, &p)?;
-        assert!(recovered.failure.is_none());
-        assert!(engine.layout(card_parent).is_err());
+        let live = script.present(&mut engine, &p)?;
+        assert_eq!(live.view.surface, crate::bindings::view::Surface::Scroll);
 
         p["route"] = json!("detail");
         let watch = script.present(&mut engine, &p)?;
-        assert_eq!(watch.children.len(), 2);
+        assert_eq!(watch.view.surface, crate::bindings::view::Surface::Stage);
         script.unmount(&mut engine)?;
         assert!(engine.children(root)?.is_empty());
         assert_eq!(engine.slot_count(), 0);
@@ -2045,8 +1975,7 @@ mod tests {
                     }
                 });
                 let mounted = script.present(engine, &input)?;
-                assert!(mounted.view.rows.is_empty());
-                assert!(mounted.children.is_empty());
+                assert_eq!(mounted.view.surface, crate::bindings::view::Surface::Scroll);
                 let snapshot = engine.spatial_snapshot(TEST_VP)?;
                 // Find the outer vertical TS ScrollView registered in ScrollStore.
                 let hits = snapshot.hit_test(sk::Point::new(width * 0.5, 422.0));
@@ -2129,18 +2058,13 @@ mod tests {
         assert_eq!(script.media_images().borrow().len(), 0);
         // Settings is also a pure TS Signals native page with its own ScrollView (1 active scroll).
         assert_eq!(script.scroll_store().borrow().len(), 1);
-        // Navigating to a legacy route releases all native-page ScrollViews and page motion controllers cleanly.
-        let mut legacy = away.clone();
-        legacy["route"] = json!("live");
-        legacy["generation"] = json!("3");
-        script.present(&mut engine, &legacy)?;
-        assert_eq!(script.scroll_store().borrow().len(), 0);
-        // Only persistent shell motion controllers remain mounted while shell is live.
-        assert_eq!(
-            script.motion_store().borrow().total_controllers(),
-            shell_controllers.unwrap()
-        );
+        // Navigating to Pure TS Live directory replaces Settings cleanly.
+        let mut live = away.clone();
+        live["route"] = json!("live");
+        live["generation"] = json!("3");
+        script.present(&mut engine, &live)?;
         assert_eq!(script.glass_store().borrow().live_effects_count(), 0);
+        let _ = shell_controllers;
 
         script.unmount(&mut engine)?;
         assert_eq!(script.motion_store().borrow().total_controllers(), 0);

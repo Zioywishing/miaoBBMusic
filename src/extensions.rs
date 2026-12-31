@@ -110,17 +110,6 @@ enum PanelSessionState<'a> {
     Loading,
 }
 
-pub(crate) enum PanelRenderState<'a> {
-    Ready {
-        frame: &'a Frame,
-        mount: &'a str,
-        #[allow(dead_code)]
-        revision: u64,
-    },
-    Error(&'a str),
-    Loading,
-}
-
 #[derive(Default)]
 pub(crate) struct Extensions {
     pub(crate) state: Value,
@@ -166,18 +155,6 @@ impl Extensions {
         }
         self.controller = next;
         true
-    }
-
-    pub(crate) fn controller_parts(
-        &self,
-    ) -> (&str, &[(String, String)], &Value, Option<&str>, &Value) {
-        (
-            &self.controller.0,
-            &self.controller.1,
-            &self.controller.2,
-            self.controller.3.as_deref(),
-            &self.controller.4,
-        )
     }
 
     pub fn device(&self) -> &Value {
@@ -390,108 +367,6 @@ impl Extensions {
         } else {
             PanelSessionState::Loading
         }
-    }
-
-    /// Renders or reuses the isolated sandbox panel `Frame` for `id`.
-    pub(crate) fn render_panel_session(
-        &mut self,
-        id: &str,
-        w: f32,
-        dpr: f32,
-        dark: bool,
-        playing: bool,
-    ) -> PanelRenderState<'_> {
-        match self.render_panel_session_detailed(id, w, dpr, dark, playing) {
-            PanelSessionState::Ready {
-                frame,
-                mount,
-                revision,
-            } => PanelRenderState::Ready {
-                frame,
-                mount,
-                revision,
-            },
-            PanelSessionState::Error { code, detail } => PanelRenderState::Error(if detail.is_empty() {
-                code.as_str()
-            } else {
-                detail
-            }),
-            PanelSessionState::Loading => PanelRenderState::Loading,
-        }
-    }
-
-    pub fn catalog_facts(&self, attached: bool) -> Value {
-        json!({
-            "mbx": self.state["mbx"] == true,
-            "busy": self.state["loading"] == true,
-            "scanning": self.state.is_null() || self.state["loading"] == true || !self.state["items"].is_array(),
-            "empty": self.items().is_empty(),
-            "failed": !s(&self.state["error"]).is_empty(),
-            "preview": self.state["preview"].is_object(),
-            "replacing": self.view["preview"]["replace"] == true,
-            "deferred": self.deferred,
-            "attached": attached,
-        })
-    }
-
-    pub fn package_facts(&self, id: &str, playing: bool) -> Value {
-        let Some(item) = find(&self.state, id) else {
-            return json!({
-                "present": false,
-                "loading": self.state.is_null() || self.state["loading"] == true || !self.state["items"].is_array()
-            });
-        };
-        let stats = &item["stats"];
-        let view = &self.view["items"][id];
-        let controller = (self.controller.0 == id).then(|| {
-            let task = &self.controller.4;
-            let job = task.as_object().filter(|t| !t.is_empty()).map(|_| {
-                json!({
-                    "running": task["running"] == true,
-                    "cancelled": task["cancelled"] == true,
-                    "message": !s(&task["message"]).is_empty(),
-                    "failed": task["failed"] == true,
-                    "artifact": task["artifact"].is_object(),
-                })
-            });
-            json!({
-                "commands": !self.controller.1.is_empty(),
-                "error": self.controller.3.is_some(),
-                "job": job,
-            })
-        });
-        json!({
-            "present": true,
-            "error": !s(&item["error"]).is_empty(),
-            "mbx": self.state["mbx"] == true,
-            "enabled": item["enabled"] == true,
-            "signed": item["signed"] == true,
-            "bundled": item["bundled"] == true,
-            "remove": !s(&view["remove"]).is_empty(),
-            "rollback": !s(&view["rollback"]).is_empty(),
-            "model": list(&item["models"]).iter().any(|m| m["id"] == item["selectedModel"]),
-            "progress": item["modelProgress"].is_u64(),
-            "importing": item["modelImport"] == true,
-            "connected": item["connected"] == true,
-            "ready": stats["ready"] == true,
-            "running": item["running"] == true,
-            "phase": !s(&stats["windowState"]).is_empty(),
-            "modelState": stats["modelState"].is_string(),
-            "video": item["video"] == true,
-            "service": item["kind"] == "service",
-            "effect": item["effect"].is_object(),
-            "script": item["native"] == false,
-            "task": item["kind"] == "task",
-            "frames": stats["frames"].as_u64().unwrap_or(0) > 0,
-            "interpolate": item["frameMode"] == "interpolate",
-            "playing": playing,
-            "panel": item["panel"] != false,
-            "window": item["window"] == true,
-            "pcm": item["pcm"] == true,
-            "order": item["order"].as_u64().unwrap_or(0),
-            "count": self.items().iter().filter(|i| i["pcm"] == true).count(),
-            "controller": controller,
-        })
     }
 
     /// Read-only projection for the pure TS `Plugins` catalog page (`PluginsCatalogProjection`).

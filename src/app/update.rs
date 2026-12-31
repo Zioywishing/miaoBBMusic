@@ -181,8 +181,9 @@ impl App {
                 self.invalidate();
             }
             Ok(CheckOutcome::Available(manifest)) => {
-                let dialog = UpdateDialog::new(manifest, self.build_info.can_install_in_app());
-                self.open_prompt_with_engine(engine, Modal::Update(dialog));
+                let mut dialog = UpdateDialog::new(manifest, self.build_info.can_install_in_app());
+                let _ = dialog.project(&self.scene.script.program());
+                self.open_update_modal(engine, dialog);
             }
             Err(error) => {
                 self.notify(error);
@@ -192,7 +193,7 @@ impl App {
     }
 
     pub(super) fn start_update_action(&mut self) {
-        let Some(Modal::Update(dialog)) = self.modal.as_mut() else {
+        let Some(dialog) = self.updater_modal.as_mut() else {
             return;
         };
         let decision = self
@@ -244,7 +245,7 @@ impl App {
     }
 
     pub(super) fn open_update_in_browser(&mut self) {
-        let Some(Modal::Update(dialog)) = self.modal.as_ref() else {
+        let Some(dialog) = self.updater_modal.as_ref() else {
             return;
         };
         let url = dialog.manifest.release_url.clone();
@@ -260,7 +261,7 @@ impl App {
         if self.updater.download_task.as_ref().map(|(cur, _)| *cur) != Some(id) {
             return;
         }
-        if let Some(Modal::Update(dialog)) = self.modal.as_mut() {
+        if let Some(dialog) = self.updater_modal.as_mut() {
             dialog.progress = (downloaded, total);
             self.invalidate();
         }
@@ -284,7 +285,7 @@ impl App {
         match result {
             Ok(apk_path) => self.begin_apk_install(apk_path),
             Err(message) => {
-                if let Some(Modal::Update(dialog)) = self.modal.as_mut() {
+                if let Some(dialog) = self.updater_modal.as_mut() {
                     dialog.file = None;
                     dialog.hint = Some(message);
                     if let Err(e) = dialog.project(&self.scene.script.program()) {
@@ -309,7 +310,7 @@ impl App {
         {
             return;
         }
-        if let Some(Modal::Update(dialog)) = self.modal.as_mut() {
+        if let Some(dialog) = self.updater_modal.as_mut() {
             dialog.file = Some(apk_path.clone());
             dialog.hint = None;
             if let Err(e) = dialog.project(&self.scene.script.program()) {
@@ -333,7 +334,7 @@ impl App {
         if self.updater.install_request != Some(request_id) {
             return;
         }
-        let Some(Modal::Update(dialog)) = self.modal.as_mut() else {
+        let Some(dialog) = self.updater_modal.as_mut() else {
             self.updater.install_request = None;
             if let Some(msg) = message {
                 self.notify(msg)

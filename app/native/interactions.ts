@@ -35,6 +35,8 @@ import {
   type TextInputHostEvent,
 } from './textInput';
 
+import type { CommandPaletteHostFacts } from '../contracts/player';
+
 export type ShellMenuKey =
   | 'Up'
   | 'Down'
@@ -46,7 +48,7 @@ export type ShellMenuKey =
   | 'Space'
   | 'Escape';
 
-export type TsOverlayKind = 'menu' | 'confirm' | 'input' | 'composer';
+export type TsOverlayKind = 'menu' | 'confirm' | 'input' | 'composer' | 'palette' | 'help';
 
 export interface ShellNavInspect {
   readonly tracking: boolean;
@@ -68,18 +70,14 @@ export interface ShellMotionState {
   };
   readonly navActive: boolean;
   readonly miniVisible: boolean;
-  readonly menuActive: boolean;
-  readonly menuClosing: boolean;
   readonly updateActive: boolean;
   readonly updateClosing: boolean;
-  readonly dialogActive: boolean;
-  readonly dialogClosing: boolean;
-  readonly legacyOverlayActive: boolean;
-  readonly legacyOverlayClosing: boolean;
   readonly tsOverlayOpen: boolean;
   readonly tsOverlayKind: TsOverlayKind | null;
   readonly tsOverlayActive: boolean;
   readonly tsOverlayClosing: boolean;
+  readonly drawerOpen: boolean;
+  readonly drawerSplit: boolean;
 }
 
 export interface TsResourceStats {
@@ -94,6 +92,13 @@ export interface TsOverlayHostControl {
   readonly readRoot: () => NodeHandle | null;
   readonly dismiss: (immediate?: boolean) => boolean;
   readonly submit: () => boolean;
+  readonly openPalette?: ((facts: CommandPaletteHostFacts) => void) | undefined;
+  readonly openHelp?: (() => void) | undefined;
+  readonly openCommentComposerFixture?:
+    | ((name: string, payload: Record<string, unknown>) => boolean)
+    | undefined;
+  readonly insertComposerEmote?: ((text: string) => boolean) | undefined;
+  readonly eraseComposerEmote?: (() => boolean) | undefined;
 }
 
 export interface AppInteractionBridge extends StandardInteractionBridge {
@@ -103,6 +108,11 @@ export interface AppInteractionBridge extends StandardInteractionBridge {
   readTsOverlayRoot(): NodeHandle | null;
   dismissTsOverlay(immediate?: boolean): boolean;
   submitTsOverlay(): boolean;
+  openCommandPalette(facts: CommandPaletteHostFacts): boolean;
+  openShortcutHelp(): boolean;
+  openCommentComposerFixture(name: string, payload: Record<string, unknown>): boolean;
+  insertComposerEmote(text: string): boolean;
+  eraseComposerEmote(): boolean;
   readTsResourceStats(): TsResourceStats;
   syncPageScrollable(scrollable: boolean): ShellNavInspect | null;
   clearTransitionMask(): void;
@@ -187,6 +197,43 @@ export function createAppInteractions(): AppInteractions {
       }
       const ctrl = tsOverlayControl;
       return runBatched(() => ctrl.submit());
+    },
+    openCommandPalette(facts: CommandPaletteHostFacts): boolean {
+      if (!tsOverlayControl?.openPalette) {
+        return false;
+      }
+      const openPalette = tsOverlayControl.openPalette;
+      runBatched(() => openPalette(facts));
+      return true;
+    },
+    openShortcutHelp(): boolean {
+      if (!tsOverlayControl?.openHelp) {
+        return false;
+      }
+      const openHelp = tsOverlayControl.openHelp;
+      runBatched(() => openHelp());
+      return true;
+    },
+    openCommentComposerFixture(name: string, payload: Record<string, unknown>): boolean {
+      if (!tsOverlayControl?.openCommentComposerFixture) {
+        return false;
+      }
+      const fn = tsOverlayControl.openCommentComposerFixture;
+      return runBatched(() => fn(name, payload));
+    },
+    insertComposerEmote(text: string): boolean {
+      if (!tsOverlayControl?.insertComposerEmote) {
+        return false;
+      }
+      const fn = tsOverlayControl.insertComposerEmote;
+      return runBatched(() => fn(text));
+    },
+    eraseComposerEmote(): boolean {
+      if (!tsOverlayControl?.eraseComposerEmote) {
+        return false;
+      }
+      const fn = tsOverlayControl.eraseComposerEmote;
+      return runBatched(() => fn());
     },
     readTsResourceStats(): TsResourceStats {
       return {

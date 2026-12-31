@@ -122,6 +122,7 @@ fn allowed(status: &str, existing_mode: &str, mode: &str) -> bool {
         && (status == "none" || (status == "failed" && existing_mode == mode))
 }
 
+#[cfg(test)]
 pub(crate) fn selectable(item: &Value, mode: &str) -> bool {
     item["options"][mode]["enabled"] == true
 }

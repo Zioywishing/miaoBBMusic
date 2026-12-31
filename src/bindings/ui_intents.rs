@@ -40,6 +40,11 @@ const MAX_TAG_ASSIGN_IDS: usize = 64;
 const MAX_EMOTE_TOKEN_CHARS: usize = 64;
 const MAX_DIAGNOSTICS_TEXT_CHARS: usize = 1024;
 const MAX_GRAPH_JSON_CHARS: usize = 32_768;
+const MAX_DANMAKU_CHARS: usize = 100;
+const MAX_LIVE_DANMAKU_CHARS: usize = 40;
+const MAX_SCENE_NAME_CHARS: usize = 64;
+const MAX_BOOKMARK_LABEL_CHARS: usize = 128;
+const MAX_LYRIC_INPUT_CHARS: usize = 65_536;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SettingsActionOp {
@@ -625,6 +630,246 @@ pub(crate) enum ImageViewerActionOp {
     Close,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum WatchActionOp {
+    PlayCurrent,
+    SelectPart {
+        part_id: String,
+    },
+    SelectEpisode {
+        episode_id: String,
+    },
+    SelectSeason {
+        season_id: String,
+    },
+    SelectSection {
+        section_index: usize,
+    },
+    SeekChapter {
+        ms: u64,
+    },
+    Interact {
+        action: &'static str,
+        multiply: u8,
+        select_like: bool,
+    },
+    OpenFavoritesPicker,
+    FollowAuthor {
+        follow: bool,
+    },
+    SetPgcFollowStatus {
+        status: u8,
+    },
+    FollowSeries {
+        follow: bool,
+    },
+    ToggleWatchLater,
+    EnqueueCurrent,
+    RestartFromZero,
+    CopyVideoLink,
+    CopyProgressLink,
+    StartInlineDownload {
+        quality: u32,
+        audio_only: bool,
+    },
+    FetchAiSummary,
+    ToggleAutoNext {
+        enabled: bool,
+    },
+    QueuePlay {
+        index: usize,
+        video_id: String,
+        part_id: String,
+    },
+    QueueMove {
+        index: usize,
+        to: usize,
+        video_id: String,
+        part_id: String,
+    },
+    QueueRemove {
+        index: usize,
+        video_id: String,
+        part_id: String,
+    },
+    QueueClear,
+    QueueCycleMode,
+    EnqueueAllEpisodes,
+    OpenRelated {
+        index: usize,
+    },
+    OpenRelatedAuthor {
+        mid: String,
+    },
+    CardMenu(CardMenuOp),
+    OpenAuthor {
+        mid: String,
+    },
+    ResumePlay {
+        part_index: usize,
+        position_ms: u64,
+    },
+    DismissResume,
+    DismissFocus,
+    RetryFocus,
+    RetryRelated,
+    RetryDetail,
+    OpenDrawer {
+        section: String,
+    },
+    SelectTab {
+        tab: &'static str,
+    },
+    SelectEpisodeListTab {
+        tab: &'static str,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum PlayerActionOp {
+    Toggle,
+    Seek { ms: u64 },
+    SeekRelative { delta_ms: i64 },
+    ScrubPreview { ms: Option<u64> },
+    SetVolume { volume: f32 },
+    ToggleMute,
+    SetSpeed { speed: f64 },
+    SetQuality { quality: u32 },
+    SetAudioQuality { quality: u32 },
+    SetLine { index: usize },
+    ToggleFullscreen,
+    TogglePip,
+    ToggleLock,
+    SetControlsVisible { visible: bool },
+    ToggleDanmaku,
+    ToggleSubtitles,
+    Screenshot,
+    SetAudioFocus { enabled: bool },
+    Retry,
+    Prev,
+    Next,
+    OpenDrawer { section: String },
+    ConfirmAutoNext,
+    CancelAutoNext,
+    ClearLoop,
+    ClosePlayer,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum DrawerActionOp {
+    Close,
+    SelectSection { section: String },
+    SetAspect { ratio: &'static str },
+    SetMirror { enabled: bool },
+    SetSleepMinutes { minutes: u32 },
+    SetSleepStopAt { mode: &'static str },
+    SetLoopA,
+    SetLoopB,
+    ClearLoop,
+    AddBookmark { label: String },
+    RemoveBookmark { id: String },
+    SeekBookmark { ms: u64 },
+    TracksDanmaku { enabled: bool },
+    TracksSubtitles { enabled: bool },
+    TracksChapters { enabled: bool },
+    TracksStyleToggle { key: &'static str, value: bool },
+    TracksStyleNumber { key: &'static str, value: f32 },
+    TracksPrimary { track: Option<String> },
+    TracksSecondary { track: Option<String> },
+    TracksOffset { ms: i64 },
+    TracksRetry { target: &'static str },
+    TracksManual,
+    TracksLyricOp {
+        op: &'static str,
+        line: Option<usize>,
+        input: Option<String>,
+        version: Option<u64>,
+    },
+    SendDanmaku {
+        text: String,
+        mode: u8,
+        color: String,
+    },
+    DownloadStartBatch {
+        quality: u32,
+        audio_only: bool,
+        part_ids: Vec<String>,
+    },
+    SceneSave { name: String },
+    SceneRestore { id: String },
+    SceneRename { id: String, name: String },
+    SceneCopy { id: String, name: String },
+    SceneOverwrite { id: String },
+    SceneDelete { id: String },
+    PluginBypass { enabled: bool },
+    PluginMove { id: String, delta: i32 },
+    OpenExtension { id: String },
+    QueuePlay {
+        index: usize,
+        video_id: String,
+        part_id: String,
+    },
+    QueueMove {
+        index: usize,
+        to: usize,
+        video_id: String,
+        part_id: String,
+    },
+    QueueRemove {
+        index: usize,
+        video_id: String,
+        part_id: String,
+    },
+    QueueClear,
+    QueueCycleMode,
+    QueueToggleAutoNext { enabled: bool },
+    EnqueueAllEpisodes,
+    SelectPart { part_id: String },
+    SelectEpisode { episode_id: String },
+    SelectSeason { season_id: String },
+    SelectSectionIndex { section_index: usize },
+    SeekChapter { ms: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum LiveActionOp {
+    SelectTab { tab: &'static str },
+    SelectArea {
+        parent_area_id: String,
+        area_id: String,
+    },
+    OpenRoom { room_id: u64 },
+    OpenAuthor { mid: String },
+    FollowAnchor { mid: String, follow: bool },
+    SendDanmaku { msg: String },
+    SelectQuality { quality: u32 },
+    SelectLine { index: usize },
+    ToggleDanmaku,
+    Refresh,
+    LoadMore,
+    GoLogin,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum PaletteActionOp {
+    ExecuteRoute {
+        route: &'static str,
+        params: JsonValue,
+    },
+    ExecuteCommand {
+        command: &'static str,
+        param: JsonValue,
+    },
+    DirectJump {
+        query: String,
+    },
+    LiteralSearch {
+        query: String,
+        tab: &'static str,
+    },
+    OpenHelp,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum LoadFailurePhase {
@@ -655,6 +900,14 @@ pub(crate) enum UiIntent {
     DiscussionAction(DiscussionActionOp),
     DynamicAction(DynamicActionOp),
     ImageViewerAction(ImageViewerActionOp),
+    WatchAction(WatchActionOp),
+    PlayerAction(PlayerActionOp),
+    DrawerAction(DrawerActionOp),
+    LiveAction(LiveActionOp),
+    PaletteAction(PaletteActionOp),
+    RetryMutation { seq: u64 },
+    ActionBannerTrigger { ticket: u64 },
+    ActionBannerDismiss,
 }
 
 /// Bounded owner-thread queue of validated UI navigation and whitelisted
@@ -2054,6 +2307,27 @@ fn parse_intent(val: &JsValue<'_>) -> Result<UiIntent, ParseError> {
         "discussionAction" => parse_discussion_action(obj),
         "dynamicAction" => parse_dynamic_action(obj),
         "imageViewerAction" => parse_image_viewer_action(obj).map_err(ParseError::from),
+        "watchAction" => parse_watch_action(obj),
+        "playerAction" => parse_player_action(obj).map_err(ParseError::from),
+        "drawerAction" => parse_drawer_action(obj),
+        "liveAction" => parse_live_action(obj),
+        "paletteAction" => parse_palette_action(obj),
+        "retryMutation" => {
+            check_allowed_keys(obj, "retryMutation", &["kind", "seq"])?;
+            let val: JsValue<'_> = obj.get("seq").map_err(|e| format!("JsError: {e}"))?;
+            let seq = parse_nonneg_u64(&val, "seq", MAX_JS_SAFE_INTEGER)?;
+            Ok(UiIntent::RetryMutation { seq })
+        }
+        "actionBannerTrigger" => {
+            check_allowed_keys(obj, "actionBannerTrigger", &["kind", "ticket"])?;
+            let val: JsValue<'_> = obj.get("ticket").map_err(|e| format!("JsError: {e}"))?;
+            let ticket = parse_nonneg_u64(&val, "ticket", MAX_JS_SAFE_INTEGER)?;
+            Ok(UiIntent::ActionBannerTrigger { ticket })
+        }
+        "actionBannerDismiss" => {
+            check_allowed_keys(obj, "actionBannerDismiss", &["kind"])?;
+            Ok(UiIntent::ActionBannerDismiss)
+        }
         _ => Err(format!("InvalidIntent: unsupported intent kind '{kind}'").into()),
     }
 }
@@ -3325,6 +3599,1114 @@ fn parse_image_viewer_action(obj: &Object<'_>) -> Result<UiIntent, String> {
         other => Err(format!(
             "InvalidIntent: unsupported imageViewerAction op '{other}'"
         )),
+    }
+}
+
+fn req_nonneg_u64(obj: &Object<'_>, field: &str, max_val: u64) -> Result<u64, String> {
+    let val: JsValue<'_> = obj.get(field).map_err(|e| format!("JsError: {e}"))?;
+    parse_nonneg_u64(&val, field, max_val)
+}
+
+fn req_f64_range(obj: &Object<'_>, field: &str, min_val: f64, max_val: f64) -> Result<f64, String> {
+    let val: JsValue<'_> = obj.get(field).map_err(|e| format!("JsError: {e}"))?;
+    let num = val
+        .as_float()
+        .or_else(|| val.as_int().map(f64::from))
+        .ok_or_else(|| {
+            format!(
+                "TypeMismatch: '{field}' must be a number, got {:?}",
+                val.type_of()
+            )
+        })?;
+    if !num.is_finite() || num < min_val || num > max_val {
+        return Err(format!(
+            "InvalidParams: '{field}' must be in [{min_val}, {max_val}]"
+        ));
+    }
+    Ok(num)
+}
+
+fn req_i64_range(obj: &Object<'_>, field: &str, min_val: i64, max_val: i64) -> Result<i64, String> {
+    let val: JsValue<'_> = obj.get(field).map_err(|e| format!("JsError: {e}"))?;
+    let num = if let Some(i) = val.as_int() {
+        i64::from(i)
+    } else if let Some(f) = val.as_float() {
+        if !f.is_finite() || f.fract() != 0.0 || f < (min_val as f64) || f > (max_val as f64) {
+            return Err(format!(
+                "InvalidParams: '{field}' must be an integer in [{min_val}, {max_val}]"
+            ));
+        }
+        f as i64
+    } else {
+        return Err(format!(
+            "TypeMismatch: '{field}' must be an integer, got {:?}",
+            val.type_of()
+        ));
+    };
+    if num < min_val || num > max_val {
+        return Err(format!(
+            "InvalidParams: '{field}' must be in [{min_val}, {max_val}]"
+        ));
+    }
+    Ok(num)
+}
+
+fn parse_hex_color(obj: &Object<'_>, field: &str) -> Result<String, String> {
+    let raw = req_nonempty_str(obj, field, 16)?;
+    let trimmed = raw.trim();
+    if trimmed.len() == 7
+        && trimmed.starts_with('#')
+        && trimmed[1..].bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        Ok(trimmed.to_ascii_uppercase())
+    } else {
+        Err(format!("InvalidParams: '{field}' must be #RRGGBB"))
+    }
+}
+
+fn parse_watch_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
+    let op = req_nonempty_str(obj, "op", 32)?;
+    if let Some(card_op) = parse_card_menu_op(obj, "watchAction.cardMenu", op.as_str()) {
+        return card_op.map(|c| UiIntent::WatchAction(WatchActionOp::CardMenu(c)));
+    }
+    match op.as_str() {
+        "playCurrent"
+        | "openFavoritesPicker"
+        | "toggleWatchLater"
+        | "enqueueCurrent"
+        | "restartFromZero"
+        | "copyVideoLink"
+        | "copyProgressLink"
+        | "fetchAiSummary"
+        | "queueClear"
+        | "queueCycleMode"
+        | "enqueueAllEpisodes"
+        | "dismissResume"
+        | "dismissFocus"
+        | "retryFocus"
+        | "retryRelated"
+        | "retryDetail" => {
+            check_allowed_keys(obj, "watchAction.unit", &["kind", "op"])?;
+            let action = match op.as_str() {
+                "playCurrent" => WatchActionOp::PlayCurrent,
+                "openFavoritesPicker" => WatchActionOp::OpenFavoritesPicker,
+                "toggleWatchLater" => WatchActionOp::ToggleWatchLater,
+                "enqueueCurrent" => WatchActionOp::EnqueueCurrent,
+                "restartFromZero" => WatchActionOp::RestartFromZero,
+                "copyVideoLink" => WatchActionOp::CopyVideoLink,
+                "copyProgressLink" => WatchActionOp::CopyProgressLink,
+                "fetchAiSummary" => WatchActionOp::FetchAiSummary,
+                "queueClear" => WatchActionOp::QueueClear,
+                "queueCycleMode" => WatchActionOp::QueueCycleMode,
+                "enqueueAllEpisodes" => WatchActionOp::EnqueueAllEpisodes,
+                "dismissResume" => WatchActionOp::DismissResume,
+                "dismissFocus" => WatchActionOp::DismissFocus,
+                "retryFocus" => WatchActionOp::RetryFocus,
+                "retryRelated" => WatchActionOp::RetryRelated,
+                "retryDetail" => WatchActionOp::RetryDetail,
+                _ => unreachable!(),
+            };
+            Ok(UiIntent::WatchAction(action))
+        }
+        "selectPart" => {
+            check_allowed_keys(obj, "watchAction.selectPart", &["kind", "op", "partId"])?;
+            let part_id = req_nonempty_str(obj, "partId", MAX_SHORT_ID_LEN)?;
+            Ok(UiIntent::WatchAction(WatchActionOp::SelectPart { part_id }))
+        }
+        "selectEpisode" => {
+            check_allowed_keys(
+                obj,
+                "watchAction.selectEpisode",
+                &["kind", "op", "episodeId"],
+            )?;
+            let episode_id = req_nonempty_str(obj, "episodeId", MAX_SHORT_ID_LEN)?;
+            Ok(UiIntent::WatchAction(WatchActionOp::SelectEpisode {
+                episode_id,
+            }))
+        }
+        "selectSeason" => {
+            check_allowed_keys(obj, "watchAction.selectSeason", &["kind", "op", "seasonId"])?;
+            let season_id = req_nonempty_str(obj, "seasonId", MAX_SHORT_ID_LEN)?;
+            Ok(UiIntent::WatchAction(WatchActionOp::SelectSeason {
+                season_id,
+            }))
+        }
+        "selectSection" => {
+            check_allowed_keys(
+                obj,
+                "watchAction.selectSection",
+                &["kind", "op", "sectionIndex"],
+            )?;
+            let section_index = req_usize(obj, "sectionIndex", 1024)?;
+            Ok(UiIntent::WatchAction(WatchActionOp::SelectSection {
+                section_index,
+            }))
+        }
+        "seekChapter" => {
+            check_allowed_keys(obj, "watchAction.seekChapter", &["kind", "op", "ms"])?;
+            let ms = req_nonneg_u64(obj, "ms", MAX_JS_SAFE_INTEGER)?;
+            Ok(UiIntent::WatchAction(WatchActionOp::SeekChapter { ms }))
+        }
+        "interact" => {
+            check_allowed_keys(
+                obj,
+                "watchAction.interact",
+                &["kind", "op", "action", "multiply", "selectLike"],
+            )?;
+            let raw = req_nonempty_str(obj, "action", 16)?;
+            let action = match raw.as_str() {
+                "like" => "like",
+                "unlike" => "unlike",
+                "coin" => "coin",
+                "triple" => "triple",
+                other => {
+                    return Err(
+                        format!("InvalidParams: unsupported interact action '{other}'").into(),
+                    );
+                }
+            };
+            let multiply = obj
+                .get::<_, JsValue<'_>>("multiply")
+                .ok()
+                .filter(|v| !v.is_undefined() && !v.is_null())
+                .map(|v| parse_nonneg_u64(&v, "multiply", 2))
+                .transpose()?
+                .unwrap_or(1)
+                .clamp(1, 2) as u8;
+            let select_like = opt_bool(obj, "selectLike")?.unwrap_or(false);
+            Ok(UiIntent::WatchAction(WatchActionOp::Interact {
+                action,
+                multiply,
+                select_like,
+            }))
+        }
+        "followAuthor" => {
+            check_allowed_keys(obj, "watchAction.followAuthor", &["kind", "op", "follow"])?;
+            let follow = req_bool(obj, "follow")?;
+            Ok(UiIntent::WatchAction(WatchActionOp::FollowAuthor {
+                follow,
+            }))
+        }
+        "setPgcFollowStatus" => {
+            check_allowed_keys(
+                obj,
+                "watchAction.setPgcFollowStatus",
+                &["kind", "op", "status"],
+            )?;
+            let status = req_nonneg_u64(obj, "status", 3)? as u8;
+            if !(1..=3).contains(&status) {
+                return Err("InvalidParams: status must be 1..=3".to_string().into());
+            }
+            Ok(UiIntent::WatchAction(WatchActionOp::SetPgcFollowStatus {
+                status,
+            }))
+        }
+        "followSeries" => {
+            check_allowed_keys(obj, "watchAction.followSeries", &["kind", "op", "follow"])?;
+            let follow = req_bool(obj, "follow")?;
+            Ok(UiIntent::WatchAction(WatchActionOp::FollowSeries {
+                follow,
+            }))
+        }
+        "startInlineDownload" => {
+            check_allowed_keys(
+                obj,
+                "watchAction.startInlineDownload",
+                &["kind", "op", "quality", "audioOnly"],
+            )?;
+            let quality = req_nonneg_u64(obj, "quality", 1_000_000)? as u32;
+            let audio_only = req_bool(obj, "audioOnly")?;
+            Ok(UiIntent::WatchAction(WatchActionOp::StartInlineDownload {
+                quality,
+                audio_only,
+            }))
+        }
+        "toggleAutoNext" => {
+            check_allowed_keys(
+                obj,
+                "watchAction.toggleAutoNext",
+                &["kind", "op", "enabled"],
+            )?;
+            let enabled = req_bool(obj, "enabled")?;
+            Ok(UiIntent::WatchAction(WatchActionOp::ToggleAutoNext {
+                enabled,
+            }))
+        }
+        "queuePlay" | "queueRemove" => {
+            check_allowed_keys(
+                obj,
+                "watchAction.queueItem",
+                &["kind", "op", "index", "videoId", "partId"],
+            )?;
+            let index = req_usize(obj, "index", 20_000)?;
+            let video_id = req_nonempty_str(obj, "videoId", MAX_SHORT_ID_LEN)?;
+            let part_id = req_nonempty_str(obj, "partId", MAX_SHORT_ID_LEN)?;
+            if op == "queuePlay" {
+                Ok(UiIntent::WatchAction(WatchActionOp::QueuePlay {
+                    index,
+                    video_id,
+                    part_id,
+                }))
+            } else {
+                Ok(UiIntent::WatchAction(WatchActionOp::QueueRemove {
+                    index,
+                    video_id,
+                    part_id,
+                }))
+            }
+        }
+        "queueMove" => {
+            check_allowed_keys(
+                obj,
+                "watchAction.queueMove",
+                &["kind", "op", "index", "to", "videoId", "partId"],
+            )?;
+            let index = req_usize(obj, "index", 20_000)?;
+            let to = req_usize(obj, "to", 20_000)?;
+            let video_id = req_nonempty_str(obj, "videoId", MAX_SHORT_ID_LEN)?;
+            let part_id = req_nonempty_str(obj, "partId", MAX_SHORT_ID_LEN)?;
+            Ok(UiIntent::WatchAction(WatchActionOp::QueueMove {
+                index,
+                to,
+                video_id,
+                part_id,
+            }))
+        }
+        "openRelated" => {
+            check_allowed_keys(obj, "watchAction.openRelated", &["kind", "op", "index"])?;
+            let index = req_usize(obj, "index", 20_000)?;
+            Ok(UiIntent::WatchAction(WatchActionOp::OpenRelated { index }))
+        }
+        "openRelatedAuthor" => {
+            check_allowed_keys(obj, "watchAction.openRelatedAuthor", &["kind", "op", "mid"])?;
+            let mid = parse_decimal_mid(obj)?;
+            Ok(UiIntent::WatchAction(WatchActionOp::OpenRelatedAuthor {
+                mid,
+            }))
+        }
+        "openAuthor" => {
+            check_allowed_keys(obj, "watchAction.openAuthor", &["kind", "op", "mid"])?;
+            let mid = parse_decimal_mid(obj)?;
+            Ok(UiIntent::WatchAction(WatchActionOp::OpenAuthor { mid }))
+        }
+        "resumePlay" => {
+            check_allowed_keys(
+                obj,
+                "watchAction.resumePlay",
+                &["kind", "op", "partIndex", "positionMs"],
+            )?;
+            let part_index = req_usize(obj, "partIndex", 20_000)?;
+            let position_ms = req_nonneg_u64(obj, "positionMs", MAX_JS_SAFE_INTEGER)?;
+            Ok(UiIntent::WatchAction(WatchActionOp::ResumePlay {
+                part_index,
+                position_ms,
+            }))
+        }
+        "openDrawer" => {
+            check_allowed_keys(obj, "watchAction.openDrawer", &["kind", "op", "section"])?;
+            let section = req_token_str(obj, "section", 48)?;
+            Ok(UiIntent::WatchAction(WatchActionOp::OpenDrawer { section }))
+        }
+        "selectTab" => {
+            check_allowed_keys(obj, "watchAction.selectTab", &["kind", "op", "tab"])?;
+            let raw = req_nonempty_str(obj, "tab", 24)?;
+            let tab = match raw.as_str() {
+                "comments" => "comments",
+                "queue" => "queue",
+                "related" => "related",
+                "subtitles" => "subtitles",
+                other => {
+                    return Err(format!("InvalidParams: unsupported watch tab '{other}'").into());
+                }
+            };
+            Ok(UiIntent::WatchAction(WatchActionOp::SelectTab { tab }))
+        }
+        "selectEpisodeListTab" => {
+            check_allowed_keys(
+                obj,
+                "watchAction.selectEpisodeListTab",
+                &["kind", "op", "tab"],
+            )?;
+            let raw = req_nonempty_str(obj, "tab", 24)?;
+            let tab = match raw.as_str() {
+                "queue" => "queue",
+                "parts" => "parts",
+                "season" => "season",
+                "chapters" => "chapters",
+                other => {
+                    return Err(
+                        format!("InvalidParams: unsupported episode list tab '{other}'").into(),
+                    );
+                }
+            };
+            Ok(UiIntent::WatchAction(WatchActionOp::SelectEpisodeListTab {
+                tab,
+            }))
+        }
+        other => Err(format!("InvalidIntent: unsupported watchAction op '{other}'").into()),
+    }
+}
+
+fn parse_player_action(obj: &Object<'_>) -> Result<UiIntent, String> {
+    let op = req_nonempty_str(obj, "op", 32)?;
+    match op.as_str() {
+        "toggle"
+        | "toggleMute"
+        | "toggleFullscreen"
+        | "togglePip"
+        | "toggleLock"
+        | "toggleDanmaku"
+        | "toggleSubtitles"
+        | "screenshot"
+        | "retry"
+        | "prev"
+        | "next"
+        | "confirmAutoNext"
+        | "cancelAutoNext"
+        | "clearLoop"
+        | "closePlayer" => {
+            check_allowed_keys(obj, "playerAction.unit", &["kind", "op"])?;
+            let action = match op.as_str() {
+                "toggle" => PlayerActionOp::Toggle,
+                "toggleMute" => PlayerActionOp::ToggleMute,
+                "toggleFullscreen" => PlayerActionOp::ToggleFullscreen,
+                "togglePip" => PlayerActionOp::TogglePip,
+                "toggleLock" => PlayerActionOp::ToggleLock,
+                "toggleDanmaku" => PlayerActionOp::ToggleDanmaku,
+                "toggleSubtitles" => PlayerActionOp::ToggleSubtitles,
+                "screenshot" => PlayerActionOp::Screenshot,
+                "retry" => PlayerActionOp::Retry,
+                "prev" => PlayerActionOp::Prev,
+                "next" => PlayerActionOp::Next,
+                "confirmAutoNext" => PlayerActionOp::ConfirmAutoNext,
+                "cancelAutoNext" => PlayerActionOp::CancelAutoNext,
+                "clearLoop" => PlayerActionOp::ClearLoop,
+                "closePlayer" => PlayerActionOp::ClosePlayer,
+                _ => unreachable!(),
+            };
+            Ok(UiIntent::PlayerAction(action))
+        }
+        "seek" => {
+            check_allowed_keys(obj, "playerAction.seek", &["kind", "op", "ms"])?;
+            let ms = req_nonneg_u64(obj, "ms", MAX_JS_SAFE_INTEGER)?;
+            Ok(UiIntent::PlayerAction(PlayerActionOp::Seek { ms }))
+        }
+        "seekRelative" => {
+            check_allowed_keys(obj, "playerAction.seekRelative", &["kind", "op", "deltaMs"])?;
+            let delta_ms = req_i64_range(obj, "deltaMs", -3_600_000, 3_600_000)?;
+            Ok(UiIntent::PlayerAction(PlayerActionOp::SeekRelative {
+                delta_ms,
+            }))
+        }
+        "scrubPreview" => {
+            check_allowed_keys(obj, "playerAction.scrubPreview", &["kind", "op", "ms"])?;
+            let val: JsValue<'_> = obj.get("ms").map_err(|e| format!("JsError: {e}"))?;
+            let ms = if val.is_null() || val.is_undefined() {
+                None
+            } else {
+                Some(parse_nonneg_u64(&val, "ms", MAX_JS_SAFE_INTEGER)?)
+            };
+            Ok(UiIntent::PlayerAction(PlayerActionOp::ScrubPreview { ms }))
+        }
+        "setVolume" => {
+            check_allowed_keys(obj, "playerAction.setVolume", &["kind", "op", "volume"])?;
+            let volume = req_unit_f32(obj, "volume")?;
+            Ok(UiIntent::PlayerAction(PlayerActionOp::SetVolume { volume }))
+        }
+        "setSpeed" => {
+            check_allowed_keys(obj, "playerAction.setSpeed", &["kind", "op", "speed"])?;
+            let speed = req_f64_range(obj, "speed", 0.25, 4.0)?;
+            Ok(UiIntent::PlayerAction(PlayerActionOp::SetSpeed { speed }))
+        }
+        "setQuality" => {
+            check_allowed_keys(obj, "playerAction.setQuality", &["kind", "op", "quality"])?;
+            let quality = req_nonneg_u64(obj, "quality", 1_000_000)? as u32;
+            Ok(UiIntent::PlayerAction(PlayerActionOp::SetQuality {
+                quality,
+            }))
+        }
+        "setAudioQuality" => {
+            check_allowed_keys(
+                obj,
+                "playerAction.setAudioQuality",
+                &["kind", "op", "quality"],
+            )?;
+            let quality = req_nonneg_u64(obj, "quality", 1_000_000)? as u32;
+            Ok(UiIntent::PlayerAction(PlayerActionOp::SetAudioQuality {
+                quality,
+            }))
+        }
+        "setLine" => {
+            check_allowed_keys(obj, "playerAction.setLine", &["kind", "op", "index"])?;
+            let index = req_usize(obj, "index", 256)?;
+            Ok(UiIntent::PlayerAction(PlayerActionOp::SetLine { index }))
+        }
+        "setControlsVisible" => {
+            check_allowed_keys(
+                obj,
+                "playerAction.setControlsVisible",
+                &["kind", "op", "visible"],
+            )?;
+            let visible = req_bool(obj, "visible")?;
+            Ok(UiIntent::PlayerAction(PlayerActionOp::SetControlsVisible {
+                visible,
+            }))
+        }
+        "setAudioFocus" => {
+            check_allowed_keys(
+                obj,
+                "playerAction.setAudioFocus",
+                &["kind", "op", "enabled"],
+            )?;
+            let enabled = req_bool(obj, "enabled")?;
+            Ok(UiIntent::PlayerAction(PlayerActionOp::SetAudioFocus {
+                enabled,
+            }))
+        }
+        "openDrawer" => {
+            check_allowed_keys(obj, "playerAction.openDrawer", &["kind", "op", "section"])?;
+            let section = req_token_str(obj, "section", 48)?;
+            Ok(UiIntent::PlayerAction(PlayerActionOp::OpenDrawer {
+                section,
+            }))
+        }
+        other => Err(format!("InvalidIntent: unsupported playerAction op '{other}'")),
+    }
+}
+
+fn parse_drawer_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
+    let op = req_nonempty_str(obj, "op", 32)?;
+    match op.as_str() {
+        "close"
+        | "setLoopA"
+        | "setLoopB"
+        | "clearLoop"
+        | "tracksManual"
+        | "queueClear"
+        | "queueCycleMode"
+        | "enqueueAllEpisodes" => {
+            check_allowed_keys(obj, "drawerAction.unit", &["kind", "op"])?;
+            let action = match op.as_str() {
+                "close" => DrawerActionOp::Close,
+                "setLoopA" => DrawerActionOp::SetLoopA,
+                "setLoopB" => DrawerActionOp::SetLoopB,
+                "clearLoop" => DrawerActionOp::ClearLoop,
+                "tracksManual" => DrawerActionOp::TracksManual,
+                "queueClear" => DrawerActionOp::QueueClear,
+                "queueCycleMode" => DrawerActionOp::QueueCycleMode,
+                "enqueueAllEpisodes" => DrawerActionOp::EnqueueAllEpisodes,
+                _ => unreachable!(),
+            };
+            Ok(UiIntent::DrawerAction(action))
+        }
+        "selectSection" => {
+            check_allowed_keys(obj, "drawerAction.selectSection", &["kind", "op", "section"])?;
+            let section = req_token_str(obj, "section", 48)?;
+            Ok(UiIntent::DrawerAction(DrawerActionOp::SelectSection {
+                section,
+            }))
+        }
+        "setAspect" => {
+            check_allowed_keys(obj, "drawerAction.setAspect", &["kind", "op", "ratio"])?;
+            let raw = req_nonempty_str(obj, "ratio", 16)?;
+            let ratio = match raw.as_str() {
+                "fit" => "fit",
+                "fill" => "fill",
+                "16:9" => "16:9",
+                "4:3" => "4:3",
+                other => {
+                    return Err(
+                        format!("InvalidParams: unsupported aspect ratio '{other}'").into(),
+                    );
+                }
+            };
+            Ok(UiIntent::DrawerAction(DrawerActionOp::SetAspect { ratio }))
+        }
+        "setMirror" => {
+            check_allowed_keys(obj, "drawerAction.setMirror", &["kind", "op", "enabled"])?;
+            let enabled = req_bool(obj, "enabled")?;
+            Ok(UiIntent::DrawerAction(DrawerActionOp::SetMirror {
+                enabled,
+            }))
+        }
+        "setSleepMinutes" => {
+            check_allowed_keys(
+                obj,
+                "drawerAction.setSleepMinutes",
+                &["kind", "op", "minutes"],
+            )?;
+            let minutes = req_nonneg_u64(obj, "minutes", 1440)? as u32;
+            Ok(UiIntent::DrawerAction(DrawerActionOp::SetSleepMinutes {
+                minutes,
+            }))
+        }
+        "setSleepStopAt" => {
+            check_allowed_keys(obj, "drawerAction.setSleepStopAt", &["kind", "op", "mode"])?;
+            let raw = req_nonempty_str(obj, "mode", 24)?;
+            let mode = match raw.as_str() {
+                "off" => "off",
+                "end-of-track" => "end-of-track",
+                "end-of-queue" => "end-of-queue",
+                other => {
+                    return Err(format!("InvalidParams: unsupported sleep mode '{other}'").into());
+                }
+            };
+            Ok(UiIntent::DrawerAction(DrawerActionOp::SetSleepStopAt {
+                mode,
+            }))
+        }
+        "addBookmark" => {
+            check_allowed_keys(obj, "drawerAction.addBookmark", &["kind", "op", "label"])?;
+            let val: JsValue<'_> = obj.get("label").map_err(|e| format!("JsError: {e}"))?;
+            let label = req_user_text_val(&val, "label", MAX_BOOKMARK_LABEL_CHARS)?;
+            Ok(UiIntent::DrawerAction(DrawerActionOp::AddBookmark { label }))
+        }
+        "removeBookmark" => {
+            check_allowed_keys(obj, "drawerAction.removeBookmark", &["kind", "op", "id"])?;
+            let id = req_nonempty_str(obj, "id", MAX_SHORT_ID_LEN)?;
+            Ok(UiIntent::DrawerAction(DrawerActionOp::RemoveBookmark { id }))
+        }
+        "seekBookmark" => {
+            check_allowed_keys(obj, "drawerAction.seekBookmark", &["kind", "op", "ms"])?;
+            let ms = req_nonneg_u64(obj, "ms", MAX_JS_SAFE_INTEGER)?;
+            Ok(UiIntent::DrawerAction(DrawerActionOp::SeekBookmark { ms }))
+        }
+        "tracksDanmaku" | "tracksSubtitles" | "tracksChapters" => {
+            check_allowed_keys(obj, "drawerAction.tracksToggle", &["kind", "op", "enabled"])?;
+            let enabled = req_bool(obj, "enabled")?;
+            let action = match op.as_str() {
+                "tracksDanmaku" => DrawerActionOp::TracksDanmaku { enabled },
+                "tracksSubtitles" => DrawerActionOp::TracksSubtitles { enabled },
+                "tracksChapters" => DrawerActionOp::TracksChapters { enabled },
+                _ => unreachable!(),
+            };
+            Ok(UiIntent::DrawerAction(action))
+        }
+        "tracksStyleToggle" => {
+            check_allowed_keys(
+                obj,
+                "drawerAction.tracksStyleToggle",
+                &["kind", "op", "key", "value"],
+            )?;
+            let raw = req_nonempty_str(obj, "key", 24)?;
+            let key = match raw.as_str() {
+                "top" => "top",
+                "bottom" => "bottom",
+                "scroll" => "scroll",
+                "overlap" => "overlap",
+                other => {
+                    return Err(
+                        format!("InvalidParams: unsupported danmaku toggle '{other}'").into(),
+                    );
+                }
+            };
+            let value = req_bool(obj, "value")?;
+            Ok(UiIntent::DrawerAction(DrawerActionOp::TracksStyleToggle {
+                key,
+                value,
+            }))
+        }
+        "tracksStyleNumber" => {
+            check_allowed_keys(
+                obj,
+                "drawerAction.tracksStyleNumber",
+                &["kind", "op", "key", "value"],
+            )?;
+            let raw = req_nonempty_str(obj, "key", 24)?;
+            let key = match raw.as_str() {
+                "opacity" => "opacity",
+                "area" => "area",
+                "fontSize" => "fontSize",
+                "speed" => "speed",
+                other => {
+                    return Err(
+                        format!("InvalidParams: unsupported danmaku number '{other}'").into(),
+                    );
+                }
+            };
+            let value = req_f64_range(obj, "value", 0.0, 100.0)? as f32;
+            Ok(UiIntent::DrawerAction(DrawerActionOp::TracksStyleNumber {
+                key,
+                value,
+            }))
+        }
+        "tracksPrimary" | "tracksSecondary" => {
+            check_allowed_keys(obj, "drawerAction.tracksChoice", &["kind", "op", "track"])?;
+            let val: JsValue<'_> = obj.get("track").map_err(|e| format!("JsError: {e}"))?;
+            let track = if val.is_null() || val.is_undefined() {
+                None
+            } else {
+                Some(req_str_val(&val, "track", 32)?)
+            };
+            if op == "tracksPrimary" {
+                Ok(UiIntent::DrawerAction(DrawerActionOp::TracksPrimary {
+                    track,
+                }))
+            } else {
+                Ok(UiIntent::DrawerAction(DrawerActionOp::TracksSecondary {
+                    track,
+                }))
+            }
+        }
+        "tracksOffset" => {
+            check_allowed_keys(obj, "drawerAction.tracksOffset", &["kind", "op", "ms"])?;
+            let ms = req_i64_range(obj, "ms", -600_000, 600_000)?;
+            Ok(UiIntent::DrawerAction(DrawerActionOp::TracksOffset { ms }))
+        }
+        "tracksRetry" => {
+            check_allowed_keys(obj, "drawerAction.tracksRetry", &["kind", "op", "target"])?;
+            let raw = req_nonempty_str(obj, "target", 24)?;
+            let target = match raw.as_str() {
+                "settings" => "settings",
+                "catalog" => "catalog",
+                "danmaku" => "danmaku",
+                "chapters" => "chapters",
+                "lyrics" => "lyrics",
+                "primary" => "primary",
+                "secondary" => "secondary",
+                other => {
+                    return Err(format!("InvalidParams: unsupported retry target '{other}'").into());
+                }
+            };
+            Ok(UiIntent::DrawerAction(DrawerActionOp::TracksRetry {
+                target,
+            }))
+        }
+        "tracksLyricOp" => {
+            check_allowed_keys(
+                obj,
+                "drawerAction.tracksLyricOp",
+                &["kind", "op", "lyricOp", "line", "input", "version"],
+            )?;
+            let raw = req_nonempty_str(obj, "lyricOp", 24)?;
+            let lyric_op = match raw.as_str() {
+                "paste" => "paste",
+                "file" => "file",
+                "export" => "export",
+                "rename" => "rename",
+                "remove" => "remove",
+                "line" => "line",
+                "translation" => "translation",
+                "clearTranslation" => "clearTranslation",
+                "time" => "time",
+                other => {
+                    return Err(format!("InvalidParams: unsupported lyricOp '{other}'").into());
+                }
+            };
+            let line = obj
+                .get::<_, JsValue<'_>>("line")
+                .ok()
+                .filter(|v| !v.is_undefined() && !v.is_null())
+                .map(|v| parse_nonneg_u64(&v, "line", 100_000).map(|n| n as usize))
+                .transpose()?;
+            let input_val: JsValue<'_> = obj.get("input").map_err(|e| format!("JsError: {e}"))?;
+            let input = if input_val.is_undefined() || input_val.is_null() {
+                None
+            } else {
+                Some(req_user_text_val(&input_val, "input", MAX_LYRIC_INPUT_CHARS)?)
+            };
+            let version = obj
+                .get::<_, JsValue<'_>>("version")
+                .ok()
+                .filter(|v| !v.is_undefined() && !v.is_null())
+                .map(|v| parse_nonneg_u64(&v, "version", MAX_JS_SAFE_INTEGER))
+                .transpose()?;
+            Ok(UiIntent::DrawerAction(DrawerActionOp::TracksLyricOp {
+                op: lyric_op,
+                line,
+                input,
+                version,
+            }))
+        }
+        "sendDanmaku" => {
+            check_allowed_keys(
+                obj,
+                "drawerAction.sendDanmaku",
+                &["kind", "op", "text", "mode", "color"],
+            )?;
+            let val: JsValue<'_> = obj.get("text").map_err(|e| format!("JsError: {e}"))?;
+            let text = req_user_text_val(&val, "text", MAX_DANMAKU_CHARS)?;
+            let mode = req_nonneg_u64(obj, "mode", 16)? as u8;
+            if !matches!(mode, 1 | 4 | 5) {
+                return Err("InvalidParams: danmaku mode must be 1, 4, or 5"
+                    .to_string()
+                    .into());
+            }
+            let color = parse_hex_color(obj, "color")?;
+            Ok(UiIntent::DrawerAction(DrawerActionOp::SendDanmaku {
+                text,
+                mode,
+                color,
+            }))
+        }
+        "downloadStartBatch" => {
+            check_allowed_keys(
+                obj,
+                "drawerAction.downloadStartBatch",
+                &["kind", "op", "quality", "audioOnly", "partIds"],
+            )?;
+            let quality = req_nonneg_u64(obj, "quality", 1_000_000)? as u32;
+            let audio_only = req_bool(obj, "audioOnly")?;
+            let part_ids = parse_opt_id_list(obj, "partIds", MAX_BATCH_IDS)?.unwrap_or_default();
+            if part_ids.is_empty() {
+                return Err("InvalidParams: partIds must not be empty".to_string().into());
+            }
+            Ok(UiIntent::DrawerAction(DrawerActionOp::DownloadStartBatch {
+                quality,
+                audio_only,
+                part_ids,
+            }))
+        }
+        "sceneSave" => {
+            check_allowed_keys(obj, "drawerAction.sceneSave", &["kind", "op", "name"])?;
+            let val: JsValue<'_> = obj.get("name").map_err(|e| format!("JsError: {e}"))?;
+            let name = req_user_text_val(&val, "name", MAX_SCENE_NAME_CHARS)?;
+            Ok(UiIntent::DrawerAction(DrawerActionOp::SceneSave { name }))
+        }
+        "sceneRestore" | "sceneOverwrite" | "sceneDelete" => {
+            check_allowed_keys(obj, "drawerAction.sceneId", &["kind", "op", "id"])?;
+            let id = req_nonempty_str(obj, "id", MAX_SHORT_ID_LEN)?;
+            let action = match op.as_str() {
+                "sceneRestore" => DrawerActionOp::SceneRestore { id },
+                "sceneOverwrite" => DrawerActionOp::SceneOverwrite { id },
+                "sceneDelete" => DrawerActionOp::SceneDelete { id },
+                _ => unreachable!(),
+            };
+            Ok(UiIntent::DrawerAction(action))
+        }
+        "sceneRename" | "sceneCopy" => {
+            check_allowed_keys(obj, "drawerAction.sceneRename", &["kind", "op", "id", "name"])?;
+            let id = req_nonempty_str(obj, "id", MAX_SHORT_ID_LEN)?;
+            let val: JsValue<'_> = obj.get("name").map_err(|e| format!("JsError: {e}"))?;
+            let name = req_user_text_val(&val, "name", MAX_SCENE_NAME_CHARS)?;
+            if op == "sceneRename" {
+                Ok(UiIntent::DrawerAction(DrawerActionOp::SceneRename {
+                    id,
+                    name,
+                }))
+            } else {
+                Ok(UiIntent::DrawerAction(DrawerActionOp::SceneCopy {
+                    id,
+                    name,
+                }))
+            }
+        }
+        "pluginBypass" => {
+            check_allowed_keys(obj, "drawerAction.pluginBypass", &["kind", "op", "enabled"])?;
+            let enabled = req_bool(obj, "enabled")?;
+            Ok(UiIntent::DrawerAction(DrawerActionOp::PluginBypass {
+                enabled,
+            }))
+        }
+        "pluginMove" => {
+            check_allowed_keys(
+                obj,
+                "drawerAction.pluginMove",
+                &["kind", "op", "id", "delta"],
+            )?;
+            let id = req_nonempty_str(obj, "id", MAX_SHORT_ID_LEN)?;
+            let delta = req_i64_range(obj, "delta", -1, 1)? as i32;
+            if delta == 0 {
+                return Err("InvalidParams: delta must be -1 or 1".to_string().into());
+            }
+            Ok(UiIntent::DrawerAction(DrawerActionOp::PluginMove {
+                id,
+                delta,
+            }))
+        }
+        "openExtension" => {
+            check_allowed_keys(obj, "drawerAction.openExtension", &["kind", "op", "id"])?;
+            let id = req_nonempty_str(obj, "id", MAX_SHORT_ID_LEN)?;
+            Ok(UiIntent::DrawerAction(DrawerActionOp::OpenExtension { id }))
+        }
+        "queuePlay" | "queueRemove" => {
+            check_allowed_keys(
+                obj,
+                "drawerAction.queueItem",
+                &["kind", "op", "index", "videoId", "partId"],
+            )?;
+            let index = req_usize(obj, "index", 20_000)?;
+            let video_id = req_nonempty_str(obj, "videoId", MAX_SHORT_ID_LEN)?;
+            let part_id = req_nonempty_str(obj, "partId", MAX_SHORT_ID_LEN)?;
+            if op == "queuePlay" {
+                Ok(UiIntent::DrawerAction(DrawerActionOp::QueuePlay {
+                    index,
+                    video_id,
+                    part_id,
+                }))
+            } else {
+                Ok(UiIntent::DrawerAction(DrawerActionOp::QueueRemove {
+                    index,
+                    video_id,
+                    part_id,
+                }))
+            }
+        }
+        "queueMove" => {
+            check_allowed_keys(
+                obj,
+                "drawerAction.queueMove",
+                &["kind", "op", "index", "to", "videoId", "partId"],
+            )?;
+            let index = req_usize(obj, "index", 20_000)?;
+            let to = req_usize(obj, "to", 20_000)?;
+            let video_id = req_nonempty_str(obj, "videoId", MAX_SHORT_ID_LEN)?;
+            let part_id = req_nonempty_str(obj, "partId", MAX_SHORT_ID_LEN)?;
+            Ok(UiIntent::DrawerAction(DrawerActionOp::QueueMove {
+                index,
+                to,
+                video_id,
+                part_id,
+            }))
+        }
+        "queueToggleAutoNext" => {
+            check_allowed_keys(
+                obj,
+                "drawerAction.queueToggleAutoNext",
+                &["kind", "op", "enabled"],
+            )?;
+            let enabled = req_bool(obj, "enabled")?;
+            Ok(UiIntent::DrawerAction(
+                DrawerActionOp::QueueToggleAutoNext { enabled },
+            ))
+        }
+        "selectPart" => {
+            check_allowed_keys(obj, "drawerAction.selectPart", &["kind", "op", "partId"])?;
+            let part_id = req_nonempty_str(obj, "partId", MAX_SHORT_ID_LEN)?;
+            Ok(UiIntent::DrawerAction(DrawerActionOp::SelectPart {
+                part_id,
+            }))
+        }
+        "selectEpisode" => {
+            check_allowed_keys(
+                obj,
+                "drawerAction.selectEpisode",
+                &["kind", "op", "episodeId"],
+            )?;
+            let episode_id = req_nonempty_str(obj, "episodeId", MAX_SHORT_ID_LEN)?;
+            Ok(UiIntent::DrawerAction(DrawerActionOp::SelectEpisode {
+                episode_id,
+            }))
+        }
+        "selectSeason" => {
+            check_allowed_keys(obj, "drawerAction.selectSeason", &["kind", "op", "seasonId"])?;
+            let season_id = req_nonempty_str(obj, "seasonId", MAX_SHORT_ID_LEN)?;
+            Ok(UiIntent::DrawerAction(DrawerActionOp::SelectSeason {
+                season_id,
+            }))
+        }
+        "selectSectionIndex" => {
+            check_allowed_keys(
+                obj,
+                "drawerAction.selectSectionIndex",
+                &["kind", "op", "sectionIndex"],
+            )?;
+            let section_index = req_usize(obj, "sectionIndex", 1024)?;
+            Ok(UiIntent::DrawerAction(DrawerActionOp::SelectSectionIndex {
+                section_index,
+            }))
+        }
+        "seekChapter" => {
+            check_allowed_keys(obj, "drawerAction.seekChapter", &["kind", "op", "ms"])?;
+            let ms = req_nonneg_u64(obj, "ms", MAX_JS_SAFE_INTEGER)?;
+            Ok(UiIntent::DrawerAction(DrawerActionOp::SeekChapter { ms }))
+        }
+        other => Err(format!("InvalidIntent: unsupported drawerAction op '{other}'").into()),
+    }
+}
+
+fn parse_live_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
+    let op = req_nonempty_str(obj, "op", 32)?;
+    match op.as_str() {
+        "selectTab" => {
+            check_allowed_keys(obj, "liveAction.selectTab", &["kind", "op", "tab"])?;
+            let raw = req_nonempty_str(obj, "tab", 16)?;
+            let tab = match raw.as_str() {
+                "popular" => "popular",
+                "followed" => "followed",
+                other => {
+                    return Err(format!("InvalidParams: unsupported live tab '{other}'").into());
+                }
+            };
+            Ok(UiIntent::LiveAction(LiveActionOp::SelectTab { tab }))
+        }
+        "selectArea" => {
+            check_allowed_keys(
+                obj,
+                "liveAction.selectArea",
+                &["kind", "op", "parentAreaId", "areaId"],
+            )?;
+            let parent_val: JsValue<'_> =
+                obj.get("parentAreaId").map_err(|e| format!("JsError: {e}"))?;
+            let area_val: JsValue<'_> = obj.get("areaId").map_err(|e| format!("JsError: {e}"))?;
+            let parent_area_id = if parent_val.is_null() || parent_val.is_undefined() {
+                String::new()
+            } else {
+                req_str_val(&parent_val, "parentAreaId", 32)?
+            };
+            let area_id = if area_val.is_null() || area_val.is_undefined() {
+                String::new()
+            } else {
+                req_str_val(&area_val, "areaId", 32)?
+            };
+            Ok(UiIntent::LiveAction(LiveActionOp::SelectArea {
+                parent_area_id,
+                area_id,
+            }))
+        }
+        "openRoom" => {
+            check_allowed_keys(obj, "liveAction.openRoom", &["kind", "op", "roomId"])?;
+            let room_id = req_nonneg_u64(obj, "roomId", MAX_JS_SAFE_INTEGER)?;
+            if room_id == 0 {
+                return Err("InvalidParams: roomId must be > 0".to_string().into());
+            }
+            Ok(UiIntent::LiveAction(LiveActionOp::OpenRoom { room_id }))
+        }
+        "openAuthor" => {
+            check_allowed_keys(obj, "liveAction.openAuthor", &["kind", "op", "mid"])?;
+            let mid = parse_decimal_mid(obj)?;
+            Ok(UiIntent::LiveAction(LiveActionOp::OpenAuthor { mid }))
+        }
+        "followAnchor" => {
+            check_allowed_keys(
+                obj,
+                "liveAction.followAnchor",
+                &["kind", "op", "mid", "follow"],
+            )?;
+            let mid = parse_decimal_mid(obj)?;
+            let follow = req_bool(obj, "follow")?;
+            Ok(UiIntent::LiveAction(LiveActionOp::FollowAnchor {
+                mid,
+                follow,
+            }))
+        }
+        "sendDanmaku" => {
+            check_allowed_keys(obj, "liveAction.sendDanmaku", &["kind", "op", "msg"])?;
+            let val: JsValue<'_> = obj.get("msg").map_err(|e| format!("JsError: {e}"))?;
+            let msg = req_user_text_val(&val, "msg", MAX_LIVE_DANMAKU_CHARS)?;
+            Ok(UiIntent::LiveAction(LiveActionOp::SendDanmaku { msg }))
+        }
+        "selectQuality" => {
+            check_allowed_keys(obj, "liveAction.selectQuality", &["kind", "op", "quality"])?;
+            let quality = req_nonneg_u64(obj, "quality", 1_000_000)? as u32;
+            Ok(UiIntent::LiveAction(LiveActionOp::SelectQuality {
+                quality,
+            }))
+        }
+        "selectLine" => {
+            check_allowed_keys(obj, "liveAction.selectLine", &["kind", "op", "index"])?;
+            let index = req_usize(obj, "index", 256)?;
+            Ok(UiIntent::LiveAction(LiveActionOp::SelectLine { index }))
+        }
+        "toggleDanmaku" | "refresh" | "loadMore" | "goLogin" => {
+            check_allowed_keys(obj, "liveAction.unit", &["kind", "op"])?;
+            let action = match op.as_str() {
+                "toggleDanmaku" => LiveActionOp::ToggleDanmaku,
+                "refresh" => LiveActionOp::Refresh,
+                "loadMore" => LiveActionOp::LoadMore,
+                "goLogin" => LiveActionOp::GoLogin,
+                _ => unreachable!(),
+            };
+            Ok(UiIntent::LiveAction(action))
+        }
+        other => Err(format!("InvalidIntent: unsupported liveAction op '{other}'").into()),
+    }
+}
+
+fn parse_palette_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
+    let op = req_nonempty_str(obj, "op", 32)?;
+    match op.as_str() {
+        "executeRoute" => {
+            check_allowed_keys(
+                obj,
+                "paletteAction.executeRoute",
+                &["kind", "op", "route", "params"],
+            )?;
+            let route_raw = req_nonempty_str(obj, "route", 32)?;
+            let route = crate::bindings::routes::route_name(&route_raw)
+                .map_err(|e| format!("InvalidRoute: {e}"))?;
+            let params_val: JsValue<'_> =
+                obj.get("params").map_err(|e| format!("JsError: {e}"))?;
+            let params = parse_route_params(&params_val)?;
+            Ok(UiIntent::PaletteAction(PaletteActionOp::ExecuteRoute {
+                route,
+                params,
+            }))
+        }
+        "executeCommand" => {
+            check_allowed_keys(
+                obj,
+                "paletteAction.executeCommand",
+                &["kind", "op", "command", "param"],
+            )?;
+            let raw = req_nonempty_str(obj, "command", 32)?;
+            let command = match raw.as_str() {
+                "player.toggle" => "player.toggle",
+                "player.next" => "player.next",
+                "player.audioFocus" => "player.audioFocus",
+                "player.danmaku" => "player.danmaku",
+                "player.subtitles" => "player.subtitles",
+                "player.more" => "player.more",
+                "player.timer" => "player.timer",
+                "player.timerEnd" => "player.timerEnd",
+                "player.pluginBypass" => "player.pluginBypass",
+                "settings.update" => "settings.update",
+                other => {
+                    return Err(
+                        format!("InvalidCommand: unsupported palette command '{other}'").into(),
+                    );
+                }
+            };
+            let param_val: JsValue<'_> = obj.get("param").map_err(|e| format!("JsError: {e}"))?;
+            let param = if param_val.is_undefined() || param_val.is_null() {
+                JsonValue::Null
+            } else if param_val.is_object() && !param_val.is_array() {
+                parse_route_params(&param_val)?
+            } else {
+                parse_param_scalar(&param_val, "param")?
+            };
+            Ok(UiIntent::PaletteAction(PaletteActionOp::ExecuteCommand {
+                command,
+                param,
+            }))
+        }
+        "directJump" => {
+            check_allowed_keys(obj, "paletteAction.directJump", &["kind", "op", "query"])?;
+            let val: JsValue<'_> = obj.get("query").map_err(|e| format!("JsError: {e}"))?;
+            let query = req_user_text_val(&val, "query", MAX_QUERY_TEXT_CHARS)?;
+            Ok(UiIntent::PaletteAction(PaletteActionOp::DirectJump {
+                query,
+            }))
+        }
+        "literalSearch" => {
+            check_allowed_keys(
+                obj,
+                "paletteAction.literalSearch",
+                &["kind", "op", "query", "tab"],
+            )?;
+            let val: JsValue<'_> = obj.get("query").map_err(|e| format!("JsError: {e}"))?;
+            let query = req_user_text_val(&val, "query", MAX_QUERY_TEXT_CHARS)?;
+            let raw_tab = req_nonempty_str(obj, "tab", 16)?;
+            let tab = match raw_tab.as_str() {
+                "video" => "video",
+                "user" => "user",
+                "live" => "live",
+                other => {
+                    return Err(
+                        format!("InvalidParams: unsupported literal search tab '{other}'").into(),
+                    );
+                }
+            };
+            Ok(UiIntent::PaletteAction(PaletteActionOp::LiteralSearch {
+                query,
+                tab,
+            }))
+        }
+        "openHelp" => {
+            check_allowed_keys(obj, "paletteAction.openHelp", &["kind", "op"])?;
+            Ok(UiIntent::PaletteAction(PaletteActionOp::OpenHelp))
+        }
+        other => Err(format!("InvalidIntent: unsupported paletteAction op '{other}'").into()),
     }
 }
 

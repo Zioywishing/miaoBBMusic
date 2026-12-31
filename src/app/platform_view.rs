@@ -42,15 +42,13 @@ impl App {
             return false;
         }
         let event = json!({
-            "op":"focus", "focused":focused, "composer":self.discussion.composer.is_some(),
-            "grid":self.discussion.grid, "sending":self.discussion.sending, "wantsText":self.wants_text()
+            "op":"focus", "focused":focused, "composer":false,
+            "grid":false, "sending":self.discussion.sending, "wantsText":self.wants_text()
         });
         match self.scene.script.program().platform::<Focus>(&event) {
-            Ok(Focus::HideGrid) => self.show_grid(false),
-            Ok(Focus::SaveDraft) => self.close_comment(true),
+            Ok(Focus::HideGrid) | Ok(Focus::SaveDraft) | Ok(Focus::Keep) => return false,
             Ok(Focus::Focus) => self.focus_search(),
             Ok(Focus::Blur) => self.blur(),
-            Ok(Focus::Keep) => return false,
             Err(error) => {
                 eprintln!("{error}");
                 return false;
@@ -67,7 +65,7 @@ pub(super) use presentation::{PlatformView, Session};
 mod presentation {
     use super::*;
     use crate::{image_view::ImageRole, model::Page, platform::PlatformCommand};
-    use anyhow::{Context, Result};
+    use anyhow::Result;
     use lim_ui_core::{UiEngine, skia_safe as sk};
     use miaobb_native_core::infrastructure::image_variants::ImageTier;
     use serde::Serialize;
@@ -161,10 +159,10 @@ mod presentation {
             let facts = Facts {
                 op: "presentation",
                 route: app.screen.route.name,
-                narrow: app.w <= crate::chrome_metrics::NARROW,
+                narrow: app.w <= crate::app::layout_metrics::NARROW,
                 dark: app
                     .retained
-                    .map_or(app.override_dark || app.system_dark, |(p, _)| p.dark),
+                    .map_or(app.override_dark || app.system_dark, |(_, dark, _)| dark),
                 hero: self.hero,
                 room: !app.screen.route.params["roomId"].is_null(),
                 pending: app.loading,
@@ -329,9 +327,10 @@ mod presentation {
                     if created || rescale {
                         app.discussion.emotes.decorated.clear();
                     }
+                    let active_text = app.active_input_text().unwrap_or_default();
                     for (token, item) in &app.discussion.emotes.used {
                         if app.discussion.emotes.decorated.contains(token)
-                            || !app.editor.text.contains(token)
+                            || !active_text.contains(token.as_str())
                         {
                             continue;
                         }
@@ -524,7 +523,7 @@ mod presentation {
                     id,
                     bounds: [rect.left, rect.top, rect.width(), rect.height()],
                     top: if search {
-                        app.retained.map_or(0., |(_, top)| top)
+                        app.retained.map_or(0., |(_, _, top)| top)
                     } else {
                         0.
                     },
@@ -550,80 +549,15 @@ mod presentation {
                 programmatic_sync,
             }));
         }
-        let Some((node, size, ink, muted, ref hint)) = app.scene.field else {
-            app.close_input_session();
-            return Ok(None);
-        };
-        let hint = hint.clone();
-        let mut rect = app
-            .scene
-            .bounds(engine, node)
-            .context("input node is no longer mounted")?;
-        let (id, search, multiline) = app.input_connection()?;
-        let size_on_page = engine.layout(node)?.size;
-        rect = sk::Rect::from_xywh(
-            if search {
-                rect.left
-            } else {
-                rect.center_x() - size_on_page.width * 0.5
-            },
-            rect.center_y() - size_on_page.height * 0.5,
-            size_on_page.width,
-            size_on_page.height,
-        );
-        let argb = |c: sk::Color| i32::from_be_bytes([c.a(), c.r(), c.g(), c.b()]);
-        let comment = app.discussion.composer.is_some();
-        let text = &app.editor.text;
-        let utf16_at = |byte_offset: usize| -> i32 {
-            text.get(..byte_offset.min(text.len()))
-                .unwrap_or(text)
-                .encode_utf16()
-                .count() as i32
-        };
-        let (selection_base_utf16, caret_utf16) = if app.editor.all {
-            (0, text.encode_utf16().count() as i32)
-        } else {
-            let extent = utf16_at(app.editor.cursor);
-            let base = app.editor.anchor.map_or(extent, utf16_at);
-            (base, extent)
-        };
-        Ok(Some(ResolvedEditorFrame {
-            snapshot: EditorSnapshot {
-                id,
-                bounds: [rect.left, rect.top, rect.width(), rect.height()],
-                top: if search {
-                    app.retained.map_or(0., |(_, top)| top)
-                } else {
-                    0.
-                },
-                size,
-                alpha: if search && app.previous.is_some() {
-                    app.search_flight.as_ref().map_or(1., |f| f.text_alpha())
-                } else {
-                    1.
-                },
-                ink: argb(ink),
-                muted: argb(muted),
-                active: app.wants_text(),
-                search,
-                multiline,
-                comment,
-                grid: app.discussion.grid,
-                sending: app.discussion.sending,
-            },
-            initial_text: app.editor.text.clone(),
-            hint,
-            selection_base_utf16,
-            caret_utf16,
-            programmatic_sync: None,
-        }))
+        app.close_input_session();
+        Ok(None)
     }
 }
 
 #[cfg(all(target_os = "android", feature = "fixtures"))]
 mod fixtures {
     use super::*;
-    use crate::{app::navigation::Modal, model::Action};
+    use crate::model::Action;
     use lim_ui_core::{UiEngine, skia_safe as sk};
     use serde_json::Value;
     fn safe_props(v: &Value) -> Value {
@@ -896,88 +830,30 @@ mod fixtures {
                 return None;
             }
             let app = self;
-            let ids = app
-                .scene
-                .order
-                .iter()
-                .chain(app.scene.sliders.keys())
-                .copied();
-            let focus = app
-                .focus
-                .and_then(|id| app.scene.actions.get(&id))
-                .map(describe);
-            let mut targets = vec![];
+            let focus: Option<Value> = None;
+            let targets: Vec<Value> = vec![];
             let dpr = app.dpr;
-            for id in ids {
-                let Ok(layout) = engine.layout(id) else {
-                    continue;
-                };
-                let size = layout.size;
-                let Ok(spatial) = engine.spatial_snapshot(app.scene.viewport) else {
-                    continue;
-                };
-                let Ok(r) =
-                    spatial.map_rect(Some(id), None, sk::Rect::from_wh(size.width, size.height))
-                else {
-                    continue;
-                };
-                let l = r.left.max(0.);
-                let t = r.top.max(0.);
-                let w = r.right.min(app.w) - l;
-                let h = r.bottom.min(app.h) - t;
-                if w < 2. || h < 2. {
-                    continue;
-                }
-                // An overlay, a clipped scroller or another target may cover the center.
-                let Some((x, y)) = [(0.5, 0.5), (0.22, 0.5), (0.8, 0.5), (0.5, 0.8), (0.5, 0.2)]
-                    .into_iter()
-                    .map(|(a, b)| (l + w * a, t + h * b))
-                    .find(|&(x, y)| {
-                        spatial
-                            .hit_test(sk::Point::new(x, y))
-                            .iter()
-                            .find(|hit| app.scene.actions.contains_key(&hit.node))
-                            .is_some_and(|hit| hit.node == id)
-                    })
-                else {
-                    continue;
-                };
-                let Some(a) = app.scene.actions.get(&id) else {
-                    continue;
-                };
-                let (name, props) = describe(a);
-                targets.push(json!([
-                    name,
-                    props,
-                    (x * dpr).round() as i32,
-                    (y * dpr).round() as i32,
-                    (w * dpr).round() as i32,
-                    (h * dpr).round() as i32
-                ]));
-            }
             let p = &app.player.status;
-            let modal = match &app.modal {
-                Some(Modal::Input(_, _)) => "input".into(),
-                Some(Modal::Confirm(_, _)) => "confirm".into(),
-                Some(Modal::Menu(_, _)) => "menu".into(),
-                Some(Modal::Drawer(s)) => format!(
+            let modal = if app.updater_modal.is_some() {
+                "update".into()
+            } else if let Some(kind) = app.scene.script.ts_overlay_kind() {
+                match kind {
+                    crate::script::TsOverlayKind::Menu => "menu".into(),
+                    crate::script::TsOverlayKind::Confirm => "confirm".into(),
+                    crate::script::TsOverlayKind::Input => "input".into(),
+                    crate::script::TsOverlayKind::Composer => "composer".into(),
+                    crate::script::TsOverlayKind::Palette => "palette".into(),
+                    crate::script::TsOverlayKind::Help => "help".into(),
+                }
+            } else if let Some(s) = app.active_drawer.as_deref() {
+                format!(
                     "drawer.{}",
                     safe_props_scalar(&json!(s)).as_str().unwrap_or_default()
-                ),
-                Some(Modal::Update(_)) => "update".into(),
-                None => String::new(),
+                )
+            } else {
+                String::new()
             };
-            let scroll: serde_json::Map<_, _> = app
-                .scene
-                .lanes
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        k.to_string(),
-                        json!([v.state.offset(), v.state.max_offset()]),
-                    )
-                })
-                .collect();
+            let scroll = serde_json::Map::new();
             let mut ext = vec![];
             for item in app.extensions.items() {
                 let task = app
@@ -1004,7 +880,7 @@ mod fixtures {
         "position":p.position_ms,"duration":p.duration_ms,"speed":p.speed,"volume":p.volume,"audioOnly":p.audio_only,
         "quality":p.quality,"line":p.line,"playerError":p.error.is_some(),
         "queue":app.queue.reading().items.len(),
-        "images":app.scene.images.len(),"bound":app.scene.images.iter().filter(|i|i.stage.has_visual()).count(),
+        "images":app.scene.script.media_images().borrow().len(),"bound":app.scene.script.media_images().borrow().len(),
         "width":(app.w*dpr).round(),"height":((app.h - app.keyboard.height).max(0.) * dpr).round(),
         "extensions":ext,"scroll":scroll,"targets":targets});
             if app.screen.route.name == "image" {

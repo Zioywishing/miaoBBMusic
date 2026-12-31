@@ -96,6 +96,15 @@ export const ICON_NAMES = [
   'layout-grid',
   'delete',
   'pin',
+  'shrink',
+  'shuffle',
+  'repeat-1',
+  'camera',
+  'flip-horizontal',
+  'headphones',
+  'coins',
+  'bookmark',
+  'layers',
 ] as const;
 
 export type IconName = (typeof ICON_NAMES)[number];
@@ -715,6 +724,80 @@ const ICON_DEFS: Readonly<Record<IconName, IconDef>> = {
       {
         kind: 'path',
         d: 'M12 17v5 M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1Z',
+      },
+    ],
+  },
+  shrink: {
+    shapes: [
+      {
+        kind: 'path',
+        d: 'M15 15l6 6 M15 15v4.8 M15 15h4.8 M9 19.8V15m0 0H4.2 M9 15l-6 6 M15 4.2V9m0 0h4.8 M15 9l6-6 M9 4.2V9m0 0H4.2 M9 9L3 3',
+      },
+    ],
+  },
+  shuffle: {
+    shapes: [
+      {
+        kind: 'path',
+        d: 'M2 18h1.4c1.3 0 2.5-.6 3.3-1.7l6.1-8.6c.7-1.1 2-1.7 3.3-1.7H22 M18 2l4 4-4 4 M2 6h1.9c1.5 0 2.9.9 3.6 2.2 M22 18h-5.9c-1.3 0-2.6-.7-3.3-1.8l-.5-.8 M18 14l4 4-4 4',
+      },
+    ],
+  },
+  'repeat-1': {
+    shapes: [
+      {
+        kind: 'path',
+        d: 'M17 2l4 4-4 4 M3 11v-1a4 4 0 0 1 4-4h14 M7 22l-4-4 4-4 M21 13v1a4 4 0 0 1-4 4H3 M11 10h1v4',
+      },
+    ],
+  },
+  camera: {
+    shapes: [
+      {
+        kind: 'path',
+        d: 'M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z',
+      },
+      { kind: 'circle', cx: 12.0, cy: 13.0, r: 3.0 },
+    ],
+  },
+  'flip-horizontal': {
+    shapes: [
+      {
+        kind: 'path',
+        d: 'M8 3H5a2 2 0 0 0-2 2v14c0 1.1.9 2 2 2h3 M16 3h3a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-3 M12 20v2 M12 14v2 M12 8v2 M12 2v2',
+      },
+    ],
+  },
+  headphones: {
+    shapes: [
+      {
+        kind: 'path',
+        d: 'M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3',
+      },
+    ],
+  },
+  coins: {
+    shapes: [
+      { kind: 'circle', cx: 8.0, cy: 8.0, r: 6.0 },
+      {
+        kind: 'path',
+        d: 'M18.09 10.37A6 6 0 1 1 10.34 18 M7 6h1v4 M16.71 13.88l.7.71-2.82 2.82',
+      },
+    ],
+  },
+  bookmark: {
+    shapes: [
+      {
+        kind: 'path',
+        d: 'M19 21l-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z',
+      },
+    ],
+  },
+  layers: {
+    shapes: [
+      {
+        kind: 'path',
+        d: 'M12 2 2 7l10 5 10-5-10-5z M2 17l10 5 10-5 M2 12l10 5 10-5',
       },
     ],
   },

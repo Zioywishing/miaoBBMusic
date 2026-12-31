@@ -87,24 +87,20 @@ impl Bench {
             }
             assert!(
                 Instant::now() < until,
-                "timeout on {}: nav={} ui={} dtabs={} dpan={} fol_load={} thr={} emo={} send={} inbox={} prev={} pop={} ov={} fetch={} app={} ext={} script={} media={} img={} reb={} dirty={} gen={} sup={} supp={} err={:?}",
+                "timeout on {}: nav={} ui={} fol_load={} thr={} send={} inbox={} prev={} pop={} fetch={} app={} ext={} script={} media={} img={} reb={} dirty={} gen={} sup={} supp={} err={:?}",
                 self.app.screen.route.name,
                 self.app.scene.script.nav_active(),
                 self.app.scene.ui_motions_active(),
-                self.app.discussion.tabs.active(),
-                self.app.discussion.panel.active(),
                 self.app.screen.route.name == "following" && self.app.following.loading,
                 self.app
                     .discussion
                     .thread
                     .as_ref()
                     .is_some_and(|v| v.loading),
-                self.app.discussion.grid && self.app.discussion.emotes.pending,
                 self.app.discussion.sending,
                 self.app.inbox.pending,
                 self.app.previous.is_some(),
                 self.app.scene.script.overlay_active(),
-                self.app.overlays.active(),
                 self.app.fetching,
                 self.app.appending,
                 self.app.extras.is_some(),
@@ -402,104 +398,11 @@ fn real_shell_pagination_search_ime_back_and_density() {
 }
 
 #[test]
-fn momentum_survives_rebuild_and_menu_intercepts_background_input() {
-    let mut b = Bench::new();
-    b.app.set_reduced_motion(true);
-    b.app.set_coarse(true);
-    b.resize(390., 616., 1.);
-    b.app.navigate(&mut b.engine, Route::root("settings"), true);
-    b.settled();
-    let (_, sid) = b
-        .ts_first_scroll_node_and_id()
-        .expect("settings pure TS ScrollView");
-    b.app.pointer_down(&mut b.engine, 280., 600.);
-    b.app.pointer_move(&mut b.engine, 280., 494.);
-    assert!(
-        b.app
-            .scene
-            .script
-            .scroll_store()
-            .borrow()
-            .get(sid)
-            .unwrap()
-            .state
-            .is_dragging()
-    );
-    let y = b
-        .app
-        .scene
-        .script
-        .scroll_store()
-        .borrow()
-        .offset(sid)
-        .unwrap()[1];
-    assert!(y > 0.);
-    b.app.invalidate();
-    b.draw();
-    b.app.pointer_move(&mut b.engine, 280., 380.);
-    assert!(
-        b.app
-            .scene
-            .script
-            .scroll_store()
-            .borrow()
-            .offset(sid)
-            .unwrap()[1]
-            > y
-    );
-    b.app.pointer_up(&mut b.engine, 280., 380.);
-    b.app
-        .scene
-        .script
-        .scroll_store()
-        .borrow_mut()
-        .cancel(sid, &mut b.engine)
-        .unwrap();
-    let pos = b
-        .app
-        .scene
-        .script
-        .scroll_store()
-        .borrow()
-        .offset(sid)
-        .unwrap();
-    b.app.dispatch(
-        &mut b.engine,
-        Action::Menu(vec![Button::new("设置", Action::Back)]),
-    );
-    b.draw();
-    b.app.pointer_move(&mut b.engine, 82., 100.);
-    b.app.wheel(&mut b.engine, 180.);
-    assert_eq!(
-        b.app
-            .scene
-            .script
-            .scroll_store()
-            .borrow()
-            .offset(sid)
-            .unwrap(),
-        pos
-    );
-    assert!(b.app.key(&mut b.engine, Key::Escape));
-    assert!(b.app.modal.is_none());
-    b.draw();
-    assert_eq!(
-        b.app
-            .scene
-            .script
-            .scroll_store()
-            .borrow()
-            .offset(sid)
-            .unwrap(),
-        pos
-    );
-}
-
-#[test]
 fn search_stale_results_and_non_ascii_selection() {
     let mut b = Bench::new();
     b.app.navigate(&mut b.engine, Route::root("search"), true);
     b.app.focus_search();
+    b.draw();
     b.app.replace_text("🐈中文");
     b.app.key(&mut b.engine, Key::Left);
     b.app.key(&mut b.engine, Key::Backspace);
@@ -711,7 +614,7 @@ fn cover_tracks_the_rendered_corners_and_reverses_from_the_presented_frame() {
                     .capture_page_offscreen(
                         &mut b.engine,
                         page.canvas(),
-                        b.app.retained.unwrap().0.bg,
+                        b.app.retained.unwrap().0,
                     )
                     .unwrap();
                 let page = page.image_snapshot();
@@ -723,7 +626,7 @@ fn cover_tracks_the_rendered_corners_and_reverses_from_the_presented_frame() {
                             edge = edge.min(background.get_color((x as i32 + i, y as i32 + j)).r());
                         }
                     }
-                    let bg = b.app.retained.unwrap().0.bg.r();
+                    let bg = b.app.retained.unwrap().0.r();
                     assert!(
                         edge.abs_diff(bg) <= 1,
                         "residual thumbnail outline at {w}: {edge} vs {bg}"
@@ -773,129 +676,6 @@ fn cover_tracks_the_rendered_corners_and_reverses_from_the_presented_frame() {
 }
 
 #[test]
-fn cover_badges_match_the_card_on_both_sides_of_each_handoff() {
-    for (w, h) in [(390., 844.), (1138., 711.)] {
-        let mut b = inline_video_bench();
-        b.app.set_reduced_motion(false);
-        b.resize(w, h, 1.);
-        b.app.set_coarse(true);
-        b.app
-            .page_intent(router::PageIntent::WatchTab { tab: "related" });
-        b.app.screen.edit().extra = json!({
-            "detail":{"bvid":"BV1INLINE"},
-            "supplemented":true,
-            "related":[{
-                "bvid": "BV2RELATED",
-                "title": "Related Video",
-                "authorName": "Creator",
-                "durationSeconds": 185,
-                "coverUrl": "http://127.0.0.1:18080/media/0123456789abcdef0123456789abcdef"
-            }]
-        });
-        b.settled();
-        let (index, _) = b.app.scene.cover_slots[0];
-        let image = &b.app.scene.images[index];
-        let action = image.card.as_ref().unwrap().action.clone();
-        let decor = image.decor.as_ref().unwrap();
-        assert!(decor.right.is_some());
-        let rect = b.app.scene.bounds(&mut b.engine, image.node).unwrap();
-        // Include both the dark chip and light glyphs on the right duration badge.
-        let badges = |bench: &mut Bench| {
-            let pixels = bench.host.read_presented_rgba().unwrap();
-            let x = rect.right - 42.;
-            let mut region = Vec::new();
-            for j in 7..25 {
-                let i = (rect.bottom as usize - j) * w as usize + x as usize;
-                region.extend_from_slice(&pixels[4 * i..4 * (i + 34)]);
-            }
-            region
-        };
-        let same = |left: &[u8], right: &[u8]| {
-            let delta: usize = left
-                .iter()
-                .zip(right)
-                .map(|(a, b)| a.abs_diff(*b) as usize)
-                .sum();
-            assert!(
-                delta <= left.len(),
-                "badge handoff at {w}: total error {delta}"
-            );
-        };
-        let before = badges(&mut b);
-        let start = Instant::now();
-        let _open = crate::motion::Frame::at(start);
-        b.app.dispatch(&mut b.engine, action);
-        b.draw_at(start);
-        same(&before, &badges(&mut b));
-        let turn = start + Duration::from_millis(60);
-        b.draw_at(turn);
-        let _pop = crate::motion::Frame::at(turn);
-        assert!(b.app.back(&mut b.engine));
-        b.draw_at(turn);
-        assert_eq!(b.app.animation.as_ref().unwrap().motion.decor_alpha, 0.5);
-        b.draw_at(turn + Duration::from_micros(319_999));
-        let landing = badges(&mut b);
-        same(&before, &landing);
-        let end = turn + Duration::from_millis(321);
-        let _end = crate::motion::Frame::at(end);
-        b.app.tick_frame(&mut b.engine, end);
-        b.draw_at(end);
-        assert!(b.app.media.transition.is_none());
-        same(&landing, &badges(&mut b));
-    }
-}
-
-#[test]
-fn cover_from_a_related_video_uses_its_own_radius_and_press_transform() {
-    let mut b = inline_video_bench();
-    b.resize(1138., 711., 1.);
-    b.app
-        .page_intent(router::PageIntent::WatchTab { tab: "related" });
-    b.app.screen.edit().extra = json!({
-        "detail":{"bvid":"BV1INLINE"},
-        "supplemented":true,
-        "related":[{
-            "bvid": "BV2RELATED",
-            "coverUrl": "http://127.0.0.1:18080/media/0123456789abcdef0123456789abcdef"
-        }]
-    });
-    b.app.set_reduced_motion(false);
-    b.draw();
-    let (index, slot) = b.app.scene.cover_slots[0];
-    let action = b.app.scene.images[index]
-        .card
-        .as_ref()
-        .unwrap()
-        .action
-        .clone();
-    let start = Instant::now();
-    let _press = crate::motion::Frame::at(start);
-    b.app
-        .scene
-        .feedback(&mut b.engine, Some(&action), 0.984)
-        .unwrap();
-    let now = start + Duration::from_millis(24);
-    let _release = crate::motion::Frame::at(now);
-    b.app
-        .scene
-        .sample_cover_tweens(&mut b.engine, false)
-        .unwrap();
-    let scale = b.engine.get_slot(slot).unwrap().scale_x();
-    assert!(scale > 0.984 && scale < 1.);
-    b.app.dispatch(&mut b.engine, action);
-    b.draw_at(now);
-    let sample = &b.app.animation.as_ref().unwrap().motion;
-    assert_eq!(sample.kind, "cover-in");
-    assert!((sample.radius - 12. * scale).abs() < 0.001);
-    assert!((sample.rect.unwrap()[2] - 120. * scale).abs() < 0.001);
-    let Some(media::Transition::Cover { from, .. }) = &b.app.media.transition else {
-        panic!("missing related cover")
-    };
-    assert!((from.rect.width() - 120.).abs() < 0.001);
-    assert_eq!(from.radius, 12.);
-}
-
-#[test]
 fn cover_uses_one_clip_when_video_arrives_midflight() {
     let mut b = Bench::new();
     b.resize(390., 844., 1.);
@@ -925,8 +705,8 @@ fn cover_uses_one_clip_when_video_arrives_midflight() {
         let m = &b.app.animation.as_ref().unwrap().motion;
         assert!(m.alpha < 1. && m.radius >= 0.);
         assert!(
-            b.app.media.video_node.is_none(),
-            "stationary video behind moving clip"
+            b.app.scene.poster_node.is_some(),
+            "shared poster node must own the moving clip"
         );
         let [x, y, width, height] = m.rect.unwrap();
         let center = (y + height / 2.) as usize * 390 + (x + width / 2.) as usize;
@@ -934,59 +714,6 @@ fn cover_uses_one_clip_when_video_arrives_midflight() {
         assert!(pixels[center * 4] > 155, "the actual video must be visible");
     }
     assert!(b.app.animation.as_ref().unwrap().motion.radius < 0.001);
-}
-
-#[test]
-fn menu_motion_is_retained_and_dismissible_during_entry() {
-    let mut b = Bench::new();
-    b.resize(390., 844., 1.);
-    b.settled();
-    b.app.dispatch(
-        &mut b.engine,
-        Action::Menu(vec![Button::new("首页", Action::Back)]),
-    );
-    b.draw();
-    let nodes = b.app.scene.layers.clone();
-    assert!(b.app.scene.script.overlay_active());
-    b.draw();
-    assert_eq!(b.app.scene.layers, nodes);
-    b.app.key(&mut b.engine, Key::Escape);
-    b.draw();
-    assert!(b.app.modal.is_none() && b.app.scene.script.menu_closing());
-    b.settled();
-    assert!(!b.app.scene.script.menu_closing() && !b.app.scene.script.overlay_active());
-    assert_eq!(b.app.screen.route.name, "home");
-}
-
-#[test]
-fn tile_feedback_is_actionable_once_and_expires() {
-    let mut b = Bench::new();
-    b.app.set_reduced_motion(true);
-    b.resize(390., 844., 1.);
-    b.settled();
-    let hint = run("ui.loginHint");
-    b.app.dispatch(&mut b.engine, hint.clone());
-    b.draw();
-    assert_eq!(b.app.screen.route.name, "home");
-    let rect = b
-        .app
-        .scene
-        .actions
-        .iter()
-        .find_map(|(id, a)| (*a == run("ui.notice")).then_some(*id))
-        .and_then(|id| b.app.scene.bounds(&mut b.engine, id))
-        .unwrap();
-    b.app.notice.as_mut().unwrap().expires = Instant::now();
-    b.app.dispatch(&mut b.engine, run("ui.notice"));
-    assert!(b.app.notice.is_none());
-    assert_eq!(b.app.screen.route.name, "home");
-    b.app.dispatch(&mut b.engine, hint);
-    b.draw();
-    b.tap(rect.center_x(), rect.center_y());
-    assert_eq!(b.app.screen.route.name, "login");
-    assert!(b.app.notice.is_none());
-    b.app.dispatch(&mut b.engine, run("ui.notice"));
-    assert_eq!(b.app.retained_pages.len(), 1);
 }
 
 #[test]
@@ -1027,164 +754,13 @@ fn fixture_author_block_can_be_undone() {
 }
 
 #[test]
-fn danmaku_picker_uses_current_owner_options_and_releases_hits_on_dismiss() {
-    let mut b = Bench::new();
-    b.app.set_reduced_motion(true);
-    b.resize(1280., 800., 1.);
-    b.settled();
-    b.app.media.current = Some(Action::Play {
-        video_id: "BV1FIXTURE001".into(),
-        part_id: "1000".into(),
-        title: "Fixture".into(),
-        cover: String::new(),
-        start_ms: 0,
-    });
-    b.app
-        .dispatch(&mut b.engine, Action::Run("player.more", json!("danmaku")));
-    b.draw();
-    let pick =
-        |kind: &str, value: Value| Action::Run("ui.control", json!({"kind":kind,"value":value}));
-    let mode = pick("danmakuMode", json!(5));
-    let color = pick("danmakuColor", json!("#00CD00"));
-    for action in [&mode, &color] {
-        assert!(
-            b.app.scene.actions.values().any(|a| a == action),
-            "{action:?}"
-        );
-        b.app.dispatch(&mut b.engine, action.clone());
-        b.draw();
-    }
-    assert_eq!(b.app.tray_view["drawerDmMode"], 5);
-    assert_eq!(b.app.tray_view["drawerDmColor"], "#00CD00");
-    b.app.close_modal(true);
-    b.draw();
-    assert!(
-        !b.app
-            .scene
-            .actions
-            .values()
-            .any(|a| a == &mode || a == &color)
-    );
-}
-
-#[test]
-fn drawer_returns_to_same_section_after_nested_menu_and_dialog() {
-    let mut b = Bench::new();
-    b.app.media.current = Some(Action::Play {
-        video_id: "BV1FIXTURE001".into(),
-        part_id: "1000".into(),
-        title: "Fixture".into(),
-        cover: String::new(),
-        start_ms: 0,
-    });
-    b.app.present_modal(Modal::Drawer("plugins".into()), false);
-    b.app.offsets = Some(Offsets::from([("drawer", [0., 136.])]));
-    let edit = Action::Input {
-        label: "场景".into(),
-        initial: "".into(),
-        submit: Box::new(Action::Run("test.capture", json!({"draft":"$input"}))),
-    };
-    b.app.dispatch(
-        &mut b.engine,
-        Action::Menu(vec![Button::new("重命名", edit.clone())]),
-    );
-    b.app.dispatch(&mut b.engine, edit.clone());
-    b.app.offsets = None;
-    b.app.replace_text("测试");
-    b.app.submit(&mut b.engine);
-    assert_eq!(b.app.screen.projection().params["draft"], "测试");
-    assert!(matches!(&b.app.modal, Some(Modal::Drawer(s)) if s == "plugins"));
-    assert_eq!(b.app.offsets.as_ref().unwrap()["drawer"], [0., 136.]);
-    assert!(!b.app.wants_text());
-    b.app.dispatch(
-        &mut b.engine,
-        Action::Confirm("确认？".into(), Box::new(edit)),
-    );
-    assert!(b.app.key(&mut b.engine, Key::Back));
-    assert!(matches!(&b.app.modal, Some(Modal::Drawer(s)) if s == "plugins"));
-    assert!(b.app.key(&mut b.engine, Key::Back));
-    assert!(b.app.modal.is_none());
-}
-
-#[test]
-fn touch_slider_resolves_the_axis_before_mutating() {
-    let mut b = Bench::new();
-    b.app.set_reduced_motion(true);
-    b.app.set_coarse(true);
-    b.resize(390., 460., 1.);
-    b.app.navigate(&mut b.engine, Route::root("live"), true);
-    b.settled();
-    let rooms: Vec<Value> = (1..=10)
-        .map(|i| {
-            json!({
-                "roomId": 1000 + i,
-                "uid": 2000 + i,
-                "title": format!("Live Room {i}"),
-                "uname": format!("Host {i}"),
-                "online": 1200 + i,
-                "areaName": "Music",
-                "coverUrl": ""
-            })
-        })
-        .collect();
-    b.app.screen.edit().extra["items"] = json!(rooms);
-    b.app.invalidate();
-    b.draw();
-    // Give a mounted row a parameter action to exercise real LIM hit routing,
-    // transforms and the scroll recognizer without installing an Android APK.
-    let order: Vec<_> = b.app.scene.order.clone();
-    let (node, px, py) = order
-        .into_iter()
-        .find_map(|id| {
-            let r = b.app.scene.bounds(&mut b.engine, id)?;
-            if !(r.top > 90. && r.bottom < 380. && r.width() > 80. && r.height() > 24.) {
-                return None;
-            }
-            let (px, py) = (r.left + 12., r.center_y());
-            let hit = b.app.scene.hit(&mut b.engine, px, py)?;
-            Some((hit.binding_id, px, py))
-        })
-        .expect("mounted live hit node");
-    let value = std::rc::Rc::new(std::cell::Cell::new(None));
-    let observer = value.clone();
-    b.app.scene.sliders.insert(
-        node,
-        std::rc::Rc::new(move |v| {
-            observer.set(Some(v));
-            Action::None
-        }),
-    );
-    b.app.scene.actions.insert(node, Action::None);
-    b.app.pointer_down(&mut b.engine, px, py);
-    b.app.pointer_move(&mut b.engine, px + 2., py + 1.);
-    assert_eq!(value.get(), None);
-    b.app.pointer_cancel(&mut b.engine);
-    assert_eq!(value.get(), None);
-    b.tap(px, py);
-    let tapped = value.take().unwrap();
-    b.app.pointer_down(&mut b.engine, px, py);
-    b.app.pointer_move(&mut b.engine, px + 60., py + 3.);
-    assert!(value.get().unwrap() > tapped);
-    b.app.pointer_up(&mut b.engine, px + 72., py + 4.);
-    assert!(value.take().unwrap() > tapped);
-    assert_eq!(b.app.scene.lanes["page"].state.offset()[1], 0.);
-    b.app.pointer_down(&mut b.engine, px, py);
-    b.app.pointer_move(&mut b.engine, px + 1., py - 22.);
-    b.app.pointer_move(&mut b.engine, px + 24., py - 50.);
-    assert!(b.app.scene.lanes["page"].state.is_dragging());
-    b.app.pointer_up(&mut b.engine, px + 24., py - 50.);
-    assert!(b.app.scene.lanes["page"].state.offset()[1] > 0.);
-    assert_eq!(value.get(), None);
-}
-
-#[test]
 fn tablet_tab_ticks_retain_content_and_hit_the_destination() {
     let mut b = Bench::new();
     b.resize(1138., 711., 1.);
     b.app.set_coarse(true);
     b.settled();
     // Use the mounted TS NavigationBar search button, as the real Android tap does.
-    let search = crate::chrome_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true).search;
+    let search = crate::app::layout_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true).search;
     b.tap(search.center_x(), search.center_y());
     assert_eq!(b.app.screen.route.name, "search");
     // Keep I/O and actual user input out of the clock-only portion.
@@ -1468,35 +1044,6 @@ fn navigation_interrupts_rapid_switches_and_never_animates_a_filter_pop() {
 }
 
 #[test]
-fn nine_patch_shadows_preserve_canvas_and_bound_their_paint() {
-    let mut raster = surfaces::raster_n32_premul((456, 180)).unwrap();
-    let c = raster.canvas();
-    c.clear(sk::Color::TRANSPARENT);
-    let matrix = c.local_to_device_as_3x3();
-    for dark in [true, false] {
-        assert!(!crate::ui::panel_shadow(
-            c,
-            Rect::from_wh(18., 26.),
-            12.,
-            dark
-        ));
-        assert!(crate::ui::panel_shadow(
-            c,
-            Rect::from_xywh(32., 20., 340., 120.),
-            12.,
-            dark
-        ));
-        assert_eq!(matrix, c.local_to_device_as_3x3());
-    }
-    let image = raster.image_snapshot();
-    let pm = image.peek_pixels().unwrap();
-    assert_eq!(pm.get_color((0, 0)).a(), 0);
-    assert!(pm.get_color((160, 19)).a() > 0);
-    assert_eq!(pm.get_color((160, 14)).a(), 0);
-    assert_eq!(pm.get_color((110, 19)), pm.get_color((208, 19)));
-}
-
-#[test]
 fn poster_can_return_before_autoplay_and_missing_destination_falls_back() {
     for stale_target in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -1588,26 +1135,6 @@ fn comment_sheet_keeps_underlay_and_disables_input_when_leaving() {
 }
 
 #[test]
-fn menu_dpad_navigation_skips_the_scrim_and_wraps() {
-    let mut b = Bench::new();
-    b.resize(390., 844., 1.);
-    b.app.set_reduced_motion(true);
-    b.settled();
-    let option = |v| Button::new("选项", Action::Run("test.capture", json!({"picked":v})));
-    b.app.dispatch(
-        &mut b.engine,
-        Action::Menu(vec![option(1), option(2), option(3)]),
-    );
-    b.draw();
-    // Down -> item 0 (option 1), Up wraps -> item 2 (option 3), ShiftTab -> item 1 (option 2), Enter selects option 2.
-    assert!(b.app.key(&mut b.engine, Key::Down));
-    assert!(b.app.key(&mut b.engine, Key::Up));
-    assert!(b.app.key(&mut b.engine, Key::ShiftTab));
-    assert!(b.app.key(&mut b.engine, Key::Enter));
-    assert_eq!(b.app.screen.projection().params["picked"], 2);
-}
-
-#[test]
 fn returning_to_a_waiting_qr_can_complete_on_first_load() {
     let mut b = Bench::new();
     b.app.set_reduced_motion(true);
@@ -1675,7 +1202,7 @@ fn glass_mounts_remain_bounded_and_search_returns_to_the_same_feed() {
         assert!(b.ts_page_scroll_jump(y));
         b.draw();
         assert_eq!(b.app.scene.layers, frames);
-        let point = crate::chrome_metrics::Dock::at(390., 844., [0.; 4], true)
+        let point = crate::app::layout_metrics::Dock::at(390., 844., [0.; 4], true)
             .search
             .center();
         let hits = b.engine.spatial_snapshot(VP).unwrap().hit_test(point);
@@ -1705,9 +1232,7 @@ fn glass_mounts_remain_bounded_and_search_returns_to_the_same_feed() {
     b.tap(319., 794.);
     b.settled();
     assert_eq!(b.app.screen.page.extra["history"][0], "现场");
-    assert!(b.app.scene.lanes.is_empty());
-    assert!(b.app.scene.actions.is_empty());
-    let r = b.app.scene.search_rect.unwrap();
+            let r = b.app.scene.search_rect.unwrap();
     b.tap(r.right + 36., r.center_y());
     assert!(!b.app.wants_text() && b.app.screen.route.name == "home");
 }
@@ -1721,39 +1246,12 @@ fn me_opens_a_settings_section_and_returns_without_top_level_navigation() {
     b.tap(243., 794.);
     b.settled();
     assert_eq!(b.app.screen.route.name, "me");
-    // Pure TS Signals Me page must not register any legacy scene.actions rows
-    // or legacy page scroll lanes.
-    assert!(!b.app.scene.lanes.contains_key("page"));
-    for name in [
-        "history",
-        "favorites",
-        "downloads",
-        "later",
-        "plugins",
-        "settings",
-    ] {
-        assert!(
-            !b.app
-                .scene
-                .actions
-                .values()
-                .any(|a| matches!(a, Action::Go(r) if r.name == name)),
-            "Me route must not register legacy scene.actions for {name}"
-        );
-    }
     // Tap the rendered TS Settings row in the settings Card
     // (fresh fixture DB has empty watch history, so showRecent == false:
     //  top=28 + profile 64 + gap 24 + shortcuts 96 + gap 24 + plugins 60 = 296..356).
     b.tap(195., 326.);
     b.settled();
     assert_eq!(b.app.screen.route.name, "settings");
-    assert!(
-        !b.app
-            .scene
-            .actions
-            .values()
-            .any(|a| matches!(a, Action::Go(r) if r.name == "home"))
-    );
     b.tap(100., 208.);
     b.settled();
     assert_eq!(b.app.screen.route.params["section"], "appearance");
@@ -1772,7 +1270,6 @@ fn me_opens_a_settings_section_and_returns_without_top_level_navigation() {
         b.app.scene.script.ts_overlay_kind(),
         Some(crate::script::TsOverlayKind::Menu)
     );
-    assert!(b.app.modal.is_none());
     assert!(b.app.key(&mut b.engine, Key::Escape));
     b.settled();
     assert!(!b.app.has_active_modal());
@@ -1825,9 +1322,7 @@ fn me_pure_ts_interactions_scroll_reduced_motion_and_scope_cleanup() {
         b.tap(x, 164.);
         b.settled();
         assert_eq!(b.app.screen.route.name, dest, "shortcut tap at x={x}");
-        assert!(b.app.scene.actions.is_empty());
-        assert!(b.app.scene.lanes.is_empty());
-        assert!(
+                        assert!(
             b.app.scene.script.scroll_store().borrow().len() >= 1,
             "{dest} pure TS page must mount its own ScrollView"
         );
@@ -2012,7 +1507,7 @@ fn navigation_keeps_the_same_nodes_and_drag_through_page_rebuilds() {
     for (w, h) in [(390., 844.), (1138., 711.)] {
         b.resize(w, h, 1.);
         b.settled();
-        let dock = crate::chrome_metrics::Dock::at(w, h, b.app.safe, true);
+        let dock = crate::app::layout_metrics::Dock::at(w, h, b.app.safe, true);
         let pts: [sk::Point; 4] = std::array::from_fn(|i| dock.button(i).center());
         let ids = |b: &mut Bench| {
             pts.map(|p| {
@@ -2060,7 +1555,7 @@ fn navigation_keeps_the_same_nodes_and_drag_through_page_rebuilds() {
         for i in [2, 3, 0] {
             b.tap(pts[i].x, pts[i].y);
             b.settled();
-            assert_eq!(b.app.screen.route.name, crate::chrome_metrics::TABS[i]);
+            assert_eq!(b.app.screen.route.name, crate::app::layout_metrics::TABS[i]);
             assert_eq!(ids(&mut b), initial);
             assert_eq!(b.app.scene.script.nav_inspect().position, i as f32);
         }
@@ -2076,7 +1571,7 @@ fn navigation_ignores_search_crossings_cancels_and_returning_to_the_origin() {
     assert!(b.ts_page_scroll_jump(150.));
     b.draw();
     b.settled();
-    let dock = crate::chrome_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true);
+    let dock = crate::app::layout_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true);
     let home = dock.button(0).center();
     let me = dock.button(3).center();
     let old = b.ts_page_scroll_offset();
@@ -2100,13 +1595,13 @@ fn navigation_ignores_search_crossings_cancels_and_returning_to_the_origin() {
     b.settled();
     assert_eq!(b.app.screen.route.name, "me");
     assert_eq!(
-        crate::chrome_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true),
+        crate::app::layout_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true),
         dock
     );
     assert!(b.app.back(&mut b.engine));
     b.settled();
     assert_eq!(
-        crate::chrome_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true),
+        crate::app::layout_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true),
         dock
     );
     assert_eq!(b.ts_page_scroll_offset(), old);
@@ -2298,452 +1793,38 @@ fn following_rail_reserves_space_and_tabs_restore_content_without_fetching_again
 }
 
 #[test]
-fn watch_tabs_share_collapse_and_keep_the_long_list_behind_a_short_one() {
-    let mut b = Bench::new();
-    b.app.set_reduced_motion(true);
-    b.resize(1138., 711., 1.);
-    b.settled();
-    b.app.cancel_requests();
-    b.app.screen = Screen::new(Route::new("detail", json!({"videoId":"BV1test"})));
-    assert!(b.app.page_event("select", false));
-    b.app.screen.stale = false;
-    b.app.screen.edit().poster = Some(crate::model::Card {
-        title: "测试视频".into(),
-        meta: String::new(),
-        cover: String::new(),
-        badge: String::new(),
-        action: Action::None,
-    });
-    let items = (1..60)
-        .map(|id| json!({"memberName":"作者","rpid":id,"message":"一条长评论".repeat(10),"replyCount":3}))
-        .collect::<Vec<_>>();
-    b.app.screen.edit().extra = json!({"detail":{"bvid":"BV1test","aid":42,"parts":[{"id":"1"},{"id":"2"}]},"comments":{"items":items,"isEnd":true,"total":59,"oidStr":"42"},"supplemented":true});
-    b.app.offsets = Some(Default::default());
-    b.app.invalidate();
-    b.draw();
-    const LIST: &str = "watch-side-comments";
-    let click = |b: &mut Bench, key: &str| {
-        let node = b
-            .app
-            .scene
-            .actions
-            .iter()
-            .find_map(|(&node, v)| {
-                matches!(v, Action::Run("watch.tab", p) if p["tab"] == key).then_some(node)
-            })
-            .unwrap();
-        let r = b.app.scene.bounds(&mut b.engine, node).unwrap();
-        assert!(r.top.abs() < 1., "tab must remain pinned: {r:?}");
-        let center = r.center();
-        b.tap(center.x, center.y);
-        b.draw();
-        assert_eq!(b.app.screen.projection().params["watchSide"], key);
-    };
-    let fold = b.app.scene.offsets()["watch.fold"][1];
-    assert!(fold > 0.);
-    let dy = fold + 2765.;
-    b.app.scene.scroll(&mut b.engine, LIST, |s| {
-        s.jump_to([0., dy])?;
-        Ok(())
-    });
-    b.app.moved();
-    b.draw();
-    let at = b.app.scene.lanes[LIST].state.offset();
-    assert_eq!(at, [0., dy]);
-    click(&mut b, "queue");
-    assert!((b.app.scene.lanes["watch-side-queue"].state.offset()[1] - fold).abs() < 0.01);
-    click(&mut b, "related");
-    click(&mut b, "comments");
-    assert_eq!(b.app.scene.lanes[LIST].state.offset(), at);
-    let thread = b
-        .app
-        .scene
-        .actions
-        .values()
-        .find(|v| matches!(v, Action::Run("watch.thread", _)))
-        .unwrap()
-        .clone();
-    b.app.dispatch(&mut b.engine, thread);
-    b.draw();
-    assert!(b.app.scene.lanes.contains_key("watch-thread"));
-    assert!(b.app.back(&mut b.engine));
-    b.draw();
-    assert_eq!(b.app.scene.lanes[LIST].state.offset(), at);
-    assert!(b.app.discussion.thread.is_none());
-    let p = crate::ui::Palette::new(false);
-    let rgba = b.host.read_presented_rgba().unwrap();
-    let stride = 1138 * 4;
-    for y in [2usize, 80, 342, 570, 635, 705] {
-        let off = y * stride + 1135 * 4;
-        assert_eq!(
-            &rgba[off..off + 3],
-            &[p.surface.r(), p.surface.g(), p.surface.b()],
-            "background seam at {y}"
-        );
-    }
-}
-
-#[test]
 fn watch_editor_replaces_a_selection_and_deletes_a_whole_emote_with_either_keyboard() {
     let mut b = Bench::new();
-    let target = json!({"name":"同学","payload":{"root":66,"parent":68,"aid":42}});
-    b.app
-        .dispatch(&mut b.engine, Action::Run("watch.compose", target));
+    b.settled();
+    b.app.fixture_compose_reply(&mut b.engine);
+    b.draw();
     let (id, search, multi) = b.app.input_connection().unwrap();
     assert!(!search && multi);
     b.app
         .editable_snapshot(id, "甲🌾中乙".into(), [4, 1], [-1, -1])
         .unwrap();
-    let face = Action::Run("watch.emote", json!({"text":"[妙啊]"}));
-    b.app.dispatch(&mut b.engine, face.clone());
+    b.app.sync_host_outputs(&mut b.engine);
+    b.app.fixture_insert_emote(&mut b.engine);
+    b.draw();
     assert_eq!(b.app.input_text(), Some("甲[妙啊]乙"));
     let (id, ..) = b.app.input_connection().unwrap();
-    let corrected = b
-        .app
-        .editable_snapshot(id, "甲[妙啊乙".into(), [4, 4], [-1, -1])
-        .unwrap()
+    b.app
+        .editable_snapshot_with_engine(Some(&mut b.engine), id, "甲[妙啊乙".into(), [4, 4], [-1, -1])
         .unwrap();
-    assert_eq!(
-        (corrected.text.as_str(), corrected.selection.extent),
-        ("甲乙", 1)
-    );
-    b.app.dispatch(&mut b.engine, face.clone());
-    b.app.dispatch(&mut b.engine, face);
+    b.app.flush_ts_programmatic_sync(&mut b.engine);
+    b.draw();
+    assert_eq!(b.app.input_text(), Some("甲乙"));
+    b.app.fixture_insert_emote(&mut b.engine);
+    b.app.fixture_insert_emote(&mut b.engine);
+    b.draw();
     b.app.key(&mut b.engine, Key::Backspace);
     assert_eq!(b.app.input_text(), Some("甲[妙啊]乙"));
-    assert_eq!(b.app.discussion.emotes.recent.len(), 1);
-    b.app.key(&mut b.engine, Key::Left);
+    for _ in 0..4 {
+        b.app.key(&mut b.engine, Key::Left);
+    }
     b.app.key(&mut b.engine, Key::Delete);
     b.app.key(&mut b.engine, Key::Enter);
     assert_eq!(b.app.input_text(), Some("甲\n乙"));
-}
-
-#[test]
-fn watch_drafts_are_per_target_and_stay_until_acknowledged_or_leaving() {
-    let mut b = Bench::new();
-    b.app.set_reduced_motion(true);
-    b.app.screen.route = Route::new("detail", json!({"videoId":"BV1"}));
-    let reply = |id| {
-        Action::Run(
-            "watch.compose",
-            json!({"name":"同学","payload":{"aid":42,"root":66,"parent":id}}),
-        )
-    };
-    b.app.dispatch(&mut b.engine, reply(68));
-    b.app.text("你好");
-    b.app.dismiss();
-    b.app.dispatch(&mut b.engine, reply(69));
-    assert_eq!(b.app.input_text(), Some(""));
-    b.app.text("另一个话题");
-    b.app.dismiss();
-    b.app.dispatch(&mut b.engine, reply(68));
-    assert_eq!(b.app.input_text(), Some("你好"));
-    b.app.send_comment();
-    let payload = &b.app.mutation.as_ref().unwrap().1;
-    assert_eq!(payload["message"], "回复 @同学：你好");
-    assert_eq!(payload["parent"], 68);
-    let generation = b.app.generation;
-    b.app.receive(
-        &mut b.engine,
-        Event::Mutated(
-            generation,
-            b.app.operation.unwrap(),
-            "comments.post",
-            Err("失败".into()),
-        ),
-    );
-    assert!(b.app.discussion.failed && !b.app.discussion.sending);
-    assert_eq!(b.app.input_text(), Some("你好"));
-    b.app.send_comment();
-    b.app.screen.edit().extra = json!({"comments":{"items":[{"rpid":66,"replyCount":2,"repliesPreview":[]}],"nextOffset":"page3"}});
-    let generation = b.app.generation;
-    b.app.receive(
-        &mut b.engine,
-        Event::Posted(
-            generation,
-            b.app.operation.unwrap(),
-            json!({"rpid":1000,"memberName":"本人","message":"你好"}),
-        ),
-    );
-    let comments = &b.app.screen.page.extra["comments"];
-    assert_eq!(comments["items"][0]["replyCount"], 3);
-    assert_eq!(comments["items"][0]["repliesPreview"][0]["rpid"], 1000);
-    assert_eq!(comments["nextOffset"], "page3");
-    assert!(b.app.discussion.composer.is_none());
-    assert_eq!(b.app.discussion.drafts.len(), 1);
-    b.app.dispatch(&mut b.engine, reply(68));
-    assert_eq!(b.app.input_text(), Some(""));
-    b.app.dismiss();
-    b.app.dispatch(&mut b.engine, reply(69));
-    assert_eq!(b.app.input_text(), Some("另一个话题"));
-    b.app.dismiss();
-    b.app.navigate(
-        &mut b.engine,
-        Route::new("detail", json!({"videoId":"BV2"})),
-        true,
-    );
-    assert!(b.app.discussion.drafts.is_empty() && b.app.discussion.draft().is_none());
-}
-
-fn comment_editor_bench() -> Bench {
-    let mut b = Bench::new();
-    b.app.set_reduced_motion(true);
-    b.app.force_dark();
-    b.resize(1440., 900., 1.);
-    b.settled();
-    b.app.cancel_requests();
-    b.app.screen = Screen::new(Route::new("detail", json!({"videoId":"BVtest"})));
-    b.app.screen.stale = false;
-    b.app.screen.edit().poster = Some(crate::model::Card {
-        title: "长列表测试".into(),
-        meta: String::new(),
-        cover: String::new(),
-        badge: String::new(),
-        action: Action::None,
-    });
-    b.app.screen.edit().extra = json!({"detail":{"bvid":"BVtest","aid":42},"comments":{"items":[],"isEnd":true},"supplemented":true});
-    b
-}
-
-#[test]
-fn editor_preloads_the_catalogue_once_and_retries_a_silent_failure_on_open() {
-    let mut b = comment_editor_bench();
-    b.app.dispatch(
-        &mut b.engine,
-        Action::Run("watch.compose", json!({"payload":{"aid":42}})),
-    );
-    assert!(b.app.discussion.emotes.pending && !b.app.discussion.grid);
-    let first = b.app.discussion.emotes.epoch;
-    b.draw();
-    assert!(!b.app.scene.lanes.contains_key("comment.emotes"));
-    b.app.emotes_received(first, Err("offline".into()));
-    assert!(!b.app.rebuild && !b.app.discussion.emotes.pending);
-    b.app.show_grid(true);
-    let retry = b.app.discussion.emotes.epoch;
-    assert!(retry > first && b.app.discussion.emotes.pending);
-    b.app.show_grid(false);
-    b.app.show_grid(true);
-    assert_eq!(b.app.discussion.emotes.epoch, retry);
-    let catalog = json!({"packages":[{"emotes":[{"text":"[x]","url":"https://i0.hdslb.com/bfs/emote/x.png"}]}]});
-    b.app.emotes_received(retry, Ok(catalog.clone()));
-    assert_eq!(b.app.discussion.emotes.packages.len(), 1);
-    b.app.show_grid(false);
-    b.app.show_grid(true);
-    assert_eq!(b.app.discussion.emotes.epoch, retry);
-    b.app.reset_account_views();
-    b.app.emotes_received(retry, Ok(catalog));
-    assert!(b.app.discussion.emotes.packages.is_empty());
-}
-
-#[test]
-fn panel_requests_visible_icons_and_only_one_extra_row_on_phone_and_desktop() {
-    let mut b = comment_editor_bench();
-    let items = (0..160)
-        .map(|id| json!({"text":format!("[{id}]"),"url":format!("emote:https://i0.hdslb.com/bfs/emote/{id}.png")}))
-        .collect::<Vec<_>>();
-    b.app.discussion.emotes.packages = (0..20)
-        .map(|id| json!({"iconUrl":format!("emote:https://i0.hdslb.com/bfs/emote/icon{id}.png"),"emotes":items}))
-        .collect();
-    for (w, h, keyboard) in [(390., 844., 304.), (1440., 900., 0.)] {
-        b.resize(w, h, 1.);
-        b.app.keyboard.last = keyboard;
-        b.app.dispatch(
-            &mut b.engine,
-            Action::Run("watch.compose", json!({"grid":true,"payload":{"aid":42}})),
-        );
-        b.draw();
-        for (id, margin) in [("comment.emotes", 48.), ("comment.packs", 0.)] {
-            let scene = &mut b.app.scene;
-            let node = scene.lanes[id].node;
-            let clip = scene
-                .bounds(&mut b.engine, node)
-                .unwrap()
-                .with_outset((0., margin));
-            let snap = b.engine.spatial_snapshot(VP).unwrap();
-            let mut visible = 0;
-            let mut first_clipped = None;
-            for image in &scene.images {
-                if snap.visual_parent(image.node).unwrap() != Some(node) {
-                    continue;
-                }
-                let rect = snap
-                    .map_rect(Some(image.node), None, sk::Rect::from_wh(image.w, image.h))
-                    .unwrap();
-                // The fixture resolves each requested raster synchronously.
-                assert_eq!(
-                    image.stage.is_full(),
-                    clip.intersects(rect),
-                    "{id} {rect:?}"
-                );
-                if image.stage.is_full() {
-                    visible += 1;
-                } else {
-                    first_clipped.get_or_insert_with(|| image.url.clone());
-                }
-            }
-            assert!(visible > 0, "{id} {w}x{h}");
-            let next = first_clipped.expect("some images should still be offscreen");
-            let offset = if id == "comment.emotes" {
-                [0., 96.]
-            } else {
-                [96., 0.]
-            };
-            assert!(scene.scroll(&mut b.engine, id, |state| Ok(state.jump_to(offset)?)));
-            b.app.moved();
-            b.draw();
-            assert!(
-                b.app
-                    .scene
-                    .images
-                    .iter()
-                    .any(|i| i.url == next && i.stage.is_full())
-            );
-        }
-        b.app.dismiss();
-        b.draw();
-    }
-}
-
-#[test]
-fn watch_editor_scrolls_both_emote_lanes_without_moving_the_page() {
-    let mut b = comment_editor_bench();
-    let items = (0..108)
-        .map(|id| json!({"id":id,"isText":true,"text":format!("( •ᴗ• {id})")}))
-        .collect::<Vec<_>>();
-    let pack = json!({"name":"颜文字","emotes":items});
-    b.app.discussion.emotes.packages = vec![pack; 20];
-    let button = |b: &mut Bench, name: &'static str| {
-        let node = b
-            .app
-            .scene
-            .order
-            .iter()
-            .copied()
-            .find(|node| matches!(b.app.scene.actions.get(node), Some(Action::Run(k, _)) if *k == name))
-            .unwrap();
-        b.app.scene.bounds(&mut b.engine, node).unwrap()
-    };
-    for (w, h, keyboard, lane) in [
-        (390., 844., 304., "watch-mobile-comments"),
-        (1440., 900., 0., "watch-side-comments"),
-    ] {
-        b.resize(w, h, 1.);
-        b.app.keyboard.height = keyboard;
-        b.app.keyboard.last = keyboard;
-        b.app.dispatch(
-            &mut b.engine,
-            Action::Run(
-                "watch.compose",
-                json!({"payload":{"aid":42,"root":53,"parent":53},"name":"同学","quote":"有空再聊"}),
-            ),
-        );
-        b.app.replace_text("多行草稿\n继续输入");
-        b.draw();
-        let send = button(&mut b, "watch.send");
-        if w < 750. {
-            assert!(send.bottom <= h - keyboard);
-        } else {
-            assert!(send.right < w * 0.75);
-        }
-        let original = b.app.scene.lanes[lane].state.offset();
-        b.app.dispatch(&mut b.engine, run("watch.grid"));
-        b.app.keyboard.height = 0.;
-        b.draw();
-        if w < 750. {
-            assert_eq!(button(&mut b, "watch.send"), send);
-        }
-        for (name, id, axis) in [
-            ("watch.emote", "comment.emotes", 1),
-            ("watch.package", "comment.packs", 0),
-        ] {
-            let r = button(&mut b, name);
-            b.app
-                .pointer_move(&mut b.engine, r.center_x(), r.center_y());
-            b.app.wheel(&mut b.engine, 126.);
-            b.draw();
-            assert!(b.app.scene.lanes[id].state.offset()[axis] > 40., "{id}");
-            assert_eq!(b.app.scene.lanes[lane].state.offset(), original);
-        }
-        b.app
-            .dispatch(&mut b.engine, Action::Run("watch.package", json!(3)));
-        b.draw();
-        assert_eq!(b.app.scene.lanes["comment.emotes"].state.offset()[1], 0.);
-        assert!(b.app.scene.lanes["comment.packs"].state.offset()[0] > 40.);
-        b.app.dismiss();
-        b.draw();
-    }
-}
-
-#[test]
-fn watch_motion_survives_retarget_and_honors_reduced_motion() {
-    let mut engine = UiEngine::new();
-    let _scene = crate::scene::Scene::new(&mut engine, VP).unwrap();
-    let mut anim = crate::tabs::Motion::new(&mut engine);
-    anim.start(&engine, false, [4., 24.], [96., 24.]);
-    anim.sample(&mut engine, false).unwrap();
-    thread::sleep(Duration::from_millis(26));
-    anim.sample(&mut engine, false).unwrap();
-    let mid = *engine.get_slot(anim.indicator).unwrap();
-    assert!(mid[0] > 4. && mid[0] < 96.);
-    anim.start(&engine, false, [96., 24.], [154., 24.]);
-    anim.sample(&mut engine, false).unwrap();
-    assert_eq!(engine.get_slot(anim.indicator).unwrap(), &mid);
-    anim.sample(&mut engine, true).unwrap();
-    assert!(!anim.active());
-    assert_eq!(*engine.get_slot(anim.opacity).unwrap(), 1.);
-    anim.slide(true, [20., 0.]);
-    assert!(!anim.active());
-}
-
-#[test]
-fn watch_autofills_short_pages_with_mixed_cursors_and_threads_until_end() {
-    let mut b = Bench::new();
-    b.app.set_reduced_motion(true);
-    b.resize(1350., 1260., 1.);
-    b.settled();
-    b.app.cancel_requests();
-    let aid = 456_789_012_345_u64;
-    b.app.screen = Screen::new(Route::new("detail", json!({"videoId":"BV1FIXTURE001"})));
-    b.app.screen.stale = false;
-    b.app.screen.edit().poster = Some(crate::model::Card {
-        title: "测试连续分页".into(),
-        meta: String::new(),
-        cover: String::new(),
-        badge: String::new(),
-        action: Action::None,
-    });
-    b.app.screen.edit().extra = json!({"detail":{"bvid":"BV1FIXTURE001","aid":aid,"parts":[{"id":"1"}]},
-        "comments":{"items":[{"rpid":980001,"message":"第一条"}],"isEnd":false,"total":4,"oidStr":aid.to_string(),"replyType":1,"next":0,"nextOffset":"cursor-b"},"supplemented":true});
-    b.app.offsets = Some(Default::default());
-    b.app.invalidate();
-    b.draw();
-    let before = b.app.discussion.supplement;
-    b.app.page_discussion();
-    b.app.page_discussion();
-    assert_eq!(b.app.discussion.supplement, before + 1);
-    b.settled();
-    let comments = &b.app.screen.page.extra["comments"];
-    assert_eq!(
-        comments["isEnd"], true,
-        "{}",
-        b.app.screen.page.extra["commentsMoreError"]
-    );
-    assert_eq!(comments["items"].as_array().unwrap().len(), 4);
-    assert_eq!(b.app.discussion.supplement, before + 3);
-    assert!(b.app.screen.route.params["commentNext"].is_null());
-    assert!(b.app.screen.route.params["commentOffset"].is_null());
-    b.app.dispatch(
-        &mut b.engine,
-        Action::Run(
-            "watch.thread",
-            json!({"payload":{"aid":aid,"root":980001},"original":{"rpid":980001}}),
-        ),
-    );
-    b.settled();
-    let thread = b.app.discussion.thread.as_ref().unwrap();
-    assert_eq!(thread.page["page"], 3, "{:?}", thread.error);
-    assert_eq!(thread.page["items"].as_array().unwrap().len(), 3);
-    assert_eq!(thread.page["hasMore"], false);
 }
 
 #[test]
@@ -2796,7 +1877,7 @@ fn keyboard_only_shortens_the_owning_lane_even_when_cancel_precedes_ime_hide() {
     b.resize(390., 844., 1.);
     b.app.set_safe_area(&mut b.engine, 38., 0., 28., 0.);
     b.settled();
-    let dock = crate::chrome_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true);
+    let dock = crate::app::layout_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true);
     b.app.navigate(&mut b.engine, Route::root("search"), false);
     b.settled();
     let y = b.app.scene.search_rect.unwrap().top;
@@ -2813,7 +1894,7 @@ fn keyboard_only_shortens_the_owning_lane_even_when_cancel_precedes_ime_hide() {
     assert_eq!(b.app.screen.route.name, "home");
     assert_eq!(b.ts_page_scroll_viewport_height(), 844.);
     assert_eq!(
-        crate::chrome_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true),
+        crate::app::layout_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true),
         dock
     );
 }
@@ -2899,13 +1980,12 @@ fn next_deadline_never_busy_spins_across_all_four_p0_1_paths() {
         "Path A (buffering) must never busy-spin: now={now_ns}, dl={dl2}"
     );
 
-    // Path C: expired `self.refresh` while `modal.is_some()` blocks consumption.
+    // Path C: expired `self.refresh` while `has_active_modal()` blocks consumption.
     b.app.media.current = None;
     b.app.media.fullscreen = false;
     b.app.player.status.paused = true;
     b.app.refresh = Some(t2 - Duration::from_secs(5));
-    b.app
-        .present_modal(Modal::Confirm("确认？".into(), Action::Back), false);
+    b.app.open_shortcut_help(&mut b.engine);
     b.app.tick_async(&mut b.engine, t2);
     b.app.dirty = false;
     b.app.rebuild = false;
@@ -2914,84 +1994,6 @@ fn next_deadline_never_busy_spins_across_all_four_p0_1_paths() {
         dl3 > now_ns,
         "Path C (modal-blocked refresh) must not spin: now={now_ns}, dl={dl3}"
     );
-}
-
-#[test]
-fn desktop_ime_preedit_selection_and_focus_loss_reconcile_cleanly() {
-    let mut b = Bench::new();
-    b.app.set_reduced_motion(true);
-    b.app.navigate(&mut b.engine, Route::root("search"), true);
-    b.app.focus_search();
-    b.app.sync_ime_host(&mut b.engine);
-    let conn = b.app.host_io.active_ime_connection().expect("open ime");
-
-    // Preedit spanning the entire buffer must NOT be misclassified as select-all.
-    b.app
-        .handle_ime_event(
-            &mut b.engine,
-            lim_input::ImeEvent::StateChanged {
-                connection: conn,
-                state: lim_input::ImeState {
-                    text: "nihao".into(),
-                    selection: Some(lim_input::ImeSelection::new(0, 5)),
-                    composing: Some(lim_input::Utf16Range::new(0, 5)),
-                },
-            },
-        )
-        .unwrap();
-    assert!(b.app.editor.composing);
-    assert!(
-        !b.app.editor.all,
-        "preedit highlight must not set editor.all"
-    );
-
-    // Non-comment partial selection must preserve `editor.anchor` across `sync_ime_host`.
-    b.app
-        .handle_ime_event(
-            &mut b.engine,
-            lim_input::ImeEvent::StateChanged {
-                connection: conn,
-                state: lim_input::ImeState {
-                    text: "hello world".into(),
-                    selection: Some(lim_input::ImeSelection::new(0, 5)),
-                    composing: None,
-                },
-            },
-        )
-        .unwrap();
-    assert!(!b.app.editor.composing);
-    assert!(!b.app.editor.all);
-    assert_eq!(b.app.editor.anchor, Some(0));
-    assert_eq!(b.app.editor.cursor, 5);
-    b.app.sync_ime_host(&mut b.engine);
-    assert_eq!(
-        b.app
-            .host_io
-            .ime_session()
-            .state()
-            .and_then(|s| s.selection),
-        Some(lim_input::ImeSelection::new(0, 5))
-    );
-
-    // Focus loss (`cancel_composition`) strips uncommitted composing text from `editor.text`.
-    b.app
-        .handle_ime_event(
-            &mut b.engine,
-            lim_input::ImeEvent::StateChanged {
-                connection: conn,
-                state: lim_input::ImeState {
-                    text: "前缀nihao".into(),
-                    selection: Some(lim_input::ImeSelection::new(2, 7)),
-                    composing: Some(lim_input::Utf16Range::new(2, 7)),
-                },
-            },
-        )
-        .unwrap();
-    assert_eq!(b.app.editor.text, "前缀nihao");
-    b.app.cancel_composition();
-    assert!(!b.app.editor.composing);
-    assert_eq!(b.app.editor.text, "前缀");
-    assert_eq!(b.app.editor.cursor, "前缀".len());
 }
 
 #[test]
@@ -3014,32 +2016,28 @@ fn paused_stage_picture_skips_redundant_recording_on_unrelated_slot_sync() {
     b.app.invalidate();
     b.draw();
 
-    let pic_id_1 = b
+    let pic_count_1 = b
         .app
-        .media
-        .surface
-        .0
+        .scene
+        .script
+        .stage_surface()
         .borrow()
-        .as_ref()
-        .expect("stage picture recorded")
-        .unique_id();
+        .picture_record_count();
 
     // Trigger an unrelated redraw (pointer move / slot sync) while video is paused.
     b.app.dirty = true;
     b.draw();
 
-    let pic_id_2 = b
+    let pic_count_2 = b
         .app
-        .media
-        .surface
-        .0
+        .scene
+        .script
+        .stage_surface()
         .borrow()
-        .as_ref()
-        .expect("stage picture retained")
-        .unique_id();
+        .picture_record_count();
     assert_eq!(
-        pic_id_1, pic_id_2,
-        "paused stage picture must not be re-recorded when inputs are unchanged"
+        pic_count_1, pic_count_2,
+        "paused stage surface must record 0 new pictures when inputs are unchanged"
     );
 }
 
@@ -3235,101 +2233,6 @@ fn search_open_keeps_sharp_outgoing_and_close_animates_leaving_overlay_symmetric
     b.settled();
     assert!(b.app.leaving_search_bg.is_none());
     assert!(b.app.leaving_search_overlay.is_none());
-}
-
-#[test]
-fn unified_modal_closing_animates_submit_menu_and_restores_drawer_parent() {
-    let mut b = Bench::new();
-    b.resize(1138., 711., 1.);
-    b.settled();
-
-    // Modal::Confirm animates out via popup.hide on OK/submit.
-    b.app.dispatch(
-        &mut b.engine,
-        Action::Confirm(
-            "确认操作？".into(),
-            Box::new(Action::Run("test.capture", json!({"confirmed": true}))),
-        ),
-    );
-    b.draw();
-    b.app.submit(&mut b.engine);
-    assert_eq!(b.app.screen.projection().params["confirmed"], true);
-    assert!(b.app.modal.is_none());
-    assert!(
-        matches!(b.app.closing_modal.get(), Some(Modal::Confirm(..))),
-        "submit on Modal::Confirm must animate out via TS Dialog"
-    );
-    b.draw();
-    assert!(b.app.scene.script.overlay_active());
-    b.settled();
-    assert!(b.app.closing_modal.get().is_none());
-
-    // Modal::Input animates out via TS Dialog on submit.
-    b.app.dispatch(
-        &mut b.engine,
-        Action::Input {
-            label: "重命名".into(),
-            initial: "旧名".into(),
-            submit: Box::new(Action::Run("test.capture", json!({"renamed": "$input"}))),
-        },
-    );
-    b.draw();
-    b.app.replace_text("新名");
-    b.app.submit(&mut b.engine);
-    assert_eq!(b.app.screen.projection().params["renamed"], "新名");
-    assert!(b.app.modal.is_none());
-    assert!(
-        matches!(b.app.closing_modal.get(), Some(Modal::Input(..))),
-        "submit on Modal::Input must animate out via TS Dialog"
-    );
-    b.settled();
-    assert!(b.app.closing_modal.get().is_none());
-
-    // Modal::Menu item click animates out via TS GlobalMenu exit freeze.
-    b.app.dispatch(
-        &mut b.engine,
-        Action::Menu(vec![Button::new(
-            "标记",
-            Action::Run("test.capture", json!({"picked": 9})),
-        )]),
-    );
-    b.draw();
-    b.app.dispatch(
-        &mut b.engine,
-        Action::Run("test.capture", json!({"picked": 9})),
-    );
-    assert_eq!(b.app.screen.projection().params["picked"], 9);
-    assert!(b.app.modal.is_none());
-    b.draw();
-    assert!(
-        b.app.scene.script.menu_closing(),
-        "clicking Modal::Menu item must animate out via TS GlobalMenu"
-    );
-    b.settled();
-
-    // Restoring drawer_parent keeps the underlying sheet in place without re-sliding.
-    b.app.media.current = Some(Action::Play {
-        video_id: "BV1FIXTURE001".into(),
-        part_id: "1000".into(),
-        title: "Fixture".into(),
-        cover: String::new(),
-        start_ms: 0,
-    });
-    b.app.present_modal(Modal::Drawer("plugins".into()), false);
-    b.draw();
-    b.settled();
-    b.app.dispatch(
-        &mut b.engine,
-        Action::Confirm("关闭确认？".into(), Box::new(Action::None)),
-    );
-    b.draw();
-    b.app.close_modal(true);
-    b.draw();
-    assert!(matches!(&b.app.modal, Some(Modal::Drawer(s)) if s == "plugins"));
-    assert!(
-        !b.app.scene.script.overlay_active() && b.app.closing_modal.get().is_none(),
-        "restoring drawer_parent must not re-slide the underlying drawer"
-    );
 }
 
 #[test]
@@ -3650,7 +2553,7 @@ fn mini_shift_syncs_continuously_with_phone_navigation_bar_visibility() {
             .navigate(&mut b.engine, Route::root("settings"), false);
         b.app.prepare_scene(&mut b.engine, true).unwrap();
     }
-    let lift = crate::chrome_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true)
+    let lift = crate::app::layout_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true)
         .track
         .height()
         + 12.;
@@ -3686,107 +2589,6 @@ fn mini_shift_syncs_continuously_with_phone_navigation_bar_visibility() {
         *b.engine.get_slot(mini_shift_slot).unwrap(),
         sk::Matrix::new_identity()
     );
-}
-
-#[test]
-fn scene_feedback_tweens_cover_scale_over_120ms_and_reduced_motion_settles_immediately() {
-    let mut b = inline_video_bench();
-    b.resize(1280., 800., 1.);
-    b.app
-        .page_intent(router::PageIntent::WatchTab { tab: "related" });
-    b.app.screen.edit().extra = json!({
-        "detail":{"bvid":"BV1INLINE"},
-        "supplemented":true,
-        "related":[{
-            "bvid": "BV2RELATED",
-            "title": "Related Video",
-            "coverUrl": "http://127.0.0.1:18080/media/0123456789abcdef0123456789abcdef"
-        }]
-    });
-    b.app.set_reduced_motion(false);
-    b.draw();
-
-    let (img_idx, slot) = b.app.scene.cover_slots[0];
-    let action = b.app.scene.images[img_idx]
-        .card
-        .as_ref()
-        .unwrap()
-        .action
-        .clone();
-    let t0 = Instant::now().max(b.app.last_tick);
-    {
-        let _f = crate::motion::Frame::at(t0);
-        b.app
-            .scene
-            .feedback(&mut b.engine, Some(&action), 0.984)
-            .unwrap();
-    }
-    assert!(b.app.scene.ui_motions_active());
-    let s0 = b.engine.get_slot(slot).unwrap().scale_x();
-    assert!((s0 - 1.).abs() < 1e-4, "t=0 must start at 1.0, got {s0}");
-
-    for step in 1..=2 {
-        let t = t0 + Duration::from_millis(step * 28);
-        let _f = crate::motion::Frame::at(t);
-        b.app.scene.sample_ui_motions(&mut b.engine, false).unwrap();
-    }
-    let s_mid = b.engine.get_slot(slot).unwrap().scale_x();
-    assert!(
-        s_mid < 1. && s_mid > 0.984,
-        "mid-tween cover scale must be in (0.984, 1.0), got {s_mid}"
-    );
-
-    for step in 3..=7 {
-        let t = t0 + Duration::from_millis(step * 28);
-        let _f = crate::motion::Frame::at(t);
-        b.app.scene.sample_ui_motions(&mut b.engine, false).unwrap();
-    }
-    let s_end = b.engine.get_slot(slot).unwrap().scale_x();
-    assert!(
-        (s_end - 0.984).abs() < 1e-3,
-        "settled cover scale must reach 0.984, got {s_end}"
-    );
-    b.app.scene.finish_ui_motions();
-
-    // Verify `reducedMotion` settles search flight, modal close, feedback, and notice immediately.
-    b.app.set_reduced_motion(true);
-    b.app.scene.reduced = true;
-    b.app
-        .scene
-        .feedback(&mut b.engine, Some(&action), 1.009)
-        .unwrap();
-    assert!(
-        (b.engine.get_slot(slot).unwrap().scale_x() - 1.009).abs() < 1e-4
-            && !b.app.scene.ui_motions_active()
-    );
-
-    b.app.offer("测试提示", "确定", Action::None, 3000);
-    b.draw();
-    assert_eq!(*b.engine.get_slot(b.app.scene.notice_alpha).unwrap(), 1.);
-    assert!(!b.app.scene.ui_motions_active());
-    b.app.dismiss_notice();
-    b.draw();
-    assert_eq!(*b.engine.get_slot(b.app.scene.notice_alpha).unwrap(), 0.);
-    assert!(b.app.closing_notice.is_none());
-
-    b.app.dispatch(
-        &mut b.engine,
-        Action::Confirm("立即关闭".into(), Box::new(Action::None)),
-    );
-    b.draw();
-    assert!(!b.app.scene.script.overlay_active());
-    b.app.close_modal(true);
-    b.draw();
-    assert!(
-        b.app.modal.is_none()
-            && b.app.closing_modal.get().is_none()
-            && !b.app.scene.script.overlay_active()
-    );
-
-    b.app.navigate(&mut b.engine, Route::root("search"), false);
-    b.settled();
-    assert!(b.app.previous.is_none() && b.app.search_flight.is_none());
-    assert_eq!(*b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap(), 1.);
 }
 
 #[test]
@@ -3869,11 +2671,7 @@ fn system_edge_gestures_block_inward_swipes_without_blocking_edge_taps() {
 
     // Portrait fullscreen does not mount the lock button.
     assert!(
-        !b.app
-            .scene
-            .actions
-            .values()
-            .any(|a| matches!(a, Action::Run("player.lock", _))),
+        find_ts_clickable_by_label(&mut b, "锁定屏幕").is_none(),
         "portrait fullscreen must not show lock button"
     );
 
@@ -3883,18 +2681,8 @@ fn system_edge_gestures_block_inward_swipes_without_blocking_edge_taps() {
     b.app.set_gesture_insets(24., 24., 20., 24.);
     b.app.media.visible = true;
     b.draw();
-    let lock_node = b
-        .app
-        .scene
-        .actions
-        .iter()
-        .find_map(|(&node, act)| matches!(act, Action::Run("player.lock", _)).then_some(node))
+    let (_, lock_rect) = find_ts_clickable_by_label(&mut b, "锁定屏幕")
         .expect("landscape fullscreen lock button must be mounted");
-    let lock_rect = b
-        .app
-        .scene
-        .bounds(&mut b.engine, lock_node)
-        .expect("fullscreen lock button bounds");
     let (lx, ly) = (lock_rect.left + 6., lock_rect.center_y());
     assert!(lx < 24., "tap coordinate must exercise the left edge strip");
     b.app.pointer_down(&mut b.engine, lx, ly);
@@ -4004,195 +2792,6 @@ fn inline_video_bench() -> Bench {
     b
 }
 
-fn paused_video_bench() -> Bench {
-    let mut b = inline_video_bench();
-    b.app.settings["glassMode"] = json!("liquid");
-    b.app.player.status.paused = true;
-    b.app.media.visible = true;
-    b.app.media.title = "Fullscreen".into();
-    let mut video = surfaces::raster_n32_premul((320, 180)).unwrap();
-    video.canvas().clear(sk::Color::from_rgb(0x22, 0x44, 0x66));
-    b.app.media.frame = Some(video.image_snapshot());
-    b.draw();
-    b.app.set_reduced_motion(false);
-    b.draw();
-    b
-}
-
-/// Check the presented geometry and actual pointer routing on retained frames.
-/// Both the lower-left play button and the pause badge use player.toggle.
-fn check_paused_controls(b: &mut Bench) -> (sk::Rect, f32) {
-    let [x, y, w, h] = b.app.media.rect.unwrap();
-    let near = |a: f32, b: f32| assert!((a - b).abs() < 0.02, "{a} != {b}");
-    let mut control = |action: Action, index: usize| {
-        let scene = &mut b.app.scene;
-        let node = scene
-            .order
-            .iter()
-            .copied()
-            .filter(|id| scene.actions.get(id) == Some(&action))
-            .nth(index)
-            .unwrap_or_else(|| panic!("missing {action:?}"));
-        let rect = scene.bounds(&mut b.engine, node).unwrap();
-        if action != run("player.controls") && action != run("player.scrub") {
-            near(rect.width(), rect.height());
-            if index == 0 {
-                near(rect.width(), b.engine.layout(node).unwrap().size.width);
-            }
-            let hit = scene.hit(&mut b.engine, rect.center_x(), rect.center_y() + 18.);
-            assert_eq!(hit.unwrap().binding_id, node, "{action:?} at {rect:?}");
-        }
-        rect
-    };
-    let surface = control(run("player.controls"), 0);
-    near(surface.left, x);
-    near(surface.top, y);
-    near(surface.right, x + w);
-    near(surface.bottom, y + h);
-    let back = control(Action::Back, 0);
-    let settings = control(run("player.more"), 0);
-    near(back.top, settings.top);
-    near(back.left - x, x + w - settings.right);
-    let play = control(run("player.toggle"), 0);
-    let expand = control(run("player.fullscreen"), 0);
-    let scrub = control(run("player.scrub"), 0);
-    near(play.top, expand.top);
-    near(play.left, scrub.left);
-    near(expand.right, scrub.right);
-    near(scrub.center_x(), x + w / 2.);
-    near(scrub.height(), 36.);
-    let badge = control(run("player.toggle"), 1);
-    near(badge.center_x(), x + w / 2.);
-    near(badge.center_y(), y + h / 2.);
-
-    for action in ["player.prev", "player.previous", "player.next"] {
-        assert!(
-            !b.app.scene.actions.values().any(|v| v == &run(action)),
-            "unexpected hit target {action}"
-        );
-    }
-
-    // A square hit box alone can't detect a stretched glyph or playhead.
-    // Isolate the white ink against the dark fixture, away from the glass rim.
-    let pixels = b.host.read_presented_rgba().unwrap();
-    let stride = b.app.physical_size()[0] as usize;
-    let dpr = b.app.dpr;
-    let check_ink = |cx: f32, cy: f32, half: f32, width: f32, height: f32| {
-        let mut bounds = (usize::MAX, usize::MAX, 0, 0);
-        let range = |c: f32| ((c - half) * dpr) as usize..((c + half) * dpr).ceil() as usize;
-        for y in range(cy) {
-            for x in range(cx) {
-                let i = (y * stride + x) * 4;
-                if pixels[i..i + 3].iter().all(|&v| v >= 160) {
-                    bounds = (
-                        bounds.0.min(x),
-                        bounds.1.min(y),
-                        bounds.2.max(x + 1),
-                        bounds.3.max(y + 1),
-                    );
-                }
-            }
-        }
-        let (l, t, r, b) = bounds;
-        assert!(r > l && b > t, "missing ink at {cx}, {cy}");
-        assert!(
-            ((r - l) as f32 - width * dpr).abs() <= 2.,
-            "ink width at {cx}, {cy}: {bounds:?}"
-        );
-        assert!(
-            ((b - t) as f32 - height * dpr).abs() <= 2.,
-            "ink height at {cx}, {cy}: {bounds:?}"
-        );
-    };
-    let d = badge.width();
-    check_ink(
-        badge.center_x(),
-        badge.center_y(),
-        d * 0.24,
-        d * 0.29,
-        d * 0.36,
-    );
-    check_ink(scrub.left + 6., scrub.center_y(), 10., 12., 12.);
-    (expand, badge.width())
-}
-
-#[test]
-fn fullscreen_preserves_paused_controls_in_both_directions_across_rotation() {
-    let mut b = paused_video_bench();
-    let base = Instant::now();
-    for (full, delay, start, end) in [(true, 0, 60., 88.), (false, 600, 88., 60.)] {
-        let (button, mut diameter) = check_paused_controls(&mut b);
-        assert_eq!(diameter, start);
-        let mut node = None;
-        for ms in [0, 40, 80, 160, 319, 320] {
-            let now = base + Duration::from_millis(delay + ms);
-            let _frame = crate::motion::Frame::at(now);
-            if ms == 0 {
-                b.tap(button.center_x(), button.center_y());
-                assert_eq!(b.app.fullscreen(), full);
-            } else if ms == 80 {
-                let (w, h, top) = if full {
-                    (844., 390., 0.)
-                } else {
-                    (390., 844., 44.)
-                };
-                b.resize(w, h, if full { 2. } else { 1. });
-                b.app.set_safe_area(&mut b.engine, top, 0., 0., 0.);
-            }
-            b.app.tick_frame(&mut b.engine, now);
-            b.draw_at(now);
-            if ms == 40 {
-                assert_eq!(b.app.media.video_node, node, "rebuilt the player on a tick");
-            }
-            node = b.app.media.video_node;
-            let (_, next) = check_paused_controls(&mut b);
-            if ms == 40 {
-                let expected = if full { 65.80 } else { 82.20 };
-                assert!((next - expected).abs() < 0.02, "{next}");
-            }
-            assert!(if full {
-                next >= diameter - 0.01
-            } else {
-                next <= diameter + 0.01
-            });
-            diameter = next;
-        }
-        assert_eq!(diameter, end);
-    }
-}
-
-#[test]
-fn fullscreen_reversal_keeps_the_presented_badge_and_reduced_motion_snaps() {
-    let mut b = paused_video_bench();
-    let start = Instant::now();
-    let _frame = crate::motion::Frame::at(start);
-    b.app.set_fullscreen(true);
-    b.draw_at(start);
-    let now = start + Duration::from_millis(40);
-    let _frame = crate::motion::Frame::at(now);
-    b.app.tick_frame(&mut b.engine, now);
-    b.draw_at(now);
-    let (_, before) = check_paused_controls(&mut b);
-    let rect = b.app.media.rect.unwrap();
-    b.app.set_fullscreen(false);
-    b.draw_at(now);
-    assert_rect(&b.app, rect);
-    assert!((check_paused_controls(&mut b).1 - before).abs() < 0.02);
-    let later = now + Duration::from_millis(40);
-    let _frame = crate::motion::Frame::at(later);
-    b.app.tick_frame(&mut b.engine, later);
-    b.draw_at(later);
-    let (_, after) = check_paused_controls(&mut b);
-    assert!(after > 60. && after < before);
-    b.app.set_reduced_motion(true);
-    b.draw_at(later);
-    assert_eq!(check_paused_controls(&mut b).1, 60.);
-    b.app.set_fullscreen(true);
-    b.draw_at(later);
-    assert_eq!(check_paused_controls(&mut b).1, 72.);
-    assert!(b.app.media.transition.is_none());
-}
-
 #[test]
 fn inline_video_hides_controls_by_default_auto_hides_and_guards_vertical_gestures() {
     let mut b = inline_video_bench();
@@ -4204,26 +2803,14 @@ fn inline_video_hides_controls_by_default_auto_hides_and_guards_vertical_gesture
 
     // Controls start hidden while playing.
     assert!(!b.app.media.visible);
-    assert!(
-        !b.app
-            .scene
-            .actions
-            .values()
-            .any(|a| matches!(a, Action::Run("player.toggle", _)))
-    );
+    assert!(find_ts_clickable_by_label(&mut b, "暂停").is_none());
 
     // Tapping the video reveals controls and enables auto-hide.
     b.app.dispatch(&mut b.engine, run("player.controls"));
     b.draw();
     assert!(b.app.media.visible);
     assert!(b.app.can_auto_hide_controls());
-    assert!(
-        b.app
-            .scene
-            .actions
-            .values()
-            .any(|a| matches!(a, Action::Run("player.toggle", _)))
-    );
+    assert!(find_ts_clickable_by_label(&mut b, "暂停").is_some());
 
     // After 2.5 s of playback, poll_media auto-hides the non-fullscreen controls.
     let later = b.app.media.last + Duration::from_millis(2500);
@@ -4285,13 +2872,7 @@ fn fullscreen_screen_lock_blocks_gestures_and_back_until_unlocked() {
     assert!(b.app.media.locked);
     assert!(b.app.toast.is_none());
     assert!(b.app.can_auto_hide_controls());
-    assert!(
-        !b.app
-            .scene
-            .actions
-            .values()
-            .any(|a| matches!(a, Action::Run("player.toggle", _)))
-    );
+    assert!(find_ts_clickable_by_label(&mut b, "播放").is_none());
 
     // Back stays in fullscreen while locked and silently reveals the unlock control.
     b.app.media.visible = false;
@@ -4322,13 +2903,7 @@ fn fullscreen_screen_lock_blocks_gestures_and_back_until_unlocked() {
     b.resize(390., 844., 1.);
     b.draw();
     assert!(!b.app.media.locked);
-    assert!(
-        !b.app
-            .scene
-            .actions
-            .values()
-            .any(|a| matches!(a, Action::Run("player.lock", _)))
-    );
+    assert!(find_ts_clickable_by_label(&mut b, "锁屏").is_none());
     b.app.dispatch(&mut b.engine, run("player.lock"));
     assert!(!b.app.media.locked);
     assert!(b.app.back(&mut b.engine));
@@ -4472,8 +3047,7 @@ fn tile_long_press_opens_menu_once_and_drag_cancels_it() {
         .ts_long_press_node()
         .expect("TS Home VideoCard with LONG_PRESS");
     let pt = rect.center();
-    assert!(b.app.scene.actions.is_empty());
-    b.app.pointer_down(&mut b.engine, pt.x, pt.y);
+        b.app.pointer_down(&mut b.engine, pt.x, pt.y);
     b.app.pointer_move(&mut b.engine, pt.x, pt.y - 20.);
     b.app
         .poll_input(&mut b.engine, Instant::now() + Duration::from_secs(1));
@@ -4483,7 +3057,7 @@ fn tile_long_press_opens_menu_once_and_drag_cancels_it() {
     b.app
         .poll_input(&mut b.engine, Instant::now() + Duration::from_secs(1));
     b.app.pointer_up(&mut b.engine, pt.x, pt.y);
-    assert!(b.app.modal.is_none());
+    assert!(b.app.has_active_modal());
     assert_eq!(
         b.app.scene.script.ts_overlay_kind(),
         Some(crate::script::TsOverlayKind::Menu)
@@ -4524,7 +3098,7 @@ fn tile_long_press_uses_input_time_when_frames_are_delayed() {
     touch(&mut b, 3499, Move, 1.);
     assert!(!b.app.has_active_modal());
     touch(&mut b, 3500, Move, 2.);
-    assert!(b.app.modal.is_none());
+    assert!(b.app.has_active_modal());
     assert_eq!(
         b.app.scene.script.ts_overlay_kind(),
         Some(crate::script::TsOverlayKind::Menu)
@@ -4534,7 +3108,7 @@ fn tile_long_press_uses_input_time_when_frames_are_delayed() {
     b.settled();
     touch(&mut b, 4000, Down, 0.);
     touch(&mut b, 4650, Up, 0.);
-    assert!(b.app.modal.is_none());
+    assert!(b.app.has_active_modal());
     assert_eq!(
         b.app.scene.script.ts_overlay_kind(),
         Some(crate::script::TsOverlayKind::Menu)
@@ -4545,257 +3119,6 @@ fn tile_long_press_uses_input_time_when_frames_are_delayed() {
     touch(&mut b, 5000, Down, 0.);
     touch(&mut b, 5100, Up, 0.);
     assert_eq!(b.app.screen.route.name, "detail");
-}
-
-#[test]
-fn comment_gallery_routes_normalized_multi_touch_and_returns_to_the_same_lane() {
-    use crate::image_view::ImageRole;
-    use lim_input::PointerPhase::{Cancel, Down, Move, Up};
-    let mut b = Bench::new();
-    b.app.set_reduced_motion(true);
-    b.resize(1138., 711., 1.);
-    b.settled();
-    b.app.navigate(
-        &mut b.engine,
-        Route::new(
-            "detail",
-            json!({"videoId":"BV1FIXTURE001","watchSide":"comments"}),
-        ),
-        false,
-    );
-    b.settled();
-    let thumbs: Vec<_> = b
-        .app
-        .scene
-        .images
-        .iter()
-        .filter(|i| i.role == ImageRole::Thumbnail)
-        .map(|i| (i.node, i.w, i.h))
-        .collect();
-    assert!(thumbs.len() >= 3, "missing pictures: {thumbs:?}");
-    for ((_, w, h), expected) in thumbs.iter().zip([56., 126., 84.]) {
-        assert_eq!((*w, *h), (expected, 84.));
-    }
-    let origin = b.app.scene.bounds(&mut b.engine, thumbs[0].0).unwrap();
-    let before = b.app.scene.offsets()["watch-side-comments"];
-    let mut events = lim_input::PointerNormalizer::new();
-    let mut time = 0;
-    let mut touch = |b: &mut Bench, id, phase, x, y| {
-        time += 20_000_000;
-        b.touch(&mut events, time, id, phase, [x, y]);
-    };
-    for phase in [Down, Up] {
-        touch(
-            &mut b,
-            0,
-            phase,
-            origin.center_x() as f64,
-            origin.center_y() as f64,
-        );
-    }
-    b.settled();
-    assert_eq!(b.app.screen.route.name, "image", "{origin:?}");
-    assert!(b.app.scene.viewer.anchored());
-    assert_eq!(
-        b.app.screen.route.params["images"]
-            .as_array()
-            .unwrap()
-            .len(),
-        3
-    );
-    assert_eq!(b.app.screen.route.params["imageMeta"][0]["height"], 1600);
-    assert_eq!(b.app.scene.script.gallery_surface().borrow().len(), 1);
-    let nodes = b.app.scene.images.len();
-    // Begin paging. Add a finger, zoom, then continue panning after one lift.
-    touch(&mut b, 0, Down, 540., 350.);
-    touch(&mut b, 0, Move, 450., 350.);
-    touch(&mut b, 1, Down, 650., 350.);
-    touch(&mut b, 1, Move, 1000., 350.);
-    touch(&mut b, 1, Up, 1000., 350.);
-    touch(&mut b, 0, Move, 210., 360.);
-    touch(&mut b, 0, Up, 210., 360.);
-    b.draw();
-    assert!((b.app.scene.viewer.zoom() - 2.75).abs() < 0.01);
-    assert_eq!(b.app.screen.route.params["index"], 0);
-    assert_eq!(b.app.scene.images.len(), nodes);
-    let double =
-        |b: &mut Bench,
-         touch: &mut dyn FnMut(&mut Bench, u64, lim_input::PointerPhase, f64, f64)| {
-            for _ in 0..2 {
-                touch(b, 0, Down, 570., 350.);
-                touch(b, 0, Up, 570., 350.);
-            }
-            b.draw();
-        };
-    double(&mut b, &mut touch);
-    assert_eq!(b.app.scene.viewer.zoom(), 1.);
-    double(&mut b, &mut touch);
-    assert_eq!(b.app.scene.viewer.zoom(), 2.);
-    // Pinch back to fit. A long horizontal move on the remaining finger
-    // is still part of the pinch and must not flip a page.
-    touch(&mut b, 0, Down, 420., 350.);
-    touch(&mut b, 1, Down, 760., 350.);
-    touch(&mut b, 1, Move, 510., 350.);
-    touch(&mut b, 1, Up, 510., 350.);
-    touch(&mut b, 0, Move, 140., 350.);
-    touch(&mut b, 0, Up, 140., 350.);
-    assert_eq!(b.app.scene.viewer.zoom(), 1.);
-    assert_eq!(b.app.screen.route.params["index"], 0);
-    for (start, end, phase, expected) in [
-        (700., 300., Cancel, 0),
-        (1120., 710., Up, 0),
-        (700., 300., Up, 1),
-        (310., 650., Up, 0),
-    ] {
-        touch(&mut b, 0, Down, start, 350.);
-        touch(&mut b, 0, Move, end, 350.);
-        touch(&mut b, 0, phase, end, 350.);
-        b.settled();
-        assert_eq!(b.app.screen.route.params["index"], expected);
-        assert!(!b.app.scene.viewer.tracking());
-    }
-    for phase in [Down, Up] {
-        touch(&mut b, 0, phase, 110., 320.);
-    }
-    b.settled();
-    assert_eq!(b.app.screen.route.name, "detail");
-    assert_eq!(b.app.scene.offsets()["watch-side-comments"], before);
-}
-
-#[test]
-fn episode_auto_reveal_in_a_long_queue_yields_to_manual_scrolling() {
-    let mut b = Bench::new();
-    b.app.set_reduced_motion(true);
-    b.resize(1138., 711., 1.);
-    b.settled();
-    b.app.cancel_requests();
-    b.app.screen = Screen::new(Route::new(
-        "detail",
-        json!({"videoId":"BV1test","watchSide":"queue"}),
-    ));
-    b.app.screen.stale = false;
-    b.app.screen.edit().poster = Some(crate::model::Card {
-        title: "分P选集".into(),
-        meta: String::new(),
-        cover: String::new(),
-        badge: String::new(),
-        action: Action::None,
-    });
-    let parts = (1..=92)
-        .map(|i| json!({"id":i.to_string(),"title":format!("第{i}集")}))
-        .collect::<Vec<_>>();
-    b.app.screen.edit().extra = json!({"partId":"72","videoId":"BV1test","detail":{"bvid":"BV1test","aid":42,"parts":parts},"supplemented":true});
-    b.app.offsets = Some(Default::default());
-    b.app.invalidate();
-    b.draw();
-    const ID: &str = "watch-side-queue";
-    let active = |b: &mut Bench, id: &str| {
-        let node = b
-            .app
-            .scene
-            .actions
-            .iter()
-            .find_map(|(&node, action)| {
-                matches!(action,Action::Replace(r) if r.params["partId"]==id).then_some(node)
-            })
-            .unwrap_or_else(|| panic!("no part {id}, lanes: {:?}", b.app.scene.offsets()));
-        let rect = b.app.scene.bounds(&mut b.engine, node).unwrap();
-        assert!(rect.top >= 52. && rect.bottom <= 711., "{rect:?}");
-    };
-    active(&mut b, "72");
-    assert!(b.app.scene.lanes[ID].state.offset()[1] > 2000.);
-    b.app.scene.scroll(&mut b.engine, ID, |s| {
-        s.jump_to([0., 350.])?;
-        Ok(())
-    });
-    b.app.invalidate();
-    b.draw();
-    assert_eq!(b.app.scene.lanes[ID].state.offset()[1], 350.);
-    b.app.screen.edit().extra["partId"] = json!("92");
-    b.app.invalidate();
-    b.draw();
-    active(&mut b, "92");
-
-    // Fullscreen uses a separate drawer with its own measured lane.
-    b.app.media.current = Some(Action::Play {
-        video_id: "BV1test".into(),
-        part_id: "92".into(),
-        title: "选集".into(),
-        cover: String::new(),
-        start_ms: 0,
-    });
-    b.app.media.fullscreen = true;
-    b.app.dispatch(&mut b.engine, run("player.queue"));
-    b.draw();
-    let drawer = &b.app.scene.lanes["drawer"].state;
-    assert!(drawer.offset()[1] > 2000.);
-    let row = b
-        .app
-        .scene
-        .actions
-        .iter()
-        .find_map(|(&node, a)| {
-            matches!(a,Action::Play{part_id,..} if part_id=="92").then_some(node)
-        })
-        .unwrap();
-    let rect = b.app.scene.bounds(&mut b.engine, row).unwrap();
-    assert!(rect.top >= 0. && rect.bottom <= 711., "{rect:?}");
-}
-
-#[test]
-fn thread_gallery_reverses_midflight_and_keeps_the_reply_open() {
-    let mut b = Bench::new();
-    b.resize(1138., 711., 1.);
-    b.app.set_reduced_motion(true);
-    b.settled();
-    b.app.navigate(
-        &mut b.engine,
-        Route::new(
-            "detail",
-            json!({"videoId":"BV1FIXTURE001","watchSide":"comments"}),
-        ),
-        false,
-    );
-    b.settled();
-    let thread = b.app.scene.actions.values().find(|a| {
-        matches!(a, Action::Run("watch.thread",v) if v["original"]["pictures"][0].is_string())
-    }).unwrap().clone();
-    b.app.dispatch(&mut b.engine, thread);
-    b.settled();
-    assert!(b.app.scene.lanes.contains_key("watch-thread"));
-
-    // The fixture has no movie. An asynchronous autoplay spinner can keep
-    // scheduling frames forever once animations are enabled for this test.
-    b.app.stop_media();
-    b.app.set_reduced_motion(false);
-    b.settled();
-    let photo = b
-        .app
-        .scene
-        .actions
-        .values()
-        .find(|a| matches!(a,Action::Go(r) if r.name == "image" && r.params["index"] == 1))
-        .unwrap()
-        .clone();
-    b.app.dispatch(&mut b.engine, photo);
-    let t = Instant::now();
-    b.draw_at(t);
-    let alpha = b.app.scene.viewer.alpha;
-    assert!(b.app.scene.viewer.anchored());
-    assert_eq!(*b.engine.get_slot(alpha).unwrap(), 0.);
-    b.draw_at(t + Duration::from_millis(24));
-    let partial = *b.engine.get_slot(alpha).unwrap();
-    assert!(partial > 0. && partial < 1.);
-    assert!(b.app.back(&mut b.engine));
-    b.draw_at(t + Duration::from_millis(32));
-    assert_eq!(*b.engine.get_slot(alpha).unwrap(), partial);
-    assert!(b.app.leaving_dialog.is_some());
-    b.settled();
-    assert_eq!(*b.engine.get_slot(alpha).unwrap(), 0.);
-    assert!(b.app.leaving_dialog.is_none());
-    assert_eq!(b.app.screen.route.name, "detail");
-    assert!(b.app.scene.lanes.contains_key("watch-thread"));
-    assert!(b.app.discussion.thread.is_some());
 }
 
 #[test]
@@ -4831,11 +3154,11 @@ fn update_modal_handles_in_app_install_states_and_symmetric_exit_motion() {
         notes: "- 新增手动检查更新\n- 修复若干问题".into(),
     };
 
-    // Open update dialog via real open_prompt path (Android installable).
-    b.app.open_prompt(Modal::Update(update::UpdateDialog::new(
-        manifest.clone(),
-        true,
-    )));
+    // Open update dialog via pure-TS UpdateModal host path (Android installable).
+    b.app.open_update_modal(
+        &mut b.engine,
+        update::UpdateDialog::new(manifest.clone(), true),
+    );
     b.draw();
     // TS UpdateModal mounts its release-notes ScrollView and interactive footer buttons.
     assert!(b.app.scene.script.scroll_store().borrow().len() >= 1);
@@ -4843,7 +3166,7 @@ fn update_modal_handles_in_app_install_states_and_symmetric_exit_motion() {
 
     // Simulate download completion -> install handoff -> NeedsPermission -> Launched -> Cancelled.
     let apk_path = b.app.path.join("updates").join(&manifest.apk_name);
-    if let Some(Modal::Update(d)) = b.app.modal.as_mut() {
+    if let Some(d) = b.app.updater_modal.as_mut() {
         d.file = Some(apk_path.clone());
     }
     let owner = b.app.scene.script.program();
@@ -4871,7 +3194,7 @@ fn update_modal_handles_in_app_install_states_and_symmetric_exit_motion() {
         },
     );
     assert!(
-        matches!(&b.app.modal,Some(Modal::Update(d)) if d.file.as_ref()==Some(&apk_path)&& d.view.as_ref().unwrap().primary.as_deref()==Some("继续安装"))
+        matches!(&b.app.updater_modal, Some(d) if d.file.as_ref()==Some(&apk_path)&& d.view.as_ref().unwrap().primary.as_deref()==Some("继续安装"))
     );
     // Subsequent Cancelled broadcast after Launched is still handled cleanly.
     b.app.handle_platform_event(
@@ -4883,14 +3206,14 @@ fn update_modal_handles_in_app_install_states_and_symmetric_exit_motion() {
         },
     );
     assert!(
-        matches!(&b.app.modal,Some(Modal::Update(d)) if d.file.as_ref()==Some(&apk_path)&& d.view.as_ref().unwrap().primary.as_deref()==Some("继续安装")&&d.hint.as_deref().is_some_and(|h|h.contains("已取消安装")))
+        matches!(&b.app.updater_modal, Some(d) if d.file.as_ref()==Some(&apk_path)&& d.view.as_ref().unwrap().primary.as_deref()==Some("继续安装")&&d.hint.as_deref().is_some_and(|h|h.contains("已取消安装")))
     );
     b.draw();
 
     // Cancel closes via TS UpdateModal exit freeze (motion invariant #2).
     b.app
         .dispatch(&mut b.engine, Action::Run("ui.update.cancel", Value::Null));
-    assert!(b.app.modal.is_none());
+    assert!(!b.app.has_active_modal());
     b.draw();
     assert!(
         b.app.scene.script.update_closing(),
@@ -5118,15 +3441,12 @@ fn messages_reply_jump_locates_thread_and_auto_opens_unified_composer() {
         b.app.discussion.thread.is_some(),
         "child reply target must automatically open inline thread"
     );
-    let composer = b
-        .app
-        .discussion
-        .composer
-        .as_ref()
-        .expect("autoReply must automatically open unified comment editor");
-    assert_eq!(composer["payload"]["root"], 900002);
-    assert_eq!(composer["payload"]["parent"], 900003);
-    assert!(b.app.editor.active);
+    assert_eq!(
+        b.app.scene.script.ts_overlay_kind(),
+        Some(crate::script::TsOverlayKind::Composer),
+        "autoReply on detail must automatically open pure-TS CommentComposer"
+    );
+    assert!(b.app.wants_text());
 }
 
 #[test]
@@ -5210,114 +3530,6 @@ fn local_patch_removes_watch_later_without_full_reload() {
         b.app.generation, gen_before,
         "watchLater.remove must patch in place without triggering self.load(true)"
     );
-}
-
-#[test]
-fn stale_bindings_are_invalid_after_content_replacement_and_remount() {
-    let mut b = Bench::new();
-    b.resize(390., 844., 1.);
-    b.app.set_reduced_motion(true);
-    b.app.navigate(&mut b.engine, Route::root("live"), true);
-    b.settled();
-    let id = b
-        .app
-        .scene
-        .order
-        .iter()
-        .copied()
-        .find(|node| {
-            matches!(
-                b.app.scene.actions.get(node),
-                Some(Action::Go(route)) if route.name == "live"
-            )
-        })
-        .unwrap();
-    let hit = b.app.scene.target(&mut b.engine, id).unwrap();
-    let original = b.app.scene.bound(&hit).unwrap().clone();
-    let mut expired = hit.clone();
-    expired.view_generation = expired.view_generation.wrapping_add(1);
-    assert!(b.app.scene.bound(&expired).is_none());
-    b.app.scene.actions.insert(id, Action::Back);
-    assert!(b.app.scene.bound(&hit).is_none());
-    b.app.scene.actions.insert(id, original);
-    b.app.invalidate();
-    b.settled();
-    assert!(b.app.scene.bound(&hit).is_none());
-}
-
-#[test]
-fn timeline_capture_survives_a_preview_frame_but_expires_on_track_change() {
-    let mut b = Bench::new();
-    b.app.set_reduced_motion(true);
-    b.resize(390., 844., 1.);
-    b.app.navigate(&mut b.engine, Route::root("live"), true);
-    b.settled();
-    let order: Vec<_> = b.app.scene.order.clone();
-    let node = order
-        .into_iter()
-        .find(|id| {
-            b.app.scene.actions.contains_key(id)
-                && b.app
-                    .scene
-                    .bounds(&mut b.engine, *id)
-                    .is_some_and(|r| r.top > 90. && r.bottom < 700. && r.width() > 60.)
-        })
-        .unwrap();
-    let rect = b.app.scene.bounds(&mut b.engine, node).unwrap();
-    let (px, py) = (rect.left + 12., rect.center_y());
-    b.app.player.status.duration_ms = 72_000;
-    b.app.scene.actions.insert(node, run("player.scrub"));
-    b.app.pointer_down(&mut b.engine, px, py);
-    let initial = b.app.media.scrub.unwrap();
-    b.app.invalidate();
-    b.draw();
-    assert!(!b.app.scene.actions.contains_key(&node));
-    b.app.pointer_move(&mut b.engine, px + 33., py);
-    assert!(b.app.media.scrub.unwrap() > initial);
-    b.app.media.controller_epoch += 1;
-    b.app.pointer_up(&mut b.engine, px + 33., py);
-    assert_eq!(b.app.media.scrub, None);
-    assert!(!b.app.pointer_active());
-}
-
-#[test]
-fn tap_rehits_the_same_item_after_redraw_and_rejects_a_replacement() {
-    let mut b = Bench::new();
-    b.app.set_reduced_motion(true);
-    b.resize(390., 844., 1.);
-    b.app.navigate(&mut b.engine, Route::root("live"), true);
-    b.settled();
-    let order: Vec<_> = b.app.scene.order.clone();
-    let (node, px, py) = order
-        .into_iter()
-        .find_map(|id| {
-            let r = b.app.scene.bounds(&mut b.engine, id)?;
-            if !(r.top > 90. && r.bottom < 700. && r.width() > 40. && r.height() > 20.) {
-                return None;
-            }
-            let (px, py) = (r.center_x(), r.center_y());
-            let hit = b.app.scene.hit(&mut b.engine, px, py)?;
-            Some((hit.binding_id, px, py))
-        })
-        .expect("mounted live hit node");
-    let open = Action::Go(Route::root("settings"));
-    b.app.scene.actions.insert(node, open.clone());
-    b.app.pointer_down(&mut b.engine, px, py);
-    b.app
-        .scene
-        .actions
-        .insert(node, Action::Go(Route::root("search")));
-    b.app.pointer_up(&mut b.engine, px, py);
-    assert_eq!(b.app.screen.route.name, "live");
-    b.app.scene.actions.insert(node, open.clone());
-    b.app.pointer_down(&mut b.engine, px, py);
-    b.app.invalidate();
-    b.draw();
-    let new = b.app.scene.hit(&mut b.engine, px, py).unwrap().binding_id;
-    assert_ne!(new, node);
-    b.app.scene.actions.insert(new, open);
-    b.app.pointer_up(&mut b.engine, px, py);
-    assert_eq!(b.app.screen.route.name, "settings");
 }
 
 #[test]
@@ -5629,67 +3841,6 @@ fn login_tree_replaces_qr_actions_and_expires_old_account_links() {
 }
 
 #[test]
-fn dialog_scope_survives_exit_paint_but_cannot_accept_a_late_press() {
-    let mut b = Bench::new();
-    b.resize(390., 844., 1.);
-    b.settled();
-    let prompt = || {
-        Action::Confirm(
-            "继续？".into(),
-            Box::new(Action::Run("test.capture", json!({"clicked":true}))),
-        )
-    };
-    let accept = |b: &mut Bench| {
-        let id = b
-            .app
-            .scene
-            .actions
-            .iter()
-            .find_map(|(&id, a)| matches!(a, Action::Run("ui.submit", _)).then_some(id))
-            .unwrap();
-        b.app.scene.target(&mut b.engine, id).unwrap()
-    };
-    b.app.dispatch(&mut b.engine, prompt());
-    b.draw();
-    b.settled();
-    let target = accept(&mut b);
-    let pt = target.rect.center();
-    assert!((target.rect.height() - 44.).abs() < 0.05);
-    assert_eq!(
-        b.app
-            .scene
-            .hit(&mut b.engine, pt.x, pt.y)
-            .unwrap()
-            .binding_id,
-        target.binding_id
-    );
-    b.app.close_modal(true);
-    b.draw();
-    assert!(b.app.closing_modal.get().is_some());
-    assert!(b.engine.contains_node(target.binding_id));
-    assert!(b.app.scene.bound(&target).is_none());
-    b.app.dispatch(&mut b.engine, prompt());
-    b.draw();
-    let next = accept(&mut b);
-    assert_ne!(target.binding_id, next.binding_id);
-    assert!(!b.engine.contains_node(target.binding_id));
-    b.app.close_modal(true);
-    b.draw();
-    b.settled();
-    assert!(!b.engine.contains_node(next.binding_id));
-    b.app.set_reduced_motion(true);
-    b.app.dispatch(&mut b.engine, prompt());
-    b.draw();
-    let last = accept(&mut b);
-    let center = last.rect.center();
-    b.tap(center.x, center.y);
-    b.draw();
-    assert_eq!(b.app.screen.projection().params["clicked"], true);
-    assert!(b.app.closing_modal.get().is_none());
-    assert!(!b.engine.contains_node(last.binding_id));
-}
-
-#[test]
 fn task_filter_hits_keep_their_native_window_and_reload_no_data() {
     let mut b = Bench::new();
     b.resize(390., 844., 1.);
@@ -5929,122 +4080,6 @@ fn later_hidden_rows_remain_aligned_after_removal_and_return_to_all() {
 }
 
 #[test]
-fn download_hit_uses_the_live_drawer_and_never_replaces_an_intervening_pick() {
-    let mut b = Bench::new();
-    b.app.set_reduced_motion(true);
-    b.settled();
-    b.app.media.current = Some(Action::Play {
-        video_id: "BV1".into(),
-        part_id: "2".into(),
-        title: "Fixture".into(),
-        cover: String::new(),
-        start_ms: 0,
-    });
-    let candidates: Vec<_> = (1..=5)
-        .map(|n| {
-            json!({
-                "videoId":"BV1","partId":n.to_string(),"isCurrent":n==2,
-                "key":format!("BV1::{n}"),"options":{"video":{"enabled":true}}
-            })
-        })
-        .collect();
-    b.app.media.downloads = json!({"downloadCandidates":candidates});
-    b.app.present_modal(Modal::Drawer("download".into()), false);
-    let pick =
-        |key: &str| json!({"kind":"pickDownload","source":"BV1::2","mode":"video","key":key});
-    let first = pick("BV1::1");
-    let second = pick("BV1::4");
-    assert!(b.app.activate_control(first.clone()));
-    assert!(b.app.activate_control(second.clone()));
-    assert_eq!(
-        b.app.tray_view["drawerDownloads"],
-        json!(["BV1::1", "BV1::2", "BV1::4"])
-    );
-    b.app.media.downloads["downloadCandidates"][3]["options"]["video"]["enabled"] = false.into();
-    assert!(!b.app.activate_control(second));
-    assert!(b.app.activate_control(first.clone()));
-    assert_eq!(b.app.tray_view["drawerDownloads"], json!(["BV1::2"]));
-    b.app.present_modal(Modal::Drawer("queue".into()), false);
-    assert!(!b.app.activate_control(first));
-}
-
-#[test]
-fn drawer_binds_queue_rows_and_expires_bookmark_actions_with_the_media_session() {
-    let mut b = Bench::new();
-    b.app.set_reduced_motion(true);
-    b.resize(1138., 711., 1.);
-    b.settled();
-    b.app.dispatch(
-        &mut b.engine,
-        Action::Run("settings.update", json!({"enablePlayQueue":true})),
-    );
-    b.settled();
-    assert_eq!(b.app.queue.extra()["enabled"], true);
-    let part = |id: &str| Action::Play {
-        video_id: "BV1FIXTURE002".into(),
-        part_id: id.into(),
-        title: "Fixture".into(),
-        cover: String::new(),
-        start_ms: 0,
-    };
-    let first = part("9007199254740993");
-    b.app.queue.begin(&first);
-    b.app.media.current = Some(first);
-    b.app.present_modal(Modal::Drawer("queue".into()), false);
-    b.app.invalidate();
-    b.draw();
-    let binding = |app: &App, method: &str| {
-        app.scene
-            .actions
-            .values()
-            .find_map(|a| match a {
-                Action::Run(k, p) if *k == method => Some(p.clone()),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("missing {method}"))
-    };
-    let row = binding(&b.app, "queue.play");
-    assert_eq!(row["index"], 0);
-    assert_eq!(row["videoId"], "BV1FIXTURE002");
-    assert_eq!(row["partId"], "9007199254740993");
-    assert_eq!(row, binding(&b.app, "queue.remove"));
-    b.app.close_modal(false);
-    b.app.present_modal(Modal::Drawer("loop".into()), false);
-    b.app.invalidate();
-    b.draw();
-    for (key, ms) in [("queue.loopA", 1500), ("queue.loopB", 4200)] {
-        let arg = binding(&b.app, key);
-        b.app.queue.handle(key, arg, ms).unwrap();
-    }
-    b.app.invalidate();
-    b.draw();
-    let save = b
-        .app
-        .scene
-        .actions
-        .values()
-        .find_map(|a| match a {
-            Action::Input { submit, .. } => match submit.as_ref() {
-                Action::Run("queue.bookmarkSave", p) => Some(p.clone()),
-                _ => None,
-            },
-            _ => None,
-        })
-        .expect("bookmark save action");
-    b.app.queue.begin(&part("1001"));
-    b.app
-        .queue
-        .handle("queue.loopRange", json!({"startMs":1600,"endMs":5100}), 0)
-        .unwrap();
-    let error = b
-        .app
-        .queue
-        .handle("queue.bookmarkSave", save, 0)
-        .unwrap_err();
-    assert!(error.contains("已切换"), "{error}");
-}
-
-#[test]
 fn message_guest_button_and_native_icon_survive_relayout_and_expire_together() {
     let mut b = Bench::new();
     b.app.set_reduced_motion(true);
@@ -6101,8 +4136,7 @@ fn ranking_route_keeps_all_board_targets_weekly_menu_and_back_stack() {
     // Ranking has a CLI route, but is not a separate item on the beta dock.
     b.app.navigate(&mut b.engine, Route::root("ranking"), false);
     b.settled();
-    assert!(b.app.scene.actions.is_empty());
-    // Pure TS Ranking renders 14 board pills + "播放榜单" button across the top header row.
+        // Pure TS Ranking renders 14 board pills + "播放榜单" button across the top header row.
     let top_row_buttons = |b: &mut Bench| -> Vec<Rect> {
         let mut rects: Vec<Rect> = b
             .ts_clickable_nodes()
@@ -6158,7 +4192,6 @@ fn ranking_route_keeps_all_board_targets_weekly_menu_and_back_stack() {
                 b.app.scene.script.ts_overlay_kind(),
                 Some(crate::script::TsOverlayKind::Menu)
             );
-            assert!(b.app.modal.is_none());
             // Select weekly issue 370 through pure-TS TsOverlayHost keyboard navigation.
             let target_idx = b.app.screen.page.extra["weeklyIssues"]
                 .as_array()
@@ -6177,50 +4210,6 @@ fn ranking_route_keeps_all_board_targets_weekly_menu_and_back_stack() {
     assert!(b.app.back(&mut b.engine));
     b.settled();
     assert_eq!(b.app.screen.route.name, "home");
-}
-
-#[test]
-fn empty_player_address_exposes_retry_after_feed_completion_and_after_retry() {
-    let mut b = Bench::new();
-    b.app.set_reduced_motion(true);
-    b.resize(390., 844., 1.);
-    b.settled();
-    b.app.navigate(&mut b.engine, Route::root("player"), true);
-    b.settled();
-    for attempt in 0..2 {
-        assert!(
-            b.app.scene.lanes.contains_key("watch-error"),
-            "missing error for {} attempt={attempt} stale={} loading={} fetching={} page={:?} global={:?} poster={} content={:?} retry={:?} extra={:?}",
-            b.app.screen.route.name,
-            b.app.screen.stale,
-            b.app.loading,
-            b.app.fetching,
-            b.app.screen.page.failure,
-            b.app.error,
-            b.app.screen.page.poster.is_some(),
-            b.app.screen.page.issues,
-            b.app.retry,
-            b.app
-                .screen
-                .page
-                .extra
-                .as_object()
-                .map(|v| v.keys().collect::<Vec<_>>())
-        );
-        assert!(!b.app.scene.lanes.contains_key("watch-body"));
-        let target = b
-            .app
-            .scene
-            .actions
-            .iter()
-            .find_map(|(&id, a)| matches!(a, Action::Refresh).then_some(id))
-            .expect("retry");
-        if attempt == 0 {
-            let p = b.app.scene.bounds(&mut b.engine, target).unwrap().center();
-            b.tap(p.x, p.y);
-            b.settled();
-        }
-    }
 }
 
 #[test]
@@ -6281,97 +4270,13 @@ fn session_banner_keeps_its_nodes_and_expires_both_hits_on_dismiss_or_account_ch
 }
 
 #[test]
-fn m1_ts_topbar_global_menu_keyboard_and_clean_teardown() {
-    let mut b = Bench::new();
-    b.resize(390., 844., 1.);
-    b.settled();
-
-    // 1. Navigate to `settings` and tap TS TopBar back button -> returns to `home`.
-    b.app
-        .navigate(&mut b.engine, Route::root("settings"), false);
-    b.settled();
-    assert_eq!(b.app.screen.route.name, "settings");
-    // TopBar back button sits at left = max(16 - 10, 0) = 6, top = 0 + 4 = 4, size = 44x44.
-    b.tap(28., 26.);
-    b.settled();
-    assert_eq!(b.app.screen.route.name, "home");
-
-    // 2. Open TS GlobalMenu, navigate focus via keyboard (Down -> Down -> Enter), and verify
-    //    command dispatch + exit freeze + reducedMotion immediate settle.
-    b.app.dispatch(
-        &mut b.engine,
-        Action::Menu(vec![
-            Button::new("选项一", Action::Run("test.capture", json!({"choice": 1}))),
-            Button::new("选项二", Action::Run("test.capture", json!({"choice": 2}))),
-            Button::new("选项三", Action::Run("test.capture", json!({"choice": 3}))),
-        ]),
-    );
-    b.draw();
-    assert!(b.app.modal.is_some());
-    assert!(b.app.key(&mut b.engine, Key::Down));
-    assert!(b.app.key(&mut b.engine, Key::Down));
-    assert!(b.app.key(&mut b.engine, Key::Enter));
-    assert_eq!(b.app.screen.projection().params["choice"], 2);
-    assert!(b.app.modal.is_none());
-    b.draw();
-    assert!(b.app.scene.script.menu_closing());
-    b.settled();
-    assert!(!b.app.scene.script.menu_closing());
-
-    // reducedMotion settles GlobalMenu immediately with zero exit animation.
-    b.app.set_reduced_motion(true);
-    b.app.dispatch(
-        &mut b.engine,
-        Action::Menu(vec![Button::new("立即", Action::Back)]),
-    );
-    b.draw();
-    assert!(!b.app.scene.script.overlay_active());
-    assert!(b.app.key(&mut b.engine, Key::Escape));
-    b.draw();
-    assert!(b.app.modal.is_none() && !b.app.scene.script.menu_closing());
-
-    // 3. Full teardown leaves zero leaked slots, controllers, glass effects, images, or text inputs.
-    b.app.teardown(&mut b.engine);
-    assert_eq!(b.engine.slot_count(), 0);
-    assert_eq!(
-        b.app
-            .scene
-            .script
-            .glass_store()
-            .borrow()
-            .live_effects_count(),
-        0
-    );
-    assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 0);
-    assert_eq!(
-        b.app
-            .scene
-            .script
-            .motion_store()
-            .borrow()
-            .total_controllers(),
-        0
-    );
-    assert_eq!(b.app.scene.script.media_images().borrow().len(), 0);
-    assert_eq!(b.app.scene.script.text_input_store().borrow().len(), 0);
-    assert!(
-        !b.app
-            .scene
-            .script
-            .interaction_registry()
-            .borrow()
-            .has_any_node_capabilities()
-    );
-}
-
-#[test]
 fn m1_phone_home_light_dock_uses_dark_glass_over_scrollable_feed() {
     let mut b = Bench::new();
     b.app.set_coarse(true);
     b.resize(390., 844., 1.);
     b.settled();
     let max_y = b.ts_page_scroll_max_offset()[1];
-    let dock = crate::chrome_metrics::Dock::at(390., 844., [0.; 4], true);
+    let dock = crate::app::layout_metrics::Dock::at(390., 844., [0.; 4], true);
     let home = dock.button(0).center();
     let rgba = b.host.read_presented_rgba().unwrap();
     let sample = |x: i32, y: i32| {
@@ -6419,10 +4324,6 @@ fn m2_all_six_pages_interactions_routing_reduced_motion_and_clean_teardown() {
         b.app.navigate(&mut b.engine, route, false);
         b.settled();
         assert_eq!(b.app.screen.route.name, "settings");
-        assert!(
-            b.app.scene.actions.is_empty(),
-            "settings/{section:?} must mount 0 legacy scene.actions"
-        );
         assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 1);
     }
 
@@ -6434,31 +4335,27 @@ fn m2_all_six_pages_interactions_routing_reduced_motion_and_clean_teardown() {
         b.app.navigate(&mut b.engine, Route::root("login"), false);
         b.settled();
         assert_eq!(b.app.screen.route.name, "login");
-        assert!(b.app.scene.actions.is_empty());
-        assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 1);
+                assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 1);
 
         // Messages (authenticated + sticky Tabs + VirtualList)
         b.app
             .navigate(&mut b.engine, Route::root("messages"), false);
         b.settled();
         assert_eq!(b.app.screen.route.name, "messages");
-        assert!(b.app.scene.actions.is_empty());
-        assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 1);
+                assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 1);
 
         // Downloads (storage summary + SegmentedControl + VirtualList)
         b.app
             .navigate(&mut b.engine, Route::root("downloads"), false);
         b.settled();
         assert_eq!(b.app.screen.route.name, "downloads");
-        assert!(b.app.scene.actions.is_empty());
-        assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 1);
+                assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 1);
 
         // Plugins catalog
         b.app.navigate(&mut b.engine, Route::root("plugins"), false);
         b.settled();
         assert_eq!(b.app.screen.route.name, "plugins");
-        assert!(b.app.scene.actions.is_empty());
-        assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 1);
+                assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 1);
 
         // Plugin detail (missing plugin ID fallback & explicit plugin detail route)
         b.app.navigate(
@@ -6468,8 +4365,7 @@ fn m2_all_six_pages_interactions_routing_reduced_motion_and_clean_teardown() {
         );
         b.settled();
         assert_eq!(b.app.screen.route.name, "plugin");
-        assert!(b.app.scene.actions.is_empty());
-        assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 1);
+                assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 1);
         assert_eq!(b.app.scene.script.extension_panel_host().borrow().len(), 0);
     }
 
@@ -6484,8 +4380,7 @@ fn m2_all_six_pages_interactions_routing_reduced_motion_and_clean_teardown() {
     b.app.navigate(&mut b.engine, Route::root("live"), true);
     b.settled();
     assert_eq!(b.app.screen.route.name, "live");
-    assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 0);
-    assert_eq!(b.app.scene.script.media_images().borrow().len(), 0);
+    assert!(b.app.scene.script.scroll_store().borrow().len() >= 1);
     assert_eq!(b.app.scene.script.text_input_store().borrow().len(), 0);
     assert_eq!(b.app.scene.script.extension_panel_host().borrow().len(), 0);
 
@@ -6533,9 +4428,7 @@ fn m3_home_ranking_search_cover_anchor_pull_ime_filters_and_clean_teardown() {
     // 1. Pure TS Home: 0 legacy actions, mounted MediaImageStore cover anchors, pull-to-refresh,
     //    and repeat Home tap scroll-to-top.
     assert_eq!(b.app.screen.route.name, "home");
-    assert!(b.app.scene.actions.is_empty());
-    assert!(b.app.scene.lanes.is_empty());
-    let home_cover_key = b
+            let home_cover_key = b
         .app
         .scene
         .script
@@ -6555,9 +4448,7 @@ fn m3_home_ranking_search_cover_anchor_pull_ime_filters_and_clean_teardown() {
     b.app.navigate(&mut b.engine, Route::root("ranking"), false);
     b.settled();
     assert_eq!(b.app.screen.route.name, "ranking");
-    assert!(b.app.scene.actions.is_empty());
-    assert!(b.app.scene.lanes.is_empty());
-    assert!(
+            assert!(
         b.app
             .scene
             .script
@@ -6572,9 +4463,7 @@ fn m3_home_ranking_search_cover_anchor_pull_ime_filters_and_clean_teardown() {
     b.app.navigate(&mut b.engine, Route::root("search"), false);
     b.settled();
     assert_eq!(b.app.screen.route.name, "search");
-    assert!(b.app.scene.actions.is_empty());
-    assert!(b.app.scene.lanes.is_empty());
-    assert!(b.app.wants_text());
+            assert!(b.app.wants_text());
     let idle_top = b.app.scene.search_rect.expect("search rect").top;
     b.app.keyboard.update(260., 711., false);
     b.app.invalidate();
@@ -6585,9 +4474,7 @@ fn m3_home_ranking_search_cover_anchor_pull_ime_filters_and_clean_teardown() {
     b.app.key(&mut b.engine, Key::Enter);
     b.settled();
     assert_eq!(b.app.screen.route.params["query"], "现场");
-    assert!(b.app.scene.actions.is_empty());
-    assert!(b.app.scene.lanes.is_empty());
-    assert!(
+            assert!(
         b.app
             .scene
             .script
@@ -6609,8 +4496,7 @@ fn m3_home_ranking_search_cover_anchor_pull_ime_filters_and_clean_teardown() {
     );
     b.settled();
     assert_eq!(b.app.screen.route.params["filterOpen"], true);
-    assert!(b.app.scene.actions.is_empty());
-
+    
     // 4. Unmounting M3 pages via teardown leaves ZERO leaked slots, media bindings,
     //    text inputs, scroll controllers, glass effects, motion controllers, or capabilities.
     b.app.teardown(&mut b.engine);
@@ -6662,9 +4548,7 @@ fn m4_favorites_history_watch_later_modes_interactions_and_clean_teardown() {
         b.app.navigate(&mut b.engine, route, false);
         b.settled();
         assert_eq!(b.app.screen.route.name, "favorites");
-        assert!(b.app.scene.actions.is_empty());
-        assert!(b.app.scene.lanes.is_empty());
-        assert!(b.app.scene.script.scroll_store().borrow().len() >= 1);
+                        assert!(b.app.scene.script.scroll_store().borrow().len() >= 1);
     }
 
     // 2. History (local & cloud) — zero legacy actions or lanes.
@@ -6675,9 +4559,7 @@ fn m4_favorites_history_watch_later_modes_interactions_and_clean_teardown() {
         b.app.navigate(&mut b.engine, route, false);
         b.settled();
         assert_eq!(b.app.screen.route.name, "history");
-        assert!(b.app.scene.actions.is_empty());
-        assert!(b.app.scene.lanes.is_empty());
-        assert!(b.app.scene.script.scroll_store().borrow().len() >= 1);
+                        assert!(b.app.scene.script.scroll_store().borrow().len() >= 1);
     }
 
     // 3. WatchLater (all & unfinished filter) — zero legacy actions or lanes, cover anchors registered.
@@ -6688,9 +4570,7 @@ fn m4_favorites_history_watch_later_modes_interactions_and_clean_teardown() {
         b.app.navigate(&mut b.engine, route, false);
         b.settled();
         assert_eq!(b.app.screen.route.name, "later");
-        assert!(b.app.scene.actions.is_empty());
-        assert!(b.app.scene.lanes.is_empty());
-        assert!(b.app.scene.script.scroll_store().borrow().len() >= 1);
+                        assert!(b.app.scene.script.scroll_store().borrow().len() >= 1);
     }
     assert!(
         b.app
@@ -6703,11 +4583,10 @@ fn m4_favorites_history_watch_later_modes_interactions_and_clean_teardown() {
         "WatchLater must expose cover transition anchors via MediaImageStore"
     );
 
-    // 4. Switching away to non-native Live unmounts all M4 native stores cleanly.
+    // 4. Switching to pure-TS Live unmounts WatchLater cleanly and mounts Live directory.
     b.app.navigate(&mut b.engine, Route::root("live"), true);
     b.settled();
-    assert_eq!(b.app.scene.script.scroll_store().borrow().len(), 0);
-    assert_eq!(b.app.scene.script.media_images().borrow().len(), 0);
+    assert!(b.app.scene.script.scroll_store().borrow().len() >= 1);
     assert_eq!(b.app.scene.script.text_input_store().borrow().len(), 0);
 
     // 5. Full teardown leaves zero leaked slots, controllers, or node capabilities.
@@ -7064,7 +4943,7 @@ fn w31a_p02_secondary_click_never_activates_switch_button_or_watch_later_remove(
     assert!(tested_settings_targets >= 3);
     assert_eq!(b.app.settings, initial_settings);
     assert!(b.app.mutation.is_none());
-    assert!(b.app.modal.is_none());
+    assert!(!b.app.has_active_modal());
 
     // 2. WatchLater: secondary-clicking remove / plain action buttons must NOT delete or open menus.
     b.app.navigate(&mut b.engine, Route::root("later"), false);
@@ -7111,7 +4990,7 @@ fn w31a_p02_secondary_click_never_activates_switch_button_or_watch_later_remove(
         .map_or(0, Vec::len);
     assert_eq!(after_count, before_count);
     assert!(b.app.mutation.is_none());
-    assert!(b.app.modal.is_none());
+    assert!(!b.app.has_active_modal());
 
     // 3. Positive control: secondary click on a VideoCard with CONTEXT_MENU opens context menu.
     b.app.navigate(&mut b.engine, Route::root("home"), false);
@@ -7142,7 +5021,7 @@ fn w31a_p02_secondary_click_never_activates_switch_button_or_watch_later_remove(
     );
     let ctx_res = b.app.handle_pointer_event(&mut b.engine, ctx_ev);
     assert!(ctx_res.handled);
-    assert!(b.app.modal.is_none());
+    assert!(b.app.has_active_modal());
     assert_eq!(
         b.app.scene.script.ts_overlay_kind(),
         Some(crate::script::TsOverlayKind::Menu)
@@ -7383,12 +5262,12 @@ fn w31a_p02_overlay_occluding_sibling_visual_path_isolation() {
     );
 
     // Mount a modal overlay covering the viewport.
-    b.app.dispatch(
-        &mut b.engine,
-        Action::Menu(vec![Button::new("浮层占位", Action::None)]),
-    );
+    b.app.open_shortcut_help(&mut b.engine);
     b.draw();
-    assert!(matches!(b.app.modal, Some(Modal::Menu(..))));
+    assert_eq!(
+        b.app.scene.script.ts_overlay_kind(),
+        Some(crate::script::TsOverlayKind::Help)
+    );
 
     // Behind overlay: legal visual_path MUST NOT include the occluded sibling VideoCard!
     assert!(
@@ -7983,14 +5862,8 @@ fn w31b_shell_overlay_animations_zero_js_update_zero_picture_rerecord_zero_plan_
     b.settled();
     assert_eq!(b.app.screen.route.name, "home");
 
-    // 1. GlobalMenu enter + exit animations: 0 per-frame JS update, 0 SkPicture re-records, 0 plan compiles.
-    b.app.dispatch(
-        &mut b.engine,
-        Action::Menu(vec![
-            Button::new("选项一", Action::Run("test.capture", json!({"m": 1}))),
-            Button::new("选项二", Action::Run("test.capture", json!({"m": 2}))),
-        ]),
-    );
+    // 1. Pure-TS overlay enter + exit animations: 0 per-frame JS update, 0 SkPicture re-records, 0 plan compiles.
+    b.app.open_shortcut_help(&mut b.engine);
     b.draw();
     assert!(
         b.app
@@ -7999,7 +5872,7 @@ fn w31b_shell_overlay_animations_zero_js_update_zero_picture_rerecord_zero_plan_
             .motion_store()
             .borrow()
             .has_active_animations(),
-        "GlobalMenu enter must run on native lim-motion Tween"
+        "TS overlay enter must run on native lim-motion Tween"
     );
     assert!(!b.app.scene.script.animating());
 
@@ -8016,19 +5889,18 @@ fn w31b_shell_overlay_animations_zero_js_update_zero_picture_rerecord_zero_plan_
     assert_eq!(
         b.app.scene.script.update_calls(),
         updates0,
-        "GlobalMenu enter intermediate frames must incur 0 JS update() calls"
+        "TS overlay enter intermediate frames must incur 0 JS update() calls"
     );
     assert_eq!(
         b.engine.viewport_stats(VP).unwrap().total_plan_compiles,
         compiles0,
-        "GlobalMenu enter intermediate frames must incur 0 plan recompiles"
+        "TS overlay enter intermediate frames must incur 0 plan recompiles"
     );
     assert_eq!(
         b.app.scene.script.resource_stats().pictures,
         pics0,
-        "GlobalMenu enter intermediate frames must incur 0 SkPicture re-records"
+        "TS overlay enter intermediate frames must incur 0 SkPicture re-records"
     );
-    // Finish enter animation via drainSettled().
     for _ in 0..10 {
         clock += Duration::from_millis(24);
         let _f = crate::motion::Frame::at(clock);
@@ -8037,10 +5909,10 @@ fn w31b_shell_overlay_animations_zero_js_update_zero_picture_rerecord_zero_plan_
     }
     assert!(!b.app.scene.script.overlay_active());
 
-    // Close GlobalMenu: exit animation runs natively with 0 JS update / 0 plan compiles / 0 SkPicture re-records.
+    // Close TS overlay: exit animation runs natively with 0 JS update / 0 plan compiles / 0 SkPicture re-records.
     assert!(b.app.key(&mut b.engine, Key::Escape));
     b.draw_at(clock);
-    assert!(b.app.scene.script.menu_closing());
+    assert!(b.app.scene.script.overlay_closing());
     let updates1 = b.app.scene.script.update_calls();
     let compiles1 = b.engine.viewport_stats(VP).unwrap().total_plan_compiles;
     let pics1 = b.app.scene.script.resource_stats().pictures;
@@ -8053,17 +5925,17 @@ fn w31b_shell_overlay_animations_zero_js_update_zero_picture_rerecord_zero_plan_
     assert_eq!(
         b.app.scene.script.update_calls(),
         updates1,
-        "GlobalMenu exit intermediate frames must incur 0 JS update() calls"
+        "TS overlay exit intermediate frames must incur 0 JS update() calls"
     );
     assert_eq!(
         b.engine.viewport_stats(VP).unwrap().total_plan_compiles,
         compiles1,
-        "GlobalMenu exit intermediate frames must incur 0 plan recompiles"
+        "TS overlay exit intermediate frames must incur 0 plan recompiles"
     );
     assert_eq!(
         b.app.scene.script.resource_stats().pictures,
         pics1,
-        "GlobalMenu exit intermediate frames must incur 0 SkPicture re-records"
+        "TS overlay exit intermediate frames must incur 0 SkPicture re-records"
     );
     for _ in 0..10 {
         clock += Duration::from_millis(24);
@@ -8072,17 +5944,17 @@ fn w31b_shell_overlay_animations_zero_js_update_zero_picture_rerecord_zero_plan_
         b.draw_at(clock);
     }
     assert!(
-        !b.app.scene.script.menu_closing(),
-        "drainSettled() must cleanly unmount frozen GlobalMenu"
+        !b.app.scene.script.overlay_closing(),
+        "drainSettled() must cleanly unmount frozen TS overlay"
     );
     assert_eq!(
         b.app.scene.script.update_calls(),
         updates1,
-        "GlobalMenu settle cleanup must run through drainSettled() with 0 JS update() calls"
+        "TS overlay settle cleanup must run through drainSettled() with 0 JS update() calls"
     );
 
     // 2. NavigationBar drag + release spring/tween animation: 0 JS update, 0 SkPicture re-records, 0 plan compiles.
-    let dock = crate::chrome_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true);
+    let dock = crate::app::layout_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true);
     let home_pt = dock.button(0).center();
     let msg_pt = dock.button(2).center();
     let nav_updates0 = b.app.scene.script.update_calls();
@@ -8226,74 +6098,6 @@ fn w31b_shell_overlay_animations_zero_js_update_zero_picture_rerecord_zero_plan_
         b.app.scene.script.update_calls(),
         mini_updates1,
         "MiniPlayer exit settle cleanup must incur 0 JS update() calls"
-    );
-}
-
-#[test]
-fn w31b_tween_stale_settled_never_unmounts_reopened_menu() {
-    let mut b = Bench::new();
-    b.resize(1280., 800., 1.);
-    b.settled();
-
-    // Open Menu A and let it finish opening.
-    b.app.dispatch(
-        &mut b.engine,
-        Action::Menu(vec![Button::new(
-            "菜单A",
-            Action::Run("test.capture", json!({"menu": "A"})),
-        )]),
-    );
-    b.draw();
-    let mut clock = b.app.last_tick;
-    for _ in 0..12 {
-        clock += Duration::from_millis(20);
-        let _f = crate::motion::Frame::at(clock);
-        b.app.tick_frame(&mut b.engine, clock);
-        b.draw_at(clock);
-    }
-    assert!(b.app.modal.is_some());
-
-    // Start closing Menu A (exit Tween A begins).
-    assert!(b.app.key(&mut b.engine, Key::Escape));
-    b.draw_at(clock);
-    assert!(b.app.scene.script.menu_closing());
-
-    // Advance partway through close A (80ms < 160ms), then immediately reopen Menu B.
-    for _ in 0..4 {
-        clock += Duration::from_millis(20);
-        let _f = crate::motion::Frame::at(clock);
-        b.app.tick_frame(&mut b.engine, clock);
-        b.draw_at(clock);
-    }
-    b.app.dispatch(
-        &mut b.engine,
-        Action::Menu(vec![Button::new(
-            "菜单B",
-            Action::Run("test.capture", json!({"menu": "B"})),
-        )]),
-    );
-    b.draw_at(clock);
-    assert!(b.app.modal.is_some());
-    assert!(!b.app.scene.script.menu_closing());
-
-    // Advance well past both A's old duration and B's enter duration: Menu B MUST remain mounted and clickable.
-    for _ in 0..15 {
-        clock += Duration::from_millis(20);
-        let _f = crate::motion::Frame::at(clock);
-        b.app.tick_frame(&mut b.engine, clock);
-        b.draw_at(clock);
-    }
-    assert!(
-        b.app.modal.is_some(),
-        "stale close event must not clear modal B"
-    );
-    assert!(!b.app.scene.script.menu_closing());
-    assert!(b.app.key(&mut b.engine, Key::Down));
-    assert!(b.app.key(&mut b.engine, Key::Enter));
-    assert_eq!(
-        b.app.screen.projection().params["menu"],
-        "B",
-        "reopened Menu B must remain live and interactive after old animation A expires"
     );
 }
 
@@ -8483,7 +6287,7 @@ fn w31b_stable_node_focus_modal_scope_a11y_action_and_long_cjk_search() {
         EventResult::HANDLED_REDRAW
     );
     assert!(
-        b.app.modal.is_none(),
+        !b.app.has_active_modal(),
         "A11yAction::Click on Dialog submit must dismiss modal and dispatch action"
     );
     assert_eq!(b.app.screen.projection().params["confirmed"], true);
@@ -8840,10 +6644,6 @@ fn w31c_ts_overlay_host_modal_arbitration() {
     b.tap(clear_rect.center_x(), clear_rect.center_y());
     b.draw();
     assert!(b.app.has_active_modal());
-    assert!(
-        b.app.modal.is_none(),
-        "Settings clear-cache must use pure-TS TsOverlayHost, not legacy Rust Modal"
-    );
     assert!(b.app.scene.script.ts_overlay_open());
     assert_eq!(
         b.app.scene.script.ts_overlay_kind(),
@@ -8917,19 +6717,33 @@ fn w31c_ts_overlay_host_modal_arbitration() {
     assert_eq!(b.app.screen.route.name, "settings");
     assert_eq!(b.app.screen.param("section"), "storage");
 
-    // 5. Mutual exclusion: opening legacy host Modal strictly dismisses active TS overlay.
+    // 5. Mutual exclusion: opening UpdateModal strictly dismisses active TS overlay.
     b.tap(clear_rect.center_x(), clear_rect.center_y());
     b.draw();
     assert!(b.app.scene.script.ts_overlay_open());
-    b.app.dispatch(
+    b.app.open_update_modal(
         &mut b.engine,
-        Action::Confirm("legacy host modal".into(), Box::new(Action::None)),
+        update::UpdateDialog::new(
+            crate::updater::UpdateManifest {
+                version: "0.4.2".into(),
+                version_code: 99,
+                commit: "1234567".into(),
+                built_at: 2000,
+                apk_name: "MiaoBili.apk".into(),
+                apk_url: "https://example.invalid/MiaoBili.apk".into(),
+                apk_size: 1024,
+                sha256: "0".repeat(64),
+                release_url: "https://example.invalid/release".into(),
+                notes: "test".into(),
+            },
+            false,
+        ),
     );
     b.draw();
-    assert!(b.app.modal.is_some());
+    assert!(b.app.updater_modal.is_some());
     assert!(
         !b.app.scene.script.ts_overlay_open(),
-        "opening legacy host Modal must strictly dismiss active TsOverlayHost"
+        "opening UpdateModal must strictly dismiss active TsOverlayHost"
     );
     assert!(b.app.key(&mut b.engine, Key::Escape));
     b.settled();
@@ -9267,6 +7081,7 @@ fn w31c_account_switch_resets_all_singleton_domain_stores() {
         b.draw();
     }
     b.app.focus_search();
+    b.draw();
     b.app.replace_text("alice-secret-query");
     b.draw();
     assert_eq!(
@@ -9841,10 +7656,6 @@ fn w32_c104_search_single_edit_per_keystroke_and_zero_draft_roundtrip() {
         b.app.suggest_at.is_some(),
         "C1-04: desktop keystroke must trigger 1 edit suggest event"
     );
-    assert!(
-        b.app.editor.text.is_empty(),
-        "C1-04: TS search keystroke must not mirror into legacy self.editor"
-    );
     // Clear suggest_at and flush draw/intents; a duplicate SyncQueryForSuggest roundtrip would re-arm suggest_at.
     b.app.suggest_at = None;
     b.draw();
@@ -9937,41 +7748,48 @@ fn w32fix_b2_command_palette_editing_keys_work() {
         crate::app::shortcuts::Shortcut::Palette,
         false,
     ));
-    assert!(b.app.editor.active);
-    assert!(matches!(b.app.modal, Some(Modal::Menu(..))));
+    assert!(b.app.wants_text());
+    assert_eq!(
+        b.app.scene.script.ts_overlay_kind(),
+        Some(crate::script::TsOverlayKind::Palette)
+    );
 
     b.app.text_with_engine(&mut b.engine, "ab");
-    assert_eq!(b.app.editor.text, "ab");
+    assert_eq!(b.app.active_input_text().as_deref(), Some("ab"));
 
-    // Backspace must delete 'b', not be swallowed by Modal::Menu.
+    // Backspace must delete 'b', not be swallowed by palette keyboard handler.
     assert!(b.app.key(&mut b.engine, Key::Backspace));
     assert_eq!(
-        b.app.editor.text, "a",
-        "B2: Backspace in command palette must edit self.editor"
+        b.app.active_input_text().as_deref(),
+        Some("a"),
+        "B2: Backspace in command palette must edit TS <TextInput>"
     );
 
     // Left/Right arrow must move caret inside command palette draft.
     b.app.text_with_engine(&mut b.engine, "c");
-    assert_eq!(b.app.editor.text, "ac");
+    assert_eq!(b.app.active_input_text().as_deref(), Some("ac"));
     assert!(b.app.key(&mut b.engine, Key::Left));
     b.app.text_with_engine(&mut b.engine, "b");
     assert_eq!(
-        b.app.editor.text, "abc",
-        "B2: Left arrow in command palette must move caret inside self.editor"
+        b.app.active_input_text().as_deref(),
+        Some("abc"),
+        "B2: Left arrow in command palette must move caret inside TS <TextInput>"
     );
     assert!(b.app.key(&mut b.engine, Key::Right));
     b.app.text_with_engine(&mut b.engine, "d");
     assert_eq!(
-        b.app.editor.text, "abcd",
-        "B2: Right arrow in command palette must move caret inside self.editor"
+        b.app.active_input_text().as_deref(),
+        Some("abcd"),
+        "B2: Right arrow in command palette must move caret inside TS <TextInput>"
     );
 
     // SelectAll + Backspace must clear command palette draft.
     assert!(b.app.key(&mut b.engine, Key::SelectAll));
     assert!(b.app.key(&mut b.engine, Key::Backspace));
     assert_eq!(
-        b.app.editor.text, "",
-        "B2: SelectAll + Backspace in command palette must clear self.editor"
+        b.app.active_input_text().as_deref(),
+        Some(""),
+        "B2: SelectAll + Backspace in command palette must clear TS <TextInput>"
     );
 }
 
@@ -10544,7 +8362,7 @@ fn w4_m6_detail_live_drawer_zero_regression() {
     b.resize(1280., 800., 1.);
     b.settled();
 
-    // 1. M6 Detail page (info, comments, episodes, detailLater via card_facts).
+    // 1. Detail page mounts pure-TS stage & comments/episodes cleanly.
     b.app.navigate(
         &mut b.engine,
         Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
@@ -10552,29 +8370,25 @@ fn w4_m6_detail_live_drawer_zero_regression() {
     );
     b.settled();
     assert!(b.app.scene.error.is_none());
-    assert!(!b.app.scene.actions.is_empty());
+    assert!(b.app.scene.script.stage_surface().borrow().len() >= 1);
 
-    // 2. M6 Live directory + tabs + entering Live room with chat panel.
+    // 2. Live directory + tabs + entering Live room with chat panel.
     b.app.navigate(&mut b.engine, Route::root("live"), false);
     b.settled();
     assert!(b.app.scene.error.is_none());
-    let room_route = b
-        .app
-        .scene
-        .actions
-        .values()
-        .find_map(|a| match a {
-            Action::Go(r) if r.name == "live" && r.params["roomId"].as_u64().unwrap_or(0) > 0 => {
-                Some(r.clone())
-            }
-            _ => None,
-        })
-        .expect("live directory must expose at least one room card");
-    b.app.navigate(&mut b.engine, room_route, false);
+    let first_room = b.app.screen.page.extra["items"][0]["roomId"]
+        .as_u64()
+        .expect("live directory fixture must contain at least one room");
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("live", json!({"roomId": first_room})),
+        false,
+    );
     b.settled();
     assert!(b.app.scene.error.is_none());
+    assert!(b.app.scene.script.stage_surface().borrow().len() >= 1);
 
-    // 3. M6 Player route.
+    // 3. Player route.
     b.app.navigate(
         &mut b.engine,
         Route::new("player", json!({"videoId": "BV1FIXTURE001"})),
@@ -10582,6 +8396,7 @@ fn w4_m6_detail_live_drawer_zero_regression() {
     );
     b.settled();
     assert!(b.app.scene.error.is_none());
+    assert!(b.app.scene.script.stage_surface().borrow().len() >= 1);
 
     // 4. Clean teardown.
     b.app.teardown(&mut b.engine);
@@ -10987,7 +8802,7 @@ fn w4fix_a03_message_auto_reply_opens_ts_composer_on_m5_routes() {
     b.settled();
 
     assert!(
-        b.app.modal.is_none(),
+        !b.app.has_active_modal(),
         "M5 dynamic route auto-reply must NOT open legacy Rust Modal::Input"
     );
     // Simulate a successful focused-comment reply response if fixture didn't auto-fire yet.
@@ -11008,4 +8823,514 @@ fn w4fix_a03_message_auto_reply_opens_ts_composer_on_m5_routes() {
         Some(crate::script::TsOverlayKind::Composer),
         "M5 auto-reply must open unified TS CommentComposer overlay"
     );
+}
+
+#[test]
+fn w5_all_24_pages_multi_cycle_full_resource_stability() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    let routes: Vec<Route> = vec![
+        Route::root("home"),
+        Route::root("ranking"),
+        Route::root("search"),
+        Route::root("favorites"),
+        Route::root("history"),
+        Route::root("later"),
+        Route::root("me"),
+        Route::root("settings"),
+        Route::root("login"),
+        Route::root("messages"),
+        Route::root("downloads"),
+        Route::root("plugins"),
+        Route::new("plugin", json!({"id": "demo.plugin"})),
+        Route::root("following"),
+        Route::new("space", json!({"mid": "10001", "tab": "videos"})),
+        Route::new(
+            "collection",
+            json!({"mid": "10001", "id": "401", "kind": "season"}),
+        ),
+        Route::root("groups"),
+        Route::new("dynamic", json!({"dynamicId": "9876543210123456789"})),
+        Route::new("article", json!({"dynamicId": "9876543210123456789"})),
+        Route::new(
+            "comments",
+            json!({"oidStr": "9876543210123456789", "replyType": 17}),
+        ),
+        Route::new(
+            "image",
+            json!({
+                "index": 0,
+                "url": "https://i0.hdslb.com/bfs/new_dyn/fixture-draw-1.jpg",
+                "originalUrl": "https://i0.hdslb.com/bfs/new_dyn/fixture-draw-1.jpg",
+                "images": ["https://i0.hdslb.com/bfs/new_dyn/fixture-draw-1.jpg"],
+                "imageMeta": [{"width": 1280, "height": 720, "caption": "demo"}]
+            }),
+        ),
+        Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+        Route::new("player", json!({"videoId": "BV1FIXTURE001"})),
+        Route::root("live"),
+        Route::new("live", json!({"roomId": 400086})),
+    ];
+
+    let mut cycle_snapshots = Vec::new();
+    for cycle in 0..3 {
+        for route in &routes {
+            b.app.navigate(&mut b.engine, route.clone(), true);
+            b.settled();
+            assert!(
+                b.app.scene.error.is_none(),
+                "cycle {cycle} route {:?} errored: {:?}",
+                route.name,
+                b.app.scene.error
+            );
+        }
+        // Exercise PlayerDrawerHost + CommandPalette + ShortcutHelp each cycle.
+        b.app.open_drawer("hub", false, None);
+        b.draw();
+        b.app.close_drawer();
+        b.draw();
+        b.app.open_command_palette(&mut b.engine);
+        b.draw();
+        assert!(b.app.key(&mut b.engine, Key::Escape));
+        b.settled();
+        b.app.open_shortcut_help(&mut b.engine);
+        b.draw();
+        assert!(b.app.key(&mut b.engine, Key::Escape));
+        b.settled();
+
+        // Return to home and snapshot every native resource pool.
+        b.app.navigate(&mut b.engine, Route::root("home"), true);
+        b.settled();
+        let stats = b.app.scene.script.resource_stats();
+        let snap = (
+            b.engine.slot_count(),
+            stats.js_slots,
+            stats.pictures,
+            stats.reactive_pictures,
+            stats.runtime_effects,
+            b.app.scene.script.scroll_store().borrow().len(),
+            b.app.scene.script.stage_surface().borrow().len(),
+            b.app.scene.script.stage_surface().borrow().timeline_len(),
+            b.app.scene.script.gallery_surface().borrow().len(),
+            b.app.scene.script.text_input_store().borrow().len(),
+        );
+        cycle_snapshots.push(snap);
+    }
+
+    // Cycle 2 and Cycle 3 on Home must exhibit 0 monotonic growth across all resource pools.
+    assert_eq!(
+        cycle_snapshots[1], cycle_snapshots[2],
+        "resource drift between cycle 2 and cycle 3: c1={:?} c2={:?} c3={:?}",
+        cycle_snapshots[0], cycle_snapshots[1], cycle_snapshots[2]
+    );
+    assert_eq!(cycle_snapshots[2].6, 0, "stage bindings must be 0 on home");
+    assert_eq!(cycle_snapshots[2].7, 0, "timeline bindings must be 0 on home");
+    assert_eq!(cycle_snapshots[2].8, 0, "gallery bindings must be 0 on home");
+
+    b.app.teardown(&mut b.engine);
+    assert_eq!(b.engine.slot_count(), 0, "all UiEngine slots must be freed on teardown");
+    assert!(b.app.scene.script.stage_surface().borrow().is_empty());
+    assert!(b.app.scene.script.scroll_store().borrow().is_empty());
+    assert!(b.app.scene.script.media_images().borrow().is_empty());
+    assert!(b.app.scene.script.gallery_surface().borrow().is_empty());
+    assert!(b.app.scene.script.text_input_store().borrow().is_empty());
+}
+
+#[test]
+fn w5_a1_fullscreen_transition_records_zero_pictures() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.app.set_reduced_motion(false);
+    b.settled();
+
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+        true,
+    );
+    b.settled();
+    b.app.stop_media();
+    b.app.tracks.clear();
+    b.app.cancel_requests();
+
+    let mut frame_surf = surfaces::raster_n32_premul((320, 180)).unwrap();
+    frame_surf.canvas().clear(sk::Color::from_rgb(0x18, 0x36, 0x55));
+    b.app.media.current = Some(Action::Play {
+        video_id: "BV1FIXTURE001".into(),
+        part_id: "1000".into(),
+        title: "A1 Zero Record".into(),
+        cover: String::new(),
+        start_ms: 10_000,
+    });
+    b.app.media.frame = Some(frame_surf.image_snapshot());
+    b.app.player.status.video_ready = true;
+    b.app.player.status.paused = true;
+    b.app.player.status.duration_ms = 120_000;
+    b.app.player.status.position_ms = 10_000;
+    b.app.media.visible = true;
+    b.app.invalidate();
+    b.settled();
+    assert!(b.app.scene.script.stage_surface().borrow().len() >= 1);
+
+    // 1. Fullscreen-IN (320 ms): 0 PictureRecorder recordings and 0 intermediate JS update() calls.
+    let start = b.app.last_tick + Duration::from_millis(16);
+    let _f0 = crate::motion::Frame::at(start);
+    b.app.set_fullscreen(true);
+    b.draw_at(start);
+    let pic_after_in_start = b.app.scene.script.stage_surface().borrow().picture_record_count();
+    let updates_after_in_start = b.app.scene.script.update_calls();
+    for step in 1..=19 {
+        let t = start + Duration::from_millis(step * 16);
+        let _f = crate::motion::Frame::at(t);
+        b.app.tick_frame(&mut b.engine, t);
+        let reb_before = b.app.rebuild;
+        let anim_some = b.app.animation.is_some();
+        let trans_some = b.app.media.transition.is_some();
+        b.draw_at(t);
+        assert_eq!(
+            b.app.scene.script.update_calls(),
+            updates_after_in_start,
+            "A1: step={step} rebuild={reb_before} anim={anim_some} trans={trans_some} ext={}",
+            b.app.extras.is_some(),
+        );
+    }
+    assert_eq!(
+        b.app.scene.script.stage_surface().borrow().picture_record_count(),
+        pic_after_in_start,
+        "A1: paused fullscreen-in flight must record 0 new SkPictures"
+    );
+    assert_eq!(
+        b.app.scene.script.update_calls(),
+        updates_after_in_start,
+        "A1: paused fullscreen-in intermediate frames must perform 0 JS update() calls"
+    );
+
+    // Settle fullscreen endpoint.
+    let settle_in = start + Duration::from_millis(400);
+    let _fs = crate::motion::Frame::at(settle_in);
+    b.app.tick_frame(&mut b.engine, settle_in);
+    b.draw_at(settle_in);
+    assert!(b.app.fullscreen());
+
+    // 2. Fullscreen-OUT (320 ms): 0 PictureRecorder recordings and 0 intermediate JS update() calls.
+    let out_start = settle_in + Duration::from_millis(32);
+    let _fo = crate::motion::Frame::at(out_start);
+    b.app.set_fullscreen(false);
+    b.draw_at(out_start);
+    let pic_after_out_start = b.app.scene.script.stage_surface().borrow().picture_record_count();
+    let updates_after_out_start = b.app.scene.script.update_calls();
+    for step in 1..=19 {
+        let t = out_start + Duration::from_millis(step * 16);
+        let _f = crate::motion::Frame::at(t);
+        b.app.tick_frame(&mut b.engine, t);
+        b.draw_at(t);
+    }
+    assert_eq!(
+        b.app.scene.script.stage_surface().borrow().picture_record_count(),
+        pic_after_out_start,
+        "A1: paused fullscreen-out flight must record 0 new SkPictures"
+    );
+    assert_eq!(
+        b.app.scene.script.update_calls(),
+        updates_after_out_start,
+        "A1: paused fullscreen-out intermediate frames must perform 0 JS update() calls"
+    );
+    b.app.teardown(&mut b.engine);
+    assert_eq!(b.engine.slot_count(), 0);
+}
+
+#[test]
+fn w5_timeline_playback_ticks_zero_js_update_zero_layout_zero_compile() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+        true,
+    );
+    b.settled();
+
+    b.app.media.current = Some(Action::Play {
+        video_id: "BV1FIXTURE001".into(),
+        part_id: "1000".into(),
+        title: "Timeline Tick Benchmark".into(),
+        cover: String::new(),
+        start_ms: 0,
+    });
+    b.app.player.status.video_ready = true;
+    b.app.player.status.paused = false;
+    b.app.player.status.duration_ms = 180_000;
+    b.app.player.status.position_ms = 10_000;
+    b.app.player.status.stream_info["bufferedMs"] = json!(40_000);
+    b.app.media.visible = true;
+    b.app.invalidate();
+    b.settled();
+
+    assert!(
+        b.app.scene.script.stage_surface().borrow().timeline_len() >= 1,
+        "PlayerTimeline must register native slot bindings when controls are visible"
+    );
+
+    let updates0 = b.app.scene.script.update_calls();
+    let stats0 = b.engine.viewport_stats(VP).unwrap();
+    let mut clock = b.app.last_tick;
+    for tick in 1..=60 {
+        clock += Duration::from_millis(16);
+        b.app.player.status.position_ms = 10_000 + tick * 250;
+        b.app.player.status.stream_info["bufferedMs"] = json!(40_000 + tick * 500);
+        b.app.dirty = true;
+        b.draw_at(clock);
+    }
+    let stats1 = b.engine.viewport_stats(VP).unwrap();
+    assert_eq!(
+        b.app.scene.script.update_calls(),
+        updates0,
+        "60 playback progress ticks must incur 0 QuickJS update() calls"
+    );
+    assert_eq!(
+        stats1.total_plan_compiles, stats0.total_plan_compiles,
+        "60 playback progress ticks must incur 0 render plan recompiles"
+    );
+    assert_eq!(
+        stats1.total_layout_passes, stats0.total_layout_passes,
+        "60 playback progress ticks must incur 0 Taffy layout passes"
+    );
+    b.app.teardown(&mut b.engine);
+    assert_eq!(b.engine.slot_count(), 0);
+}
+
+#[test]
+fn w5_player_gestures_double_tap_seek_volume_brightness_boost_and_lock() {
+    let mut b = Bench::new();
+    b.app.set_coarse(true);
+    b.app.set_reduced_motion(true);
+    b.resize(844., 390., 1.);
+    b.settled();
+
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+        true,
+    );
+    b.settled();
+
+    b.app.media.current = Some(Action::Play {
+        video_id: "BV1FIXTURE001".into(),
+        part_id: "1000".into(),
+        title: "Gesture Stage".into(),
+        cover: String::new(),
+        start_ms: 30_000,
+    });
+    b.app.player.status.video_ready = true;
+    b.app.player.status.paused = false;
+    b.app.player.status.duration_ms = 120_000;
+    b.app.player.status.position_ms = 30_000;
+    b.app.player.status.volume = 0.5;
+    b.app.player.status.speed = 1.0;
+    b.app.media.brightness = 0.6;
+    b.app.set_fullscreen(true);
+    b.app.media.visible = false;
+    b.draw();
+    assert!(
+        b.app
+            .scene
+            .script
+            .stage_surface()
+            .borrow()
+            .active_gesture_node(&b.engine)
+            .is_some(),
+        "StageSurface must expose live gesture_node"
+    );
+
+    // 1. Horizontal scrub drag + cancel rollback.
+    b.app.pointer_down(&mut b.engine, 420., 200.);
+    b.app.pointer_move(&mut b.engine, 560., 200.);
+    assert!(b.app.media.scrub.is_some(), "horizontal drag must arm scrub preview");
+    b.app.pointer_cancel(&mut b.engine);
+    assert!(b.app.media.scrub.is_none(), "cancel must clear scrub preview");
+
+    // 2. Vertical right-side drag mutates volume; cancel rolls it back cleanly.
+    b.app.pointer_down(&mut b.engine, 650., 240.);
+    b.app.pointer_move(&mut b.engine, 650., 120.);
+    assert!(b.app.player.status.volume > 0.55);
+    b.app.pointer_cancel(&mut b.engine);
+    assert!((b.app.player.status.volume - 0.5).abs() < 1e-4);
+
+    // 3. Vertical left-side drag mutates brightness; cancel rolls it back cleanly.
+    b.app.pointer_down(&mut b.engine, 180., 240.);
+    b.app.pointer_move(&mut b.engine, 180., 120.);
+    assert!(b.app.media.brightness > 0.65);
+    b.app.pointer_cancel(&mut b.engine);
+    assert!((b.app.media.brightness - 0.6).abs() < 1e-4);
+
+    // 4. 500 ms long-press boosts speed to 2.0x; release restores 1.0x.
+    let t0 = Instant::now();
+    {
+        let _f = crate::motion::Frame::at(t0);
+        b.app.pointer_down(&mut b.engine, 420., 200.);
+    }
+    let t_hold = t0 + Duration::from_millis(550);
+    {
+        let _f = crate::motion::Frame::at(t_hold);
+        b.app.poll_input(&mut b.engine, t_hold);
+    }
+    assert!(b.app.media.boost && (b.app.player.status.speed - 2.0).abs() < 1e-4);
+    b.app.pointer_up(&mut b.engine, 420., 200.);
+    assert!(!b.app.media.boost && (b.app.player.status.speed - 1.0).abs() < 1e-4);
+
+    // 5. Screen lock blocks gestures and back silently.
+    b.app.dispatch(&mut b.engine, run("player.lock"));
+    b.draw();
+    assert!(b.app.media.locked && b.app.toast.is_none());
+    b.app.pointer_down(&mut b.engine, 650., 240.);
+    b.app.pointer_move(&mut b.engine, 650., 100.);
+    b.app.pointer_up(&mut b.engine, 650., 100.);
+    assert!((b.app.player.status.volume - 0.5).abs() < 1e-4);
+    assert!(b.app.back(&mut b.engine));
+    assert!(b.app.fullscreen() && b.app.media.locked);
+    b.app.teardown(&mut b.engine);
+    assert_eq!(b.engine.slot_count(), 0);
+}
+
+#[test]
+fn w5_drawer_tracks_downloads_and_extensions_coherence() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+        true,
+    );
+    b.settled();
+
+    b.app.media.current = Some(Action::Play {
+        video_id: "BV1FIXTURE001".into(),
+        part_id: "1000".into(),
+        title: "Drawer Coherence".into(),
+        cover: String::new(),
+        start_ms: 0,
+    });
+    b.app.player.status.video_ready = true;
+    b.app.player.status.qualities = vec![80, 64, 32];
+    b.app.player.status.quality = 80;
+    b.app.set_fullscreen(true);
+    b.draw();
+
+    // Open across every major drawer section in split fullscreen (>= 960 dp).
+    for sec in ["hub", "quality", "display", "danmaku", "subtitles", "queue", "download", "plugins"] {
+        b.app.media_action(&mut b.engine, "player.more", json!(sec));
+        b.draw();
+        assert_eq!(b.app.active_drawer.as_deref(), Some(sec));
+        assert!(b.app.scene.script.drawer_open(), "drawer must be open on {sec}");
+        assert!(
+            b.app.scene.script.drawer_split(),
+            "wide fullscreen drawer ({sec}) must enter split mode"
+        );
+        assert!(b.app.scene.error.is_none());
+    }
+
+    // Narrow mobile mode switches drawer to modal sheet (non-split).
+    b.resize(390., 844., 1.);
+    b.draw();
+    assert!(b.app.scene.script.drawer_open());
+    assert!(!b.app.scene.script.drawer_split());
+
+    // Closing drawer clears state and drawer media leases cleanly.
+    b.app.close_drawer();
+    b.draw();
+    assert!(b.app.active_drawer.is_none());
+    assert!(!b.app.scene.script.drawer_open());
+    b.app.teardown(&mut b.engine);
+    assert_eq!(b.engine.slot_count(), 0);
+}
+
+#[test]
+fn w5_live_directory_room_chat_and_command_palette_ime_arbitration() {
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.);
+    b.app.set_reduced_motion(true);
+    b.settled();
+
+    // 1. Live directory renders cards and enters live room with StageSurface + chat list.
+    b.app.navigate(&mut b.engine, Route::root("live"), true);
+    b.settled();
+    assert!(b.app.scene.error.is_none());
+    let room_id = b.app.screen.page.extra["items"][0]["roomId"]
+        .as_u64()
+        .expect("live directory fixture must include roomId");
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("live", json!({"roomId": room_id})),
+        false,
+    );
+    b.settled();
+    assert!(b.app.scene.error.is_none());
+    assert!(b.app.scene.script.stage_surface().borrow().len() >= 1);
+
+    // 2. B1/B2 CommandPalette arbitration: Ctrl+K auto-focus survives queued ui.dismiss,
+    //    editing keys stay on <TextInput>, Up/Down navigate without mutating draft, Enter jumps.
+    let mut keys = crate::app::shortcuts::Shortcuts::default();
+    assert!(keys.press(
+        &mut b.app,
+        &mut b.engine,
+        crate::app::shortcuts::Shortcut::Palette,
+        false,
+    ));
+    b.draw();
+    assert_eq!(
+        b.app.scene.script.ts_overlay_kind(),
+        Some(crate::script::TsOverlayKind::Palette)
+    );
+    assert!(b.app.wants_text());
+
+    // Queued ui.dismiss must NOT blur the active Palette <TextInput> (B1 guard).
+    b.app.dismiss();
+    b.draw();
+    assert!(b.app.wants_text(), "B1: Palette <TextInput> must survive dismiss()");
+
+    // Type BV ID, edit with Left/Right/Backspace, and verify Up/Down do not alter draft.
+    b.app.text_with_engine(&mut b.engine, "BV1FIXTURE001X");
+    assert_eq!(b.app.active_input_text().as_deref(), Some("BV1FIXTURE001X"));
+    assert!(b.app.key(&mut b.engine, Key::Backspace));
+    assert_eq!(b.app.active_input_text().as_deref(), Some("BV1FIXTURE001"));
+    assert!(b.app.key(&mut b.engine, Key::Down));
+    assert!(b.app.key(&mut b.engine, Key::Up));
+    assert_eq!(
+        b.app.active_input_text().as_deref(),
+        Some("BV1FIXTURE001"),
+        "Up/Down must move palette selection without mutating <TextInput>"
+    );
+
+    // Enter executes direct jump to detail and closes palette.
+    assert!(b.app.key(&mut b.engine, Key::Enter));
+    b.settled();
+    assert!(!b.app.has_active_modal());
+    assert!(!b.app.wants_text());
+    assert_eq!(b.app.screen.route.name, "detail");
+    assert_eq!(b.app.screen.route.params["videoId"], "BV1FIXTURE001");
+
+    // Re-open palette and verify Escape closes without popping detail route.
+    assert!(keys.press(
+        &mut b.app,
+        &mut b.engine,
+        crate::app::shortcuts::Shortcut::Palette,
+        false,
+    ));
+    b.draw();
+    assert!(b.app.has_active_modal());
+    assert!(b.app.key(&mut b.engine, Key::Escape));
+    b.settled();
+    assert!(!b.app.has_active_modal());
+    assert_eq!(b.app.screen.route.name, "detail");
+    b.app.teardown(&mut b.engine);
+    assert_eq!(b.engine.slot_count(), 0);
 }

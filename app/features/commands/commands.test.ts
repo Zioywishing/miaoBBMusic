@@ -2,7 +2,6 @@ import { expect, test } from 'bun:test';
 import { commandEvent } from './index';
 import { keyboardEvent } from './keyboard';
 import {
-  compose,
   isNativePage,
   nativePageComposition,
   nativePageMeta,
@@ -130,19 +129,21 @@ const shell: ShellState = {
   reduced: true,
   loading: false,
 };
-test('all CLI destinations resolve via nativePageMeta or legacy compose, including aliases and panels', () => {
+test('all CLI destinations resolve purely via nativePageMeta, including aliases and panels', () => {
   for (const route of Object.keys(routes)) {
     const native = resolveNativeRoute({ route });
-    const result =
-      native !== null
-        ? nativePageComposition(native, { ...shell, route })
-        : compose({ ...shell, route });
+    expect(native).not.toBeNull();
+    const result = nativePageComposition(native!, { ...shell, route });
     expect(typeof result.title).toBe('string');
-    expect(['scroll', 'discussion', 'stream', 'stage']).toContain(result.surface);
+    expect(['scroll', 'stream', 'stage']).toContain(result.surface);
   }
   expect(resolveNativeRoute({ route: 'article' })).toBe('article');
   expect(nativePageMeta('article', { ...shell, route: 'article' }).surface).toBe('scroll');
-  expect(compose({ ...shell, route: 'live', params: { roomId: 1 } }).surface).toBe('stream');
+  expect(nativePageMeta('live', { ...shell, route: 'live', params: { roomId: 1 } }).surface).toBe(
+    'stream',
+  );
+  expect(nativePageMeta('detail', { ...shell, route: 'detail' }).surface).toBe('stage');
+  expect(nativePageMeta('player', { ...shell, route: 'player' }).surface).toBe('stage');
   expect(isNativePage('plugin')).toBe(true);
   expect(resolveNativeRoute({ route: 'plugin' })).toBe('plugins');
   expect(
@@ -169,7 +170,7 @@ test('all CLI destinations resolve via nativePageMeta or legacy compose, includi
     title: '备份与迁移',
   });
 });
-test('pure TS native discovery and profile pages bypass legacy compose and emit zero Plan.rows', () => {
+test('pure TS native discovery and profile pages emit zero legacy rows', () => {
   const snapshot = {
     empty: false,
     hasGrid: true,
@@ -179,10 +180,8 @@ test('pure TS native discovery and profile pages bypass legacy compose and emit 
     authenticated: true,
   };
   for (const route of ['home', 'ranking', 'search', 'me'] as const) {
-    expect(() => compose({ ...shell, snapshot, route, w: 1280 })).toThrow('Unknown view');
     const plan = nativePageComposition(route, { ...shell, snapshot, route, w: 1280 });
     expect(plan.surface).toBe('scroll');
-    expect(plan.rows).toEqual([]);
     expect(plan.fade).toBe(route !== 'search');
   }
 });

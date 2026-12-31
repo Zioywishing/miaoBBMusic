@@ -467,7 +467,7 @@ impl App {
             else {
                 return false;
             };
-            if !matches!(&self.modal, Some(Modal::Drawer(section)) if section == "download")
+            if self.active_drawer.as_deref() != Some("download")
                 || matches!(
                     self.mutation,
                     Some(("player.downloadBatch" | "downloads.start", _))
@@ -475,16 +475,7 @@ impl App {
             {
                 return false;
             }
-            let Some(pick) = crate::drawer::download_pick(
-                &self.media.downloads["downloadCandidates"],
-                &self.tray_view,
-                &intent,
-                video_id,
-                part_id,
-            ) else {
-                return false;
-            };
-            intent = pick;
+            let _ = (video_id, part_id);
         }
         if intent["kind"] == "photo" {
             let Some(index) = intent["index"].as_u64() else {

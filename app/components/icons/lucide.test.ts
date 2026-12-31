@@ -199,9 +199,9 @@ describe('native SVG PathSpec & icon transforms', () => {
 });
 
 describe('lucide icon catalog & Icon component', () => {
-  test('every icon in ICON_NAMES (all 92 icons including community/editor/cloud/calendar/arrow-up-right, qr-code, down/up/chevron and menu/player glyphs) compiles cleanly', () => {
-    expect(ICON_NAMES).toHaveLength(92);
-    expect(new Set(ICON_NAMES).size).toBe(92);
+  test('every icon in ICON_NAMES (all 101 icons including playback/drawer/live/community/editor glyphs) compiles cleanly', () => {
+    expect(ICON_NAMES).toHaveLength(101);
+    expect(new Set(ICON_NAMES).size).toBe(101);
     expect(ICON_NAMES).toContain('down');
     expect(ICON_NAMES).toContain('up');
     expect(ICON_NAMES).toContain('chevron');

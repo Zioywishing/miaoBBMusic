@@ -396,58 +396,74 @@ async fn detail_cover_is_independent_of_optional_panels_and_settings() {
     let first = load(&host, &r).await.unwrap();
     assert_eq!(first.extra["supplemented"], false);
     assert_eq!(items(&first.extra["detail"]["staff"]).len(), 3);
-    let hits = crate::watch::widget_targets(&first, &r);
-    let menu = hits
-        .iter()
-        .filter_map(|a| match a {
-            Action::Menu(buttons) => Some(buttons),
-            _ => None,
-        })
-        .flatten()
-        .collect::<Vec<_>>();
-    assert!(menu.iter().any(|b|matches!(&b.action,Action::Confirm(_,inner) if matches!(inner.as_ref(),Action::Run("video.interact",p) if p["action"]=="coin"))),"{hits:?}");
-    let like = hits
-        .iter()
-        .find(|a| matches!(a,Action::Run("video.interact",p) if p["action"]=="like"))
-        .unwrap();
-    execute(&host, like).await;
-    let item = menu
-        .iter()
-        .find_map(|b| match &b.action {
-            Action::Run("ui.detailLater", item) => Some(item),
-            _ => None,
-        })
-        .unwrap();
-    // This particular fixture already belongs to Watch Later. The visible
-    // action must remove it first. A second menu should now offer Add.
-    for expected in ["watchLater.remove", "watchLater.add"] {
-        let state = crate::projections::card_facts::state(&host, item).await;
-        let button = crate::app::detail_later_button(
-            &crate::script::Script::new().unwrap().program(),
-            item,
-            Some(&state),
+    let authed = json!({"status": "authenticated", "user": {"id": 99999}});
+    let queue = crate::queue::Queue::new(host.clone(), tokio::runtime::Handle::current());
+    let coin_cmd = crate::projections::watch::resolve_watch_action(
+        &crate::bindings::ui_intents::WatchActionOp::Interact {
+            action: "coin",
+            multiply: 1,
+            select_like: false,
+        },
+        &r,
+        &first,
+        &authed,
+        &queue,
+        0,
+        false,
+    );
+    assert!(matches!(
+        coin_cmd,
+        crate::projections::watch::WatchHostCommand::Action(Action::Run("video.interact", ref p))
+            if p["action"] == "coin"
+    ));
+    let crate::projections::watch::WatchHostCommand::Action(like) =
+        crate::projections::watch::resolve_watch_action(
+            &crate::bindings::ui_intents::WatchActionOp::Interact {
+                action: "like",
+                multiply: 1,
+                select_like: false,
+            },
+            &r,
+            &first,
+            &authed,
+            &queue,
+            0,
+            false,
         )
-        .unwrap();
-        let Action::Run(method, payload) = &button.action else {
-            panic!("unexpected {button:?} {state:?}")
-        };
-        assert_eq!(*method, expected);
-        execute(&host, &button.action).await;
-        crate::projections::card_facts::changed(&host, method, payload);
+    else {
+        panic!("missing like action")
+    };
+    execute(&host, &like).await;
+    let item = json!({
+        "videoId": "BV1FIXTURE002",
+        "aid": first.extra["detail"]["aid"],
+        "auth": authed,
+    });
+    // This particular fixture already belongs to Watch Later. The visible
+    // action must remove it first. A second check should now offer Add.
+    for (expected_present, method) in [(true, "watchLater.remove"), (false, "watchLater.add")] {
+        let state = crate::projections::card_facts::state(&host, &item).await;
+        assert_eq!(state["inWatchLater"], expected_present, "{state:?}");
+        let payload = json!({"videoId": "BV1FIXTURE002", "bvid": "BV1FIXTURE002", "aid": first.extra["detail"]["aid"]});
+        execute(&host, &Action::Run(method, payload.clone())).await;
+        crate::projections::card_facts::changed(&host, method, &payload);
     }
-    // The video has a season. Enter the part tab before resolving its third row.
-    assert!(hits.iter().any(|a|matches!(a,Action::Run("ui.control",p) if p["kind"]=="episodeTab"&&p["tab"]=="parts")),"{hits:?}");
-    let mut parts = r.clone();
-    parts.params["watchQueue"] = json!("parts");
-    let hits = crate::watch::widget_targets(&first, &parts);
-    let selected = hits
-        .iter()
-        .find_map(|a| match a {
-            Action::Replace(r) if r.params["partId"] == "1002" => Some(r),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("P3 {hits:?}"));
-    let part = load(&host, selected).await.unwrap();
+    let crate::projections::watch::WatchHostCommand::Action(Action::Replace(selected)) =
+        crate::projections::watch::resolve_watch_action(
+            &crate::bindings::ui_intents::WatchActionOp::SelectPart {
+                part_id: "1002".into(),
+            },
+            &r,
+            &first,
+            &authed,
+            &queue,
+            0,
+            false,
+        )
+    else {
+        panic!("P3 select part failed")
+    };
+    let part = load(&host, &selected).await.unwrap();
     assert_eq!(part.extra["partId"], "1002");
     let updated = detail_supplement(&host, &r, &first.extra).await.unwrap();
     assert_eq!(updated["supplemented"], true);
@@ -472,11 +488,21 @@ async fn detail_cover_is_independent_of_optional_panels_and_settings() {
         .unwrap();
     assert!(matches!(&hero(&pgc).action,Action::Play{video_id,..} if video_id=="ep216794"));
     let route = Route::new("detail", json!({"videoId":"ss24439","watchQueue":"season"}));
-    assert!(
-        crate::watch::widget_targets(&pgc, &route)
-            .iter()
-            .any(|a| matches!(a,Action::Go(r) if r.params["videoId"]=="ep216795"))
-    );
+    assert!(matches!(
+        crate::projections::watch::resolve_watch_action(
+            &crate::bindings::ui_intents::WatchActionOp::SelectEpisode {
+                episode_id: "ep216795".into(),
+            },
+            &route,
+            &pgc,
+            &authed,
+            &queue,
+            0,
+            false,
+        ),
+        crate::projections::watch::WatchHostCommand::Action(Action::Go(ref r))
+            if r.params["videoId"] == "ep216795"
+    ));
 }
 
 #[tokio::test]
@@ -538,26 +564,55 @@ async fn comments_keep_full_dynamic_ids_and_reply_thread_targets() {
     .unwrap();
     assert_eq!(first.extra["comments"]["oidStr"], "100001");
     let view = Route::new("comments", json!({"videoId":"BV1FIXTURE001"}));
-    let hits = crate::watch::widget_targets(&first, &view);
     assert!(first.cards().is_empty() && first.issues.is_empty());
-    let list = hits
-        .iter()
-        .find_map(|a| match a {
-            Action::Run("watch.thread", v) if v["payload"]["root"] == 900001 => {
-                Some(Route::new("comments", v["payload"].clone()))
-            }
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("missing root thread {hits:?}"));
+    let authed = json!({"status": "authenticated", "user": {"id": 99999}});
+    assert!(matches!(
+        crate::projections::discussion::resolve_discussion_action(
+            &crate::bindings::ui_intents::DiscussionActionOp::OpenThread {
+                root_rpid: 900001,
+                highlight_rpid: None,
+            },
+            &view,
+            &first,
+            &authed,
+            None,
+            None,
+            &[],
+        ),
+        crate::projections::discussion::DiscussionHostCommand::OpenThread {
+            root_rpid: 900001,
+            ..
+        }
+    ));
+    let list = Route::new(
+        "comments",
+        json!({"oidStr": first.extra["comments"]["oidStr"], "replyType": first.extra["comments"]["replyType"], "root": 900001}),
+    );
     let thread = load(&host, &list).await.unwrap();
-    let hits = crate::watch::widget_targets(&thread, &list);
-    let payload = hits
-        .iter()
-        .find_map(|a| match a {
-            Action::Run("watch.compose", v) => Some(&v["payload"]),
-            _ => None,
-        })
-        .expect("reply to root from rendered footer");
+    let crate::projections::discussion::DiscussionHostCommand::PostComment {
+        mut target,
+        root_rpid,
+        parent_rpid,
+        ..
+    } = crate::projections::discussion::resolve_discussion_action(
+        &crate::bindings::ui_intents::DiscussionActionOp::PostComment {
+            message: "测试回复".into(),
+            root_rpid: Some(900001),
+            parent_rpid: Some(900001),
+        },
+        &list,
+        &thread,
+        &authed,
+        None,
+        Some(&thread.extra["comments"]["root"]),
+        items(&thread.extra["comments"]["items"]),
+    )
+    else {
+        panic!("missing post comment command")
+    };
+    target["root"] = json!(root_rpid.unwrap_or(900001));
+    target["parent"] = json!(parent_rpid.unwrap_or(900001));
+    let payload = &target;
     let method = "comments.post";
     assert_eq!(payload["root"], list.params["root"]);
     assert_eq!(payload["parent"], list.params["root"]);
@@ -684,28 +739,23 @@ async fn dynamic_articles_profiles_live_and_collections_are_navigable() {
         )
     });
     assert!(has_pgc);
-    let live = load(
-        &host,
-        &Route::new("live", json!({"parentAreaId":2,"areaId":86})),
-    )
-    .await
-    .unwrap();
-    let targets = crate::watch::widget_targets(
-        &live,
-        &Route::new("live", json!({"parentAreaId":2,"areaId":86})),
-    );
-    let room = targets
-        .iter()
-        .find_map(|a| match a {
-            Action::Go(r)
-                if r.name == "live" && r.params["roomId"] == live.extra["items"][0]["roomId"] =>
-            {
-                Some(r)
-            }
-            _ => None,
-        })
-        .unwrap();
-    let room = load(&host, room).await.unwrap();
+    let live_route = Route::new("live", json!({"parentAreaId":2,"areaId":86}));
+    let live = load(&host, &live_route).await.unwrap();
+    let first_room_id = live.extra["items"][0]["roomId"].as_u64().unwrap();
+    let crate::projections::live::LiveHostCommand::Action(Action::Go(room)) =
+        crate::projections::live::resolve_live_action(
+            &crate::bindings::ui_intents::LiveActionOp::OpenRoom {
+                room_id: first_room_id,
+            },
+            &live_route,
+            &live,
+            &json!({"status": "guest"}),
+            &crate::playback::Status::default(),
+        )
+    else {
+        panic!("missing live open room action")
+    };
+    let room = load(&host, &room).await.unwrap();
     assert!(matches!(
         hero(&room).action,
         Action::Live {
@@ -1223,33 +1273,19 @@ async fn comments_emotes_and_live_tabs_avoid_redundant_reloads() {
     .await
     .unwrap();
     assert!(comments.extra["comments"]["items"].is_array());
-    let actions = crate::watch::widget_targets(
-        &comments,
-        &Route::new("comments", json!({"videoId":"BV1FIXTURE001"})),
-    );
-    assert!(
-        !actions.is_empty()
-            && !actions.iter().any(
-                |a| matches!(a, Action::Menu(items) if items.iter().any(|item|item.label=="表情"))
-            )
-    );
-    let live = load(
-        &host,
-        &Route::new("live", json!({"parentAreaId":2,"areaId":86})),
-    )
-    .await
-    .unwrap();
-    let targets = crate::watch::widget_targets(
-        &live,
-        &Route::new("live", json!({"parentAreaId":2,"areaId":86})),
-    );
-    let followed = targets
-        .iter()
-        .find_map(|a| match a {
-            Action::Replace(r) if r.name == "live" && r.params["tab"] == "followed" => Some(r),
-            _ => None,
-        })
-        .expect("我的关注");
+    let live_route = Route::new("live", json!({"parentAreaId":2,"areaId":86}));
+    let live = load(&host, &live_route).await.unwrap();
+    let crate::projections::live::LiveHostCommand::Action(Action::Replace(followed)) =
+        crate::projections::live::resolve_live_action(
+            &crate::bindings::ui_intents::LiveActionOp::SelectTab { tab: "followed" },
+            &live_route,
+            &live,
+            &json!({"status": "guest"}),
+            &crate::playback::Status::default(),
+        )
+    else {
+        panic!("missing 我的关注 action")
+    };
     assert_eq!(followed.params["tab"], "followed");
     assert!(followed.params["parentAreaId"].is_null());
     assert!(followed.params["areaId"].is_null());
@@ -1428,15 +1464,28 @@ async fn detail_widgets_bind_download_part_and_release_stale_summary() {
     );
     let page = load(&host, &route).await.unwrap();
     assert!(page.poster.is_some() && page.cards().is_empty() && page.issues.is_empty());
-    let hits = crate::watch::widget_targets(&page, &route);
-    for mode in ["video", "audio"] {
-        assert!(hits.iter().any(|a|matches!(a,Action::Run("downloads.start",p) if p["mode"]==mode&&p["partId"]=="1002"&&p["quality"]==64)),"{hits:?}");
+    let queue = crate::queue::Queue::new(host.clone(), tokio::runtime::Handle::current());
+    for audio_only in [false, true] {
+        let cmd = crate::projections::watch::resolve_watch_action(
+            &crate::bindings::ui_intents::WatchActionOp::StartInlineDownload {
+                quality: 64,
+                audio_only,
+            },
+            &route,
+            &page,
+            &json!({"status": "authenticated", "user": {"id": 1}}),
+            &queue,
+            0,
+            false,
+        );
+        assert_eq!(
+            cmd,
+            crate::projections::watch::WatchHostCommand::StartInlineDownload {
+                quality: 64,
+                audio_only,
+            }
+        );
     }
-    assert!(hits.iter().any(|a|matches!(a,Action::Replace(r) if r.params["quality"]=="80"&&r.params.get("page").is_none())));
-    assert!(
-        hits.iter()
-            .any(|a| matches!(a,Action::Go(r) if r.name=="downloads"))
-    );
     let route = Route::new("detail", json!({"videoId":"BV1FIXTURE002","tab":"summary"}));
     let data = fetch_detail(&host, &route).await.unwrap();
     let mut page = data

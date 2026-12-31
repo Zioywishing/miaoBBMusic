@@ -1,78 +1,10 @@
 use super::*;
-use crate::model::{Action, Button};
-
-/// Bound, ephemeral media resources for the two subtitle viewports.
-/// The TS track panel owns order, captions, visibility and operations.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum TrackWidget {
-    Text(String),
-    Buttons(Vec<Button>),
-    Row {
-        title: String,
-        meta: String,
-        action: Action,
-        buttons: Vec<Button>,
-    },
-}
-
-fn clock(ms: u64) -> String {
-    let s = ms / 1000;
-    if s >= 3600 {
-        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
-    } else {
-        format!("{:02}:{:02}", s / 60, s % 60)
-    }
-}
-
-pub(super) fn seek_row(title: &str, ms: u64, cue: Option<(u64, &str)>) -> TrackWidget {
-    let mut meta = clock(ms);
-    let payload = if let Some((end, secondary)) = cue {
-        if !secondary.is_empty() {
-            meta.push_str(" · ");
-            meta.push_str(secondary);
-        }
-        json!({"ms": ms, "endMs": end, "secondaryText": secondary})
-    } else {
-        json!({"ms": ms})
-    };
-    TrackWidget::Row {
-        title: title.to_owned(),
-        meta,
-        action: Action::Run("player.seek", payload),
-        buttons: vec![],
-    }
-}
-
-/// An ephemeral view of a single media binding. The catalog never receives
-/// these controls. Both the reading column and drawer borrow the same view.
-#[derive(Debug, Default)]
-pub(crate) struct TrackView {
-    pub general: Vec<TrackWidget>,
-    pub captions: Captions,
-    pub chapters: Vec<TrackWidget>,
-    pub danmaku_count: usize,
-    pub style: Option<Style>,
-}
-#[derive(Debug, Default)]
-pub(crate) struct Captions {
-    pub primary: Vec<Button>,
-    pub secondary: Vec<Button>,
-    pub offsets: Vec<Button>,
-    pub shift: String,
-    pub synced: bool,
-    pub rows: Vec<TrackWidget>,
-    pub login: bool,
-    pub fetching_catalog: bool,
-    pub loading: bool,
-    pub retry: Option<Button>,
-}
 
 impl Tracks {
     pub fn handle(&mut self, method: &str, payload: Value) -> Result<()> {
         if self.media.video_id.is_empty() {
             return Err("尚未打开视频".into());
         }
-        self.panel.take();
         if method == "tracks.lyrics" {
             self.edit_lyrics(payload)?;
         } else {

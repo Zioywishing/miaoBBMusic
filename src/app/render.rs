@@ -1,16 +1,18 @@
-//! The Signals shell owns the viewport, route layout, motion and z-order.
-//! Native widgets attach to its persistent content, chrome and overlay nodes.
+//! The Signals shell owns the viewport, route layout, motion, chrome, drawers,
+//! overlays, and every page body (24/24 routes). Native Rust drives retained
+//! `StageSurface`, `GallerySurface`, `ExtensionPanelHost`, `MediaImageStore`,
+//! and zero-JS-reentry transition/timeline slots directly into `UiEngine`.
+
 use super::*;
-use crate::bindings::view::{Mounted, Row, Surface};
 use crate::{
-    chrome_metrics as chrome,
-    scene::{PosterOverlay, crop, fill},
-    script::Layout,
-    ui::paragraph,
+    app::layout_metrics as chrome,
+    bindings::stage_surface::StageSyncInput,
+    scene::{LivePosterFrame, PosterOverlay, fill},
 };
 use lim_host::GpuImportContext;
 use lim_ui_core::{
-    BoundsPolicy, DrawOp, HitMode, NativeDraw, Prop, SaveLayerSpec, UiEngine, VisualSpec,
+    BoundsPolicy, DrawOp, HitMode, NativeDraw, NodeShape, Prop, Reactive, SaveLayerSpec, UiEngine,
+    VisualSpec,
 };
 use media::{CoverSource, Transition};
 use std::{cell::RefCell, rc::Rc};
@@ -126,510 +128,111 @@ impl Animation {
 }
 pub(super) use crate::motion::RectFlight as SearchFlight;
 
-fn is_ts_native_route(name: &str) -> bool {
-    matches!(
-        name,
-        "home"
-            | "ranking"
-            | "search"
-            | "favorites"
-            | "history"
-            | "later"
-            | "me"
-            | "settings"
-            | "login"
-            | "messages"
-            | "downloads"
-            | "plugins"
-            | "plugin"
-            | "following"
-            | "space"
-            | "collection"
-            | "groups"
-            | "dynamic"
-            | "article"
-            | "comments"
-            | "image"
-    )
-}
-
-fn mount_content(
-    ui: &mut Ui<'_>,
-    layout: &Layout,
-    page: &Page,
-    tracks: Option<&crate::tracks::TrackView>,
-    queue: crate::queue::ReadingQueue<'_>,
-    plan: &Mounted,
-    bottom: f32,
-    error: Option<(&str, Action)>,
-) -> Option<[f32; 4]> {
-    let _scope = lim_ui_core::profile::scope("Body");
-    let Layout { x, y, w, h, .. } = *layout;
-    if plan.surface != Surface::Scroll {
-        if w <= 0. || h <= 0. {
-            return None;
-        }
-        let video = plan
-            .media
-            .as_ref()
-            .map(|value| crate::watch::Watch::from_page(page, tracks, queue, value.clone()));
-        if plan.surface == Surface::Stage && video.is_none() {
-            ui.scene.error = Some(anyhow::anyhow!("missing playback layout"));
-            return None;
-        }
-        let mut stage = None;
-        for (row, &node) in plan.rows.iter().zip(&plan.children) {
-            ui.parent = ui.scene.layer(ui.engine, node, ui.w, ui.h);
-            match row {
-                Row::VideoAnchor { rect, safe, back } => {
-                    video
-                        .as_ref()
-                        .expect("stage model")
-                        .anchor(ui, *rect, *safe, *back);
-                    stage = Some(*rect);
-                }
-                Row::Reading(spec) => video
-                    .as_ref()
-                    .expect("stage model")
-                    .measure_reading(ui, spec, plan),
-                Row::VideoReply {
-                    rect,
-                    pad,
-                    skeleton,
-                } => video
-                    .as_ref()
-                    .expect("stage model")
-                    .reply_widget(ui, *rect, *pad, *skeleton),
-                Row::VideoThread { rect, pad, bottom } => video
-                    .as_ref()
-                    .expect("stage model")
-                    .thread_widget(ui, *rect, *pad, *bottom),
-                Row::VideoError => video
-                    .as_ref()
-                    .expect("stage model")
-                    .error_panel(ui, [x, y, w, h]),
-                Row::RoomStage {
-                    rect,
-                    online,
-                    back,
-                    safe,
-                    offline,
-                    refresh,
-                    author,
-                } => {
-                    crate::live_ui::room_stage(
-                        ui,
-                        page,
-                        *rect,
-                        *safe,
-                        *online,
-                        *back,
-                        [offline, refresh, author],
-                    );
-                    stage = Some(*rect);
-                }
-                Row::RoomChat { rect, panel } => crate::live_ui::room_chat(ui, page, *rect, panel),
-                _ => {
-                    ui.scene.error = Some(anyhow::anyhow!("scroll widget outside list"));
-                    break;
-                }
-            }
-        }
-        return stage;
-    }
-    // Keep initial content below the status bar / top bar while letting
-    // scrolled rows pass smoothly underneath the top fade mask.
-    let window_height = ui.h;
-    let mut bottom = bottom;
-    if plan.keyboard {
-        // Keep the full-size canvas. Only the scroll lane and the field's
-        // resting anchor depend on the keyboard. A modal owns its own IME.
-        let ime = ui.settings["searchImeHeight"].as_f64().unwrap_or_default() as f32;
-        if ime > 0. {
-            let inset = ui.settings["safeAreaInsetBottom"]
-                .as_f64()
-                .unwrap_or_default() as f32;
-            ui.h = (window_height - ime.max(inset)).max(1.);
-            bottom = (bottom - inset).max(0.);
-        }
-    }
-    let height = ui.h.max(1.);
-    if !is_ts_native_route(ui.route.name) {
-        ui.mounted_lane(plan, height, |ui| {
-            let mut range = y;
-            if error.is_none() || page.has_projection() {
-                for (row, &node) in plan.rows.iter().zip(&plan.children) {
-                    if !matches!(row, Row::Gap { .. }) {
-                        ui.parent = ui.scene.layer(ui.engine, node, ui.w, ui.h);
-                    }
-                    let y = range;
-                    let live_area = crate::live_ui::Area { x, y, w };
-                    range += match row {
-                        Row::Gap { height } => *height,
-                        Row::LiveTabs => crate::live_ui::live_tabs(ui, live_area),
-                        Row::LiveRooms => crate::live_ui::live_rooms(ui, page, live_area),
-                        Row::LiveAreas { strip } => {
-                            let mut height = 0.;
-                            crate::tabs::route_body(ui, "live.tabs", |ui| {
-                                height = crate::live_ui::areas(ui, page, live_area, strip)
-                            });
-                            height
-                        }
-                        Row::LiveGate => {
-                            let mut height = 0.;
-                            crate::tabs::route_body(ui, "live.tabs", |ui| {
-                                height = crate::live_ui::login_prompt(ui, live_area)
-                            });
-                            height
-                        }
-                        _ => {
-                            ui.scene.error = Some(anyhow::anyhow!("viewport widget in list"));
-                            0.
-                        }
-                    };
-                }
-            }
-            if let Some((message, action)) = error
-                && let Some(card) = &plan.failure
-            {
-                let bw = w.min(448.);
-                let left = x + (w - bw) * 0.5;
-                let by = if range > y {
-                    range + 12.
-                } else {
-                    y + (height * 0.22).min(128.)
-                };
-                if let Err(e) = ui
-                    .engine
-                    .set_slot(card.offset, sk::Matrix::translate((left, by)))
-                {
-                    ui.scene.error = Some(e.into());
-                }
-                ui.parent = ui
-                    .scene
-                    .layer(ui.engine, card.message, (bw - 36.).max(1.), 44.);
-                ui.text(message, 0., 0., bw - 36., 13., false, ui.p.muted, 2);
-                ui.scene.actions.insert(card.button, action);
-                ui.scene.order.push(card.button);
-                range = by + 148.;
-            }
-            range + bottom + chrome::edge(ui.w)
-        });
-    }
-    ui.h = window_height;
-    None
-}
-
-/// Renders only legacy native-content modal internals (`Confirm`/`Input` text/field
-/// and M6 `EditorPlacement`). Scrims, animations, `GlobalMenu`, and `UpdateModal`
-/// are owned completely by TS Signals.
-fn modal(ui: &mut Ui<'_>, dialog: &Modal, layout: &Layout, interactive: bool) {
-    use crate::script::EditorPlacement;
-    let p = ui.p;
-    let (w, h) = (ui.w, ui.h);
-    if let Some(EditorPlacement::Comment { .. }) = layout.editor.as_ref() {
-        if ui.discussion.is_none() {
-            ui.scene.error = Some(anyhow::anyhow!("missing editor resource"));
-            return;
-        }
-        crate::watch::comment_editor(ui);
-        return;
-    }
-    if let Some(EditorPlacement::Inline {
-        placeholder,
-        label,
-        enabled,
-    }) = layout.editor.as_ref()
-    {
-        crate::watch::inline_send_editor(ui, placeholder, label, *enabled);
-        return;
-    }
-    match dialog {
-        Modal::Confirm(label, _) | Modal::Input(label, _) => {
-            let Some(card) = layout.dialog.as_ref() else {
-                ui.scene.error = Some(anyhow::anyhow!("missing dialog attachment"));
-                return;
-            };
-            let [x, y, width, lines] = card.heading;
-            ui.parent = ui.scene.layer(ui.engine, card.content, w, h);
-            ui.text(label, x, y, width, 16., true, p.ink, lines as usize);
-            if interactive {
-                ui.scene.actions.insert(card.card, Action::None);
-            }
-            if let Some([x, y, width]) = card.input {
-                ui.rect(x, y, width, 44., 10., p.soft);
-                ui.border(x, y, width, 44., 10., p.strong);
-                if interactive {
-                    ui.hit(x, y, width, 44., run("ui.focus"));
-                }
-                ui.field(
-                    x + 12.,
-                    y,
-                    (width - 24.).max(1.),
-                    44.,
-                    &card.placeholder,
-                    15.,
-                );
-            }
-            if interactive {
-                for (id, action) in [(card.cancel, "ui.dismiss"), (card.submit, "ui.submit")] {
-                    ui.scene.actions.insert(id, run(action));
-                    ui.scene.order.push(id);
-                }
-            }
-        }
-        Modal::Menu(..) | Modal::Update(_) | Modal::Drawer(_) => {}
-    }
-}
-
-fn returning_search_pill(ui: &mut Ui<'_>, b: Rect, light: bool) {
+fn mount_returning_search_pill(
+    scene: &mut Scene,
+    engine: &mut UiEngine,
+    parent: NodeId,
+    b: Rect,
+    light: bool,
+) {
     let rad = b.width().min(b.height()) * 0.5;
     let tint = crate::glass::tint(crate::glass::Mode::Tint, light);
     let rim = sk::Color::WHITE.with_a(if light { 202 } else { 110 });
-    let ink = if light {
-        sk::Color::from_rgb(23, 25, 31)
-    } else {
-        sk::Color::WHITE
-    };
-    crate::controls::layer(ui, Some(ui.scene.search_shift), None, false, |ui| {
-        ui.rect(b.left, b.top, b.width(), b.height(), rad, tint);
-        if b.width() > 1. && b.height() > 1. {
-            ui.border(
-                b.left + 0.5,
-                b.top + 0.5,
-                b.width() - 1.,
-                b.height() - 1.,
+    let mut stroke = fill(rim);
+    stroke.set_stroke(true).set_stroke_width(1.);
+    let inner = Rect::from_xywh(
+        0.5,
+        0.5,
+        (b.width() - 1.).max(0.),
+        (b.height() - 1.).max(0.),
+    );
+    let mut ops = vec![DrawOp::Shape {
+        geometry: None,
+        paint: Reactive::Static(fill(tint)),
+        bounds: BoundsPolicy::Auto,
+    }];
+    if b.width() > 1. && b.height() > 1. {
+        ops.push(DrawOp::Shape {
+            geometry: Some(Reactive::Static(NodeShape::RRect(sk::RRect::new_rect_xy(
+                inner,
                 (rad - 0.5).max(0.),
-                rim,
-            );
-        }
-    });
-    crate::controls::layer(ui, Some(ui.scene.search_icon_shift), None, true, |ui| {
-        ui.icon("search", b.center_x() - 12.5, b.center_y() - 12.5, 25., ink);
-        ui.hit(
-            b.left,
-            b.top,
-            b.width(),
-            b.height(),
-            Action::Go(Route::root("search")),
-        );
-    });
-}
-
-fn blit(canvas: &sk::Canvas, image: &sk::Image, dst: Rect, alpha: f32) {
-    let mut paint = fill(sk::Color::WHITE);
-    paint.set_alpha_f(alpha.clamp(0., 1.));
-    canvas.draw_image_rect_with_sampling_options(
-        image,
-        None,
-        dst,
-        sk::SamplingOptions::new(sk::FilterMode::Linear, sk::MipmapMode::None),
-        &paint,
+                (rad - 0.5).max(0.),
+            )))),
+            paint: Reactive::Static(stroke),
+            bounds: BoundsPolicy::Auto,
+        });
+    }
+    scene.add(
+        engine,
+        parent,
+        b,
+        VisualSpec {
+            hit: HitMode::IgnoreSubtree,
+            shape: Reactive::Static(NodeShape::RRect(sk::RRect::new_rect_xy(
+                Rect::from_wh(b.width(), b.height()),
+                rad,
+                rad,
+            ))),
+            transform: Prop::Slot(scene.search_shift),
+            content: ops,
+            ..Default::default()
+        },
     );
 }
-/// Content signature for [`Stage`] picture deduplication so paused/idle frames
-/// never re-record or falsely invalidate `video_node` on unrelated UI updates.
-#[derive(PartialEq)]
-pub(super) struct StageSignature {
-    node: NodeId,
-    viewport: [u32; 2],
-    size: [u32; 2],
-    radius: u32,
-    moving: Option<[u32; 4]>,
-    video_ready: bool,
-    frame_id: Option<u32>,
-    poster_id: Option<u32>,
-    aspect: String,
-    mirror: bool,
-    color_matrix: Option<[u32; 20]>,
-    bars_alpha_q: u16,
-    subtitle: String,
-    danmaku_size: u32,
-    danmaku: Vec<(String, u32, u32, u32)>,
-    overlays: Vec<Value>,
-    live_paused_overlay: bool,
-    reduced: bool,
-}
 
-/// Frame content changes at video cadence. The node and its hit geometry
-/// stay mounted. The shell explicitly requests a replay for new content.
-#[derive(Clone, Default)]
-pub(super) struct Stage(pub(super) std::rc::Rc<std::cell::RefCell<Option<sk::Picture>>>);
-impl NativeDraw for Stage {
-    fn draw(&self, canvas: &sk::Canvas) {
-        if let Some(pic) = self.0.borrow().as_ref() {
-            canvas.draw_picture(pic, None, None);
-        }
-    }
-}
-fn stage_picture(
-    app: &App,
-    w: f32,
-    h: f32,
-    radius: f32,
-    moving: Option<[f32; 4]>,
-) -> Result<sk::Picture> {
-    let _scope = lim_ui_core::profile::scope("Playback");
-    let mut recorder = sk::PictureRecorder::new();
-    // The flying stage node spans the viewport. Record its translation here
-    // so every animation sample only needs one picture and one replay.
-    let bounds = if moving.is_some() {
-        Rect::from_wh(app.w, app.h)
-    } else {
-        Rect::from_wh(w, h)
-    };
-    let c = recorder.begin_recording(bounds, false);
-    c.save();
-    if let Some([x, y, _, _]) = moving {
-        c.translate((x, y));
-    }
-    c.clip_rrect(
-        sk::RRect::new_rect_xy(Rect::from_wh(w, h), radius, radius),
-        sk::ClipOp::Intersect,
-        true,
+fn mount_leaving_search_close(
+    scene: &mut Scene,
+    engine: &mut UiEngine,
+    parent: NodeId,
+    lr: Rect,
+    dark: bool,
+) {
+    let trailing = Rect::from_xywh(lr.right + 12., lr.top, lr.height(), lr.height());
+    let rad = trailing.width().min(trailing.height()) * 0.5;
+    let tint = crate::glass::tint(crate::glass::Mode::Tint, !dark);
+    let rim = sk::Color::WHITE.with_a(if !dark { 202 } else { 110 });
+    let mut stroke = fill(rim);
+    stroke.set_stroke(true).set_stroke_width(1.);
+    scene.add(
+        engine,
+        parent,
+        trailing,
+        VisualSpec {
+            hit: HitMode::IgnoreSubtree,
+            shape: Reactive::Static(NodeShape::RRect(sk::RRect::new_rect_xy(
+                Rect::from_wh(trailing.width(), trailing.height()),
+                rad,
+                rad,
+            ))),
+            transform: Prop::Slot(scene.search_chrome_shift),
+            layer: Some(SaveLayerSpec {
+                opacity: Prop::Slot(scene.search_chrome_alpha),
+                ..Default::default()
+            }),
+            content: vec![
+                DrawOp::Shape {
+                    geometry: None,
+                    paint: Reactive::Static(fill(tint)),
+                    bounds: BoundsPolicy::Auto,
+                },
+                DrawOp::Shape {
+                    geometry: Some(Reactive::Static(NodeShape::RRect(sk::RRect::new_rect_xy(
+                        Rect::from_xywh(
+                            0.5,
+                            0.5,
+                            (trailing.width() - 1.).max(0.),
+                            (trailing.height() - 1.).max(0.),
+                        ),
+                        (rad - 0.5).max(0.),
+                        (rad - 0.5).max(0.),
+                    )))),
+                    paint: Reactive::Static(stroke),
+                    bounds: BoundsPolicy::Auto,
+                },
+            ],
+            ..Default::default()
+        },
     );
-    let status = &app.player.status;
-    if status.video_ready
-        && let Some(frame) = &app.media.frame
-    {
-        c.draw_rect(Rect::from_wh(w, h), &fill(sk::Color::BLACK));
-        let mut dst = crop(w, h, frame, true);
-        match s(&app.tray_view["aspectRatio"]) {
-            "fill" => dst = crop(w, h, frame, false),
-            "16:9" | "4:3" => {
-                let ratio = if app.tray_view["aspectRatio"] == "16:9" {
-                    16. / 9.
-                } else {
-                    4. / 3.
-                };
-                let width = w.min(h * ratio);
-                let height = width / ratio;
-                dst = Rect::from_xywh((w - width) / 2., (h - height) / 2., width, height);
-            }
-            _ => {}
-        }
-        c.save();
-        if app.tray_view["mirrorHorizontal"] == true {
-            c.translate((w, 0.));
-            c.scale((-1., 1.));
-        }
-        let mut paint = fill(sk::Color::WHITE);
-        if let Some(mut matrix) = app.media.color_matrix {
-            // Android ColorMatrix stores translation terms (5th column) in [0, 255];
-            // Skia matrix_row_major expects normalized [0, 1] offsets.
-            matrix[4] /= 255.0;
-            matrix[9] /= 255.0;
-            matrix[14] /= 255.0;
-            matrix[19] /= 255.0;
-            paint.set_color_filter(sk::color_filters::matrix_row_major(&matrix, None));
-        }
-        c.draw_image_rect_with_sampling_options(
-            frame,
-            None,
-            dst,
-            sk::SamplingOptions::new(sk::FilterMode::Linear, sk::MipmapMode::None),
-            &paint,
-        );
-        c.restore();
-    } else if let Some(image) = &app.media.poster {
-        c.draw_rect(Rect::from_wh(w, h), &fill(sk::Color::BLACK));
-        blit(c, image, crop(w, h, image, true), 1.);
-    }
-    let pos = status.position_ms;
-    let fonts = &app.scene.fonts;
-    if status.live {
-        app.live_chat
-            .paint(c, fonts, w, h, &app.settings, status.paused, app.reduced)
-    }
-    for (text, x, y, argb) in app.tracks.danmaku(pos) {
-        let mut row = paragraph(
-            fonts,
-            &text,
-            app.tracks.danmaku_font_size(),
-            true,
-            sk::Color::from(argb),
-            1,
-            false,
-        );
-        if let Ok(pic) = row.layout_and_record(16384.) {
-            let line = row.paragraph();
-            let at = (x * w - line.longest_line() / 2., y * h - line.height() / 2.);
-            c.draw_picture(pic, Some(&sk::Matrix::translate(at)), None);
-        }
-    }
-    for overlay in app.controllers.overlays(app.media.controller_epoch, pos) {
-        let text = s(&overlay["text"]);
-        let color = overlay["color"].as_u64().unwrap_or(0xffffffff) as u32;
-        let at = |key: &str, default: f32| {
-            overlay[key]
-                .as_f64()
-                .map(|f| f as f32)
-                .unwrap_or(default)
-                .clamp(0., 1.)
-        };
-        let width = (w * 0.92).ceil();
-        let mut row = paragraph(
-            fonts,
-            text,
-            (w / 45.).clamp(14., 24.),
-            true,
-            sk::Color::from(color),
-            3,
-            true,
-        );
-        if let Ok(pic) = row.layout_and_record(width) {
-            let height = row.paragraph().height();
-            let size = (row.paragraph().longest_line() + 14.).min(w);
-            let x = (at("x", 0.5) * w).clamp(size / 2., (w - size / 2.).max(size / 2.));
-            let y = (at("y", 0.72) * h - height / 2.).clamp(0., (h - height).max(0.));
-            if overlay["kind"] != "danmaku" {
-                c.draw_round_rect(
-                    Rect::from_xywh(x - size / 2., y - 2., size, height + 4.),
-                    4.,
-                    4.,
-                    &fill(sk::Color::from(0x99000000)),
-                );
-            }
-            c.draw_picture(pic, Some(&sk::Matrix::translate((x - width / 2., y))), None);
-        }
-    }
-    let cue = app.tracks.subtitle(pos);
-    if !cue.is_empty() {
-        let width = w * 0.91;
-        let mut p = paragraph(
-            fonts,
-            &cue,
-            (w / 43.).clamp(15., 26.),
-            true,
-            sk::Color::WHITE,
-            0,
-            true,
-        );
-        if let Ok(pic) = p.layout_and_record(width.ceil()) {
-            let text_h = p.paragraph().height();
-            let low = h * 0.06;
-            let high = (h * 0.22).clamp(42., 90.);
-            let lift = low + (high - low) * app.overlays.bars_alpha_value();
-            let y = (h - text_h - lift).max(0.);
-            let bw = (p.paragraph().longest_line() + 16.).min(w);
-            c.draw_round_rect(
-                Rect::from_xywh((w - bw) / 2., y - 2., bw, text_h + 4.),
-                5.,
-                5.,
-                &fill(sk::Color::from(0xa8000000)),
-            );
-            c.draw_picture(
-                pic,
-                Some(&sk::Matrix::translate(((w - width) / 2., y))),
-                None,
-            );
-        }
-    }
-    c.restore();
-    let picture = recorder
-        .finish_recording_as_picture(None)
-        .ok_or_else(|| anyhow::anyhow!("stage picture unavailable"))?;
-    Ok(picture)
 }
 
 impl App {
@@ -648,6 +251,7 @@ impl App {
         };
         Rect::new(0., top, self.w, self.h - bottom)
     }
+
     pub(super) fn freeze_page(&mut self, engine: &mut UiEngine) {
         self.outgoing = None;
         if self.scene.layers.is_empty() || self.w <= 1. || self.fullscreen() || self.pip {
@@ -656,12 +260,7 @@ impl App {
         let mut recorder = sk::PictureRecorder::new();
         let c = recorder.begin_recording(Rect::from_wh(self.w, self.h), false);
         c.save();
-        // page_viewport excludes occluded covers for hit/anchor selection.
-        // An outgoing page must include its fixed header and safe-area mask.
         c.scale((1. / self.dpr, 1. / self.dpr));
-        // An idle Ganesh pass may already have frozen the exact physical
-        // pixels. Reuse those pixels for every exit frame. A shared cover
-        // consumes its own snapshot (with the old poster removed) earlier.
         let result = if let Some((mut page, _)) = self.prepared_page.take() {
             c.draw_image(page.image_snapshot(), (0., 0.), None);
             Ok(())
@@ -670,7 +269,7 @@ impl App {
                 engine,
                 c,
                 self.retained
-                    .map_or_else(|| Palette::new(self.system_dark).bg, |v| v.0.bg),
+                    .map_or_else(|| canvas_bg(self.system_dark), |(bg, _, _)| bg),
             )
         };
         c.restore();
@@ -679,32 +278,161 @@ impl App {
         }
     }
 
+    fn sleep_label_ascii(&self) -> String {
+        self.media
+            .timer
+            .map(|end| {
+                format!(
+                    "{}m",
+                    end.saturating_duration_since(crate::motion::now())
+                        .as_secs()
+                        .div_ceil(60)
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_stage_projection(
+        &self,
+        route: &Route,
+        page: &Page,
+        in_stage: bool,
+        full: bool,
+        w: f32,
+        media_images: &mut crate::bindings::media_image::MediaImageStore,
+    ) -> Value {
+        let player_ui = self.queue.player_ui();
+        let detail = &page.extra["detail"];
+        let room = &page.extra["room"];
+        let is_live_route = route.name == "live" && (room.is_object() || route.params["roomId"].as_u64().unwrap_or(0) > 0);
+        let title = if in_stage && !self.media.title.is_empty() {
+            self.media.title.as_str()
+        } else if is_live_route {
+            s(&room["title"])
+        } else {
+            s(&detail["title"])
+        };
+        let poster_url = if in_stage && !self.media.cover.is_empty() {
+            self.media.cover.as_str()
+        } else if is_live_route {
+            room["coverResourceId"]
+                .as_str()
+                .or_else(|| room["coverUrl"].as_str())
+                .or_else(|| room["keyframeUrl"].as_str())
+                .or_else(|| room["cover"].as_str())
+                .unwrap_or_default()
+        } else {
+            detail["coverResourceId"]
+                .as_str()
+                .or_else(|| detail["coverUrl"].as_str())
+                .or_else(|| detail["cover"].as_str())
+                .or_else(|| page.poster.as_ref().map(|c| c.cover.as_str()))
+                .unwrap_or_default()
+        };
+        let drawer_split = self.active_drawer.as_deref().is_some_and(|sec| {
+            full && w >= 960. && !crate::projections::drawer::is_live_selector(self.player.status.live, sec)
+        });
+        let sleep_label = self.sleep_label_ascii();
+        let chapters_from_tracks: Vec<Value> = self
+            .tracks
+            .chapters_list()
+            .iter()
+            .map(|ch| json!({"fromMs": ch.from_ms, "toMs": ch.to_ms, "title": ch.title}))
+            .collect();
+        let chapters: &[Value] = if !chapters_from_tracks.is_empty() {
+            &chapters_from_tracks
+        } else {
+            page.extra["chapters"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice)
+        };
+        let auto_next = &player_ui["autoNext"];
+        let auto_next_title = s(&auto_next["title"]);
+        let auto_next_seconds = auto_next["seconds"].as_u64().filter(|&v| v > 0);
+        let live_online = if is_live_route {
+            room["liveStatus"].as_u64().unwrap_or(0) == 1 || room["isLive"] == true
+        } else {
+            true
+        };
+        let input = crate::projections::player::PlayerStageInput {
+            active: in_stage,
+            status: &self.player.status,
+            title,
+            poster_url,
+            aspect_ratio: s(&self.tray_view["aspectRatio"]),
+            mirror_horizontal: self.tray_view["mirrorHorizontal"] == true,
+            fullscreen: self.fullscreen(),
+            pip: self.pip,
+            pip_supported: self.platform.supports_pip() && !self.player.status.live,
+            locked: self.media.locked,
+            controls_visible: self.media.visible || self.keep_video_controls(),
+            drawer_open: self.active_drawer.is_some(),
+            drawer_split,
+            boost_active: self.media.boost,
+            gestures_enabled: self.settings["enablePlayerGestures"] != false,
+            scrub_ms: self.media.scrub,
+            scrub_thumb_url: "",
+            scrub_chapter_title: "",
+            can_next: self.queue.can_next(),
+            can_prev: self.queue.can_prev(),
+            show_danmaku: self.scene.preferences.comments,
+            danmaku_enabled: if self.player.status.live {
+                self.live_chat.is_enabled()
+            } else {
+                self.tracks.danmaku_enabled()
+            },
+            show_subtitles: self.scene.preferences.subtitles,
+            subtitles_enabled: self.tracks.subtitles_enabled(),
+            sleep_label: &sleep_label,
+            sleep_end_of_track: self.media.stop_at.as_deref() == Some("end-of-track"),
+            loop_a: player_ui["loopA"].as_u64(),
+            loop_b: player_ui["loopB"].as_u64(),
+            loop_count: player_ui["loopCount"].as_u64().unwrap_or(0),
+            chapters,
+            gesture_hud: &self.media.gesture,
+            auto_next_title,
+            auto_next_seconds,
+            live_online,
+            live_notice: None,
+            coarse: self.coarse,
+            reduced: self.reduced,
+            safe: self.safe,
+        };
+        let mut stage = crate::projections::player::player_stage_projection(&input, media_images);
+        let media_key = if is_live_route {
+            String::new()
+        } else {
+            let vid = s(&route.params["videoId"]);
+            if !vid.is_empty() {
+                vid.to_owned()
+            } else {
+                s(&detail["videoId"]).to_owned()
+            }
+        };
+        if let Some(obj) = stage.as_object_mut() {
+            obj.insert("mediaKey".into(), json!(media_key));
+        }
+        stage
+    }
+
     pub(super) fn prepare_scene(
         &mut self,
         engine: &mut UiEngine,
-        check_bounds: bool,
+        _check_bounds: bool,
     ) -> Result<()> {
         let _scope = lim_ui_core::profile::scope("PrepareScene");
         if self.pending_ts_overlay_dismiss {
             self.dismiss_ts_overlay(engine, true);
         }
-        // Scroll offsets and decoded image/video slots already drive LIM.
-        // Reusing the mounted tree also avoids reserializing large DTOs for
-        // QuickJS when none of the shell signals have changed.
-        // Network replies and Media3 readiness can change the watch model
-        // several times within the 320 ms morph. Keep decoding immediately,
-        // then present the newest model in one rebuild at the endpoint.
         let keep_cover = matches!((&self.media.transition, &self.animation),
             (Some(Transition::Cover { start, .. }), Some(a)) if a.start == *start && a.motion.image.is_some())
             && self.pointer.is_none()
             && !self.has_active_modal()
             && !self.reduced
-            && self.offsets.is_none()
-            && !self.scene.needs_window();
+            && self.offsets.is_none();
         if keep_cover && self.in_stage() {
             self.media.rect = self.media.stage;
-            // Media readiness need not remount the watch page. Hand off
-            // through the existing overlay only when a texture can be drawn.
             if let Some(a) = &mut self.animation
                 && a.motion.kind == "cover-in"
             {
@@ -716,29 +444,26 @@ impl App {
             }
         }
         if (!self.rebuild || keep_cover)
-            && let Some((palette, top)) = self.retained
+            && let Some((bg, dark, top)) = self.retained
         {
             if let Some(animation) = &mut self.animation {
                 animation.advance(engine, &mut self.scene)?;
                 if let Some(frame) = animation.motion.fullscreen_frame() {
                     self.media.rect = Some(frame.rect);
                 }
-                return self.sync_slots(engine, palette, top);
+                return self.sync_slots(engine, bg, dark, top);
             }
             if !self.scene.script.animating()
                 && (self.previous.is_none() || self.search_flight.is_some())
                 && self.media.transition.is_none()
             {
-                return self.sync_slots(engine, palette, top);
+                return self.sync_slots(engine, bg, dark, top);
             }
         }
         let (w, h) = (self.w, self.h);
         let physical_size = self.physical_size();
         let full = self.fullscreen() || self.pip;
-        if self.reduced {
-            self.closing_modal.cancel();
-        }
-        let drawer = router::is_drawer(&self.screen.route);
+        let drawer_route = router::is_drawer(&self.screen.route);
         let mut settings = self.settings.clone();
         if self.override_dark {
             settings["themeMode"] = json!("dark");
@@ -753,9 +478,6 @@ impl App {
             && self.search_flight.is_some()
             && self.keyboard.last > 0.
         {
-            // Keep the opening search bar aimed at the known soft-keyboard
-            // resting height throughout flight so it never jumps in two stages
-            // when Android's WindowInsetsAnimation kicks in ~100 ms later.
             self.keyboard.height.max(self.keyboard.last)
         } else {
             self.keyboard.height
@@ -777,7 +499,7 @@ impl App {
                 "gpu": self.renderer_is_gpu
             }),
         );
-        let backing_index = if drawer {
+        let backing_index = if drawer_route {
             self.retained_pages
                 .values()
                 .rposition(|screen| !router::is_drawer(&screen.route))
@@ -791,9 +513,7 @@ impl App {
                 self.extensions
                     .items()
                     .iter()
-                    .map(
-                        |p| json!({"name":p["name"],"version":p["version"],"enabled":p["enabled"]}),
-                    )
+                    .map(|p| json!({"name":p["name"],"version":p["version"],"enabled":p["enabled"]}))
                     .collect(),
             );
             settings["updateChecking"] = json!(self.updater.checking());
@@ -818,7 +538,7 @@ impl App {
         if playing || dormant.is_some() {
             let mut data = self.media.ui(&self.queue, &self.tracks, self.coarse);
             if self.player.status.live {
-                data["danmakuEnabled"] = self.live_chat.enabled().into()
+                data["danmakuEnabled"] = self.live_chat.enabled().into();
             }
             merge(
                 &mut data,
@@ -841,70 +561,16 @@ impl App {
                 .as_str()
                 .filter(|name| !name.is_empty())
             {
-                data["authorName"] = author.into()
-            }
-            if matches!(
-                self.modal.as_ref().or(self.closing_modal.get()),
-                Some(Modal::Drawer(_))
-            ) {
-                let meta = &current.page.extra;
-                let names = self
-                    .extensions
-                    .active_nodes()
-                    .iter()
-                    .map(|node| {
-                        self.extensions
-                            .items()
-                            .iter()
-                            .find(|i| i["id"] == node["pluginId"])
-                            .map(|i| s(&i["name"]))
-                            .unwrap_or_else(|| s(&node["pluginId"]))
-                    })
-                    .collect::<Vec<_>>();
-                merge(
-                    &mut data,
-                    json!({
-                        "detail": meta["detail"],
-                        "partId": meta["partId"],
-                        "videoId": meta["videoId"],
-                        "audioScenes": self.media.scenes,
-                        "activeNodes": self.extensions.active_nodes(),
-                        "streamInfo": self.player.status.stream_info,
-                        "activePluginNames": names,
-                        "pluginsBypassed": !self.media.bypassed.is_empty(),
-                        "danmakuCount": meta["detail"]["danmakuCount"],
-                        "audioFocusMode": self.player.status.audio_only,
-                        "fullscreen": full,
-                        "sidebar": self.modal.as_ref().or(self.closing_modal.get()).is_some_and(|m| m.split(full, w, self.player.status.live)),
-                        "sleepMode": self.media.stop_at
-                    }),
-                );
-                if let Some(Action::Play {
-                    video_id, part_id, ..
-                }) = &self.media.current
-                {
-                    data["videoId"] = json!(video_id);
-                    data["partId"] = json!(part_id);
-                }
-                if matches!(
-                    self.modal.as_ref().or(self.closing_modal.get()),
-                    Some(Modal::Drawer(section)) if section == "download"
-                ) {
-                    merge(&mut data, self.media.downloads.clone());
-                    data["downloadPending"] = json!(matches!(
-                        self.mutation,
-                        Some(("player.downloadBatch" | "downloads.start", _))
-                    ));
-                }
+                data["authorName"] = author.into();
             }
             if !current.page.extra["chapters"].is_null() {
-                data["chapters"] = current.page.extra["chapters"].clone()
+                data["chapters"] = current.page.extra["chapters"].clone();
             }
             route.params["playerUi"] = data;
         }
         let (mut top, bottom) = chrome::metrics(w, h, &route, &settings);
         if !full && frame.inset {
-            top += st
+            top += st;
         }
         let mini = (playing || dormant.is_some())
             && !in_stage
@@ -915,73 +581,127 @@ impl App {
         let dock = chrome::Dock::at(w, h, self.safe, primary);
         let reserve = if primary && dock.phone { 92. } else { 0. };
         let mini_h = if mini { 84. } else { 0. };
-        let prompt = self.modal.as_ref().or(self.closing_modal.get());
-        let prompt = match prompt {
-            Some(Modal::Confirm(..)) => Some((false,"")),
-            Some(Modal::Input(_,action)) => Some((true, match action {
-                Action::Run(method, _) => *method,
-                _ => "",
-            })),
-            _ => None,
-        }.map(|(edit,method)|{
-            let bounds=crate::components::available(Rect::new(sl,st,(w-sr).max(sl+1.),h),sb,self.keyboard.height);
-            json!({"edit":edit, "method":method,
-              "hasInput":!self.editor.text.trim().is_empty(),
-              "composer":self.discussion.composer.is_some()||self.discussion.closing.is_some(),
-              "closing":self.modal.is_none(),"left":bounds.left,"top":bounds.top,"right":bounds.right,"bottom":bounds.bottom})
-        });
-        let menu_payload = if let Some(Modal::Menu(items, mouse)) = &self.modal {
-            let (anchor, nested_title) = if let Some(cached) =
-                self.closing_modal.cached_menu_anchor(self.menu_id)
-            {
-                cached
+
+        let update_modal_payload = self
+            .updater_modal
+            .as_ref()
+            .and_then(overlays::update_modal_payload);
+        let action_banner_payload = overlays::action_banner_payload(self.notice.as_ref());
+        let retry_confirm_payload = overlays::retry_confirm_payload(self.retry_confirm.as_ref());
+
+        let dark_resolved = {
+            let mode = settings["themeMode"]
+                .as_str()
+                .unwrap_or(if settings["followSystem"] == true {
+                    "system"
+                } else {
+                    "light"
+                });
+            mode == "dark" || (mode == "system" && self.system_dark)
+        };
+
+        let drawer_data = if let Some(section) = self.active_drawer.as_deref() {
+            let active_nodes = self.extensions.active_nodes().to_vec();
+            let active_plugin_names: Vec<String> = active_nodes
+                .iter()
+                .map(|node| {
+                    self.extensions
+                        .items()
+                        .iter()
+                        .find(|i| i["id"] == node["pluginId"])
+                        .map(|i| s(&i["name"]).to_owned())
+                        .unwrap_or_else(|| s(&node["pluginId"]).to_owned())
+                })
+                .collect();
+            let active_plugin_count = if self.extensions.connected() {
+                self.extensions.active_audio_count()
             } else {
-                let resolved =
-                    overlays::resolve_menu_trigger(engine, &mut self.scene, items, *mouse);
-                self.closing_modal
-                    .set_menu_anchor(self.menu_id, resolved.0, resolved.1.clone());
-                resolved
+                active_nodes.len()
             };
-            let vp = overlays::menu_viewport(w, h, &route, &settings, mini, items);
-            Some(overlays::menu_payload(
-                self.menu_id,
-                items,
-                anchor,
-                nested_title.as_deref(),
-                vp,
-                self.coarse,
-            ))
+            let selected_ext_id = s(&self.tray_view["extensionId"]).to_owned();
+            let catalog_json = (section == "plugins").then(|| {
+                self.extensions
+                    .catalog_projection(playing && !self.player.status.ended)
+            });
+            let extension_detail_json =
+                if section == "extension" && !selected_ext_id.is_empty() {
+                    let mut panel_host = self.scene.script.extension_panel_host().borrow_mut();
+                    let panel_w = (w - 32.).clamp(280., 360.);
+                    Some(self.extensions.detail_projection(
+                        &selected_ext_id,
+                        panel_w,
+                        self.dpr,
+                        dark_resolved,
+                        playing && !self.player.status.paused && !self.player.status.ended,
+                        &mut panel_host,
+                    ))
+                } else {
+                    None
+                };
+            let sleep_label = self.sleep_label_ascii();
+            let sleep_mode = self
+                .media
+                .stop_at
+                .as_deref()
+                .unwrap_or(if self.media.timer.is_some() {
+                    "timer"
+                } else {
+                    "off"
+                });
+            let mut store = self.scene.script.media_images().borrow_mut();
+            store.begin_lease_scope("drawer");
+            let proj = crate::projections::drawer::drawer_projection(
+                &crate::projections::drawer::DrawerProjectionInput {
+                    open: true,
+                    section,
+                    from_hub: self.drawer_from_hub,
+                    route: &route,
+                    page: current.page.as_ref(),
+                    auth: &self.auth,
+                    settings: &settings,
+                    status: &self.player.status,
+                    tracks: &self.tracks,
+                    queue: &self.queue,
+                    fullscreen: full,
+                    viewport_w: w,
+                    viewport_h: h,
+                    stage_rect: self.media.rect.unwrap_or([0., 0., w, h]),
+                    anchor_rect: self.drawer_anchor,
+                    pending: self.mutation.is_some() && self.optimistic.is_none(),
+                    coarse: self.coarse,
+                    aspect_ratio: s(&self.tray_view["aspectRatio"]),
+                    mirror_horizontal: self.tray_view["mirrorHorizontal"] == true,
+                    sleep_label: &sleep_label,
+                    sleep_mode,
+                    sleep_fading: route.params["playerUi"]["sleepFading"] == true,
+                    downloads_state: &self.media.downloads,
+                    download_pending: matches!(
+                        self.mutation,
+                        Some(("player.downloadBatch" | "downloads.start", _))
+                    ),
+                    scenes_state: &self.media.scenes,
+                    active_nodes: &active_nodes,
+                    active_plugin_names: &active_plugin_names,
+                    plugins_bypassed: !self.media.bypassed.is_empty(),
+                    external_effect: self.extensions.connected(),
+                    active_plugin_count,
+                    catalog_json,
+                    selected_extension_id: &selected_ext_id,
+                    extension_detail_json,
+                },
+                &mut store,
+            );
+            store.end_lease_scope();
+            proj
         } else {
-            self.closing_modal.clear_menu_anchor();
-            None
+            self.scene
+                .script
+                .media_images()
+                .borrow_mut()
+                .clear_lease_scope("drawer");
+            Value::Null
         };
-        let update_modal_payload = match &self.modal {
-            Some(Modal::Update(dialog)) => overlays::update_modal_payload(dialog),
-            _ => None,
-        };
-        let keep_sheet = self.closing_modal.take_keep_sheet();
-        let legacy_overlay_payload = overlays::legacy_overlay_payload(
-            self.modal.as_ref(),
-            &route,
-            w,
-            h,
-            full,
-            self.player.status.live,
-            if self
-                .modal
-                .as_ref()
-                .is_some_and(|m| m.split(full, w, self.player.status.live))
-            {
-                [0., 0., w, h]
-            } else {
-                self.media.rect.unwrap_or([0., 0., w, h])
-            },
-            self.scene.live_anchors,
-            &settings,
-            &self.discussion,
-            self.coarse,
-            keep_sheet,
-        );
+
         let ts_scrollable = self.primary_ts_scroll_id(engine).is_some_and(|id| {
             self.scene
                 .script
@@ -990,14 +710,9 @@ impl App {
                 .get(id)
                 .is_some_and(|c| c.state.max_offset()[1] > 0.)
         });
-        let page_scrollable = self.scene.lanes.get("page").map_or_else(
-            || {
-                ts_scrollable
-                    || (matches!(route.name, "home" | "following")
-                        && (!current.page.cards().is_empty() || !current.page.activity.is_empty()))
-            },
-            |lane| lane.state.max_offset()[1] > 0.,
-        );
+        let page_scrollable = ts_scrollable
+            || (matches!(route.name, "home" | "following")
+                && (!current.page.cards().is_empty() || !current.page.activity.is_empty()));
         let mini_payload = if mini {
             let player_ui = &route.params["playerUi"];
             let (title, cover_raw, paused, ended, loading_m, error_m, pos_ms, dur_ms) =
@@ -1150,7 +865,7 @@ impl App {
             }
             sheets.push(entry);
         };
-        if drawer && backing.is_some() {
+        if drawer_route && backing.is_some() {
             for parent in self
                 .retained_pages
                 .values()
@@ -1182,14 +897,14 @@ impl App {
                 .mount(gallery_stage, idx, cnt, self.reduced);
         }
         let mut state = json!({
-            "sheets":sheets,
+            "sheets": sheets,
             "sheetElapsedMs": sheet_elapsed_ms,
             "viewerAnchored": viewer_anchored,
-            "prompt":prompt,
             "chrome": chrome_payload,
-            "menu": menu_payload,
             "updateModal": update_modal_payload,
-            "legacyOverlay": legacy_overlay_payload,
+            "actionBanner": action_banner_payload,
+            "retryConfirm": retry_confirm_payload,
+            "drawerData": drawer_data,
             "w": w, "h": h, "dpr": self.dpr, "top": top, "bottom": bottom,
             "mini": mini_h + reserve + sb, "safeLeft": sl, "safeRight": sr, "route": route.name,
             "params": {
@@ -1209,8 +924,6 @@ impl App {
             "loading": self.loading || self.appending || (self.mutation.is_some() && self.optimistic.is_none()),
             "coarse": self.coarse, "toast": self.toast.as_ref().map(|t| &t.0)
         });
-        // Fullscreen entry already knows both endpoints. Shrinking needs
-        // the live layout, so it still supplies its destination in pass two.
         let mut clock = self.previous.as_ref().map(|(_, at)| *at);
         let mut transition = self.media.transition.as_ref();
         if full && let Some(Transition::Full { from, start }) = transition {
@@ -1221,22 +934,17 @@ impl App {
             clock = Some(*start);
             transition = None;
         } else if let Some((_, start)) = &self.previous {
-            // The search glass samples the composited page. An extra page
-            // opacity layer isolates its backdrop in a transparent surface.
             let crossfade = self.media.transition.is_none()
                 && self.outgoing.is_some()
-                && !drawer
+                && !drawer_route
                 && self.search_flight.is_none();
             state["transition"] = json!({
                 "kind": if crossfade { "page" } else { "none" },
                 "elapsedMs": crate::motion::elapsed(start).as_secs_f64() * 1000.
             })
         } else {
-            // Same-view filter edits, reduced motion and interrupted navigation
-            // are final states. Never let the shell start another automatic flight.
             state["transition"] = json!({"kind": "none", "elapsedMs": 0})
         }
-        let restore_saved_offsets = self.offsets.is_some();
         let pre_rebuild_offsets = if self.rebuild {
             Some(
                 self.offsets
@@ -1250,26 +958,15 @@ impl App {
         let active_ts_input_text = self.active_input_text();
         let active_wants_text = self.wants_text();
         let active_composing = self.is_composing();
-        let scene = &mut self.scene;
-        // Save the outgoing geometry and release native children before a
-        // reactive scope can unmount its attachment. Sampling-only frames
-        // reuse the committed tree and keep their native children.
+
         let offsets = if let Some(mut offsets) = pre_rebuild_offsets {
-            scene.momentum.clear();
-            if !restore_saved_offsets {
-                for (&key, lane) in &scene.lanes {
-                    if lane.state.is_dragging() || lane.state.is_animating() {
-                        scene.momentum.insert(key, lane.state.clone());
-                    }
-                }
-            }
             if let Some(base) = backing {
                 for (&key, &value) in &base.offsets {
                     offsets.entry(key).or_insert(value);
                 }
             }
-            self.images.retain_for_remount(engine, scene);
-            scene.begin_update(engine, self.generation)?;
+            self.images.retain_for_remount(engine, &self.scene);
+            self.scene.begin_update(engine, self.generation)?;
             self.search_bg_node = None;
             self.outgoing_node = None;
             self.pending_search_soften = None;
@@ -1277,85 +974,64 @@ impl App {
             self.pending_composite = None;
             self.search_bg_draw.set(None);
             self.outgoing_draw.set(None);
-            scene.reduced = self.reduced;
-            if full {
-                scene.watch.remember(&offsets);
-            }
+            self.scene.reduced = self.reduced;
             Some(offsets)
         } else {
             None
         };
-        let layout = scene
+
+        let layout = self
+            .scene
             .script
-            .update(engine, scene.viewport, scene.root, &state)?;
-        self.closing_modal.mark_synced();
-        let has_active_modal = self.modal.is_some() || scene.script.ts_overlay_open();
-        let p = Palette::new(layout.dark);
-        if let Some(mut offsets) = offsets {
-            scene.show_field = self.platform.uses_native_editor()
-                && !drawer
-                && !has_active_modal
-                && (self.previous.is_none() || active_wants_text);
-            let parent = layout.body;
-            let fonts = scene.fonts.clone();
-            let editor = &self.editor;
-            let mut ui = Ui {
-                window: None,
-                images: &self.images,
-                mouse: (!self.coarse && !has_active_modal).then_some(self.mouse),
-                engine,
-                scene,
-                parent,
-                offsets: &mut offsets,
-                fonts,
-                p,
-                w,
-                h,
-                route: &route,
-                settings: &settings,
-                auth: &self.auth,
-                discussion: Some(&self.discussion),
-                loading: self.loading && backing.is_none(),
-                pending: self.mutation.is_some() && self.optimistic.is_none(),
-                appending: self.appending,
-                draft: &editor.text,
-                position_ms: self.player.status.position_ms,
-                editing: editor.active && !has_active_modal,
-                preedit: &editor.preedit,
-                select_all: editor.all,
-                cursor: editor.cursor,
-            };
+            .update(engine, self.scene.viewport, self.scene.root, &state)?;
+        let has_active_modal = self.has_active_modal();
+        let bg = canvas_bg(layout.dark);
+        let dark = layout.dark;
+
+        if let Some(offsets) = offsets {
+            let ui_loading = self.loading && backing.is_none();
+            let ui_pending = self.mutation.is_some() && self.optimistic.is_none();
+            let ui_appending = self.appending;
             let mut page = std::borrow::Cow::Borrowed(current.page.as_ref());
-            // Fullscreen has no watch body. Avoid cloning the page and
-            // building queue and track DTOs for invisible content.
             let ime = settings["searchImeHeight"].as_f64().unwrap_or_default() as f32;
-            let queue = self.queue.reading();
-            let video = if !full && matches!(route.name, "detail" | "player") {
-                crate::watch::video_input(&ui, &page, in_stage, queue)
-            } else {
-                Value::Null
-            };
-            ui.scene
+            let initial_scroll_y = offsets.get("page").map_or(0.0, |o| o[1]);
+            let tile_menu_facts = self
+                .tile_menu_facts
+                .as_ref()
+                .filter(|(page_gen, _)| *page_gen == self.generation)
+                .map(|(_, state)| state);
+            let frame_json = json!({
+                "x": layout.x,
+                "y": layout.y,
+                "width": layout.w,
+                "height": layout.h,
+                "top": st,
+                "bottom": bottom + mini_h + reserve + sb
+            });
+
+            self.scene
                 .script
                 .media_images()
                 .borrow_mut()
                 .begin_lease_scope("page");
+
             let me = (route.name == "me").then(|| {
-                let mut store = ui.scene.script.media_images().borrow_mut();
-                crate::projections::me::me_projection(ui.auth, &page, &mut store)
+                let mut store = self.scene.script.media_images().borrow_mut();
+                crate::projections::me::me_projection(&self.auth, &page, &mut store)
             });
             if route.name == "settings" && page.extra["diagnostics"].is_object() {
-                // Do not put service state or the author's task results in diagnostics.
                 page.to_mut().extra["diagnostics"]["plugins"] = Value::Array(
                     self.extensions
                         .items()
                         .iter()
-                        .map(|item| json!({"name":item["name"],"version":item["version"],"enabled":item["enabled"]}))
+                        .map(|item| {
+                            json!({"name":item["name"],"version":item["version"],"enabled":item["enabled"]})
+                        })
                         .collect(),
                 );
             }
             let settings_data = (route.name == "settings").then(|| {
-                let mut store = ui.scene.script.media_images().borrow_mut();
+                let mut store = self.scene.script.media_images().borrow_mut();
                 let installed = if settings["installedMbx"].is_array() {
                     settings["installedMbx"]
                         .as_array()
@@ -1366,10 +1042,10 @@ impl App {
                 };
                 crate::projections::settings::settings_projection(
                     &route,
-                    ui.auth,
-                    ui.settings,
+                    &self.auth,
+                    &settings,
                     &page,
-                    ui.pending,
+                    ui_pending,
                     self.coarse,
                     self.override_dark,
                     installed,
@@ -1377,36 +1053,36 @@ impl App {
                 )
             });
             let login_data = (route.name == "login").then(|| {
-                let mut store = ui.scene.script.media_images().borrow_mut();
+                let mut store = self.scene.script.media_images().borrow_mut();
                 crate::projections::account::login_projection(
-                    ui.auth,
-                    ui.settings,
+                    &self.auth,
+                    &settings,
                     &page,
-                    ui.loading,
-                    ui.pending,
+                    ui_loading,
+                    ui_pending,
                     &mut store,
                 )
             });
             let messages_data = (route.name == "messages").then(|| {
-                let mut store = ui.scene.script.media_images().borrow_mut();
+                let mut store = self.scene.script.media_images().borrow_mut();
                 crate::projections::messages::messages_projection(
                     &route,
-                    ui.auth,
+                    &self.auth,
                     &page,
                     &self.inbox.counts,
-                    ui.loading,
-                    ui.pending,
-                    ui.appending,
+                    ui_loading,
+                    ui_pending,
+                    ui_appending,
                     self.coarse,
                     &mut store,
                 )
             });
             let downloads_data = (route.name == "downloads").then(|| {
-                let mut store = ui.scene.script.media_images().borrow_mut();
+                let mut store = self.scene.script.media_images().borrow_mut();
                 crate::projections::downloads::downloads_projection(
                     &route,
                     &page,
-                    ui.loading,
+                    ui_loading,
                     self.coarse,
                     &mut store,
                 )
@@ -1419,33 +1095,34 @@ impl App {
                         .catalog_projection(playing && !self.player.status.ended)
                 });
             let plugin_detail_data = if route.name == "plugin" && has_plugin_id {
-                let mut panel_host = ui.scene.script.extension_panel_host().borrow_mut();
+                let mut panel_host = self.scene.script.extension_panel_host().borrow_mut();
                 let panel_width = layout.w.min(640.0);
                 Some(self.extensions.detail_projection(
                     s(&route.params["id"]),
                     panel_width,
                     self.dpr,
-                    layout.dark,
+                    dark,
                     playing && !self.player.status.paused && !self.player.status.ended,
                     &mut panel_host,
                 ))
             } else {
-                ui.scene
-                    .script
-                    .extension_panel_host()
-                    .borrow_mut()
-                    .clear_pictures();
+                if self.active_drawer.as_deref() != Some("extension") {
+                    self.scene
+                        .script
+                        .extension_panel_host()
+                        .borrow_mut()
+                        .clear_pictures();
+                }
                 None
             };
-            let initial_scroll_y = ui.offsets.get("page").map_or(0.0, |o| o[1]);
             let home_data = (route.name == "home").then(|| {
-                let mut store = ui.scene.script.media_images().borrow_mut();
+                let mut store = self.scene.script.media_images().borrow_mut();
                 crate::projections::feed::home_projection(
-                    &ui.scene.script.program(),
+                    &self.scene.script.program(),
                     &route,
                     &page,
                     &settings,
-                    ui.loading,
+                    ui_loading,
                     self.coarse,
                     initial_scroll_y,
                     self.scroll_reset_token,
@@ -1453,88 +1130,94 @@ impl App {
                 )
             });
             let ranking_data = (route.name == "ranking").then(|| {
-                let mut store = ui.scene.script.media_images().borrow_mut();
+                let mut store = self.scene.script.media_images().borrow_mut();
                 crate::projections::feed::ranking_projection(
-                    &ui.scene.script.program(),
+                    &self.scene.script.program(),
                     &route,
                     &page,
                     &settings,
-                    ui.loading,
+                    ui_loading,
                     self.coarse,
                     initial_scroll_y,
                     self.scroll_reset_token,
                     &mut store,
                 )
             });
-            let search_data = (route.name == "search").then(|| {
-                let mut store = ui.scene.script.media_images().borrow_mut();
-                let search_draft = active_ts_input_text.as_deref().unwrap_or(ui.draft);
-                crate::projections::search::search_page_projection(
-                    &ui.scene.script.program(),
+            let search_data = if route.name == "search" {
+                let mut store = self.scene.script.media_images().borrow_mut();
+                let search_draft = active_ts_input_text.as_deref().unwrap_or("");
+                let search_editing =
+                    (active_wants_text || self.search_focus_pending) && !has_active_modal;
+                self.search_focus_pending = false;
+                Some(crate::projections::search::search_page_projection(
+                    &self.scene.script.program(),
                     &route,
                     &page,
                     search_draft,
-                    active_wants_text && !has_active_modal,
+                    search_editing,
                     active_composing,
-                    ui.loading,
-                    ui.pending,
-                    ui.scene.preferences.history,
+                    ui_loading,
+                    ui_pending,
+                    self.scene.preferences.history,
                     settings["showSearchDiscovery"] == true,
                     ime,
                     self.coarse,
                     initial_scroll_y,
                     &mut store,
-                )
-            });
+                ))
+            } else {
+                self.search_focus_pending = false;
+                None
+            };
             let favorites_data = (route.name == "favorites").then(|| {
-                let mut store = ui.scene.script.media_images().borrow_mut();
+                let mut store = self.scene.script.media_images().borrow_mut();
                 crate::projections::favorites::favorites_projection(
-                    &ui.scene.script.program(),
+                    &self.scene.script.program(),
                     &route,
                     &page,
-                    ui.loading,
-                    ui.pending,
+                    ui_loading,
+                    ui_pending,
                     self.coarse,
                     initial_scroll_y,
                     &mut store,
                 )
             });
             let history_data = (route.name == "history").then(|| {
-                let mut store = ui.scene.script.media_images().borrow_mut();
+                let mut store = self.scene.script.media_images().borrow_mut();
                 crate::projections::history::history_projection(
-                    &ui.scene.script.program(),
+                    &self.scene.script.program(),
                     &route,
                     &page,
-                    ui.loading,
-                    ui.pending,
+                    ui_loading,
+                    ui_pending,
                     self.coarse,
                     initial_scroll_y,
                     &mut store,
                 )
             });
             let watch_later_data = (route.name == "later").then(|| {
-                let mut store = ui.scene.script.media_images().borrow_mut();
+                let mut store = self.scene.script.media_images().borrow_mut();
                 crate::projections::watch_later::watch_later_projection(
-                    &ui.scene.script.program(),
+                    &self.scene.script.program(),
                     &route,
                     &page,
-                    ui.loading,
-                    ui.pending,
+                    ui_loading,
+                    ui_pending,
                     self.coarse,
                     initial_scroll_y,
                     &mut store,
                 )
             });
             let following_data = (route.name == "following").then(|| {
-                let mut store = ui.scene.script.media_images().borrow_mut();
+                let mut store = self.scene.script.media_images().borrow_mut();
                 crate::projections::following::following_projection(
                     &route,
                     &page,
                     &self.auth,
                     Some(&self.following),
-                    ui.loading,
-                    ui.pending,
-                    ui.appending,
+                    ui_loading,
+                    ui_pending,
+                    ui_appending,
                     self.coarse,
                     initial_scroll_y,
                     self.scroll_reset_token,
@@ -1542,14 +1225,14 @@ impl App {
                 )
             });
             let space_data = (route.name == "space").then(|| {
-                let mut store = ui.scene.script.media_images().borrow_mut();
+                let mut store = self.scene.script.media_images().borrow_mut();
                 let mut proj = crate::projections::space::space_projection(
                     &route,
                     &page,
                     &self.auth,
-                    ui.loading,
-                    ui.pending,
-                    ui.appending,
+                    ui_loading,
+                    ui_pending,
+                    ui_appending,
                     self.coarse,
                     initial_scroll_y,
                     self.scroll_reset_token,
@@ -1561,14 +1244,14 @@ impl App {
                 proj
             });
             let collection_data = (route.name == "collection").then(|| {
-                let mut store = ui.scene.script.media_images().borrow_mut();
+                let mut store = self.scene.script.media_images().borrow_mut();
                 crate::projections::collection::collection_projection(
                     &route,
                     &page,
                     &self.auth,
-                    ui.loading,
-                    ui.pending,
-                    ui.appending,
+                    ui_loading,
+                    ui_pending,
+                    ui_appending,
                     self.coarse,
                     initial_scroll_y,
                     self.scroll_reset_token,
@@ -1576,14 +1259,14 @@ impl App {
                 )
             });
             let groups_data = (route.name == "groups").then(|| {
-                let mut store = ui.scene.script.media_images().borrow_mut();
+                let mut store = self.scene.script.media_images().borrow_mut();
                 crate::projections::groups::groups_projection(
                     &route,
                     &page,
                     &self.auth,
-                    ui.loading,
-                    ui.pending,
-                    ui.appending,
+                    ui_loading,
+                    ui_pending,
+                    ui_appending,
                     self.coarse,
                     initial_scroll_y,
                     self.scroll_reset_token,
@@ -1592,15 +1275,15 @@ impl App {
             });
             let dynamic_data = matches!(route.name, "dynamic" | "article").then(|| {
                 let disc_input = self.discussion.ts_snapshot_input();
-                let mut store = ui.scene.script.media_images().borrow_mut();
+                let mut store = self.scene.script.media_images().borrow_mut();
                 let disc_json = crate::projections::discussion::discussion_projection(
                     &route,
                     &page,
                     &self.auth,
                     &settings,
                     &disc_input,
-                    ui.loading,
-                    ui.pending,
+                    ui_loading,
+                    ui_pending,
                     self.extras.is_some(),
                     self.coarse,
                     initial_scroll_y,
@@ -1612,8 +1295,8 @@ impl App {
                     &page,
                     &self.auth,
                     disc_json,
-                    ui.loading,
-                    ui.pending,
+                    ui_loading,
+                    ui_pending,
                     self.coarse,
                     initial_scroll_y,
                     self.scroll_reset_token,
@@ -1622,16 +1305,16 @@ impl App {
             });
             let comments_data = (route.name == "comments").then(|| {
                 let disc_input = self.discussion.ts_snapshot_input();
-                let mut store = ui.scene.script.media_images().borrow_mut();
+                let mut store = self.scene.script.media_images().borrow_mut();
                 crate::projections::discussion::discussion_projection(
                     &route,
                     &page,
                     &self.auth,
                     &settings,
                     &disc_input,
-                    ui.loading,
-                    ui.pending,
-                    ui.appending,
+                    ui_loading,
+                    ui_pending,
+                    ui_appending,
                     self.coarse,
                     initial_scroll_y,
                     self.scroll_reset_token,
@@ -1644,11 +1327,11 @@ impl App {
                     .as_ref()
                     .is_some_and(|(_, _, url)| self.images.original_failed(url));
                 if let Some((idx, cnt, _)) = &mount_info {
-                    ui.scene
+                    self.scene
                         .viewer
                         .mount(gallery_stage, *idx, *cnt, self.reduced);
                 }
-                let mut store = ui.scene.script.media_images().borrow_mut();
+                let mut store = self.scene.script.media_images().borrow_mut();
                 crate::projections::image_viewer::image_viewer_projection(
                     &route,
                     viewer_anchored,
@@ -1657,37 +1340,92 @@ impl App {
                     &mut store,
                 )
             });
-            ui.scene
+            let watch_data = matches!(route.name, "detail" | "player").then(|| {
+                let mut store = self.scene.script.media_images().borrow_mut();
+                let stage_json =
+                    self.build_stage_projection(&route, &page, in_stage, full, w, &mut store);
+                let disc_json = (!full).then(|| {
+                    let disc_input = self.discussion.ts_snapshot_input();
+                    crate::projections::discussion::discussion_projection(
+                        &route,
+                        &page,
+                        &self.auth,
+                        &settings,
+                        &disc_input,
+                        ui_loading,
+                        ui_pending,
+                        self.extras.is_some(),
+                        self.coarse,
+                        initial_scroll_y,
+                        self.scroll_reset_token,
+                        &mut store,
+                    )
+                });
+                let tracks_json = (!full)
+                    .then(|| crate::projections::drawer::tracks_panel_projection(&self.tracks));
+                crate::projections::watch::watch_projection(
+                    &route,
+                    &page,
+                    &self.auth,
+                    &settings,
+                    stage_json,
+                    disc_json,
+                    tracks_json,
+                    &self.queue,
+                    tile_menu_facts,
+                    in_stage,
+                    self.fullscreen(),
+                    self.pip,
+                    ui_loading,
+                    ui_pending,
+                    self.coarse,
+                    self.player.status.position_ms,
+                    initial_scroll_y,
+                    self.scroll_reset_token,
+                    &mut store,
+                )
+            });
+            let live_data = (route.name == "live").then(|| {
+                let room_mode = route.params["roomId"].as_u64().unwrap_or(0) > 0
+                    || page.extra["room"].is_object();
+                let mut store = self.scene.script.media_images().borrow_mut();
+                let stage_json = room_mode
+                    .then(|| self.build_stage_projection(&route, &page, in_stage, full, w, &mut store));
+                let mut proj = crate::projections::live::live_projection(
+                    &route,
+                    &page,
+                    &self.auth,
+                    stage_json,
+                    self.fullscreen(),
+                    ui_loading,
+                    ui_pending,
+                    ui_appending,
+                    self.coarse,
+                    initial_scroll_y,
+                    self.scroll_reset_token,
+                    &mut store,
+                );
+                proj["frame"] = frame_json.clone();
+                proj
+            });
+            self.scene
                 .script
                 .media_images()
                 .borrow_mut()
                 .end_lease_scope();
-            let tile_menu_facts = self
-                .tile_menu_facts
-                .as_ref()
-                .filter(|(page_gen, _)| *page_gen == self.generation)
-                .map(|(_, state)| state);
+
             let mut snapshot = json!({
                 "bar": chrome::metrics(w, h, &route, &settings).0 > 0.,
-                "frame": {
-                    "x": layout.x,
-                    "y": layout.y,
-                    "width": layout.w,
-                    "height": layout.h,
-                    "top": st,
-                    "bottom": bottom + mini_h + reserve + sb
-                },
+                "frame": frame_json,
                 "authenticated": self.auth["status"] == "authenticated",
                 "tileMenuFacts": tile_menu_facts,
-                "community": crate::live_ui::facts(&ui, &page),
-                "stage": crate::watch::stage_facts(&ui),
                 "attached": in_stage,
                 "pluginId": has_plugin_id,
                 "empty": !page.has_projection() && page.failure.is_none() && !page.extra["recent"].as_array().is_some_and(|a| !a.is_empty()),
                 "hasGrid": !page.cards().is_empty(),
                 "next": page.next.is_some(),
-                "pending": ui.loading,
-                "userId": writes::decimal(&ui.auth["user"]["id"]),
+                "pending": ui_loading,
+                "userId": writes::decimal(&self.auth["user"]["id"]),
             });
             if let Some(obj) = snapshot.as_object_mut() {
                 for (key, val) in [
@@ -1711,14 +1449,15 @@ impl App {
                     ("downloadsData", downloads_data),
                     ("pluginsData", plugins_data),
                     ("pluginDetailData", plugin_detail_data),
+                    ("watchData", watch_data),
+                    ("liveData", live_data),
                 ] {
                     obj.insert(key.to_owned(), val.unwrap_or(Value::Null));
                 }
             }
             let view = json!({
-                "loading": ui.loading,
+                "loading": ui_loading,
                 "forceDark": self.override_dark,
-                "video": video,
                 "safeLeft": sl,
                 "safeRight": sr,
                 "generation": self.generation.to_string(),
@@ -1741,29 +1480,14 @@ impl App {
                 "w": w,
                 "snapshot": snapshot,
             });
-            if ui
-                .scene
-                .composition
-                .peek()
-                .and_then(|old| old.media.as_deref())
-                .is_some_and(crate::watch::refresh_deadline)
-            {
-                ui.scene.composition.invalidate();
-            }
-            let plan = ui.scene.composition.read(view, |input| {
-                crate::watch::present(&ui.scene.script, ui.engine, input)
-            })?;
-            // Do not allocate cues, chapter rows or lyric edit actions when
-            // the active reading tab has no mounted caption lane.
-            let mut controls = (in_stage && !full && plan.outlets.contains_key("subtitles"))
-                .then(|| self.tracks.view());
-            ui.parent = ui.scene.layer(ui.engine, plan.backdrop, w, h);
-            if route.name == "plugin" {
-                let page = page.to_mut();
-                page.extra["activeNodes"] = json!(self.extensions.active_nodes());
-                page.extra["hasSource"] = playing.into();
-            }
-            let error = self.error.as_deref().zip(self.retry.clone());
+            let plan = {
+                let script = &self.scene.script;
+                self.scene
+                    .composition
+                    .read(view, |input| script.present(engine, input))?
+            };
+
+            let backdrop_layer = self.scene.layer(engine, plan.backdrop, w, h);
             let active_search_bg = if route.name == "search" {
                 self.search_background.as_ref().or_else(|| {
                     self.previous
@@ -1775,20 +1499,22 @@ impl App {
                 None
             };
             let mount_search_bg =
-                |ui: &mut Ui<'_>,
+                |scene: &mut Scene,
+                 engine: &mut UiEngine,
+                 parent: NodeId,
                  background: &sk::Picture,
                  ready: bool,
                  search_bg_draw: &PictureHandle,
                  search_bg_node: &mut Option<NodeId>,
                  pending_search_soften: &mut Option<PendingSearchSoften>| {
-                    let bg_node = ui.scene.add(
-                        ui.engine,
-                        ui.parent,
+                    let bg_node = scene.add(
+                        engine,
+                        parent,
                         Rect::from_wh(w, h),
                         VisualSpec {
                             hit: HitMode::IgnoreSubtree,
                             layer: Some(SaveLayerSpec {
-                                opacity: Prop::Slot(ui.scene.search_bg_alpha),
+                                opacity: Prop::Slot(scene.search_bg_alpha),
                                 ..Default::default()
                             }),
                             content: vec![DrawOp::Custom {
@@ -1818,7 +1544,7 @@ impl App {
                             source: background.clone(),
                             w,
                             h,
-                            bg: p.bg,
+                            bg,
                             flat: settings["glassMode"] == "tint",
                             scale,
                         });
@@ -1829,17 +1555,14 @@ impl App {
                 && self.previous.is_some()
                 && self.search_flight.is_some();
             if opening_idle_search && let Some(sharp) = &self.outgoing {
-                // Paint the frozen sharp source page directly beneath the
-                // fading blurred backdrop so opening search crossfades cleanly
-                // from sharp Home -> frosted blur instead of flashing empty bg.
-                ui.scene.add(
-                    ui.engine,
-                    ui.parent,
+                self.scene.add(
+                    engine,
+                    backdrop_layer,
                     Rect::from_wh(w, h),
                     VisualSpec {
                         hit: HitMode::IgnoreSubtree,
                         content: vec![DrawOp::Picture {
-                            picture: lim_ui_core::Reactive::Static(sharp.clone()),
+                            picture: Reactive::Static(sharp.clone()),
                             matrix: None,
                             paint: None,
                             bounds: BoundsPolicy::Envelope(Rect::from_wh(w, h)),
@@ -1850,7 +1573,9 @@ impl App {
             }
             if let Some((background, ready)) = active_search_bg {
                 mount_search_bg(
-                    &mut ui,
+                    &mut self.scene,
+                    engine,
+                    backdrop_layer,
                     background,
                     *ready,
                     &self.search_bg_draw,
@@ -1858,36 +1583,16 @@ impl App {
                     &mut self.pending_search_soften,
                 );
             }
-            let slot = if full {
-                Some([0., 0., w, h])
-            } else if drawer && backing.is_none() {
-                None
-            } else {
-                mount_content(
-                    &mut ui,
-                    &layout,
-                    &page,
-                    controls.as_ref(),
-                    queue,
-                    &plan,
-                    bottom + mini_h + reserve + sb,
-                    if drawer && backing.is_some() {
-                        None
-                    } else {
-                        error
-                    },
-                )
-            };
-            ui.parent = ui.scene.layer(ui.engine, plan.foreground, w, h);
-            // When exiting idle search back to a primary tab, fade out the
-            // blurred backdrop smoothly over the returning primary page and
-            // underneath the floating chrome/search bar.
+
+            let fg_layer = self.scene.layer(engine, plan.foreground, w, h);
             if route.name != "search"
                 && self.previous.is_some()
                 && let Some((background, ready)) = &self.leaving_search_bg
             {
                 mount_search_bg(
-                    &mut ui,
+                    &mut self.scene,
+                    engine,
+                    fg_layer,
                     background,
                     *ready,
                     &self.search_bg_draw,
@@ -1895,21 +1600,7 @@ impl App {
                     &mut self.pending_search_soften,
                 );
                 if let Some(leaving) = &self.leaving_search_overlay {
-                    let lr = leaving.rect;
-                    let trailing =
-                        Rect::from_xywh(lr.right + 12., lr.top, lr.height(), lr.height());
-                    let (shift, alpha) =
-                        (ui.scene.search_chrome_shift, ui.scene.search_chrome_alpha);
-                    crate::controls::layer(&mut ui, Some(shift), None, false, |ui| {
-                        crate::components::glass_icon_button(
-                            ui,
-                            trailing,
-                            "close",
-                            !ui.p.dark,
-                            Some(alpha),
-                            Action::None,
-                        );
-                    });
+                    mount_leaving_search_close(&mut self.scene, engine, fg_layer, leaving.rect, dark);
                 }
             }
             if route.name == "search" {
@@ -1918,14 +1609,19 @@ impl App {
                 let base = crate::projections::search::search_bar_rect(
                     layout.x, layout.y, layout.w, h, ime, sb, idle,
                 );
-                ui.scene.search_rect = Some(base);
+                self.scene.search_rect = Some(base);
             }
-            let stage = slot;
-            if !in_stage {
-                self.overlays.clear_pause();
-            }
-            self.overlays
-                .sync(in_stage && self.media.visible, self.reduced);
+
+            let stage = if full {
+                Some([0., 0., w, h])
+            } else {
+                self.scene
+                    .script
+                    .stage_surface()
+                    .borrow()
+                    .active_stage_rect(engine, self.scene.viewport)
+            };
+
             let mut motion = layout.motion.clone();
             let mut composite_handle: Option<super::cover::CompositeDraw> = None;
             let mut decor = None;
@@ -1979,10 +1675,10 @@ impl App {
                         };
                         let bar_h = chrome::metrics(w, h, &route, &settings).0;
                         let to = if reverse {
-                            ui.engine.spatial_snapshot(ui.scene.viewport)?;
-                            ui.scene
+                            engine.spatial_snapshot(self.scene.viewport)?;
+                            self.scene
                                 .visible_media(
-                                    ui.engine,
+                                    engine,
                                     key,
                                     Rect::new(0., if bar_h > 0. { top } else { 0. }, w, h - bottom),
                                 )
@@ -1991,43 +1687,60 @@ impl App {
                                     hit.anchor
                                 })
                         } else {
-                            slot.map(CoverAnchor::stage)
+                            stage.map(CoverAnchor::stage)
                         };
                         fallback = to.is_none();
                         if reverse
                             && let Some(target) = to
                             && let Some(cache) = &self.return_page
-                            && cache.background == p.bg
+                            && cache.background == bg
                             && cache.anchor == target
                             && cache.page.ptr_eq(&std::rc::Rc::downgrade(&current.page))
                             && self.pointer.is_none()
                             && !current.stale
-                            && !ui.scene.needs_window()
                         {
                             let _scope = lim_ui_core::profile::scope("ReturnTexture");
-                            // Keep the complete hit tree, but let the renderer skip
-                            // its pixels. The mini bar, chrome and poster stay live.
-                            ui.engine.set_visual(
-                                parent,
+                            engine.set_visual(
+                                layout.body,
                                 VisualSpec {
                                     hit: HitMode::PassThroughSelf,
-                                    layer: Some(lim_ui_core::SaveLayerSpec {
-                                        opacity: lim_ui_core::Prop::Slot(ui.scene.occluded),
+                                    layer: Some(SaveLayerSpec {
+                                        opacity: Prop::Slot(self.scene.occluded),
                                         ..Default::default()
                                     }),
                                     ..Default::default()
                                 },
                             )?;
-                            ui.parent = ui.scene.layer(ui.engine, plan.foreground, w, h);
-                            ui.paint(0., 0., w, h, |canvas| {
-                                canvas.clip_rect(
-                                    Rect::new(0., if bar_h > 0. { top } else { 0. }, w, h - bottom),
-                                    sk::ClipOp::Intersect,
-                                    false,
+                            let ret_img = cache.image.clone();
+                            let ret_dpr = self.dpr;
+                            let clip_rect = Rect::new(
+                                0.,
+                                if bar_h > 0. { top } else { 0. },
+                                w,
+                                h - bottom,
+                            );
+                            let mut rec = sk::PictureRecorder::new();
+                            let c = rec.begin_recording(Rect::from_wh(w, h), false);
+                            c.clip_rect(clip_rect, sk::ClipOp::Intersect, false);
+                            c.scale((1. / ret_dpr, 1. / ret_dpr));
+                            c.draw_image(&ret_img, (0., 0.), None);
+                            if let Some(pic) = rec.finish_recording_as_picture(None) {
+                                self.scene.add(
+                                    engine,
+                                    fg_layer,
+                                    Rect::from_wh(w, h),
+                                    VisualSpec {
+                                        hit: HitMode::IgnoreSubtree,
+                                        content: vec![DrawOp::Picture {
+                                            picture: Reactive::Static(pic),
+                                            matrix: None,
+                                            paint: None,
+                                            bounds: BoundsPolicy::Envelope(Rect::from_wh(w, h)),
+                                        }],
+                                        ..Default::default()
+                                    },
                                 );
-                                canvas.scale((1. / self.dpr, 1. / self.dpr));
-                                canvas.draw_image(&cache.image, (0., 0.), None);
-                            });
+                            }
                         }
                         let live_target = !reverse
                             && in_stage
@@ -2042,10 +1755,11 @@ impl App {
                             && !live_target
                             && !from_live
                             && !mini
-                            && !ui.scene.script.mini_visible()
+                            && !self.scene.script.mini_visible()
                             && w > 750.
-                            && self.modal.is_none()
-                            && !drawer
+                            && !has_active_modal
+                            && self.active_drawer.is_none()
+                            && !drawer_route
                             && self.toast.is_none()
                             && i64::from(pw) * i64::from(ph) <= super::cover::MAX_PIXELS
                             && let Some(pic) = self.outgoing.as_ref()
@@ -2055,8 +1769,6 @@ impl App {
                             state["compositeCover"] = true.into();
                         }
                         if fallback {
-                            // Resolve the destination once. If it has scrolled away,
-                            // do not allocate either surface or run a 320 ms timer.
                             clock = self.previous.as_ref().map(|(_, at)| *at);
                             json!({
                                 "kind": if self.outgoing.is_some() { "page" } else { "none" },
@@ -2101,10 +1813,10 @@ impl App {
                     }
                 };
                 state["transition"] = event;
-                motion = ui
+                motion = self
                     .scene
                     .script
-                    .update(ui.engine, ui.scene.viewport, ui.scene.root, &state)?
+                    .update(engine, self.scene.viewport, self.scene.root, &state)?
                     .motion;
             }
             if fallback {
@@ -2123,22 +1835,12 @@ impl App {
                     pic,
                     anchor,
                     dpr: self.dpr,
-                    bg: p.bg,
+                    bg,
                     snapshot,
                     physical_size,
                     motion: motion.clone(),
                     handle: handle.clone(),
                 });
-            }
-            let post_page_scrollable = ui
-                .scene
-                .lanes
-                .get("page")
-                .map_or(page_scrollable, |lane| lane.state.max_offset()[1] > 0.);
-            if post_page_scrollable != page_scrollable {
-                ui.scene
-                    .script
-                    .sync_page_scrollable(ui.engine, post_page_scrollable)?;
             }
             let transition_spec = match motion.kind.as_str() {
                 "fullscreen-in" => match self.media.transition.as_ref() {
@@ -2188,7 +1890,7 @@ impl App {
                         to_radius,
                         from_live,
                         to_live,
-                        clip_top: ui.scene.script.transition_clip_top(),
+                        clip_top: self.scene.script.transition_clip_top(),
                         w,
                         h,
                         resume,
@@ -2197,11 +1899,11 @@ impl App {
                 },
                 "page" => super::transition_motion::TransitionKindSpec::Page {
                     back: motion.back,
-                    direction: ui.scene.script.transition_direction(),
+                    direction: self.scene.script.transition_direction(),
                 },
                 _ => super::transition_motion::TransitionKindSpec::None,
             };
-            let sheet_meta = ui
+            let sheet_meta = self
                 .scene
                 .script
                 .sheet_motion_meta()
@@ -2222,12 +1924,12 @@ impl App {
                 && motion.outgoing_alpha > 0.
                 && let Some(pic) = &self.outgoing
             {
-                ui.parent = ui.scene.layer(ui.engine, layout.outgoing, w, h);
+                let out_layer = self.scene.layer(engine, layout.outgoing, w, h);
                 self.outgoing_draw
                     .set(Some(OutgoingVisual::Picture(pic.clone())));
-                let out_node = ui.scene.add(
-                    ui.engine,
-                    ui.parent,
+                let out_node = self.scene.add(
+                    engine,
+                    out_layer,
                     Rect::from_wh(w, h),
                     VisualSpec {
                         hit: HitMode::IgnoreSubtree,
@@ -2247,11 +1949,11 @@ impl App {
                     self.pending_freeze_outgoing = Some((pic.clone(), self.dpr));
                 }
             }
+
             self.media.stage = stage;
-            self.media.video_node = None;
-            self.media.stage_sig = None;
-            self.media.rect = live_source;
-            ui.parent = ui.scene.layer(ui.engine, layout.chrome, w, h);
+            self.media.rect = live_source.or(stage);
+
+            let chrome_layer = self.scene.layer(engine, layout.chrome, w, h);
             let returning_search = primary
                 && !full
                 && self
@@ -2260,139 +1962,14 @@ impl App {
                     .is_some_and(|(from, _)| from.name == "search");
             if returning_search {
                 let button = dock.search;
-                ui.scene.search_rect = Some(button);
-                let light = !p.dark && (!dock.phone || !post_page_scrollable);
-                returning_search_pill(&mut ui, button, light);
+                self.scene.search_rect = Some(button);
+                let light = !dark && (!dock.phone || !page_scrollable);
+                mount_returning_search_pill(&mut self.scene, engine, chrome_layer, button, light);
             }
-            ui.parent = ui.scene.layer(ui.engine, layout.underlay, w, h);
-            let split = self
-                .modal
-                .as_ref()
-                .or(self.closing_modal.get())
-                .is_some_and(|m| m.split(full, w, self.player.status.live));
-            if let Some(stage) = stage.filter(|_| in_stage) {
-                let flight = motion.fullscreen_frame();
-                let rect = flight.map_or(stage, |frame| frame.rect);
-                let [x, y, rw, rh] = rect;
-                if full {
-                    ui.rect(0., 0., w, h, 0., sk::Color::BLACK)
-                }
-                if rw > 0. && rh > 0. {
-                    self.media.rect = Some(rect);
-                    // Avoid flashing a static stage layer beneath a moving cover.
-                    if motion.image.is_none() {
-                        let bounds = if flight.is_some() {
-                            Rect::from_wh(w, h)
-                        } else {
-                            Rect::from_xywh(x, y, rw, rh)
-                        };
-                        let node = ui.scene.add(
-                            ui.engine,
-                            ui.parent,
-                            bounds,
-                            VisualSpec {
-                                hit: HitMode::IgnoreSubtree,
-                                content: vec![DrawOp::Custom {
-                                    draw: Box::new(self.media.surface.clone()),
-                                    bounds: BoundsPolicy::Envelope(Rect::from_wh(
-                                        bounds.width(),
-                                        bounds.height(),
-                                    )),
-                                }],
-                                ..Default::default()
-                            },
-                        );
-                        self.media.video_node = Some(node);
-                        self.overlays.controls(
-                            &mut ui,
-                            stage,
-                            flight.is_some(),
-                            &self.player.status,
-                            &self.media.title,
-                            full,
-                            self.media.visible,
-                        );
-                    }
-                }
-            }
-            // Pure-TS `RouteSheets` renders all active, ancestor, and leaving sheets natively.
-            let _ = drawer;
-            ui.parent = ui.scene.layer(ui.engine, layout.overlay, w, h);
-            let notice_active = self.notice.is_some();
-            if let Some(notice) = self.notice.as_ref().or(self.closing_notice.as_ref())
-                && self.modal.is_none()
-                && (notice_active || ui.scene.notice_visible())
-            {
-                let (notice_shift, notice_alpha) = (ui.scene.notice_shift, ui.scene.notice_alpha);
-                crate::controls::layer(
-                    &mut ui,
-                    Some(notice_shift),
-                    Some(notice_alpha),
-                    notice_active,
-                    |ui| {
-                        let bw = ui.measure(notice.label, 12., true) + 22.4;
-                        let width = (ui.measure(&notice.text, 13., false) + bw + 36.).min(w - 32.);
-                        let height = if self.coarse { 56. } else { 42. };
-                        let left = (w - width) / 2.;
-                        let y = (h - bottom - mini_h - reserve - sb - height - 16.).max(top);
-                        let bx = left + width - bw - 9.;
-                        ui.rect(left, y, width, height, height / 2., p.surface);
-                        ui.border(left, y, width, height, height / 2., p.strong);
-                        ui.center(
-                            &notice.text,
-                            left + 17.,
-                            y,
-                            width - bw - 36.,
-                            height,
-                            13.,
-                            false,
-                            p.ink,
-                        );
-                        ui.rect(bx, y + 5., bw, height - 10., height / 2. - 5., p.soft);
-                        ui.center(notice.label, bx, y, bw, height, 12., true, p.ink);
-                        ui.hit(left, y, width, height, Action::None);
-                        ui.hit(bx - 4., y, bw + 8., height, run("ui.notice"));
-                    },
-                );
-            }
-            let closing = self.closing_modal.get().cloned();
-            if let Some(dialog) = self.modal.as_ref().or(closing.as_ref()) {
-                let interactive = self.modal.is_some();
-                if let Modal::Drawer(section) = dialog {
-                    let host_parent = layout.legacy_overlay.unwrap_or(layout.overlay);
-                    ui.parent = ui.scene.layer(ui.engine, host_parent, w, h);
-                    crate::drawer::render(
-                        &mut ui,
-                        section,
-                        &self.player.status,
-                        controls.get_or_insert_with(|| self.tracks.view()),
-                        &self.queue.panel(),
-                        if split {
-                            [0., 0., w, h]
-                        } else {
-                            self.media.rect.unwrap_or([0., 0., w, h])
-                        },
-                        &mut self.extensions,
-                        self.dpr,
-                    );
-                } else {
-                    if layout.editor.is_some()
-                        && let Some(host_parent) = layout.legacy_overlay
-                    {
-                        ui.parent = ui.scene.layer(ui.engine, host_parent, w, h);
-                    }
-                    ui.editing = editor.active && matches!(self.modal, Some(Modal::Input(..)));
-                    ui.scene.show_field = self.platform.uses_native_editor()
-                        && matches!(self.modal, Some(Modal::Input(..)));
-                    modal(&mut ui, dialog, &layout, interactive)
-                }
-            }
-            // Mount the retained overlay nodes (composite inside `chrome` beneath
-            // TS `NavigationBar`, plus cover poster, focus ring, hover "more", pull)
-            // inside UiEngine so 100% of pixels go through the standard FramePump.
+
             let has_poster = matches!(self.media.transition, Some(Transition::Cover { .. }));
-            ui.scene.mount_overlays(
-                ui.engine,
+            self.scene.mount_overlays(
+                engine,
                 crate::scene::OverlayMount {
                     parent: layout.overlay,
                     composite_parent: layout.chrome,
@@ -2402,25 +1979,17 @@ impl App {
                     has_poster,
                 },
             );
-            // A filter or deletion can shorten a list while scrolled to its
-            // previous end. Bounds are known only after measuring the rows.
-            // Remount at the clamped offset before presenting the first frame.
-            if check_bounds && self.scene.needs_window() {
-                self.rebuild = true;
-                return self.prepare_scene(engine, false);
-            }
             self.rebuild = false;
             self.scan = true;
             self.scene.script.refresh_shell_motion_state(engine);
         }
-        self.retained = Some((p, top));
-        self.sync_slots(engine, p, top)
+        self.retained = Some((bg, dark, top));
+        self.sync_slots(engine, bg, dark, top)
     }
 
-    fn update_stage_picture(&mut self, engine: &mut UiEngine) -> Result<()> {
+    fn sync_stage_surface(&mut self, engine: &mut UiEngine) -> Result<()> {
         #[cfg(not(target_os = "android"))]
-        if self.media.rect.is_some()
-            && let Some(frame) = &self.player.frame
+        if let Some(frame) = &self.player.frame
             && self.media.serial != Some(frame.serial)
         {
             self.media.frame = Some(lim_image::image_from_rgba8888(
@@ -2431,9 +2000,6 @@ impl App {
             )?);
             self.media.serial = Some(frame.serial);
         }
-        let (Some(id), Some([_, _, rw, rh])) = (self.media.video_node, self.media.rect) else {
-            return Ok(());
-        };
         if self.media.frame.is_none()
             && self.media.poster.is_none()
             && !self.media.cover.is_empty()
@@ -2441,79 +2007,67 @@ impl App {
         {
             self.media.poster = Some(img);
         }
+        let stage_store = self.scene.script.stage_surface().clone();
+        if stage_store.borrow().is_empty() {
+            return Ok(());
+        }
+        let resting = stage_store
+            .borrow()
+            .active_stage_rect(engine, self.scene.viewport);
         let flight = self
             .animation
             .as_ref()
             .and_then(|a| a.motion.fullscreen_frame());
-        let radius = flight.map_or(0., |frame| frame.radius);
-        let moving = flight.map(|frame| frame.rect);
+        self.media.stage = resting;
+        self.media.rect = flight.map(|f| f.rect).or(resting);
+
         let status = &self.player.status;
-        let live_moving = status.live
-            && !status.paused
-            && self.scene.preferences.comments
-            && self.live_chat.is_enabled();
-        let sig = (!live_moving).then(|| {
-            let pos = status.position_ms;
-            let subtitle = self.tracks.subtitle(pos);
-            let bars_alpha_q = if subtitle.is_empty() {
-                0
-            } else {
-                (self.overlays.bars_alpha_value() * 1000.).round() as u16
-            };
-            let danmaku = self
-                .tracks
-                .danmaku(pos)
-                .into_iter()
-                .map(|(text, x, y, argb)| (text, x.to_bits(), y.to_bits(), argb))
-                .collect();
-            StageSignature {
-                node: id,
-                viewport: if moving.is_some() {
-                    [self.w.to_bits(), self.h.to_bits()]
-                } else {
-                    [0, 0]
-                },
-                size: [rw.to_bits(), rh.to_bits()],
-                radius: radius.to_bits(),
-                moving: moving.map(|r| r.map(f32::to_bits)),
+        let pos = status.position_ms;
+        let buffered_ms = status.stream_info["bufferedMs"]
+            .as_u64()
+            .or_else(|| status.stream_info["buffered_ms"].as_u64())
+            .unwrap_or(0);
+        let overlays = self.controllers.overlays(self.media.controller_epoch, pos);
+        let mut store = stage_store.borrow_mut();
+        store.sync_stage(
+            engine,
+            self.scene.viewport,
+            StageSyncInput {
+                fonts: &self.scene.fonts,
+                settings: &self.settings,
                 video_ready: status.video_ready,
-                frame_id: self.media.frame.as_ref().map(sk::Image::unique_id),
-                poster_id: self.media.poster.as_ref().map(sk::Image::unique_id),
-                aspect: s(&self.tray_view["aspectRatio"]).to_owned(),
-                mirror: self.tray_view["mirrorHorizontal"] == true,
-                color_matrix: self.media.color_matrix.map(|m| m.map(f32::to_bits)),
-                bars_alpha_q,
-                subtitle,
-                danmaku_size: self.tracks.danmaku_font_size().to_bits(),
-                danmaku,
-                overlays: self.controllers.overlays(self.media.controller_epoch, pos),
-                live_paused_overlay: status.live
-                    && self.scene.preferences.comments
-                    && self.live_chat.is_enabled(),
+                live: status.live,
+                paused: status.paused,
+                audio_only: status.audio_only,
+                position_ms: pos,
                 reduced: self.reduced,
-            }
-        });
-        if sig.is_some() && self.media.stage_sig == sig {
-            return Ok(());
-        }
-        let visual = stage_picture(self, rw, rh, radius, moving)?;
-        *self.media.surface.0.borrow_mut() = Some(visual);
-        self.media.stage_sig = sig;
-        engine.invalidate_node_visual(id, false)?;
+                frame: self.media.frame.as_ref(),
+                poster: self.media.poster.as_ref(),
+                aspect: s(&self.tray_view["aspectRatio"]),
+                mirror: self.tray_view["mirrorHorizontal"] == true,
+                color_matrix: self.media.color_matrix,
+                flight_rect: flight.map(|f| f.rect),
+                flight_radius: flight.map(|f| f.radius),
+                tracks: &self.tracks,
+                live_chat: &self.live_chat,
+                controller_overlays: overlays,
+                show_live_danmaku: self.scene.preferences.comments,
+            },
+        )?;
+        store.sync_timeline(engine, pos, status.duration_ms, buffered_ms)?;
         Ok(())
     }
 
-    fn sync_slots(&mut self, engine: &mut UiEngine, p: Palette, top: f32) -> Result<()> {
+    fn sync_slots(
+        &mut self,
+        engine: &mut UiEngine,
+        _bg: sk::Color,
+        dark: bool,
+        top: f32,
+    ) -> Result<()> {
         let _scope = lim_ui_core::profile::scope("SyncSlots");
         let (w, h) = (self.w, self.h);
-        let flight = self
-            .animation
-            .as_ref()
-            .and_then(|a| a.motion.fullscreen_frame());
-        self.overlays.sample(engine, flight)?;
         self.scene.sample_ui_motions(engine, self.reduced)?;
-        self.discussion.tabs.sample(engine, self.reduced)?;
-        self.discussion.panel.sample(engine, self.reduced)?;
         if !self.scene.script.gallery_surface().borrow().is_empty() {
             let _ = self
                 .scene
@@ -2522,7 +2076,6 @@ impl App {
                 .borrow_mut()
                 .sync_viewer(engine, &self.scene.viewer);
         }
-        self.scene.sync_watch_header(engine)?;
         let mut icon_motion = sk::Matrix::new_identity();
         let mut body_motion = sk::Matrix::new_identity();
         let mut text_motion = sk::Matrix::new_identity();
@@ -2532,18 +2085,15 @@ impl App {
         let idle_search =
             self.screen.route.name == "search" && s(&self.screen.route.params["query"]).is_empty();
         let mut search_bg_alpha = if idle_search { 1. } else { 0. };
-        let field_motion = if let (Some((_, start)), Some(flight), Some(dest)) = (
+        let field_motion = if let (Some((_, _start)), Some(flight), Some(dest)) = (
             &self.previous,
             &mut self.search_flight,
             self.scene.search_rect,
         ) {
-            let _ = start;
             let (origin, t) = flight.sample(dest, crate::motion::now());
             let p = flight.progress();
             let tp = flight.time_progress();
             if chrome::primary(&self.screen.route) {
-                // The glass contracts to a circle. Translate the magnifier by
-                // its center so its stroke never stretches to the field width.
                 icon_motion = sk::Matrix::translate((
                     flight.current.left - dest.left + (26. - dest.width() * 0.5) * (1. - p),
                     flight.current.center_y() - dest.center_y(),
@@ -2570,8 +2120,6 @@ impl App {
                 }
             }
             let (origin, dest) = if self.screen.route.name == "search" {
-                // Keep the glyph round and use pure translation for the text
-                // box so desktop text is never squashed horizontally from 1px.
                 let field = flight.current;
                 let inset = if flight.initial.width() <= 60. {
                     flight.initial.width() * 0.5 - 26.
@@ -2665,9 +2213,6 @@ impl App {
                 .sync_bindings(engine)?;
         }
         if self.scan {
-            let legacy_scan = self
-                .scene
-                .visible_images(engine, &mut self.images, w, h, self.dpr);
             let ts_scan = self.scene.script.media_images().borrow_mut().scan_visible(
                 engine,
                 self.scene.viewport,
@@ -2693,7 +2238,6 @@ impl App {
                     )
             };
             self.images.finish_remount();
-            legacy_scan?;
             ts_scan?;
             gallery_scan?;
             self.scan = false;
@@ -2702,74 +2246,32 @@ impl App {
             self.composite_failed = false;
         }
         if self.pending_external_video.is_none() {
-            self.update_stage_picture(engine)?;
+            self.sync_stage_surface(engine)?;
         }
-        let menu = matches!(self.modal, Some(Modal::Menu(..)));
         let is_composite = self
             .animation
             .as_ref()
             .is_some_and(|a| a.composite.is_some());
         if let Some(a) = &self.animation
             && let Some(composite) = &a.composite
+            && composite.update_motion(&a.motion)
+            && let Some(node) = self.scene.composite_node
         {
-            if composite.update_motion(&a.motion)
-                && let Some(node) = self.scene.composite_node
-            {
-                engine.invalidate_node_visual(node, false)?;
-            }
-        } else {
-            let focused = self.focus.and_then(|id| self.scene.actions.get(&id));
-            let hover = self.hover.as_ref().and_then(|h| self.scene.bound(h));
-            let card = hover.filter(|_| {
-                !self.reduced && self.modal.is_none() && (!self.coarse || self.pointer.is_some())
-            });
-            // Avoid holding a reference into the action map while changing slots.
-            let card = card
-                .filter(|a| matches!(a, Action::Go(_) | Action::Replace(_)))
-                .cloned();
-            let over_scrub = !self.coarse
-                && self.modal.is_none()
-                && [hover, focused]
-                    .into_iter()
-                    .flatten()
-                    .any(|action| matches!(action, Action::Run("player.scrub", _)));
-            self.scene.feedback(
-                engine,
-                card.as_ref(),
-                if self.pointer.is_some() { 0.984 } else { 1.009 },
-            )?;
-            self.scene.clock.timeline_hover(over_scrub);
-            self.scene
-                .clock
-                .advance(self.player.status.position_ms, engine)?;
-            self.scene.update_previews(
-                engine,
-                [self.w, self.h],
-                self.dpr,
-                if self.renderer_is_gpu {
-                    None
-                } else {
-                    self.raster_color_type
-                },
-            )?;
+            engine.invalidate_node_visual(node, false)?;
         }
-        if menu {
-            self.scene.update_overlays(engine, None, None, None, None)?;
-            self.dirty = false;
-            return Ok(());
-        }
-        let poster = if self.modal.is_none()
+        let poster = if !self.has_active_modal()
             && let Some(Transition::Cover { img, .. }) = &self.media.transition
             && let Some(a) = &self.animation
         {
-            // Use the normal video renderer, including its aspect and color
-            // settings. Only the shared poster node owns the moving clip.
             let live = if a.motion.alpha < 1.
                 && self.player.status.video_ready
-                && self.media.frame.is_some()
-                && let Some([_, _, w, h]) = a.motion.rect
+                && let Some(frame) = &self.media.frame
             {
-                Some(stage_picture(self, w, h, 0., None)?)
+                Some(LivePosterFrame {
+                    image: frame.clone(),
+                    aspect: s(&self.tray_view["aspectRatio"]).to_owned(),
+                    mirror: self.tray_view["mirrorHorizontal"] == true,
+                })
             } else {
                 None
             };
@@ -2783,56 +2285,19 @@ impl App {
             None
         };
         let focus_id = if !is_composite {
-            self.focus.filter(|id| {
-                if !self.scene.order.is_empty() {
-                    engine.contains_node(*id) && self.scene.order.contains(id)
-                } else {
-                    self.focusable_nodes(engine).contains(id)
-                }
-            })
+            self.focus
+                .filter(|id| self.focusable_nodes(engine).contains(id))
         } else {
             None
         };
         let focus = if let Some(id) = focus_id
             && let Some(rect) = self.scene.bounds(engine, id)
         {
-            Some((rect, p.ink))
+            Some((rect, focus_ring_color(dark)))
         } else {
             None
         };
-        let hover_more = if !is_composite
-            && let Some(t) = &self.hover
-            && (!self.coarse || self.pointer.is_some())
-            && !self.coarse
-            && !matches!(
-                self.screen.route.name,
-                "history" | "favorites" | "downloads" | "later" | "messages"
-            )
-            && matches!(self.scene.bound(t), Some(Action::Menu(_)))
-            && t.rect.width() <= 44.
-            && t.rect.height() <= 44.
-        {
-            Some((t.rect.center_x(), t.rect.center_y(), p.muted))
-        } else {
-            None
-        };
-        let pull = if !is_composite
-            && let Some((offset, armed)) = self.pointer.as_ref().and_then(Pointer::pull_indicator)
-        {
-            Some((
-                w / 2.,
-                top + offset - 22.,
-                (offset / 54.).clamp(0., 1.),
-                armed,
-                p.surface,
-                p.muted,
-                p.accent,
-            ))
-        } else {
-            None
-        };
-        self.scene
-            .update_overlays(engine, poster, focus, hover_more, pull)?;
+        self.scene.update_overlays(engine, poster, focus)?;
         self.dirty = false;
         self.acknowledge_visible_messages();
         Ok(())
@@ -2850,7 +2315,7 @@ impl App {
         }
         if let Some(frame) = self.pending_external_video.take() {
             self.media.frame = Some(frame);
-            self.update_stage_picture(engine)?;
+            self.sync_stage_surface(engine)?;
         }
         #[cfg(target_os = "android")]
         self.capture_pending_screenshot(gpu.direct_context_mut());
@@ -2902,8 +2367,6 @@ impl App {
                     engine.invalidate_node_visual(node, false)?;
                 }
             } else {
-                // Offscreen composite surface allocation failed; fall back to
-                // normal layered transition so neither page nor chrome goes blank.
                 self.composite_failed = true;
                 if let Some(anim) = self.animation.as_mut() {
                     anim.composite = None;
@@ -2969,7 +2432,7 @@ impl App {
                 let tmp = path.with_extension("png.tmp");
                 std::fs::write(&tmp, png.as_bytes())
                     .map_err(|_| "无法保存截图，请检查剩余空间后重试".to_owned())?;
-                if let Err(_) = std::fs::rename(&tmp, &path) {
+                if std::fs::rename(&tmp, &path).is_err() {
                     let _ = std::fs::remove_file(&tmp);
                     return Err("无法保存截图，请检查剩余空间后重试".into());
                 }
@@ -2997,7 +2460,6 @@ impl App {
         self.pending_composite = None;
         self.composite_failed = false;
         self.pending_external_video = None;
-        self.media.stage_sig = None;
         self.search_bg_draw.set(None);
         self.outgoing_draw.set(None);
         self.search_bg_node = None;
@@ -3020,8 +2482,6 @@ impl App {
             self.media.poster = None;
         }
         self.images.evict_gpu_backed();
-        // Keep a raster cover poster ready so resuming from onPause shows the
-        // poster instead of a solid black frame until the first decoded video frame arrives.
         if self.media.poster.is_none()
             && !self.media.cover.is_empty()
             && let Some(img) = self.images.request(&self.media.cover, false)

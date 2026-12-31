@@ -47,6 +47,7 @@ enum Target {
 #[serde(tag = "action", rename_all = "camelCase")]
 enum Plan {
     Input {
+        #[allow(dead_code)]
         #[serde(default)]
         prompt: Option<String>,
     },
@@ -167,7 +168,7 @@ impl Pending {
 }
 pub(super) enum PickResult {
     Handled,
-    Input(Option<String>),
+    Input,
 }
 
 impl App {
@@ -274,13 +275,13 @@ impl App {
 
     pub(super) fn pick_document(&mut self, engine: &mut UiEngine, submit: &Action) -> PickResult {
         let Action::Run(method, data) = submit else {
-            return PickResult::Input(None);
+            return PickResult::Input;
         };
         let native = self.platform.uses_native_document_picker();
         let busy = self.document.is_some() || self.mutation.is_some();
         let plan = self.document_plan(pick_event(method, data, native, busy));
         match plan {
-            Plan::Input { prompt } => return PickResult::Input(prompt),
+            Plan::Input { .. } => return PickResult::Input,
             Plan::Notice { message } => self.notify(message),
             Plan::Open { kind, target }
                 if native && !busy && matches!(kind.as_str(), "json" | "lyrics") =>

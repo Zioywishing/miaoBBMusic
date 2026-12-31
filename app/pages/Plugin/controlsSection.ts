@@ -25,7 +25,7 @@ import { Button, Chip, Column, PillButton, Row, Skeleton, Switch, Text } from '.
 import type { PluginParamProjection } from '../../contracts/plugins';
 import { clampUnit } from '../../stores/plugins';
 import { HIT_TARGET_MIN, color4f, type ThemePalette } from '../../theme/tokens';
-import { ExtensionPanelSurface } from './ExtensionPanelSurface';
+import { ExtensionPanelSurface } from '../../features/plugins/ExtensionPanelSurface';
 import { panelSkeletonCard, type PluginItemSectionProps } from './headerAndStatus';
 
 const ROUTING_SKELETON_CHIPS = [0, 1, 2] as const;

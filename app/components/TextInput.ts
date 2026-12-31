@@ -752,8 +752,18 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
 
   // External value -> controller synchronization with zero echo loop.
   watch(scope, props.value, (nextValue) => {
-    const cur = untrack(snapshot);
-    if (nextValue === cur.text) return;
+    const liveSnap = controller.value();
+    if (nextValue === liveSnap.text) {
+      const cur = untrack(snapshot);
+      if (
+        cur.text !== liveSnap.text ||
+        cur.selectionBase !== liveSnap.selectionBase ||
+        cur.selectionExtent !== liveSnap.selectionExtent
+      ) {
+        refreshSnapshotAndScroll(true);
+      }
+      return;
+    }
     const prevSource = syncSource;
     if (prevSource !== 'host') {
       syncSource = 'programmatic';

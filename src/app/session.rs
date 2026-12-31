@@ -190,7 +190,6 @@ impl App {
             self.release_ime();
             self.focus = None;
             self.hover = None;
-            self.editor = Editor::from_route(&self.screen.route);
             self.retained_pages.clear();
             self.tab_cache.release();
             self.prepared_page = None;
@@ -255,7 +254,6 @@ impl App {
         self.settings = values;
         self.scene.preferences.clone_from(display);
         self.scene.composition.invalidate();
-        self.scene.discussion_plan.invalidate();
         self.tracks.apply_display(display);
         if self.screen.page.extra["settings"].is_object() {
             self.screen.edit().extra["settings"] = self.settings.clone();

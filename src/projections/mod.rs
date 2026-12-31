@@ -16,6 +16,7 @@ pub(crate) mod collection;
 pub(crate) mod community;
 pub(crate) mod discussion;
 pub(crate) mod downloads;
+pub(crate) mod drawer;
 pub(crate) mod dynamic;
 pub(crate) mod favorites;
 pub(crate) mod feed;
@@ -24,11 +25,14 @@ pub(crate) mod groups;
 pub(crate) mod history;
 pub(crate) mod image_viewer;
 pub(crate) mod library;
+pub(crate) mod live;
 pub(crate) mod me;
 pub(crate) mod messages;
+pub(crate) mod player;
 pub(crate) mod search;
 pub(crate) mod settings;
 pub(crate) mod space;
+pub(crate) mod watch;
 pub(crate) mod watch_later;
 
 pub(super) fn s(value: &Value) -> &str {

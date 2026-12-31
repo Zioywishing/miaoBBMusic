@@ -33,6 +33,10 @@ import { createGroupsStore } from './stores/groups';
 import { createDiscussionStore } from './stores/discussion';
 import { createDynamicDetailStore } from './stores/dynamic';
 import { createImageViewerStore } from './stores/imageViewer';
+import { createWatchStore } from './stores/watch';
+import { createPlayerControlsStore } from './stores/player/controls';
+import { createDrawerStore } from './stores/drawer';
+import { createLiveStore } from './stores/live';
 import type { DomainStores } from './stores/domains';
 import { emitUiIntent } from './native/uiIntents';
 
@@ -41,8 +45,14 @@ import { createWrites } from './stores/writes';
 import { createEvents } from './receipts';
 import type { Capabilities } from './services/reads';
 
+interface ResettableStore {
+  reset(): void;
+}
+
 // One lifetime per mounted application VM. No stateful controller is created
 // in a view or retained across applications. A layout remount keeps this graph.
+// Non-resident page stores instantiate lazily on first access to keep cold boot minimal
+// while still participating atomically in `resetUiStores()` on account switch.
 export function createOwners(api: Capabilities) {
   const updater = createUpdater();
   const social = createSocial();
@@ -114,78 +124,175 @@ export function createOwners(api: Capabilities) {
   const uiSuggestEpoch = signal(0);
   let lastTrackedSuggestGen: number | null = null;
   let lastTrackedSuggestVis = false;
-  const me = createMeStore(emitUiIntent);
-  const login = createLoginStore(emitUiIntent);
-  const messages = createMessagesStore({
-    emitIntent: emitUiIntent,
-    unread: () => {
-      if (!uiMounted) {
-        const counts = unread();
-        return counts
-          ? {
-              reply: counts.reply,
-              at: counts.at,
-              like: counts.like,
-              system: counts.system,
-            }
-          : null;
+
+  const instantiatedLazyStores: ResettableStore[] = [];
+  function lazySingleton<T extends ResettableStore>(factory: () => T): () => T {
+    let instance: T | undefined;
+    return () => {
+      if (instance === undefined) {
+        instance = factory();
+        instantiatedLazyStores.push(instance);
       }
-      return uiUnread();
-    },
-  });
-  const pluginsCatalog = createPluginsCatalogStore({ emitIntent: emitUiIntent });
-  const pluginDetail = createPluginDetailStore({ emitIntent: emitUiIntent, overlay });
-  const home = createHomeStore({ emitIntent: emitUiIntent, overlay, queueVisible });
-  const ranking = createRankingStore({ emitIntent: emitUiIntent, overlay, queueVisible });
-  const search = createSearchStore({
-    emitIntent: emitUiIntent,
-    overlay,
-    queueVisible,
-    suggestVisible: (generation: number) => {
-      if (!uiMounted) {
-        return suggestVisible(generation);
-      }
-      uiSuggestEpoch();
-      lastTrackedSuggestGen = generation;
-      const vis = untrack(() => suggestVisible(generation));
-      lastTrackedSuggestVis = vis;
-      return vis;
-    },
-  });
-  const favoritesStore = createFavoritesStore({ emitIntent: emitUiIntent, queueVisible, overlay });
-  const history = createHistoryStore({ emitIntent: emitUiIntent, queueVisible, overlay });
-  const watchLater = createWatchLaterStore({ emitIntent: emitUiIntent, queueVisible, overlay });
-  const following = createFollowingStore({ emitIntent: emitUiIntent, overlay, queueVisible });
-  const space = createSpaceStore({ emitIntent: emitUiIntent, overlay, queueVisible });
-  const collection = createCollectionStore({ emitIntent: emitUiIntent, overlay, queueVisible });
-  const groups = createGroupsStore({ emitIntent: emitUiIntent, overlay });
-  const discussion = createDiscussionStore({ emitIntent: emitUiIntent, overlay });
-  const dynamic = createDynamicDetailStore({ emitIntent: emitUiIntent, overlay });
-  const imageViewer = createImageViewerStore({ emitIntent: emitUiIntent, overlay });
-  const stores: DomainStores = {
+      return instance;
+    };
+  }
+
+  const getMe = lazySingleton(() => createMeStore(emitUiIntent));
+  const getLogin = lazySingleton(() => createLoginStore(emitUiIntent));
+  const getMessages = lazySingleton(() =>
+    createMessagesStore({
+      emitIntent: emitUiIntent,
+      unread: () => {
+        if (!uiMounted) {
+          const counts = unread();
+          return counts
+            ? {
+                reply: counts.reply,
+                at: counts.at,
+                like: counts.like,
+                system: counts.system,
+              }
+            : null;
+        }
+        return uiUnread();
+      },
+    }),
+  );
+  const getPluginsCatalog = lazySingleton(() =>
+    createPluginsCatalogStore({ emitIntent: emitUiIntent }),
+  );
+  const getPluginDetail = lazySingleton(() =>
+    createPluginDetailStore({ emitIntent: emitUiIntent, overlay }),
+  );
+  const getHome = lazySingleton(() =>
+    createHomeStore({ emitIntent: emitUiIntent, overlay, queueVisible }),
+  );
+  const getRanking = lazySingleton(() =>
+    createRankingStore({ emitIntent: emitUiIntent, overlay, queueVisible }),
+  );
+  const getSearch = lazySingleton(() =>
+    createSearchStore({
+      emitIntent: emitUiIntent,
+      overlay,
+      queueVisible,
+      suggestVisible: (generation: number) => {
+        if (!uiMounted) {
+          return suggestVisible(generation);
+        }
+        uiSuggestEpoch();
+        lastTrackedSuggestGen = generation;
+        const vis = untrack(() => suggestVisible(generation));
+        lastTrackedSuggestVis = vis;
+        return vis;
+      },
+    }),
+  );
+  const getFavorites = lazySingleton(() =>
+    createFavoritesStore({ emitIntent: emitUiIntent, queueVisible, overlay }),
+  );
+  const getHistory = lazySingleton(() =>
+    createHistoryStore({ emitIntent: emitUiIntent, queueVisible, overlay }),
+  );
+  const getWatchLater = lazySingleton(() =>
+    createWatchLaterStore({ emitIntent: emitUiIntent, queueVisible, overlay }),
+  );
+  const getFollowing = lazySingleton(() =>
+    createFollowingStore({ emitIntent: emitUiIntent, overlay, queueVisible }),
+  );
+  const getSpace = lazySingleton(() =>
+    createSpaceStore({ emitIntent: emitUiIntent, overlay, queueVisible }),
+  );
+  const getCollection = lazySingleton(() =>
+    createCollectionStore({ emitIntent: emitUiIntent, overlay, queueVisible }),
+  );
+  const getGroups = lazySingleton(() => createGroupsStore({ emitIntent: emitUiIntent, overlay }));
+  const getDiscussion = lazySingleton(() =>
+    createDiscussionStore({ emitIntent: emitUiIntent, overlay }),
+  );
+  const getDynamic = lazySingleton(() =>
+    createDynamicDetailStore({ emitIntent: emitUiIntent, overlay }),
+  );
+  const getImageViewer = lazySingleton(() =>
+    createImageViewerStore({ emitIntent: emitUiIntent, overlay }),
+  );
+  const getWatch = lazySingleton(() => createWatchStore({ emitIntent: emitUiIntent, overlay }));
+  const getPlayerControls = lazySingleton(() => createPlayerControlsStore());
+  const getDrawer = lazySingleton(() => createDrawerStore({ emitIntent: emitUiIntent }));
+  const getLive = lazySingleton(() => createLiveStore({ emitIntent: emitUiIntent }));
+
+  const stores = {
     chrome,
     overlay,
-    me,
-    login,
-    messages,
     settings: settings.page,
     downloads: downloadsDomain.page,
-    plugins: pluginsCatalog,
-    pluginDetail,
-    home,
-    ranking,
-    search,
-    favorites: favoritesStore,
-    history,
-    watchLater,
-    following,
-    space,
-    collection,
-    groups,
-    discussion,
-    dynamic,
-    imageViewer,
-  };
+    get me() {
+      return getMe();
+    },
+    get login() {
+      return getLogin();
+    },
+    get messages() {
+      return getMessages();
+    },
+    get plugins() {
+      return getPluginsCatalog();
+    },
+    get pluginDetail() {
+      return getPluginDetail();
+    },
+    get home() {
+      return getHome();
+    },
+    get ranking() {
+      return getRanking();
+    },
+    get search() {
+      return getSearch();
+    },
+    get favorites() {
+      return getFavorites();
+    },
+    get history() {
+      return getHistory();
+    },
+    get watchLater() {
+      return getWatchLater();
+    },
+    get following() {
+      return getFollowing();
+    },
+    get space() {
+      return getSpace();
+    },
+    get collection() {
+      return getCollection();
+    },
+    get groups() {
+      return getGroups();
+    },
+    get discussion() {
+      return getDiscussion();
+    },
+    get dynamic() {
+      return getDynamic();
+    },
+    get imageViewer() {
+      return getImageViewer();
+    },
+    get watch() {
+      return getWatch();
+    },
+    get playerControls() {
+      return getPlayerControls();
+    },
+    get drawer() {
+      return getDrawer();
+    },
+    get live() {
+      return getLive();
+    },
+  } as DomainStores;
+
   const resetUiStores = () => {
     lastTrackedSuggestGen = null;
     lastTrackedSuggestVis = false;
@@ -194,24 +301,9 @@ export function createOwners(api: Capabilities) {
     chrome.cancelAllGestures();
     downloadsDomain.page.reset();
     settings.page.reset();
-    me.reset();
-    login.reset();
-    messages.reset();
-    pluginsCatalog.reset();
-    pluginDetail.reset();
-    home.reset();
-    ranking.reset();
-    search.reset();
-    favoritesStore.reset();
-    history.reset();
-    watchLater.reset();
-    following.reset();
-    space.reset();
-    collection.reset();
-    groups.reset();
-    discussion.reset();
-    dynamic.reset();
-    imageViewer.reset();
+    for (let i = 0; i < instantiatedLazyStores.length; i++) {
+      instantiatedLazyStores[i]!.reset();
+    }
   };
   const syncUiStores = () => {
     batch(() => {
@@ -269,14 +361,9 @@ export function createOwners(api: Capabilities) {
       setUiMounted,
       syncUiStores,
       expiration: session.expiration,
-      dialogPresentation: dialogs.presentation,
       unread,
       suggestVisible,
-      queue: player.queue.presentation,
-      presentation: () => views.presentation(),
-      pageBinding: () => views.binding(),
       queueVisible,
-      reading: settings.reading,
     },
     ...events,
     dispatch_batch(e: Parameters<typeof events.dispatch_batch>[0]) {

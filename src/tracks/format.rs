@@ -272,16 +272,6 @@ pub(super) fn timing(line: &str) -> Result<(u64, u64)> {
     Ok((from, to))
 }
 
-pub(super) fn srt_stamp(ms: u64) -> String {
-    format!(
-        "{:02}:{:02}:{:02},{:03}",
-        ms / 3_600_000,
-        ms / 60_000 % 60,
-        ms / 1000 % 60,
-        ms % 1000
-    )
-}
-
 fn parse_srt(text: &str, doc: &mut Document) -> Result<()> {
     static BREAK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n[ \t]*\n+").unwrap());
     static MARKUP: LazyLock<Regex> =

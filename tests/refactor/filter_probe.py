@@ -78,25 +78,22 @@ fn panel_contract_probe() {
         "comments":{"items":[],"isEnd":true,"total":0,"oidStr":"42"},"supplemented":true});
     b.app.invalidate();
     b.draw();
-    let button=|b:&mut Bench,key:&str|{
-        let id=b.app.scene.actions.iter().find_map(|(&node,a)|{
-          matches!(a,Action::Run("watch.tab",p) if p["tab"]==key).then_some(node)
-        }).unwrap();
-        b.app.scene.bounds(&mut b.engine,id).unwrap().center()
-    };
-    let comments=button(&mut b,"comments");
-    assert!(b.app.scene.lanes.contains_key("watch-side-queue"));
-    b.tap(comments.x,comments.y);
+    let comments = find_ts_clickable_by_label(&mut b, "评论")
+        .expect("TS comments tab button")
+        .1
+        .center();
+    let queue = find_ts_clickable_by_label(&mut b, "选集")
+        .expect("TS queue tab button")
+        .1
+        .center();
+    println!("New queue panel {:?}, comments {:?}", queue, comments);
+    assert!(queue.x < comments.x, "TS-only tab reorder must place queue before comments");
+    b.tap(comments.x, comments.y);
     b.draw();
-    assert_eq!(b.app.screen.param("watchSide"),"comments");
-    assert!(b.app.scene.lanes.contains_key("watch-side-comments"));
-    let queue=button(&mut b,"queue");
-    println!("New queue panel {:?}, comments {:?}",queue,comments);
-    assert!(queue.x<comments.x);
-    b.tap(queue.x,queue.y);
+    assert_eq!(b.app.screen.param("watchSide"), "comments");
+    b.tap(queue.x, queue.y);
     b.draw();
-    assert_eq!(b.app.screen.param("watchSide"),"queue");
-    assert!(b.app.scene.lanes.contains_key("watch-side-queue"));
+    assert_eq!(b.app.screen.param("watchSide"), "queue");
 }
 """
 

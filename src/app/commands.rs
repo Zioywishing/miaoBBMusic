@@ -3,20 +3,6 @@ use serde::Deserialize;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) enum Menu {
-    Keep,
-    Replace,
-    Close,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) enum Dismiss {
-    Keep,
-    Composer,
-    Modal,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub(super) enum Mode {
     Keep,
     Cancel,
@@ -163,12 +149,7 @@ impl App {
                     pos.remove("watch.read.comments");
                     self.offsets = Some(pos);
                 }
-                if inline {
-                    self.scene.watch.inline_episode.reset();
-                }
-                if drawer {
-                    self.scene.watch.drawer_episode.reset();
-                }
+                let _ = (inline, drawer);
 
                 self.invalidate();
                 if supplement {

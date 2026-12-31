@@ -1,18 +1,12 @@
 //! Retained gallery geometry and input. Only the selected index belongs to
 //! the route. One gesture session owns all contacts until the last lift.
-#[cfg(test)]
-use crate::image_view::CustomImageGeometry;
 use crate::motion::{self, Curve, SPATIAL, STANDARD, ScalarMotion};
 use lim_gestures::{
     DoubleTapConfig, DoubleTapEvent, DoubleTapRecognizer, GestureArenaManager, GestureError,
     PointerEventKind as Kind, PointerId, PointerSample, ScaleConfig, ScaleEvent, ScaleRecognizer,
     TapConfig, TapEvent, TapRecognizer,
 };
-#[cfg(test)]
-use lim_ui_core::{NodeShape, Reactive};
 use lim_ui_core::{Slot, UiEngine};
-#[cfg(test)]
-use skia_safe::RRect;
 use skia_safe::{Image, Rect};
 
 const IDENTITY: [f32; 4] = [1., 0., 0., 0.]; // zoom, pan x/y, slide
@@ -85,50 +79,6 @@ impl Frame {
             (clip, full, 12. * (1. - phase))
         } else {
             (dst, dst, 0.)
-        }
-    }
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy)]
-pub(crate) struct Slide {
-    pub frame: Frame,
-    pub relative: isize,
-    pose: Slot<[f32; 4]>,
-    phase: Slot<f32>,
-    anchor: Option<Rect>,
-}
-
-#[cfg(test)]
-impl Slide {
-    pub fn geometry(self, image: Slot<Option<Image>>) -> CustomImageGeometry {
-        let deps = [image.into(), self.pose.into(), self.phase.into()];
-        let shape = Reactive::dynamic(deps, move |ctx| {
-            let (clip, _, r) = self.frame.layout(
-                ctx.read(image)?.as_ref(),
-                *ctx.read(self.pose)?,
-                *ctx.read(self.phase)?,
-                self.relative,
-                self.anchor,
-            );
-            Ok(NodeShape::RRect(RRect::new_rect_xy(clip, r, r)))
-        });
-        let dst = Reactive::dynamic(deps, move |ctx| {
-            Ok(self
-                .frame
-                .layout(
-                    ctx.read(image)?.as_ref(),
-                    *ctx.read(self.pose)?,
-                    *ctx.read(self.phase)?,
-                    self.relative,
-                    self.anchor,
-                )
-                .1)
-        });
-        CustomImageGeometry {
-            shape,
-            dst,
-            auto_bounds: true,
         }
     }
 }
@@ -219,19 +169,6 @@ impl Viewer {
         self.stage = stage;
         self.index = Some(index);
         self.count = count;
-    }
-    #[cfg(test)]
-    pub fn slide(&self, intrinsic: [f32; 2], index: usize) -> Slide {
-        Slide {
-            frame: Frame {
-                stage: self.stage,
-                intrinsic,
-            },
-            relative: index as isize - self.index.unwrap_or(0) as isize,
-            pose: self.pose,
-            phase: self.alpha,
-            anchor: self.anchor,
-        }
     }
     pub fn zoom(&self) -> f32 {
         self.motion[0].value

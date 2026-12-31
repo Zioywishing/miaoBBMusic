@@ -13,6 +13,7 @@ pub(crate) mod gallery_surface;
 pub(crate) mod media_image;
 mod reply;
 pub(crate) use reply::{Controller, Decision};
+pub(crate) mod stage_surface;
 mod tasks;
 pub(crate) mod text_input;
 pub(crate) mod ui_intents;
@@ -42,20 +43,13 @@ impl Program {
         Self(runtime)
     }
 
-    #[cfg(test)]
-    entry!(resume, composition, watch);
-
     entry!(
         player,
         overlays,
         session,
         platform,
-        controls,
-        drawer,
         composer,
-        social_controls,
         documents,
-        tile_menu,
         login,
         preference_page,
         pagination,

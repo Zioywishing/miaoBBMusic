@@ -56,6 +56,25 @@ export interface OpenCommentComposerOptions {
   readonly interactions: InteractionRegistry;
 }
 
+interface ActiveComposerCallbacks {
+  readonly insertEmote: (text: string) => void;
+  readonly eraseBackward: () => void;
+}
+
+let activeComposerCallbacks: ActiveComposerCallbacks | null = null;
+
+export function insertActiveCommentComposerEmote(text: string): boolean {
+  if (activeComposerCallbacks === null || text.length === 0) return false;
+  activeComposerCallbacks.insertEmote(text);
+  return true;
+}
+
+export function eraseActiveCommentComposerEmote(): boolean {
+  if (activeComposerCallbacks === null) return false;
+  activeComposerCallbacks.eraseBackward();
+  return true;
+}
+
 const MAX_EMOTE_TOKEN_LEN = 32;
 const BRACKET_EMOTE_RE = /^\[[^[\]\r\n\s]{1,24}\]$/;
 
@@ -109,14 +128,26 @@ export function applyAtomicEmoteBackspaceOnDiff(
   ) {
     diffIdx++;
   }
-  if (prevText.charCodeAt(diffIdx) !== 0x5d) return null;
   if (prevText.slice(0, diffIdx) + prevText.slice(diffIdx + 1) !== nextText) return null;
-  const range = computeAtomicEmoteBackspaceRange(prevText, diffIdx + 1, knownEmoteTexts);
-  if (range === null) return null;
-  return {
-    text: prevText.slice(0, range[0]) + prevText.slice(range[1]),
-    caret: range[0],
-  };
+  if (prevText.charCodeAt(diffIdx) === 0x5d) {
+    const range = computeAtomicEmoteBackspaceRange(prevText, diffIdx + 1, knownEmoteTexts);
+    if (range === null) return null;
+    return {
+      text: prevText.slice(0, range[0]) + prevText.slice(range[1]),
+      caret: range[0],
+    };
+  }
+  if (prevText.charCodeAt(diffIdx) === 0x5b) {
+    const closeIdx = prevText.indexOf(']', diffIdx + 1);
+    if (closeIdx < 0) return null;
+    const range = computeAtomicEmoteBackspaceRange(prevText, closeIdx + 1, knownEmoteTexts);
+    if (range === null || range[0] !== diffIdx) return null;
+    return {
+      text: prevText.slice(0, range[0]) + prevText.slice(range[1]),
+      caret: range[0],
+    };
+  }
+  return null;
 }
 
 function collectKnownEmoteTexts(store: DiscussionStore): ReadonlySet<string> {
@@ -420,6 +451,14 @@ export function openCommentComposer(opts: OpenCommentComposerOptions): number {
         applyTextUpdate(nextText, lo + emoteText.length);
         opts.store.recordRecentEmote(emoteText);
       };
+
+      const callbacks: ActiveComposerCallbacks = { insertEmote, eraseBackward };
+      activeComposerCallbacks = callbacks;
+      scope.onCleanup(() => {
+        if (activeComposerCallbacks === callbacks) {
+          activeComposerCallbacks = null;
+        }
+      });
 
       const handleSend = (): void => {
         if (untrack(isSending)) return;

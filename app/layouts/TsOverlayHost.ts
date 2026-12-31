@@ -29,7 +29,16 @@ import { ModalSheet } from '../components/ModalSheet';
 import type { RectBox } from '../components/Popover';
 import { Text } from '../components/Text';
 import { TextInput } from '../components/TextInput';
-import type { ActiveTsOverlay, TsOverlayStore } from '../stores/overlay';
+import type { CommandPaletteHostFacts } from '../contracts/player';
+import {
+  CommandPaletteView,
+  type CommandPaletteController,
+} from '../features/commands/CommandPaletteView';
+import {
+  ShortcutHelpView,
+  type ShortcutHelpController,
+} from '../features/commands/ShortcutHelpView';
+import type { ActiveTsOverlay, TsOverlayKind, TsOverlayStore } from '../stores/overlay';
 import { screen } from '../theme/layout';
 import { RADIUS, color4f, resolvePalette } from '../theme/tokens';
 
@@ -54,7 +63,7 @@ export interface TsOverlayHostProps {
 export interface TsOverlayHostHandle {
   readonly node: LimChild;
   readonly isOpen: () => boolean;
-  readonly activeKind: () => 'menu' | 'confirm' | 'input' | 'composer' | null;
+  readonly activeKind: () => TsOverlayKind | null;
   readonly active: () => boolean;
   readonly isClosing: () => boolean;
   readonly modalRoot: () => NodeHandle | null;
@@ -66,10 +75,30 @@ export interface TsOverlayHostHandle {
 const DIALOG_MAX_WIDTH = 416;
 const EMPTY_RECT: RectBox = { x: 0, y: 0, width: 0, height: 0 };
 const EMPTY_ITEMS: readonly MenuItemSpec[] = Object.freeze([]);
+const EMPTY_PALETTE_FACTS: CommandPaletteHostFacts = Object.freeze({
+  openSeq: 0,
+  playing: false,
+  stage: false,
+  live: false,
+  paused: false,
+  canNext: false,
+  audioStream: false,
+  audioFocus: false,
+  showDanmaku: false,
+  showSubtitles: false,
+  liveChatEnabled: false,
+  danmakuEnabled: false,
+  subtitlesEnabled: false,
+  hasTimer: false,
+  stopAt: null,
+  queueCount: 0,
+  hasActivePlugins: false,
+});
 
 type ActiveMenuOverlay = Extract<ActiveTsOverlay, { readonly kind: 'menu' }>;
 type ActiveDialogOverlay = Extract<ActiveTsOverlay, { readonly kind: 'confirm' | 'input' }>;
 type ActiveComposerOverlay = Extract<ActiveTsOverlay, { readonly kind: 'composer' }>;
+type ActivePaletteOverlay = Extract<ActiveTsOverlay, { readonly kind: 'palette' }>;
 
 export function TsOverlayHost(scope: Scope, props: TsOverlayHostProps): TsOverlayHostHandle {
   const t = taffy();
@@ -100,12 +129,20 @@ export function TsOverlayHost(scope: Scope, props: TsOverlayHostProps): TsOverla
     return prev ?? null;
   });
 
+  const frozenPalette = computed<ActivePaletteOverlay | null>((prev) => {
+    const cur = props.store.active();
+    if (cur !== null && cur.kind === 'palette') return cur;
+    return prev ?? null;
+  });
+
   const menuOpen = computed<boolean>(() => props.store.activeKind() === 'menu');
   const dialogOpen = computed<boolean>(() => {
     const k = props.store.activeKind();
     return k === 'confirm' || k === 'input';
   });
   const composerOpen = computed<boolean>(() => props.store.activeKind() === 'composer');
+  const paletteOpen = computed<boolean>(() => props.store.activeKind() === 'palette');
+  const helpOpen = computed<boolean>(() => props.store.activeKind() === 'help');
 
   // Local input draft & validation error for the active input modal.
   const inputDraftSig = signal('');
@@ -133,6 +170,10 @@ export function TsOverlayHost(scope: Scope, props: TsOverlayHostProps): TsOverla
   let menuRootNode: NodeHandle | null = null;
   let dialogRootNode: NodeHandle | null = null;
   let composerRootNode: NodeHandle | null = null;
+  let paletteRootNode: NodeHandle | null = null;
+  let helpRootNode: NodeHandle | null = null;
+  let paletteCtrl: CommandPaletteController | null = null;
+  let helpCtrl: ShortcutHelpController | null = null;
 
   const menuViewport = computed<RectBox>(() => {
     const safe = props.safeArea();
@@ -181,6 +222,9 @@ export function TsOverlayHost(scope: Scope, props: TsOverlayHostProps): TsOverla
       }
       inputErrorSig('');
       return true;
+    }
+    if (cur.kind === 'palette') {
+      return paletteCtrl?.executeSelected() ?? false;
     }
     return menu.handleKey('Enter');
   };
@@ -491,13 +535,95 @@ export function TsOverlayHost(scope: Scope, props: TsOverlayHostProps): TsOverla
     composerSheet.node,
   );
 
-  const node: LimChild = [menuContainer, dialogContainer, composerContainer];
+  const paletteView = CommandPaletteView(scope, {
+    open: paletteOpen,
+    facts: () => frozenPalette()?.facts ?? EMPTY_PALETTE_FACTS,
+    palette,
+    interactions: props.interactions,
+    reduced: forceImmediateReduced,
+    viewportWidth: props.width,
+    viewportHeight: props.height,
+    onClose: () => {
+      props.store.dismiss(false);
+    },
+    onOpenHelp: () => {
+      props.store.openHelp();
+    },
+    onController: (ctrl) => {
+      paletteCtrl = ctrl;
+    },
+    zIndex: 94,
+  });
+
+  const helpView = ShortcutHelpView(scope, {
+    open: helpOpen,
+    palette,
+    interactions: props.interactions,
+    reduced: forceImmediateReduced,
+    viewportWidth: props.width,
+    viewportHeight: props.height,
+    onClose: () => {
+      props.store.dismiss(false);
+    },
+    onController: (ctrl) => {
+      helpCtrl = ctrl;
+    },
+    zIndex: 95,
+  });
+
+  const paletteContainer = LimNode(
+    {
+      style: fixed(screen),
+      visual: () => ({
+        hit: paletteOpen() ? HitMode.PassThroughSelf : HitMode.IgnoreSubtree,
+        zIndex: 94,
+      }),
+      onMountNode: (node) => {
+        paletteRootNode = node;
+      },
+      onUnmountNode: () => {
+        paletteRootNode = null;
+      },
+    },
+    paletteView,
+  );
+
+  const helpContainer = LimNode(
+    {
+      style: fixed(screen),
+      visual: () => ({
+        hit: helpOpen() ? HitMode.PassThroughSelf : HitMode.IgnoreSubtree,
+        zIndex: 95,
+      }),
+      onMountNode: (node) => {
+        helpRootNode = node;
+      },
+      onUnmountNode: () => {
+        helpRootNode = null;
+      },
+    },
+    helpView,
+  );
+
+  const node: LimChild = [
+    menuContainer,
+    dialogContainer,
+    composerContainer,
+    paletteContainer,
+    helpContainer,
+  ];
 
   const handleKey = (key: MenuKey): boolean => {
     const kind = untrack(props.store.activeKind);
     if (kind === null) return false;
     if (kind === 'menu') {
       return menu.handleKey(key);
+    }
+    if (kind === 'palette') {
+      return paletteCtrl?.handleKey(key) ?? (key === 'Escape' ? props.store.dismiss(false) : false);
+    }
+    if (kind === 'help') {
+      return helpCtrl?.handleKey(key) ?? (key === 'Escape' ? props.store.dismiss(false) : false);
     }
     if (key === 'Escape') {
       return props.store.dismiss(false);
@@ -512,13 +638,25 @@ export function TsOverlayHost(scope: Scope, props: TsOverlayHostProps): TsOverla
     node,
     isOpen: () => untrack(props.store.isOpen),
     activeKind: () => untrack(props.store.activeKind),
-    active: () => menu.active() || dialogSheet.active() || composerSheet.active(),
-    isClosing: () => menu.isClosing() || dialogSheet.isClosing() || composerSheet.isClosing(),
+    active: () =>
+      menu.active() ||
+      dialogSheet.active() ||
+      composerSheet.active() ||
+      (paletteCtrl?.active() ?? false) ||
+      (helpCtrl?.active() ?? false),
+    isClosing: () =>
+      menu.isClosing() ||
+      dialogSheet.isClosing() ||
+      composerSheet.isClosing() ||
+      (paletteCtrl?.isClosing() ?? false) ||
+      (helpCtrl?.isClosing() ?? false),
     modalRoot: () => {
       const kind = untrack(props.store.activeKind);
       if (kind === 'menu') return menuRootNode;
       if (kind === 'confirm' || kind === 'input') return dialogRootNode;
       if (kind === 'composer') return composerRootNode;
+      if (kind === 'palette') return paletteRootNode;
+      if (kind === 'help') return helpRootNode;
       return null;
     },
     handleKey,

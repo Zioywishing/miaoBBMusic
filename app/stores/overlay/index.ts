@@ -17,6 +17,7 @@ import {
 } from '@lim/signals-runtime';
 import type { MenuItemSpec, MenuKind } from '../../components/Menu';
 import type { RectBox } from '../../components/Popover';
+import type { CommandPaletteHostFacts } from '../../contracts/player';
 import type { AnchorBoxTuple, UiIntent } from '../../native/uiIntents';
 import { emitUiIntent } from '../../native/uiIntents';
 import { detachActiveHostTextInput } from '../../native/textInput';
@@ -119,12 +120,25 @@ export type ActiveTsOverlay =
       readonly maxWidth: number;
       readonly maxHeight: number;
       readonly onDismiss?: (() => void) | undefined;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'palette';
+      readonly facts: CommandPaletteHostFacts;
+      readonly onDismiss?: (() => void) | undefined;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'help';
+      readonly onDismiss?: (() => void) | undefined;
     };
+
+export type TsOverlayKind = 'menu' | 'confirm' | 'input' | 'composer' | 'palette' | 'help';
 
 export interface TsOverlayStore {
   readonly active: Accessor<ActiveTsOverlay | null>;
   readonly isOpen: Accessor<boolean>;
-  readonly activeKind: Accessor<'menu' | 'confirm' | 'input' | 'composer' | null>;
+  readonly activeKind: Accessor<TsOverlayKind | null>;
   readonly immediateSnapToken: Accessor<number>;
   openMenu(req: TsOverlayMenuRequest): number;
   updateMenuItems(
@@ -135,6 +149,8 @@ export interface TsOverlayStore {
   openConfirm(req: TsOverlayConfirmRequest): void;
   openInput(req: TsOverlayInputRequest): void;
   openComposer(req: TsOverlayComposerRequest): number;
+  openPalette(facts: CommandPaletteHostFacts, onDismiss?: () => void): number;
+  openHelp(onDismiss?: () => void): number;
   selectMenu(index: number): boolean;
   confirmActive(): boolean;
   submitInput(value: string): string | null;
@@ -169,9 +185,7 @@ export function createTsOverlayStore(
   const immediateSnapTokenSig = signal(0);
 
   const isOpen = computed<boolean>(() => activeSig() !== null);
-  const activeKind = computed<'menu' | 'confirm' | 'input' | 'composer' | null>(
-    () => activeSig()?.kind ?? null,
-  );
+  const activeKind = computed<TsOverlayKind | null>(() => activeSig()?.kind ?? null);
 
   function dismissHostModalIfNeeded(): void {
     emitIntent({ kind: 'run', command: 'ui.dismiss' });
@@ -266,6 +280,29 @@ export function createTsOverlayStore(
     return id;
   }
 
+  function openPalette(facts: CommandPaletteHostFacts, onDismiss?: () => void): number {
+    detachActiveHostTextInput();
+    const id = nextId++;
+    activeSig({
+      id,
+      kind: 'palette',
+      facts,
+      onDismiss,
+    });
+    return id;
+  }
+
+  function openHelp(onDismiss?: () => void): number {
+    detachActiveHostTextInput();
+    const id = nextId++;
+    activeSig({
+      id,
+      kind: 'help',
+      onDismiss,
+    });
+    return id;
+  }
+
   function selectMenu(index: number): boolean {
     const cur = untrack(activeSig);
     if (cur === null || cur.kind !== 'menu') return false;
@@ -312,7 +349,12 @@ export function createTsOverlayStore(
       }
       activeSig(null);
     });
-    if (cur.kind === 'menu' || cur.kind === 'composer') {
+    if (
+      cur.kind === 'menu' ||
+      cur.kind === 'composer' ||
+      cur.kind === 'palette' ||
+      cur.kind === 'help'
+    ) {
       cur.onDismiss?.();
     } else {
       cur.onCancel?.();
@@ -334,6 +376,8 @@ export function createTsOverlayStore(
     openConfirm,
     openInput,
     openComposer,
+    openPalette,
+    openHelp,
     selectMenu,
     confirmActive,
     submitInput,

@@ -1,0 +1,92 @@
+/**
+ * Scope-managed wrapper for `globalThis.__lim_stage_surface` bridging the
+ * native decoupled video/danmaku/subtitle stage (`src/bindings/stage_surface.rs`)
+ * and zero-JS-reentry playback timeline slots to `PlayerStageView` & `PlayerTimeline`.
+ */
+
+import type { NodeHandle, SlotHandle, SlotKind } from '@lim/ui-core';
+
+export type StageAspectMode = 'fit' | 'fill' | '16:9' | '4:3';
+
+export interface StageSurfaceNodes {
+  readonly clipNode: NodeHandle;
+  readonly videoNode: NodeHandle;
+  readonly danmakuNode: NodeHandle;
+  readonly subtitleNode: NodeHandle;
+  readonly gestureNode: NodeHandle;
+}
+
+export interface StageSurfaceSlots {
+  readonly stageRectSlot: SlotHandle<SlotKind.Vec4>;
+  readonly stageRadiusSlot: SlotHandle<SlotKind.Scalar>;
+  readonly frameSlot: SlotHandle<SlotKind.Image>;
+  readonly videoMatrixSlot: SlotHandle<SlotKind.Matrix>;
+  readonly colorRevSlot: SlotHandle<SlotKind.Scalar>;
+  readonly danmakuMatrixSlot: SlotHandle<SlotKind.Matrix>;
+  readonly subtitleMatrixSlot: SlotHandle<SlotKind.Matrix>;
+  readonly barsAlphaSlot: SlotHandle<SlotKind.Scalar>;
+}
+
+export interface StageSurfaceSpec {
+  readonly stageRect: readonly [x: number, y: number, width: number, height: number];
+  readonly radius: number;
+  readonly aspect: StageAspectMode;
+  readonly mirror: boolean;
+  readonly active: boolean;
+  readonly audioOnly: boolean;
+}
+
+export interface StageTimelineNodes {
+  readonly playedNode: NodeHandle;
+  readonly bufferedNode: NodeHandle;
+  readonly thumbNode: NodeHandle;
+  readonly timeLabelNode: NodeHandle;
+}
+
+export interface StageTimelineSlots {
+  readonly playedMatrixSlot: SlotHandle<SlotKind.Matrix>;
+  readonly bufferedMatrixSlot: SlotHandle<SlotKind.Matrix>;
+  readonly thumbMatrixSlot: SlotHandle<SlotKind.Matrix>;
+}
+
+export interface StageTimelineSpec {
+  readonly trackWidth: number;
+  readonly thumbSize: number;
+  readonly labelWidth: number;
+  readonly labelHeight: number;
+  readonly fontSize?: number | undefined;
+  readonly showTotal: boolean;
+  readonly pip: boolean;
+  readonly durationMs: number;
+}
+
+export interface StageSurfaceBindResult {
+  readonly id: number;
+}
+
+export interface LimStageSurfaceGlobal {
+  bindStage(
+    nodes: StageSurfaceNodes,
+    slots: StageSurfaceSlots,
+    spec: StageSurfaceSpec,
+  ): StageSurfaceBindResult;
+  updateStage(id: number, spec: StageSurfaceSpec): void;
+  unbindStage(id: number): boolean;
+  bindTimeline(
+    nodes: StageTimelineNodes,
+    slots: StageTimelineSlots,
+    spec: StageTimelineSpec,
+  ): StageSurfaceBindResult;
+  updateTimeline(id: number, spec: StageTimelineSpec): void;
+  unbindTimeline(id: number): boolean;
+}
+
+interface StageSurfaceGlobalScope {
+  __lim_stage_surface?: LimStageSurfaceGlobal | undefined;
+}
+
+const g = globalThis as unknown as StageSurfaceGlobalScope;
+
+export function hostStageSurface(): LimStageSurfaceGlobal | null {
+  return g.__lim_stage_surface ?? null;
+}

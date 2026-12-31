@@ -48,36 +48,13 @@ struct ReplyPage {
     indices: Vec<usize>,
 }
 #[derive(Deserialize)]
-struct OpenDraft {
-    key: String,
-    root: String,
-    parent: String,
-    visible: Option<String>,
-    restore: bool,
-    grid: bool,
-}
-#[derive(Deserialize)]
-struct DraftPlan {
-    visible: Option<String>,
-    key: String,
-    keep: bool,
-}
-#[derive(Deserialize)]
 struct Delivery {
     sending: bool,
     failed: bool,
 }
 #[derive(Deserialize)]
-struct SendPlan {
-    #[serde(flatten)]
-    delivery: Delivery,
-    submit: bool,
-    prefix: bool,
-}
-#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Changed {
-    drop: Vec<String>,
     visible: Option<String>,
     back: bool,
     parent: Option<String>,
@@ -89,7 +66,6 @@ struct Changed {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Posted {
-    close: bool,
     reload: bool,
     refresh: bool,
     retry: bool,
@@ -164,69 +140,21 @@ impl Replies {
         }
     }
 }
-pub(crate) struct Draft {
-    pub target: Value,
-    pub text: String,
-    pub caret: usize,
-}
 #[derive(Default)]
 pub(crate) struct Emotes {
     pub packages: Vec<Value>,
-    pub selected: usize,
     pub pending: bool,
     pub error: bool,
     pub recent: Vec<Value>,
-    pub shown: Vec<Value>,
     pub used: HashMap<String, Value>,
+    #[cfg(target_os = "android")]
     pub decorated: std::collections::HashSet<String>,
     pub epoch: u64,
 }
-impl Emotes {
-    pub fn before(&self, text: &str, caret: usize) -> Option<usize> {
-        self.used
-            .keys()
-            .filter(|s| text[..caret].ends_with(s.as_str()))
-            .map(|s| caret - s.len())
-            .min()
-    }
-    pub fn after(&self, text: &str, caret: usize) -> Option<usize> {
-        self.used
-            .keys()
-            .filter(|s| text[caret..].starts_with(s.as_str()))
-            .map(|s| caret + s.len())
-            .max()
-    }
-}
-#[derive(Clone, Copy, PartialEq, serde::Serialize)]
-struct Availability {
-    #[serde(rename = "type")]
-    event: &'static str,
-    route: &'static str,
-    thread: bool,
-    pending: bool,
-    failed: bool,
-    more: bool,
-    host: bool,
-    sorted: bool,
-    cursor: bool,
-}
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum Next {
-    None,
-    Replies,
-    Append,
-    Panel,
-}
 pub(crate) struct Discussion {
-    pub tabs: crate::tabs::Motion,
-    pub panel: crate::tabs::Motion,
-    pub closing: Option<Draft>,
     pub thread: Option<Replies>,
     pub focused: Option<FocusedComment>,
-    pub composer: Option<Value>,
     pub emotes: Emotes,
-    pub grid: bool,
     pub failed: bool,
     pub sending: bool,
     pub ts_post_status: &'static str,
@@ -235,11 +163,8 @@ pub(crate) struct Discussion {
     pub ts_auto_reply_seq: u64,
     pub supplement: u64,
     pub receipt: Option<Value>,
-    pub waiting_ime: Option<Instant>,
-    pub drafts: HashMap<String, Draft>,
     visible: Option<String>,
     owner: Option<crate::bindings::Program>,
-    availability: Option<(Availability, Next)>,
     epoch: u64,
     fetch: Option<AbortHandle>,
     focus_epoch: u64,
@@ -253,16 +178,11 @@ fn address(target: &Value) -> Value {
         "root":social_id(&p["root"]),"parent":social_id(&p["parent"])})
 }
 impl Discussion {
-    pub fn new(engine: &mut UiEngine) -> Self {
+    pub fn new(_engine: &mut UiEngine) -> Self {
         Self {
-            tabs: crate::tabs::Motion::new(engine),
-            panel: crate::tabs::Motion::new(engine),
-            closing: None,
             thread: None,
             focused: None,
-            composer: None,
             emotes: Emotes::default(),
-            grid: false,
             failed: false,
             sending: false,
             ts_post_status: "idle",
@@ -271,11 +191,8 @@ impl Discussion {
             ts_auto_reply_seq: 0,
             supplement: 0,
             receipt: None,
-            waiting_ime: None,
-            drafts: HashMap::new(),
             visible: None,
             owner: None,
-            availability: None,
             epoch: 0,
             fetch: None,
             focus_epoch: 0,
@@ -349,10 +266,8 @@ impl Discussion {
         }
     }
 
-    pub fn teardown(&mut self, engine: &mut UiEngine) -> Result<()> {
+    pub fn teardown(&mut self, _engine: &mut UiEngine) -> Result<()> {
         self.release_account();
-        self.tabs.teardown(engine)?;
-        self.panel.teardown(engine)?;
         Ok(())
     }
     pub fn close_thread(&mut self) {
@@ -375,21 +290,14 @@ impl Discussion {
         {
             eprintln!("discussion teardown: {error}");
         }
-        self.availability = None;
         self.close_thread();
         self.clear_focus();
-        self.tabs.stop();
-        self.panel.stop();
-        self.closing = None;
-        self.drafts.clear();
         self.visible = None;
-        self.composer = None;
         self.receipt = None;
-        self.grid = false;
         self.sending = false;
         self.failed = false;
         self.ts_post_status = "idle";
-        self.waiting_ime = None;
+        self.ts_auto_reply = None;
         self.emotes.used.clear();
     }
     pub fn release_account(&mut self) {
@@ -399,9 +307,6 @@ impl Discussion {
             epoch: self.emotes.epoch + 1,
             ..Default::default()
         };
-    }
-    pub fn draft(&self) -> Option<&Draft> {
-        self.drafts.get(self.visible.as_ref()?)
     }
 }
 // Apply only confirmed mutations to loaded rows. Starting over from page
@@ -647,7 +552,8 @@ impl App {
             "replies":reply_ids(&data),"hasRoot":data["root"].is_object(),
             "page":page_number(&data),"more":data["hasMore"]==true,
             "auto":f.auto_reply,"fired":f.auto_reply_fired,
-            "signedIn":self.auth["status"]=="authenticated","editing":self.discussion.composer.is_some()
+            "signedIn":self.auth["status"]=="authenticated",
+            "editing":self.scene.script.ts_overlay_kind() == Some(crate::script::TsOverlayKind::Composer)
         }));
         let Ok(plan) = decision else {
             f.error = Some("定位评论失败，请重试".into());
@@ -702,104 +608,19 @@ impl App {
             });
         }
         if let Some(target) = composer {
-            if matches!(self.screen.route.name, "dynamic" | "article" | "comments") {
-                self.discussion.ts_auto_reply_seq =
-                    self.discussion.ts_auto_reply_seq.wrapping_add(1).max(1);
-                let root_rpid = target["payload"]["root"].as_u64().unwrap_or(0);
-                let parent_rpid = target["payload"]["parent"].as_u64().unwrap_or(root_rpid);
-                self.discussion.ts_auto_reply = Some(TsAutoReply {
-                    seq: self.discussion.ts_auto_reply_seq,
-                    root_rpid,
-                    parent_rpid,
-                    name: s(&target["name"]).to_owned(),
-                    quote: s(&target["quote"]).to_owned(),
-                });
-                self.invalidate();
-            } else {
-                self.begin_comment(target)
-            }
-        } else {
-            self.invalidate()
+            self.discussion.ts_auto_reply_seq =
+                self.discussion.ts_auto_reply_seq.wrapping_add(1).max(1);
+            let root_rpid = target["payload"]["root"].as_u64().unwrap_or(0);
+            let parent_rpid = target["payload"]["parent"].as_u64().unwrap_or(root_rpid);
+            self.discussion.ts_auto_reply = Some(TsAutoReply {
+                seq: self.discussion.ts_auto_reply_seq,
+                root_rpid,
+                parent_rpid,
+                name: s(&target["name"]).to_owned(),
+                quote: s(&target["quote"]).to_owned(),
+            });
         }
-    }
-
-    // Inspect the actual mounted scroll lane. Its maximum already accounts for
-    // a pinned header, composer, bottom inset and partially visible rows.
-    pub(super) fn page_discussion(&mut self) {
-        if self.rebuild
-            || self.loading
-            || self.modal.is_some()
-            || self.discussion.composer.is_some()
-            || self.discussion.sending
-            || self.mutation.is_some()
-            || self.previous.is_some()
-            || !matches!(self.screen.route.name, "detail" | "player")
-            || self.fullscreen()
-        {
-            return;
-        }
-        let near_end = |id| {
-            self.scene.lanes.get(id).is_some_and(|lane| {
-                let remaining = lane.state.max_offset()[1] - lane.state.offset()[1];
-                remaining <= (lane.state.viewport_size()[1] * 0.55).clamp(96., 540.)
-            })
-        };
-        let route = self.screen.route.name;
-        let extra = &self.screen.page.extra;
-        let data = &extra["comments"];
-        let thread = self.discussion.thread.as_ref();
-        let (near, pending, failed, more) = if let Some(t) = thread {
-            (
-                near_end("watch-thread"),
-                t.loading,
-                t.error.is_some(),
-                t.page["hasMore"] == true,
-            )
-        } else {
-            (
-                near_end("watch-side-comments") || near_end("watch-mobile-comments"),
-                self.extras.is_some(),
-                extra["commentsMoreError"].is_string() || extra["commentsError"].is_string(),
-                data["isEnd"] == false,
-            )
-        };
-        if !near {
-            return;
-        }
-        let state = Availability {
-            event: "page",
-            route,
-            thread: thread.is_some(),
-            pending,
-            failed,
-            more,
-            host: extra["detail"].is_object() || extra["article"].is_object(),
-            sorted: (extra["commentSort"] == "time")
-                == (*self.screen.param("commentSort") == "time"),
-            cursor: data["next"].as_u64().is_some_and(|v| v > 0)
-                || !s(&data["nextOffset"]).is_empty(),
-        };
-        // Idle frames only compare scalar lane facts. Cursor values stay native.
-        let next = match self.discussion.availability {
-            Some((last, action)) if last == state => action,
-            _ => {
-                let Ok(action) = self.scene.script.program().social::<Next>(&state) else {
-                    self.discussion.availability = Some((state, Next::None));
-                    self.notify("评论分页失败，请手动重试");
-                    return;
-                };
-                self.discussion.availability = Some((state, action));
-                action
-            }
-        };
-        match next {
-            Next::None => {}
-            Next::Replies => self.request_replies(true),
-            Next::Append => self.append(),
-            Next::Panel => {
-                self.fetch_comment_page(data["next"].clone(), data["nextOffset"].clone())
-            }
-        }
+        self.invalidate();
     }
 
     fn request_replies(&mut self, append: bool) {
@@ -863,9 +684,7 @@ impl App {
         };
         self.discussion.visible = visible;
         self.discussion.close_thread();
-        self.discussion.tabs.slide(self.reduced, [-16., 0.]);
         self.focus = None;
-        self.hover = None;
         self.invalidate()
     }
     fn load_emotes(&mut self) {
@@ -918,131 +737,14 @@ impl App {
                 .collect();
         }
         e.error = e.packages.is_empty();
-        if (self.discussion.composer.is_some() && self.discussion.grid)
-            || self.scene.script.ts_overlay_kind() == Some(crate::script::TsOverlayKind::Composer)
-            || matches!(self.screen.route.name, "comments" | "dynamic" | "article")
+        if self.scene.script.ts_overlay_kind() == Some(crate::script::TsOverlayKind::Composer)
+            || matches!(
+                self.screen.route.name,
+                "comments" | "dynamic" | "article" | "detail" | "player"
+            )
         {
             self.invalidate()
         }
-    }
-    pub(super) fn show_grid(&mut self, grid: bool) {
-        let d = &mut self.discussion;
-        // A hardware keyboard can keep the IME hidden. Limit how long the
-        // replacement panel reserves its height when switching back to text.
-        d.waiting_ime = (self.platform.uses_native_editor()
-            && !grid
-            && self.keyboard.height == 0.
-            && (d.grid || self.keyboard.last > 0.))
-            .then(|| crate::motion::now() + Duration::from_millis(380));
-        d.grid = grid;
-        if grid {
-            d.panel.slide(self.reduced, [0., 14.]);
-            let mut pos = self.scene.offsets();
-            pos.remove("comment.emotes");
-            pos.remove("comment.packs");
-            self.offsets = Some(pos);
-            d.emotes.selected = 0;
-            d.emotes.shown.clone_from(&d.emotes.recent);
-            self.load_emotes();
-        }
-        self.editor.active = true;
-        self.invalidate();
-    }
-    fn begin_comment(&mut self, mut target: Value) {
-        let input = json!({"type":"begin","address":address(&target),"grid":target["grid"]==true});
-        let Some(Some(OpenDraft {
-            key,
-            root,
-            parent,
-            visible,
-            restore,
-            grid,
-        })) = self.composer_plan::<Option<OpenDraft>>(input)
-        else {
-            return;
-        };
-        self.detach_ts_text_input();
-        self.close_input_session();
-        if let Some(v) = target.get_mut("grid") {
-            v.take();
-        }
-        self.discussion.visible = visible;
-        let draft = self.discussion.drafts.remove(&key).filter(|d| {
-            let r = social_id(&d.target["payload"]["root"]);
-            let a = social_id(&d.target["payload"]["parent"]);
-            restore
-                && (if r.is_empty() { &a } else { &r }) == &root
-                && (if a.is_empty() { &r } else { &a }) == &parent
-        });
-        let mut editor = Editor::input(String::new());
-        if let Some(d) = draft {
-            editor.text = d.text;
-            editor.cursor = d.caret;
-        }
-        self.editor = editor;
-        self.focus = None;
-        self.discussion.closing = None;
-        self.discussion.composer = Some(target);
-        self.discussion.failed = false;
-        self.present_modal(Modal::Input("发表评论".into(), run("watch.send")), false);
-        // Warm the catalogue while typing. Images are requested only when
-        // mounted, and opening the grid joins a pending load or retries it.
-        if !grid {
-            self.load_emotes();
-        }
-        self.show_grid(grid);
-    }
-    pub(super) fn close_comment(&mut self, save: bool) {
-        let plan = if self.discussion.composer.is_some() {
-            let input =
-                json!({"type":"close","save":save,"text":!self.editor.text.trim().is_empty()});
-            let Some(plan) = self.composer_plan::<DraftPlan>(input) else {
-                return;
-            };
-            Some(plan)
-        } else {
-            None
-        };
-        let retiring = self.take_modal();
-        let d = &mut self.discussion;
-        if let (Some(target), Some(DraftPlan { key, keep, visible })) = (d.composer.take(), plan) {
-            if !self.reduced
-                && let Some(modal) = retiring
-            {
-                self.closing_modal.hide(modal);
-                if self.closing_modal.get().is_some() {
-                    d.closing = Some(Draft {
-                        target: target.clone(),
-                        text: self.editor.text.clone(),
-                        caret: self.editor.cursor,
-                    });
-                }
-            }
-            if keep {
-                d.drafts.insert(
-                    key.clone(),
-                    Draft {
-                        target,
-                        text: std::mem::take(&mut self.editor.text),
-                        caret: self.editor.cursor,
-                    },
-                );
-            }
-            d.visible = visible;
-        }
-        if d.closing.is_none() {
-            d.grid = false;
-            self.closing_modal.cancel();
-        }
-        d.waiting_ime = None;
-        d.failed = false;
-        d.sending = false;
-        d.panel.stop();
-        self.detach_ts_text_input();
-        self.close_input_session();
-        self.editor = Editor::default();
-        self.focus = None;
-        self.invalidate();
     }
     fn project_delivery(&mut self, state: Delivery) {
         self.discussion.failed = state.failed;
@@ -1054,31 +756,6 @@ impl App {
         if let Some(state) = self.composer_plan::<Delivery>(json!({"type":"sendFailed"})) {
             self.project_delivery(state);
         }
-    }
-    pub(super) fn send_comment(&mut self) {
-        let Some(target) = self.discussion.composer.as_ref() else {
-            return;
-        };
-        let mut payload = target["payload"].clone();
-        let name = s(&target["name"]).to_owned();
-        let Some(plan) =
-            self.composer_plan::<SendPlan>(json!({"type":"send","pending":self.discussion.sending,
-            "busy":self.mutation.is_some(),"text":!self.editor.text.trim().is_empty(),
-            "root":social_id(&payload["root"]),"parent":social_id(&payload["parent"])}))
-        else {
-            return;
-        };
-        if !plan.submit {
-            return;
-        }
-        let msg = self.editor.text.trim();
-        payload["message"] = if plan.prefix {
-            json!(format!("回复 @{name}：{msg}"))
-        } else {
-            json!(msg)
-        };
-        self.project_delivery(plan.delivery);
-        self.mutate("comments.post", payload)
     }
     fn apply_posted(&mut self, payload: &Value) {
         let posted = self.discussion.receipt.take().unwrap_or_default();
@@ -1112,9 +789,6 @@ impl App {
         self.discussion.sending = false;
         self.discussion.ts_post_status = "sent";
         self.discussion.ts_post_seq = self.discussion.ts_post_seq.saturating_add(1);
-        if plan.close {
-            self.close_comment(false);
-        }
         if plan.reload {
             self.load(true);
             return;
@@ -1191,9 +865,6 @@ impl App {
             return;
         };
         let d = &mut self.discussion;
-        for key in plan.drop {
-            d.drafts.remove(&key);
-        }
         d.visible = plan.visible;
         if let Some(error) = plan.focus_error
             && let Some(f) = &mut d.focused
@@ -1236,87 +907,16 @@ impl App {
             self.refresh_comments();
         }
     }
-    pub(super) fn watch_action(&mut self, engine: &mut UiEngine, key: &str, v: Value) {
+    pub(super) fn watch_action(&mut self, _engine: &mut UiEngine, key: &str, v: Value) {
         match key {
             "watch.tab" => {
-                let at = |k: &str| {
-                    [
-                        v[k][0].as_f64().unwrap_or(4.) as f32,
-                        v[k][1].as_f64().unwrap_or(24.) as f32,
-                    ]
-                };
-                self.discussion
-                    .tabs
-                    .start(engine, self.reduced, at("from"), at("to"));
                 let name = s(&v["tab"]);
-                if name == "queue" {
-                    self.scene.watch.inline_episode.reset();
-                }
                 self.page_intent(router::PageIntent::WatchTab { tab: name });
                 self.focus = None;
-                self.hover = None;
-            }
-            "watch.thread" => {
-                let Some(OpenThread {
-                    root,
-                    visible,
-                    request,
-                }) = self.composer_plan(json!({"type":"thread","address":address(&v)}))
-                else {
-                    return;
-                };
-                if root != social_id(&v["payload"]["root"]) {
-                    self.thread_back();
-                    return self.notify("回复目标已失效");
-                }
-                self.discussion.visible = visible;
-                self.discussion.thread = Some(Replies {
-                    target: v["payload"].clone(),
-                    original: v["original"].clone(),
-                    ..Default::default()
-                });
-                self.discussion.tabs.slide(self.reduced, [20., 0.]);
-                self.focus = None;
-                self.hover = None;
-                self.start_reply_read(false, false, request);
             }
             "watch.threadBack" => self.thread_back(),
             "watch.replies" => self.request_replies(v == true),
-            "watch.compose" => self.begin_comment(v),
-            "watch.grid" => self.show_grid(!self.discussion.grid),
             "watch.retryEmotes" => self.load_emotes(),
-            "watch.package" => {
-                self.discussion.panel.slide(self.reduced, [0., 6.]);
-                self.discussion.emotes.selected = v.as_u64().unwrap_or(0) as usize;
-                let mut pos = self.scene.offsets();
-                pos.remove("comment.emotes");
-                self.offsets = Some(pos);
-            }
-            "watch.emote" => {
-                if self.discussion.sending {
-                    return;
-                }
-                let token = s(&v["text"]).to_owned();
-                if token.is_empty() {
-                    return;
-                }
-                let recent = &self.discussion.emotes.recent;
-                let input = json!({"type":"recent","size":recent.len(),"match":recent.iter().position(|i|i["text"]==v["text"])});
-                let Some(indices) = self.social::<Vec<usize>>(input) else {
-                    return;
-                };
-                let e = &mut self.discussion.emotes;
-                e.used.insert(token.clone(), v.clone());
-                let mut items = vec![v];
-                items.extend(indices.into_iter().filter_map(|i| e.recent.get(i).cloned()));
-                e.recent = items;
-                self.text(&token);
-                self.sync_native_programmatic_edit();
-            }
-            "watch.erase" => {
-                self.key(engine, Key::Backspace);
-                self.sync_native_programmatic_edit();
-            }
             "watch.retryFocus" => {
                 self.discussion.clear_focus();
                 self.ensure_focus_comment();
@@ -1325,7 +925,6 @@ impl App {
                 self.discussion.clear_focus();
                 self.page_intent(router::PageIntent::DismissFocus);
             }
-            "watch.send" => self.send_comment(),
             _ => return,
         }
         self.invalidate()
@@ -1406,7 +1005,6 @@ impl App {
             ..Default::default()
         });
         self.focus = None;
-        self.hover = None;
         self.start_reply_read(false, false, request);
     }
 

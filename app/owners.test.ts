@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { Capabilities } from './services/reads';
 import { createOwners } from './createOwners';
 import { selection } from './features/episodes/selection';
-import { compose, isNativePage, nativePageMeta, plans } from './router/pages';
+import { isNativePage, nativePageMeta, resolveNativeRoute } from './router/pages';
 
 // Exercise the assembled graph with the JSON boundary used by Program. No
 // controller state can be observed by reading a mutable test-only property.
@@ -394,8 +394,8 @@ test('same route name cannot transfer video or live controls to a new identity',
   expect(view()).toEqual({});
 });
 
-test('migrated M0-M5 pure-TS routes are absent from legacy plans/compose and expose nativePageMeta', () => {
-  const migrated = [
+test('all 24/24 application routes are pure TS native pages with zero legacy plans/compose', () => {
+  const allRoutes = [
     'home',
     'ranking',
     'search',
@@ -417,28 +417,13 @@ test('migrated M0-M5 pure-TS routes are absent from legacy plans/compose and exp
     'article',
     'comments',
     'image',
+    'detail',
+    'player',
+    'live',
   ] as const;
-  expect(Object.keys(plans).sort()).toEqual(['detail', 'live', 'player']);
-  for (const route of migrated) {
+  for (const route of allRoutes) {
     expect(isNativePage(route)).toBe(true);
-    expect(plans[route]).toBeUndefined();
-    expect(() =>
-      compose({
-        route,
-        w: 1280,
-        h: 800,
-        dpr: 1,
-        top: 0,
-        bottom: 0,
-        mini: 0,
-        params: {},
-        settings: null,
-        systemDark: false,
-        fullscreen: false,
-        reduced: true,
-        loading: false,
-      }),
-    ).toThrow('Unknown view');
+    expect(resolveNativeRoute({ route })).not.toBeNull();
     const meta = nativePageMeta(route, {
       route,
       w: 1280,
@@ -454,7 +439,8 @@ test('migrated M0-M5 pure-TS routes are absent from legacy plans/compose and exp
       reduced: true,
       loading: false,
     });
-    expect(meta.surface).toBe('scroll');
+    const expectedSurface = route === 'detail' || route === 'player' ? 'stage' : 'scroll';
+    expect(meta.surface).toBe(expectedSurface);
   }
 });
 

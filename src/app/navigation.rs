@@ -1,71 +1,7 @@
 use super::*;
-use crate::chrome_metrics as chrome;
+use crate::app::layout_metrics as chrome;
+use crate::projections::num;
 use std::rc::Rc;
-
-fn num(v: &Value) -> u64 {
-    v.as_u64()
-        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
-        .unwrap_or_default()
-}
-
-/// Minimal M6 `detail` watch-later menu item builder (replaces deleted `src/tile_menu.rs`).
-pub(crate) fn detail_later_button(
-    program: &crate::bindings::Program,
-    item: &Value,
-    state: Option<&Value>,
-) -> crate::model::Result<Button> {
-    #[derive(serde::Deserialize)]
-    struct Spec {
-        label: String,
-        action: String,
-        #[serde(default)]
-        active: bool,
-    }
-    const ERR: &str = "操作菜单暂不可用，请重试";
-    let video_id = ["videoId", "id", "bvid"]
-        .iter()
-        .find_map(|k| item[*k].as_str().map(str::trim).filter(|t| !t.is_empty()))
-        .unwrap_or_default();
-    let bvid = item["bvid"]
-        .as_str()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .unwrap_or(video_id);
-    let aid = state
-        .and_then(|s| num(&s["aid"]).gt(&0).then_some(num(&s["aid"])))
-        .or_else(|| num(&item["aid"]).gt(&0).then_some(num(&item["aid"])));
-    let auth = &item["auth"];
-    let authenticated = match auth["status"].as_str() {
-        Some("authenticated") => Some(true),
-        Some("anonymous") => Some(false),
-        _ => None,
-    };
-    let event = if state.is_none() {
-        json!({ "op": "pending" })
-    } else {
-        json!({
-            "op": "later",
-            "authenticated": authenticated,
-            "present": state.and_then(|s| s["inWatchLater"].as_bool()),
-        })
-    };
-    let spec: Spec = program.tile_menu(&event).map_err(|_| ERR.to_owned())?;
-    let action = match spec.action.as_str() {
-        "login" => Action::Go(Route::root("login")),
-        "loginHint" => Action::Run("ui.loginHint", Value::Null),
-        "add" if authenticated != Some(false) && !video_id.is_empty() => Action::Run(
-            "watchLater.add",
-            json!({ "videoId": video_id, "bvid": bvid, "aid": aid }),
-        ),
-        "remove" if authenticated != Some(false) && !video_id.is_empty() => Action::Run(
-            "watchLater.remove",
-            json!({ "videoId": video_id, "aid": aid }),
-        ),
-        "disabled" => Action::None,
-        _ => return Err(ERR.to_owned()),
-    };
-    Ok(Button::new(spec.label, action).active(spec.active))
-}
 
 pub(super) struct Screen {
     pub route: Route,
@@ -102,20 +38,6 @@ impl Screen {
         }
     }
 }
-#[derive(Clone)]
-pub(super) enum Modal {
-    Input(String, Action),
-    Confirm(String, Action),
-    Menu(Vec<Button>, (f32, f32)),
-    Drawer(String),
-    Update(update::UpdateDialog),
-}
-impl Modal {
-    pub(super) fn split(&self, full: bool, w: f32, live: bool) -> bool {
-        full && w >= 960.
-            && matches!(self, Self::Drawer(tab) if !crate::drawer::live_selector(live, tab))
-    }
-}
 pub(super) enum Event {
     Decision(crate::bindings::Decision),
     Downloads(crate::download_batch::Decision),
@@ -129,7 +51,6 @@ pub(super) enum Event {
     Mutated(u64, u64, &'static str, crate::model::Result<String>),
     Scenes(u64, u64, u64, &'static str, crate::model::Result<Value>),
     TileFacts(u64, Value, Value),
-    LaterButton(u64, u64, Value, usize, Value),
     DownloadOptions(u64, crate::model::Result<Value>),
     Snapshot(u64, Value, Value),
     Replies(u64, bool, crate::model::Result<Value>),
@@ -730,21 +651,6 @@ impl App {
                     self.receive_scene(engine, job, key, result);
                 }
             }
-            Event::LaterButton(id, menu_id, item, index, state)
-                if id == self.generation
-                    && menu_id == self.menu_id
-                    && item["auth"] == self.auth =>
-            {
-                if let Some(Modal::Menu(items, _)) = &mut self.modal
-                    && let Some(target) = items.get_mut(index)
-                    && matches!(target.action, Action::None)
-                {
-                    *target =
-                        detail_later_button(&self.scene.script.program(), &item, Some(&state))
-                            .unwrap_or_else(|error| Button::new(error, Action::None));
-                    self.invalidate();
-                }
-            }
             Event::TileFacts(id, auth, state) if id == self.generation && auth == self.auth => {
                 let later_failed = state["laterFailed"] == true;
                 let block_failed = state["blockFailed"] == true;
@@ -774,7 +680,7 @@ impl App {
                     Ok(items) => json!({"downloadCandidates":items}),
                     Err(e) => json!({"downloadError":e}),
                 };
-                if matches!(&self.modal,Some(Modal::Drawer(s)) if s=="download") {
+                if self.active_drawer.as_deref() == Some("download") {
                     self.invalidate()
                 }
             }
@@ -946,11 +852,14 @@ impl App {
                             }
                             Some(Failure::Retry) => {
                                 if let Some((m, p)) = prev {
-                                    self.present_modal_with_engine(
-                                        engine,
-                                        Modal::Confirm(format!("{e}。重试？"), Action::Run(m, p)),
+                                    self.retry_confirm_seq = self.retry_confirm_seq.wrapping_add(1).max(1);
+                                    self.retry_confirm = Some((
+                                        self.retry_confirm_seq,
+                                        Action::Run(m, p),
+                                        format!("{e}。重试？"),
                                         false,
-                                    );
+                                    ));
+                                    self.invalidate();
                                 } else {
                                     self.notify(e);
                                 }
@@ -1071,12 +980,7 @@ impl App {
             Ok(v)=>v,Err(e)=>{self.notify(e.to_string());return;}
         };
         if let Some(repeat) = choice.repeat.as_deref() {
-            if self.scene.scroll(engine, "page", |s| {
-                s.jump_to([0., 0.])?;
-                Ok(())
-            }) {
-                self.moved()
-            } else if self.scroll_ts_page_to_top(engine) {
+            if self.scroll_ts_page_to_top(engine) {
                 // Already scrolled TS page to top; keep existing feed content.
             } else if repeat == "focus" {
                 self.focus_search()
@@ -1085,7 +989,6 @@ impl App {
             }
             return;
         }
-        let _ = self.scene.feedback(engine, None, 1.);
         let current_offsets = self.collect_page_offsets(engine);
         self.save_following_cache(&current_offsets);
         if self.screen.route.name == "me"
@@ -1152,10 +1055,10 @@ impl App {
                 std::rc::Rc::make_mut(&mut new.page).poster = Some(hero);
                 if changes_view && let Some(img) = hit.image {
                     let snapshot = self.prepared_page.take().zip(self.retained).map(
-                        |((mut page, _), (palette, _))| {
+                        |((mut page, _), (bg, _, _))| {
                             let c = page.canvas();
                             c.scale((self.dpr, self.dpr));
-                            anchor.erase(c, palette.bg, self.dpr);
+                            anchor.erase(c, bg, self.dpr);
                             page.image_snapshot()
                         },
                     );
@@ -1163,13 +1066,13 @@ impl App {
                         && self.w > 750.
                         && !replace
                         && let Some(image) = snapshot.as_ref()
-                        && let Some((p, _)) = self.retained
+                        && let Some((bg, _, _)) = self.retained
                     {
                         self.return_page = Some(cover::ReturnPage {
                             page: std::rc::Rc::downgrade(&self.screen.page),
                             anchor,
                             image: image.clone(),
-                            background: p.bg,
+                            background: bg,
                         });
                     }
                     self.media.expand(
@@ -1263,8 +1166,9 @@ impl App {
     pub(super) fn back(&mut self, engine: &mut UiEngine) -> bool {
         use router::Back;
         let response=self.scene.script.program().navigation::<Back>(&json!({
-            "op":"back","extension":matches!(&self.modal, Some(Modal::Drawer(t)) if t=="extension"),
-            "modal":self.has_active_modal(),"editing":self.wants_text(),"pip":self.pip,"fullscreen":self.fullscreen(),
+            "op":"back","extension":self.active_drawer.as_deref() == Some("extension"),
+            "modal":self.has_active_modal() || self.active_drawer.is_some(),
+            "editing":self.wants_text(),"pip":self.pip,"fullscreen":self.fullscreen(),
             "locked":self.media.locked,"thread":self.discussion.thread.is_some(),"image":self.screen.route.name=="image"
         }));
         let prev = match response {
@@ -1278,10 +1182,7 @@ impl App {
                 return true;
             }
             Ok(Back::Dismiss) => {
-                if self.scene.script.ts_overlay_open()
-                    && self.modal.is_none()
-                    && self.discussion.composer.is_none()
-                {
+                if self.scene.script.ts_overlay_open() {
                     self.dismiss_ts_overlay(engine, false);
                 } else {
                     self.dismiss();
@@ -1625,73 +1526,37 @@ impl App {
         }
         true
     }
-    #[cfg(test)]
-    pub(super) fn open_prompt(&mut self, modal: Modal) {
-        self.focus = None;
-        self.present_modal(modal, true);
-        self.invalidate();
-    }
-    pub(super) fn open_prompt_with_engine(&mut self, engine: &mut UiEngine, modal: Modal) {
-        self.focus = None;
-        self.present_modal_with_engine(engine, modal, true);
-        self.invalidate();
-    }
-    fn return_to_drawer(&mut self) {
-        if let Some((section, offsets)) = self.drawer_parent.take()
-            && self.media.playing()
-        {
-            self.present_modal(Modal::Drawer(section), false);
-            self.offsets = Some(offsets);
-            self.media.show();
-            self.closing_modal.keep_sheet();
-        }
-    }
-    /// Unified modal closing channel: restores `drawer_parent` without
-    /// re-sliding the underlying drawer, or routes the closing modal through
-    /// `popup.hide(old)` when animated.
+    /// Unified modal closing channel for updater modal & player drawer.
     pub(super) fn close_modal(&mut self, animate: bool) {
         let Some(commands::Close { mode, abort }) = self
             .overlay(json!({"op":"close","playing":self.media.playing(),
             "animate":animate,"reduced":self.reduced}))
         else {
+            self.updater_modal = None;
+            self.close_drawer();
             return;
         };
         if abort {
             self.updater.abort_download();
         }
-        let old = self.modal.take();
-        if old.is_some() && !matches!(mode, commands::Mode::Restore) {
-            self.forget_drawer();
+        if matches!(mode, commands::Mode::Keep) {
+            return;
         }
-        match mode {
-            commands::Mode::Keep => return,
-            commands::Mode::Cancel => self.closing_modal.cancel(),
-            commands::Mode::Animate => {
-                if let Some(old) = old {
-                    self.closing_modal.hide(old);
-                }
-            }
-            commands::Mode::Restore => self.return_to_drawer(),
-        }
+        self.updater_modal = None;
+        self.close_drawer();
         self.invalidate();
     }
     pub(super) fn dismiss(&mut self) {
-        match self.command::<commands::Dismiss>(json!({"op":"dismiss","composer":self.discussion.composer.is_some(),"sending":self.discussion.sending})){
-            Some(commands::Dismiss::Composer)=>{self.close_comment(true);return;}
-            None|Some(commands::Dismiss::Keep)=>return,
-            Some(commands::Dismiss::Modal)=>{}
-        }
-        if !self
+        let in_ts_text_overlay = self
             .scene
             .script
             .ts_overlay_kind()
-            .is_some_and(crate::script::TsOverlayKind::is_text_input)
-        {
+            .is_some_and(crate::script::TsOverlayKind::is_text_input);
+        if !in_ts_text_overlay {
             self.detach_ts_text_input();
+            self.close_input_session();
         }
-        self.close_input_session();
         self.close_modal(true);
-        self.editor = Editor::from_route(&self.screen.route);
         self.focus = None;
         self.invalidate()
     }
@@ -1776,21 +1641,6 @@ impl App {
         });
     }
     pub(crate) fn dispatch(&mut self, engine: &mut UiEngine, action: Action) {
-        if matches!(self.modal, Some(Modal::Menu(..))) {
-            let kind = match &action {
-                Action::None => "none",
-                Action::Menu(_) => "menu",
-                Action::Confirm(..) => "confirm",
-                Action::Input { .. } => "input",
-                _ => "command",
-            };
-            match self.command::<commands::Menu>(json!({"op":"menu","kind":kind,"dismiss":matches!(action,Action::Run("ui.dismiss",_))})){
-                Some(commands::Menu::Keep)=>{},
-                Some(commands::Menu::Replace)=>{self.take_modal();self.invalidate();}
-                Some(commands::Menu::Close)=>self.close_modal(true),
-                None=>return,
-            }
-        }
         match action {
             Action::Go(r) => self.navigate(engine, r, false),
             Action::Replace(r) => self.navigate(engine, r, true),
@@ -1798,64 +1648,14 @@ impl App {
                 self.back(engine);
             }
             Action::Refresh => self.refresh_page(),
-            Action::Menu(mut items) => {
-                let Some(id) = self.overlay(json!({"op":"menu"})) else {
-                    return;
-                };
-                self.menu_id = id;
-                for (index, button) in items.iter_mut().enumerate() {
-                    if let Action::Run("ui.detailLater", value) = &button.action {
-                        let mut item = value.clone();
-                        item["auth"] = self.auth.clone();
-                        *button =
-                            match detail_later_button(&self.scene.script.program(), &item, None) {
-                                Ok(pending) => pending,
-                                Err(error) => return self.notify(error),
-                            };
-                        let (tx, host, id, menu) = (
-                            self.tx.clone(),
-                            self.host.clone(),
-                            self.generation,
-                            self.menu_id,
-                        );
-                        self.runtime.spawn(async move {
-                            let state = crate::projections::card_facts::state(&host, &item).await;
-                            let _ = tx.send(Event::LaterButton(id, menu, item, index, state));
-                        });
-                    }
-                }
-                self.focus = None;
-                self.scene.scroll(engine, "action.menu", |s| {
-                    s.jump_to([0., 0.])?;
-                    Ok(())
-                });
-                self.open_prompt_with_engine(engine, Modal::Menu(items, self.mouse))
+            Action::Menu(_) => {}
+            Action::Confirm(message, next) => {
+                self.retry_confirm_seq = self.retry_confirm_seq.wrapping_add(1).max(1);
+                self.retry_confirm = Some((self.retry_confirm_seq, *next, message, true));
+                self.invalidate();
             }
-            Action::Confirm(msg, action) => {
-                self.open_prompt_with_engine(engine, Modal::Confirm(msg, *action))
-            }
-            Action::Input {
-                mut label,
-                initial,
-                submit,
-            } => {
-                match self.pick_document(engine, &submit) {
-                    documents::PickResult::Handled => {
-                        self.return_to_drawer();
-                        return;
-                    }
-                    documents::PickResult::Input(prompt) => {
-                        if label.trim().is_empty()
-                            && let Some(fallback) = prompt.filter(|p| !p.trim().is_empty())
-                        {
-                            label = fallback;
-                        }
-                    }
-                }
-                self.detach_ts_text_input();
-                self.close_input_session();
-                self.editor = Editor::input(initial);
-                self.open_prompt_with_engine(engine, Modal::Input(label, *submit))
+            Action::Input { submit, .. } => {
+                let _ = self.pick_document(engine, &submit);
             }
             a @ Action::Play { .. } | a @ Action::Live { .. } => self.start_media(engine, a),
             Action::Run(key, v) => self.run_command(engine, key, v),

@@ -1,0 +1,834 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import {
+  flushAll,
+  flushDeferredDisposals,
+  mountLimApp,
+  signal,
+  type MountedLimApp,
+} from '@lim/signals-runtime';
+import type {
+  LimCoreGlobal,
+  Matrix3,
+  NodeHandle,
+  ReactivePictureHandle,
+  SlotHandle,
+} from '@lim/ui-core';
+import {
+  A11yRole,
+  InteractionRegistry,
+  resetA11yRegistry,
+  type LimA11yGlobal,
+  type LimA11yNodeSpec,
+  type LimHostIoGlobal,
+} from '@lim/signals-widgets';
+import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
+import type { TextInputInstance, VirtualListController } from '../../components';
+import type {
+  LiveChatMessageItem,
+  LiveDirectoryProjection,
+  LiveProjection,
+  LiveRoomCardItem,
+  LiveRoomDetailProjection,
+} from '../../contracts/live';
+import type { LoadFailure } from '../../contracts/loadFailure';
+import type { PageFrame } from '../../contracts/page';
+import type { LimMediaImageGlobal } from '../../native/mediaImage';
+import { resetMockTweens, type LimMotionGlobal } from '../../native/motion';
+import {
+  clearPrimaryScrolls,
+  clearScrollOffsetObservers,
+  getPrimaryScrollId,
+  type LimScrollGlobal,
+} from '../../native/scroll';
+import { UI_INTENT_LIMITS, setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
+import { createLiveStore } from '../../stores/live';
+import { createTsOverlayStore } from '../../stores/overlay';
+import { createPlayerControlsStore } from '../../stores/player/controls';
+import { LIGHT_PALETTE, edgeMargin } from '../../theme/tokens';
+import { LiveChatPanel, resolveSuperChatAccent } from './chatPanel';
+import { computeLiveGridMetrics } from './directoryView';
+import {
+  computeLiveRoomCardHeight,
+  formatLiveOnline,
+  formatLiveOnlineCompact,
+} from './liveRoomCard';
+import { computeLiveRoomLayout } from './roomView';
+import { LiveView, mountLivePage, type LivePageAddress } from './view';
+
+interface TestGlobals {
+  __lim_core?: LimCoreGlobal | undefined;
+  __lim_host_io?: LimHostIoGlobal | undefined;
+  __lim_a11y?: LimA11yGlobal | undefined;
+  __lim_scroll?: LimScrollGlobal | undefined;
+  __lim_motion?: LimMotionGlobal | undefined;
+  __lim_media_image?: LimMediaImageGlobal | undefined;
+}
+const g = globalThis as unknown as TestGlobals;
+
+function makeFrame(width: number, height: number): PageFrame {
+  const margin = edgeMargin(width);
+  const top = 48;
+  const bottom = width <= 750 ? 24 : 0;
+  return {
+    x: margin,
+    y: top,
+    width: Math.max(1, width - margin * 2),
+    height: Math.max(1, height - top - bottom),
+    top,
+    bottom,
+  };
+}
+
+function makeRoomCard(index: number, overrides: Partial<LiveRoomCardItem> = {}): LiveRoomCardItem {
+  return {
+    roomId: String(100000 + index),
+    title: `深夜电台直播 ${index}`,
+    uname: `主播 ${index}`,
+    uid: String(50000 + index),
+    coverAsset: `m:cover-${index}`,
+    faceAsset: `m:face-${index}`,
+    areaName: '电台',
+    parentAreaName: '音乐',
+    online: 12500 + index * 100,
+    onlineLabel: String(12500 + index * 100),
+    isLive: true,
+    ...overrides,
+  };
+}
+
+function makeDirectory(overrides: Partial<LiveDirectoryProjection> = {}): LiveDirectoryProjection {
+  return {
+    tab: 'popular',
+    authenticated: true,
+    loading: false,
+    appending: false,
+    hasMore: true,
+    selectedParentId: '0',
+    selectedAreaId: '0',
+    parentAreas: [
+      {
+        id: '2',
+        name: '网游',
+        children: [
+          { id: '86', name: '英雄联盟' },
+          { id: '107', name: '无畏契约' },
+        ],
+      },
+      { id: '1', name: '音乐', children: [{ id: '192', name: '唱见电台' }] },
+    ],
+    rooms: [makeRoomCard(1), makeRoomCard(2)],
+    ...overrides,
+  };
+}
+
+function makeMessage(
+  index: number,
+  overrides: Partial<LiveChatMessageItem> = {},
+): LiveChatMessageItem {
+  return {
+    id: `dm-${index}`,
+    kind: 'danmaku',
+    uid: String(8000 + index),
+    uname: `观众${index}`,
+    text: `弹幕消息内容 ${index}`,
+    color: '#ffffff',
+    price: 0,
+    isSelf: false,
+    timestampMs: 1_700_000_000_000 + index * 1000,
+    ...overrides,
+  };
+}
+
+function makeRoomDetail(
+  overrides: Partial<LiveRoomDetailProjection> = {},
+): LiveRoomDetailProjection {
+  return {
+    roomId: '7734200',
+    shortId: '773',
+    uid: '42001',
+    uname: '音频主播',
+    faceAsset: 'm:anchor-face',
+    title: '不插电现场 Live',
+    description: '每周五晚八点不插电翻唱',
+    areaName: '唱见电台',
+    parentAreaName: '音乐',
+    online: 24800,
+    liveStatus: 1,
+    isLive: true,
+    coverAsset: 'm:anchor-cover',
+    isFollowed: false,
+    followPending: false,
+    authenticated: true,
+    chatStatus: 'connected',
+    sending: false,
+    messages: [
+      makeMessage(1),
+      makeMessage(2, { kind: 'superchat', price: 100, color: '#e53935', text: '打赏支持！' }),
+    ],
+    ...overrides,
+  };
+}
+
+function makeProjection(overrides: Partial<LiveProjection> = {}): LiveProjection {
+  const mode = overrides.mode ?? 'directory';
+  return {
+    frame: makeFrame(1280, 800),
+    mode,
+    loading: false,
+    pending: false,
+    coarse: false,
+    fullscreen: false,
+    loadFailure: null,
+    directory: mode === 'directory' ? makeDirectory() : null,
+    room: mode === 'room' ? makeRoomDetail() : null,
+    stage: null,
+    initialScrollY: 0,
+    scrollResetToken: 0,
+    ...overrides,
+  };
+}
+
+function makeAddress(
+  proj: LiveProjection,
+  width = 1280,
+  height = 800,
+  loadFailure: LoadFailure | null = null,
+): LivePageAddress {
+  return {
+    route: 'live',
+    w: width,
+    h: height,
+    viewportHeight: height,
+    dpr: 2,
+    top: 48,
+    bottom: width <= 750 ? 24 : 0,
+    mini: 0,
+    safeLeft: 0,
+    safeRight: 0,
+    params:
+      proj.mode === 'room'
+        ? { roomId: proj.room?.roomId ?? '7734200' }
+        : { tab: proj.directory?.tab ?? 'popular' },
+    settings: null,
+    systemDark: false,
+    fullscreen: proj.fullscreen,
+    reduced: true,
+    loading: proj.loading,
+    failed: loadFailure !== null,
+    loadFailure,
+    generation: '1',
+    snapshot: {
+      liveData: proj,
+      frame: makeFrame(width, height),
+      empty: false,
+      hasGrid: proj.mode === 'directory',
+      next: proj.directory?.hasMore ?? false,
+      pending: proj.loading,
+      authenticated: proj.directory?.authenticated ?? proj.room?.authenticated ?? false,
+      userId: '50001',
+    },
+  };
+}
+
+interface Harness {
+  readonly mock: ReturnType<typeof createStrictMockLimCore>;
+  readonly root: NodeHandle;
+  readonly interactions: InteractionRegistry;
+  readonly a11yNodes: Map<NodeHandle, LimA11yNodeSpec>;
+  readonly activeScrolls: Set<number>;
+  readonly activeSprings: Set<number>;
+  readonly activeElastics: Set<number>;
+  readonly activeMediaBindings: Set<number>;
+  findA11y(predicate: (spec: LimA11yNodeSpec) => boolean): NodeHandle[];
+  clickNode(node: NodeHandle): void;
+  cleanup(): void;
+}
+
+function setupHarness(width = 1280, height = 800): Harness {
+  const mock = createStrictMockLimCore();
+  g.__lim_core = mock.core;
+  const root = mock.core.engine.createViewport(1, { width, height }, 2);
+  const a11yNodes = new Map<NodeHandle, LimA11yNodeSpec>();
+  const activeScrolls = new Set<number>();
+  const activeSprings = new Set<number>();
+  const activeElastics = new Set<number>();
+  const activeMediaBindings = new Set<number>();
+  const scrollOffsets = new Map<number, readonly [number, number]>();
+  const springSlots = new Map<number, SlotHandle<'scalar'>>();
+  const elasticSlots = new Map<number, SlotHandle<'matrix'>>();
+  let nextScroll = 1,
+    nextSpring = 1,
+    nextElastic = 1,
+    nextMedia = 1;
+
+  g.__lim_host_io = { setNodeCapabilities() {}, clearNodeCapabilities() {} };
+  g.__lim_a11y = {
+    setNode(node, spec) {
+      a11yNodes.set(node, spec);
+    },
+    removeNode(node) {
+      a11yNodes.delete(node);
+    },
+    setFocus() {},
+    setTitle() {},
+    announce() {},
+    isActive: () => true,
+    nodeCount: () => a11yNodes.size,
+    setActionHandler() {},
+  };
+  g.__lim_scroll = {
+    create(_slot, cfg) {
+      const id = nextScroll++;
+      activeScrolls.add(id);
+      scrollOffsets.set(id, cfg?.initialOffset ?? [0, 0]);
+      return id;
+    },
+    setBounds() {},
+    scrollTo(id, offset) {
+      scrollOffsets.set(id, offset);
+    },
+    animateTo(id, target) {
+      scrollOffsets.set(id, target);
+    },
+    cancel() {},
+    offset: (id) => scrollOffsets.get(id) ?? [0, 0],
+    destroy(id) {
+      activeScrolls.delete(id);
+      scrollOffsets.delete(id);
+    },
+  };
+  g.__lim_motion = {
+    createSpring(slot, params) {
+      const id = nextSpring++;
+      activeSprings.add(id);
+      springSlots.set(id, slot);
+      mock.core.engine.setSlot(slot, params.initial ?? 0);
+      return id;
+    },
+    setSpringTarget(id, target) {
+      const s = springSlots.get(id);
+      if (s) mock.core.engine.setSlot(s, target);
+    },
+    snapSpring(id, value) {
+      const s = springSlots.get(id);
+      if (s) mock.core.engine.setSlot(s, value);
+    },
+    impulseSpring() {},
+    destroySpring(id) {
+      activeSprings.delete(id);
+      springSlots.delete(id);
+    },
+    createLiquidLens: () => 0,
+    setLensTarget() {},
+    snapLens() {},
+    impulseLens() {},
+    destroyLiquidLens() {},
+    createHero: () => 0,
+    setHeroState() {},
+    impulseHero() {},
+    destroyHero() {},
+    createElastic(matrixSlot) {
+      const id = nextElastic++;
+      activeElastics.add(id);
+      elasticSlots.set(id, matrixSlot);
+      mock.core.engine.setSlot(matrixSlot, [1, 0, 0, 0, 1, 0, 0, 0, 1] as Matrix3);
+      return id;
+    },
+    setElasticTarget(id, sx, sy, tx, ty) {
+      const s = elasticSlots.get(id);
+      if (s) mock.core.engine.setSlot(s, [sx, 0, tx, 0, sy, ty, 0, 0, 1] as Matrix3);
+    },
+    snapElastic(id, sx, sy, tx, ty) {
+      const s = elasticSlots.get(id);
+      if (s) mock.core.engine.setSlot(s, [sx, 0, tx, 0, sy, ty, 0, 0, 1] as Matrix3);
+    },
+    impulseElastic() {},
+    destroyElastic(id) {
+      activeElastics.delete(id);
+      elasticSlots.delete(id);
+    },
+    createClock: () => 0,
+    setClockRunning() {},
+    destroyClock() {},
+    isActive: () => false,
+    hasActiveAnimations: () => false,
+  };
+  g.__lim_media_image = {
+    bind() {
+      const id = nextMedia++;
+      activeMediaBindings.add(id);
+      const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
+      return { id, picture };
+    },
+    update() {
+      return true;
+    },
+    unbind(id) {
+      return activeMediaBindings.delete(id);
+    },
+  };
+
+  const interactions = new InteractionRegistry();
+  return {
+    mock,
+    root,
+    interactions,
+    a11yNodes,
+    activeScrolls,
+    activeSprings,
+    activeElastics,
+    activeMediaBindings,
+    findA11y(predicate) {
+      const out: NodeHandle[] = [];
+      for (const [node, spec] of a11yNodes.entries()) {
+        if (mock.core.engine.containsNode(node) && predicate(spec)) out.push(node);
+      }
+      return out;
+    },
+    clickNode(node) {
+      interactions.dispatchClick(node);
+      flushAll();
+    },
+    cleanup() {
+      resetA11yRegistry();
+      resetMockTweens();
+      clearPrimaryScrolls();
+      clearScrollOffsetObservers();
+      setTestUiIntentSink(null);
+      g.__lim_core = undefined;
+      g.__lim_host_io = undefined;
+      g.__lim_a11y = undefined;
+      g.__lim_scroll = undefined;
+      g.__lim_motion = undefined;
+      g.__lim_media_image = undefined;
+    },
+  };
+}
+
+let activeApp: MountedLimApp | null = null;
+let activeHarness: Harness | null = null;
+
+afterEach(() => {
+  if (activeApp !== null) {
+    activeApp.unmount();
+    flushAll();
+    flushDeferredDisposals();
+    activeApp = null;
+  }
+  activeHarness?.cleanup();
+  activeHarness = null;
+});
+
+describe('LiveStore', () => {
+  test('enforces 1-40 Unicode danmaku limit, handles TOO_LONG, and resets atomically', () => {
+    const intents: UiIntent[] = [];
+    let forceTooLong = false;
+    const store = createLiveStore({
+      emitIntent(intent) {
+        intents.push(intent);
+        return forceTooLong
+          ? { ok: false, code: 'TOO_LONG', field: 'msg', maxChars: UI_INTENT_LIMITS.liveDanmaku }
+          : { ok: true };
+      },
+    });
+
+    store.sync(makeProjection({ mode: 'room', room: makeRoomDetail() }));
+    store.setChatDraft('   ');
+    expect(store.sendDanmaku()).toEqual({ ok: false, code: 'EMPTY' });
+    expect(intents.length).toBe(0);
+
+    store.setChatDraft('🎵'.repeat(41));
+    expect(store.chatDraftError()).not.toBeNull();
+    expect(store.sendDanmaku()).toEqual({
+      ok: false,
+      code: 'TOO_LONG',
+      field: 'msg',
+      maxChars: 40,
+    });
+    expect(intents.length).toBe(0);
+
+    const exact40 = '🎵'.repeat(40);
+    store.setChatDraft(exact40);
+    expect(store.sendDanmaku()).toEqual({ ok: true });
+    expect(intents[0]).toEqual({ kind: 'liveAction', op: 'sendDanmaku', msg: exact40 });
+    expect(store.chatDraft()).toBe('');
+
+    forceTooLong = true;
+    store.setChatDraft('host-rejected');
+    expect(store.sendDanmaku()).toEqual({
+      ok: false,
+      code: 'TOO_LONG',
+      field: 'msg',
+      maxChars: 40,
+    });
+    expect(store.chatDraft()).toBe('host-rejected');
+    expect(store.chatDraftError()).not.toBeNull();
+
+    store.setAutoScroll(false);
+    const base = makeRoomDetail();
+    store.sync(
+      makeProjection({
+        mode: 'room',
+        room: makeRoomDetail({ messages: [...base.messages, makeMessage(3), makeMessage(4)] }),
+      }),
+    );
+    expect(store.unreadCount()).toBe(2);
+    store.jumpToBottom();
+    expect(store.autoScroll()).toBe(true);
+    expect(store.unreadCount()).toBe(0);
+
+    store.setChatDraft('draft');
+    store.setExpandedParentId('2');
+    store.reset();
+    expect(store.projection()).toBeNull();
+    expect(store.loadFailure()).toBeNull();
+    expect(store.chatDraft()).toBe('');
+    expect(store.chatDraftError()).toBeNull();
+    expect(store.autoScroll()).toBe(true);
+    expect(store.unreadCount()).toBe(0);
+    expect(store.expandedParentId()).toBe('');
+  });
+
+  test('guards loadMore deduplication, offline/sending/guest danmaku, and intents', () => {
+    const intents: UiIntent[] = [];
+    const store = createLiveStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+    });
+
+    store.sync(makeProjection({ mode: 'directory', directory: makeDirectory({ hasMore: true }) }));
+    store.loadMore();
+    store.loadMore();
+    expect(intents).toEqual([{ kind: 'liveAction', op: 'loadMore' }]);
+
+    store.selectTab('followed');
+    store.selectArea('2', '86');
+    store.openRoom('7734200');
+    store.openAuthor('42001');
+    store.selectQuality(10000);
+    store.selectLine(1);
+    store.toggleDanmaku();
+    expect(intents.slice(1)).toEqual([
+      { kind: 'liveAction', op: 'selectTab', tab: 'followed' },
+      { kind: 'liveAction', op: 'selectArea', parentAreaId: '2', areaId: '86' },
+      { kind: 'liveAction', op: 'openRoom', roomId: 7734200 },
+      { kind: 'liveAction', op: 'openAuthor', mid: '42001' },
+      { kind: 'liveAction', op: 'selectQuality', quality: 10000 },
+      { kind: 'liveAction', op: 'selectLine', index: 1 },
+      { kind: 'liveAction', op: 'toggleDanmaku' },
+    ]);
+
+    store.sync(makeProjection({ mode: 'room', room: makeRoomDetail({ isLive: false }) }));
+    expect(store.sendDanmaku('hello')).toEqual({ ok: false, code: 'OFFLINE' });
+    store.sync(makeProjection({ mode: 'room', room: makeRoomDetail({ sending: true }) }));
+    expect(store.sendDanmaku('hello')).toEqual({ ok: false, code: 'SENDING' });
+    store.sync(makeProjection({ mode: 'room', room: makeRoomDetail({ authenticated: false }) }));
+    expect(store.sendDanmaku('hello')).toEqual({ ok: false, code: 'UNAUTHENTICATED' });
+    expect(intents[intents.length - 1]).toEqual({ kind: 'liveAction', op: 'goLogin' });
+  });
+});
+
+describe('Live directory & responsive geometry', () => {
+  test('formats Chinese online counts and computes grid/room responsive layouts', () => {
+    expect(formatLiveOnlineCompact(520)).toBe('520');
+    expect(formatLiveOnlineCompact(12500)).toBe('1.3万');
+    expect(formatLiveOnline(12000)).toBe('1.2万人气');
+    expect(computeLiveRoomCardHeight(260)).toBeGreaterThanOrEqual(44);
+    expect(resolveSuperChatAccent({ color: '', price: 1200 })).toBe('#e53935');
+    expect(resolveSuperChatAccent({ color: '#123456', price: 30 })).toBe('#123456');
+
+    expect(computeLiveGridMetrics(1280, 1200).columns).toBe(4);
+    expect(computeLiveGridMetrics(600, 568).columns).toBe(2);
+
+    expect(computeLiveRoomLayout(1000, 700, 24, false)).toMatchObject({
+      mode: 'wide',
+      chatWidth: 368,
+      stageHeight: 676,
+    });
+    expect(computeLiveRoomLayout(1440, 900, 0, false)).toMatchObject({
+      mode: 'wide',
+      chatWidth: 416,
+      stageHeight: 900,
+    });
+    expect(computeLiveRoomLayout(400, 800, 40, false).stageHeight).toBeCloseTo(225, 1);
+    expect(computeLiveRoomLayout(700, 500, 0, false).stageHeight).toBe(260);
+    expect(computeLiveRoomLayout(1280, 720, 40, true)).toMatchObject({
+      mode: 'fullscreen',
+      stageWidth: 1280,
+      stageHeight: 720,
+      chatWidth: 0,
+    });
+  });
+
+  test('renders directory tabs, area/sub-area chips, guest login gate, and RetryState', () => {
+    const h = setupHarness(1280, 800);
+    activeHarness = h;
+    const intents: UiIntent[] = [];
+    const store = createLiveStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+    });
+    const controls = createPlayerControlsStore();
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+
+    const addr = signal<LivePageAddress>(
+      makeAddress(
+        makeProjection({
+          mode: 'directory',
+          directory: makeDirectory({ selectedParentId: '2', selectedAreaId: '0' }),
+        }),
+      ),
+    );
+    let mountedPage: ReturnType<typeof mountLivePage> | null = null;
+    activeApp = mountLimApp(
+      (scope) => {
+        mountedPage = mountLivePage(scope, {
+          address: addr,
+          dark: () => false,
+          reduced: () => true,
+          interactions: h.interactions,
+          stores: { live: store, playerControls: controls, overlay },
+        });
+        return mountedPage.node;
+      },
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    expect(getPrimaryScrollId()).not.toBeNull();
+    const subChips = h.findA11y((s) => s.role === A11yRole.Button && s.label === '英雄联盟');
+    expect(subChips.length).toBe(1);
+    h.clickNode(subChips[0]!);
+    expect(intents[intents.length - 1]).toEqual({
+      kind: 'liveAction',
+      op: 'selectArea',
+      parentAreaId: '2',
+      areaId: '86',
+    });
+
+    const followedTab = h.findA11y((s) => s.role === A11yRole.Tab && s.label === '我的关注');
+    expect(followedTab.length).toBe(1);
+    h.clickNode(followedTab[0]!);
+    expect(intents[intents.length - 1]).toEqual({
+      kind: 'liveAction',
+      op: 'selectTab',
+      tab: 'followed',
+    });
+
+    const roomCards = h.findA11y(
+      (s) => s.role === A11yRole.Button && s.label?.includes('深夜电台直播 1') === true,
+    );
+    expect(roomCards.length).toBe(1);
+    h.clickNode(roomCards[0]!);
+    expect(intents[intents.length - 1]).toEqual({
+      kind: 'liveAction',
+      op: 'openRoom',
+      roomId: 100001,
+    });
+
+    const guestAddr = makeAddress(
+      makeProjection({
+        mode: 'directory',
+        directory: makeDirectory({ tab: 'followed', authenticated: false, rooms: [] }),
+      }),
+    );
+    addr(guestAddr);
+    mountedPage!.sync(guestAddr);
+    flushAll();
+    const loginBtns = h.findA11y((s) => s.role === A11yRole.Button && s.label === '去登录');
+    expect(loginBtns.length).toBe(1);
+    h.clickNode(loginBtns[0]!);
+    expect(intents[intents.length - 1]).toEqual({ kind: 'liveAction', op: 'goLogin' });
+
+    const failedAddr = makeAddress(
+      makeProjection({ mode: 'directory', directory: makeDirectory({ rooms: [] }) }),
+      1280,
+      800,
+      { phase: 'initial', message: '网络异常', retryable: true },
+    );
+    addr(failedAddr);
+    mountedPage!.sync(failedAddr);
+    flushAll();
+    const retryBtns = h.findA11y((s) => s.role === A11yRole.Button && s.label === '重试');
+    expect(retryBtns.length).toBe(1);
+    h.clickNode(retryBtns[0]!);
+    expect(intents[intents.length - 1]).toEqual({ kind: 'retry', phase: 'initial' });
+  });
+});
+
+describe('Live room & real-time chat panel', () => {
+  test('handles smart auto-scroll, unread pill, follow confirmation, offline, fullscreen, and zero-leak dispose', () => {
+    const h = setupHarness(1280, 800);
+    activeHarness = h;
+    const intents: UiIntent[] = [];
+    const store = createLiveStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+    });
+    const controls = createPlayerControlsStore();
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+
+    const initialMessages = Array.from({ length: 30 }, (_, i) => makeMessage(i + 1));
+    store.sync(
+      makeProjection({
+        mode: 'room',
+        room: makeRoomDetail({ isFollowed: true, messages: initialMessages }),
+      }),
+    );
+
+    let chatCtrl: VirtualListController | null = null;
+    let inputCtrl: TextInputInstance | null = null;
+    const widthSig = signal(1280);
+    const heightSig = signal(800);
+
+    activeApp = mountLimApp(
+      (scope) =>
+        LiveView(scope, {
+          width: widthSig,
+          height: heightSig,
+          viewportHeight: heightSig,
+          frame: () => makeFrame(widthSig(), heightSig()),
+          safeTop: () => 0,
+          safeRight: () => 0,
+          safeBottom: () => 0,
+          safeLeft: () => 0,
+          dark: () => false,
+          reduced: () => true,
+          interactions: h.interactions,
+          store,
+          controls,
+          overlay,
+          onChatListController: (ctrl) => {
+            chatCtrl = ctrl;
+          },
+          onChatInputController: (ctrl) => {
+            inputCtrl = ctrl;
+          },
+        }),
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    expect(chatCtrl).not.toBeNull();
+    expect(inputCtrl).not.toBeNull();
+    expect(store.autoScroll()).toBe(true);
+
+    chatCtrl!.syncScrollOffset(0);
+    flushAll();
+    expect(store.autoScroll()).toBe(false);
+
+    store.sync(
+      makeProjection({
+        mode: 'room',
+        room: makeRoomDetail({
+          isFollowed: true,
+          messages: [...initialMessages, makeMessage(31), makeMessage(32)],
+        }),
+      }),
+    );
+    flushAll();
+    expect(store.unreadCount()).toBe(2);
+    const jumpBtns = h.findA11y(
+      (s) => s.role === A11yRole.Button && s.label === '回到底部（2 条新消息）',
+    );
+    expect(jumpBtns.length).toBe(1);
+    h.clickNode(jumpBtns[0]!);
+    expect(store.autoScroll()).toBe(true);
+    expect(store.unreadCount()).toBe(0);
+
+    // Send danmaku via button when draft is populated
+    store.setChatDraft('现场太棒了');
+    flushAll();
+    const sendBtns = h.findA11y((s) => s.role === A11yRole.Button && s.label === '发送');
+    expect(sendBtns.length).toBe(1);
+    h.clickNode(sendBtns[0]!);
+    expect(intents).toContainEqual({ kind: 'liveAction', op: 'sendDanmaku', msg: '现场太棒了' });
+
+    const unfollowBtns = h.findA11y((s) => s.role === A11yRole.Button && s.label === '已关注');
+    expect(unfollowBtns.length).toBe(1);
+    h.clickNode(unfollowBtns[0]!);
+    expect(overlay.activeKind()).toBe('confirm');
+    overlay.confirmActive();
+    expect(intents).toContainEqual({
+      kind: 'liveAction',
+      op: 'followAnchor',
+      mid: '42001',
+      follow: false,
+    });
+
+    store.sync(makeProjection({ mode: 'room', room: makeRoomDetail({ isLive: false }) }));
+    flushAll();
+    const authorBtns = h.findA11y((s) => s.role === A11yRole.Button && s.label === '前往主播空间');
+    expect(authorBtns.length).toBe(1);
+    h.clickNode(authorBtns[0]!);
+    expect(intents).toContainEqual({ kind: 'liveAction', op: 'openAuthor', mid: '42001' });
+
+    store.sync(
+      makeProjection({ mode: 'room', fullscreen: true, room: makeRoomDetail({ isLive: true }) }),
+    );
+    flushAll();
+    expect(h.findA11y((s) => s.label === '发送直播弹幕').length).toBe(0);
+
+    widthSig(400);
+    store.sync(
+      makeProjection({ mode: 'room', fullscreen: false, room: makeRoomDetail({ isLive: true }) }),
+    );
+    flushAll();
+    expect(getPrimaryScrollId()).not.toBeNull();
+
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
+    flushDeferredDisposals();
+    expect(h.activeScrolls.size).toBe(0);
+    expect(h.activeSprings.size).toBe(0);
+    expect(h.activeElastics.size).toBe(0);
+    expect(h.activeMediaBindings.size).toBe(0);
+    expect(getPrimaryScrollId()).toBeNull();
+    expect(h.findA11y(() => true).length).toBe(0);
+  });
+
+  test('chat panel renders guest login prompt when unauthenticated', () => {
+    const h = setupHarness(416, 700);
+    activeHarness = h;
+    const intents: UiIntent[] = [];
+    const store = createLiveStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+    });
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const room = makeRoomDetail({ authenticated: false, messages: [] });
+    store.sync(makeProjection({ mode: 'room', room }));
+
+    activeApp = mountLimApp(
+      (scope) =>
+        LiveChatPanel(scope, {
+          room: () => store.room() ?? room,
+          width: () => 416,
+          height: () => 700,
+          safeBottom: () => 0,
+          primaryScroll: true,
+          palette: () => LIGHT_PALETTE,
+          interactions: h.interactions,
+          reduced: () => true,
+          store,
+          overlay,
+        }),
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    const loginBtn = h.findA11y((s) => s.role === A11yRole.Button && s.label === '去登录');
+    expect(loginBtn.length).toBe(1);
+    h.clickNode(loginBtn[0]!);
+    expect(intents).toContainEqual({ kind: 'liveAction', op: 'goLogin' });
+  });
+});

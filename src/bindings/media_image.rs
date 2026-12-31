@@ -264,6 +264,47 @@ impl MediaImageStore {
         self.bindings.clear();
     }
 
+    #[cfg(test)]
+    pub(crate) fn bind_loaded_for_test(
+        &mut self,
+        node: NodeId,
+        url: &str,
+        role: ImageRole,
+        slot: Slot<Option<sk::Image>>,
+        alpha: Slot<f32>,
+        tier: ImageTier,
+        stage: ImageStage,
+    ) {
+        let asset_key = self.register_asset(url);
+        let id = self.next_binding_id;
+        self.next_binding_id = self.next_binding_id.wrapping_add(1).max(1);
+        self.bindings.insert(
+            id,
+            MediaImageBinding {
+                node,
+                asset_key,
+                media_key: String::new(),
+                media_title: String::new(),
+                radius: 0.0,
+                role,
+                fit_contain: false,
+                slot,
+                alpha,
+                fade: ImageFade::default(),
+                tier,
+                loaded_tier: Some(tier),
+                last_eval_size: (1.0, 1.0),
+                last_eval_dpr: 1.0,
+                stage,
+                awaiting: false,
+                render_params: Rc::new(Cell::new(RenderParams {
+                    fit_contain: false,
+                    nearest_sampling: false,
+                })),
+            },
+        );
+    }
+
     /// Returns `true` if any active image binding has a running 160 ms fade-in.
     #[must_use]
     pub(crate) fn animating(&self) -> bool {

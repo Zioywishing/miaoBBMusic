@@ -187,8 +187,8 @@ export function toFollowingProjection(address: FollowingPageAddress): FollowingP
   return {
     frame: readFollowingFrame(address),
     authenticated: snap?.authenticated === true,
-    authKnown: snap?.community?.known === true,
-    loginPrompt: snap?.community?.prompt === true,
+    authKnown: snap !== undefined,
+    loginPrompt: snap !== undefined && snap.authenticated !== true,
     portalLoading: false,
     feedType,
     hostMid,
