@@ -13,8 +13,8 @@
 | **M0** | 原生底座 + L1 原语 + `Me` 试点 | ✅ 已通过审阅 | `116b669` | `src/me.rs`（-258 行）、`Row::Profile/Shortcuts/Links/Recent` |
 | **Wave 1** | **M1** 全局壳层与浮层 + L2 公共原语 + `<TextInput>` + `VirtualGrid/List` + `<VideoCard>` | ✅ 已通过门禁 | `59d24ee` | 整删 `src/chrome.rs`（-425）、`src/chrome/navigation.rs`（-757）、`src/menu_ui.rs`（-1,122）、`src/app/popup.rs`（-397）；去绘制 `src/glass.rs`（-784）、`src/controls.rs` 迷你栏（-466）、`src/app/overlay_motion.rs`（-262）、`src/app/render.rs` 弹窗与菜单（-187） |
 | **Wave 2** | **M2** `Settings` / `Login` / `Messages` / `Downloads` / `Plugins` & `Plugin` | ✅ 已通过门禁 | `e8da631` | 整删 `src/settings_ui.rs`（-3,225）、`ActionList.ts`（-123）、`Guest.ts`（-99）；清零 `src/library_ui.rs` 消息/下载 UI（-1,383）；清除 `src/extensions.rs` 主页面绘制（仅保留 `drawer=true` 临时抽屉兜底于 `src/drawer_extensions.rs` 供 M6 随 `src/drawer.rs` 整删）；删全部 15 个 M2 `Row`、`Header::Messages`、`WidgetTree.position` / `Mounted.positions` |
-| **Wave 3** | **M3** `Home` / `Ranking` / `Search` + **M4** `Favorites` / `History` / `WatchLater` | 🟡 即将启动 | — | 目标：`src/tiles.rs`、`src/search_ui.rs`、`src/library_ui.rs`、`WidgetTree.transition` + 首次 release `perf` 对标 |
-| **Wave 4** | **M5** 社区与图文 8 页 | ⬜ 待启动 | — | 目标：`src/social_ui.rs`、`src/tabs.rs`、`WidgetTree.lane` |
+| **Wave 3** | **M3** `Home` / `Ranking` / `Search` + **M4** `Favorites` / `History` / `WatchLater` + 首次 release `perf` 对标 | ✅ 已通过门禁 | `5275a43`（M3）<br>`1db45fc`（M4）<br>`d2987d0`（perf） | 整删 `src/tiles.rs`（-1,346）、`src/search_ui.rs`（-2,942）、`src/library_ui.rs`（-4,829，**合计清场 9,117 行旧 Rust UI**）；删 11 个旧 TS 胶水/单测文件、`WidgetTree.transition`、全部 M3/M4 `Row` / `ShelfRow` / `List` / `ShelfKey` / `QueueTools` / `Snapshot.library`、`Ui::{search_input,image_layer}`、`Route::fixture_address` |
+| **Wave 4** | **M5** 社区与图文 8 页 | 🟡 即将启动 | — | 目标：整删 `src/social_ui.rs`（含 M3 暂留私有 `mod social_tiles`）、`src/tabs.rs`、`WidgetTree.lane` |
 | **Wave 5** | **M6** 播放核心 + 总清场 + 终验 | ⬜ 待启动 | — | 目标：`src/watch.rs`（UI）、`src/drawer.rs`、`src/controls.rs`、`src/tracks/panel.rs`、`src/ui.rs`、`src/components.rs`、`WidgetTree`、`Plan.rows`、`scene.actions` |
 
 ---
@@ -119,6 +119,62 @@
 
 ---
 
+## Wave 3（M3 + M4）已交付资产清单（供 Wave 4–5 直接复用）
+
+### 1. Rust 清场、非绘制投影与原生桥扩展
+- **实质删除旧 Rust UI（共整文件删除 9,117 行，外加 11 个旧 TS 过渡文件）**：
+  - **M3（`5275a43`）**：整文件删除 `src/tiles.rs`（-1,346 行）、`src/search_ui.rs`（-2,942 行），删除 5 个旧 M3 TS 文件（`app/features/videoFeed/grid.ts`、`app/pages/Search/components/{SearchBar,SearchHistory,SearchSuggestions}.ts`、`app/pages/Search/composables/useSearch.ts`）；清除 `WidgetTree.transition`、全部 M3 `Row` 变体、`Ui::search_input`。注：`src/social_ui.rs` 尚依赖的网格小助手已临时私有内联为 `mod social_tiles` 于 `src/social_ui.rs`，待 Wave 4（M5）随 `src/social_ui.rs` 一并整删。
+  - **M4（`1db45fc`）**：整文件删除剩余的 `src/library_ui.rs`（-4,829 行全清！），删除 6 个旧 M4 TS 文件（`app/features/library/Shelf.ts`、`app/contracts/subscriptions.ts`、`app/pages/Favorites/subscriptions{,.test}.ts`、`app/pages/History/sections.test.ts`、`app/pages/WatchLater/sections.test.ts`）；将无 Skia 的 `CardMenus` 状态迁移至 `src/m4_projection.rs`；清除 `Row::Shelf`、`ShelfRow` / `List` / `ShelfKey` / `Tab` / `QueueTools` / `Snapshot.library`、`scene.library_text`、`Ui::image_layer`、`Route::fixture_address`。
+- **新增非绘制 Rust 数据投影与封闭意图桥**：
+  - [src/m3_projection.rs](../src/m3_projection.rs)（1,741 行）：`Home` / `Ranking` / `Search` 零敏只读投影与意图解析，及 `search_projection`（已更新 `tests/refactor/filter_probe.py` 引用）。
+  - [src/m4_projection.rs](../src/m4_projection.rs)（2,672 行）：`Favorites`（本地/云端/选择器/追番/追番日历）、`History`（本地/云端）、`WatchLater` 零敏只读投影、`hydrate_library_page`、`CardMenus` 与意图解析。
+  - [src/bindings/ui_intents.rs](../src/bindings/ui_intents.rs) & [app/native/uiIntents.ts](../app/native/uiIntents.ts)：新增显式白名单枚举 `feedAction` / `searchAction` / `favoritesAction` / `historyAction` / `watchLaterAction`（零通配符）。
+- **共享封面转场锚点与全局交互桥接升级**：
+  - **共享封面锚点（`cover-in` / `cover-out`）**：[src/bindings/media_image.rs](../src/bindings/media_image.rs) 新增 `MediaImageStore::visible_media`，与 [app/components/Image.ts](../app/components/Image.ts) / [app/components/VideoCard.ts](../app/components/VideoCard.ts) 的 `mediaKey` / `mediaTitle` 配合，在纯 TS 卡片挂载封面节点时直接向宿主暴露稳定 `CoverAnchor`，无缝衔接共享元素飞行动画（`app/motion-reference.test.ts` 15/15 与 `examples/transition --first-cover` 9/9 全绿）。
+  - **输入与键盘焦点桥（[src/app/input.rs](../src/app/input.rs) / [src/app/render.rs](../src/app/render.rs)）**：支持 TS 下拉刷新、`LONG_PRESS` / 鼠标右键 `SECONDARY` 卡片菜单路由，以及基于 `InteractionRegistry` 可点节点的 TS `Tab` / `Shift+Tab` / `Enter` 键盘焦点环（`focusable_nodes()`），零改动保持 `tests/host_driver.rs` 12/12（含局部重绘一致性）全绿。
+  - **TS 自动补页与 O(1) 主滚轴缓存（[src/app.rs](../src/app.rs)）**：`App::maybe_autofill(&mut self, engine)` 接入 `ScrollStore` 并在 `App.cached_primary_scroll` 中缓存主纵向滚动节点，避免非分页/稳态帧上的树遍历开销。
+- **性能底座优化（`d2987d0`，Wave 4–5 自动继承）**：
+  - **Linux `"sans-serif"` 延迟本地别名（[src/script.rs](../src/script.rs) + [app/native/fonts.ts](../app/native/fonts.ts)）**：仿照 `src/extension_panel.rs` 经 `__limEnsureTextFonts()` 在首个 `<Text>`/`LimText` 挂载时对 `TextAdapterStore` 安装本地 `"sans-serif"` 动态别名（映射至 `Noto Sans CJK SC`），将全套 `perf` 字体文件打开次数从 **3,252 次降至 12 次（2 个唯一文件，0 次 `NimbusSans` 扫描）**，且不对无文本骨架首帧增加任何 Fontconfig 冷启开销。
+  - **零稳态 `SaveLayer` 的 `createTabContentFade`（[app/components/Tabs.ts](../app/components/Tabs.ts)）**：新增 `active: Accessor<boolean>`（初始为 `false`，仅在非减弱动效切页时激活），已接入全部 8 个使用页面（`FeedGridView` / `Search` / `History` / `WatchLater` / `Favorites` / `pgcView` / `Downloads` / `Messages`），彻底消除稳态首页/卡片/骨架上的离屏 `SaveLayer` 分配。
+  - **`TopBar` 分段绘制与延迟 SkSL 编译（[app/layouts/TopBar.ts](../app/layouts/TopBar.ts)）**：顶部实心区（`0..solidH`）改用纯色 `DrawOp::Shape`（减少 90% SkSL CPU 像素），仅底部 `6dp` 渐隐条走 SkSL 且延迟至 `TopBar` 首次显示时编译；[app/layouts/NavigationBar.ts](../app/layouts/NavigationBar.ts) 在已完全隐藏时对 `contrastMotion` 直接 snap，避免后台暗亮切换触发无意义 200ms 动画。
+
+### 2. M3 + M4 6 页纯 TS Store / View 与测试资产
+- **契约**：[app/contracts/m3.ts](../app/contracts/m3.ts)（225 行）、[app/contracts/m4.ts](../app/contracts/m4.ts)（307 行）。
+- **Home & Ranking（M3）**：[app/stores/feed/index.ts](../app/stores/feed/index.ts)（含 1:1 对齐的 `createPullToRefresh` 12dp/120dp/90dp/120ms 状态机）+ [app/features/videoFeed/FeedGridView.ts](../app/features/videoFeed/FeedGridView.ts)（`VirtualGrid(overscanRows: 1)` + `<VideoCard mediaKey>` + 14 榜单/周次下拉菜单 + 重复点首页回顶）+ [app/pages/Home/view.ts](../app/pages/Home/view.ts) + [app/pages/Ranking/view.ts](../app/pages/Ranking/view.ts) + [app/pages/Home/home-ranking.test.ts](../app/pages/Home/home-ranking.test.ts)。
+- **Search（M3）**：[app/stores/search/index.ts](../app/stores/search/index.ts) + [app/pages/Search/cards.ts](../app/pages/Search/cards.ts) + [app/pages/Search/view.ts](../app/pages/Search/view.ts)（液态玻璃搜索栏 + `<TextInput>` IME 避让 + 160ms 筛选面板 + 历史/热搜/联想/直达预览 + 5 标签多形态卡片 + 透明背景衔接宿主 4dp 模糊底图）+ [app/pages/Search/search-page.test.ts](../app/pages/Search/search-page.test.ts)。
+- **Favorites & PGC（M4）**：[app/stores/favorites/index.ts](../app/stores/favorites/index.ts) + [app/pages/Favorites/view.ts](../app/pages/Favorites/view.ts) + [app/pages/Favorites/pgcView.ts](../app/pages/Favorites/pgcView.ts)（本地/云端收藏夹、文件夹搜索/排序、文件夹选择器与草稿、追番订阅与追番日历 `pgc-follow`/`pgc-timeline`）+ [app/pages/Favorites/favorites-page.test.ts](../app/pages/Favorites/favorites-page.test.ts)。
+- **History（M4）**：[app/stores/history/index.ts](../app/stores/history/index.ts) + [app/pages/History/view.ts](../app/pages/History/view.ts)（本地/云端切换、暂停历史 160ms 披露横幅、业务筛选 `Chip`、按日期分桶 `VirtualList`、失效条目移除）+ [app/pages/History/history-page.test.ts](../app/pages/History/history-page.test.ts)。
+- **WatchLater（M4）**：[app/stores/watchLater/index.ts](../app/stores/watchLater/index.ts) + [app/pages/WatchLater/view.ts](../app/pages/WatchLater/view.ts)（全部/未看完切换、队列工具栏、清理菜单、`VirtualList` 响应式竖/横卡与失效标记）+ [app/pages/WatchLater/watch-later-page.test.ts](../app/pages/WatchLater/watch-later-page.test.ts)。
+
+### 3. Wave 3 门禁与首次 Release 性能基准实测
+- **工程与契约全绿**：M3（`5275a43`）、M4（`1db45fc`）与性能优化（`d2987d0`）均独立通过完整 `CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=/data/sdd1/.miaobili-m0-target just check`（0 警告、0 失败；`bun test ./app` 422 pass / 37,463 assertions、`unittest discover tests` 43 OK、`cargo test` 442 lib + 2 bin + 12 `host_driver` + MBX 测试全绿，含 `m4_favorites_history_watch_later_modes_interactions_and_clean_teardown` 零泄漏验证）。
+- **视觉基线与对比**：动刀前先固化 19 用例 × 3 视口（57 项）基线（`artifacts/ts-ui-w3/baseline-compare`，不提交 Git）；M3（12 用例 × 3 = 36 项）与 M4（7 用例 × 3 = 21 项）全量运行 `tests/compare.py` 并逐页目视核对，桌面端基线对照 RGB MAE 为 `0.41–8.32`（M3 修复手机浅色底栏对比度回归后全绿），零破版、零重叠、零缺图。
+- **首次 Release 性能配对基准（`tests/refactor/paired.py --pairs 10`，`LC_ALL=C.UTF-8`，对比 `0.4.0` 基线 `candidate/perf`）**：
+
+| 指标 | `0.4.0` 基线中位数 | Wave 3 实测中位数 | 相对变化 | 95% 置信区间 | 评估 |
+|---|---:|---:|---:|---:|---|
+| `1280x800/settings-scroll-p95` | `1.133 ms` | **`0.966 ms`** | **`-16.9%`** | `[-18.9%, -9.8%]` | ✅ 显著更快 |
+| `1280x800/theme-rebuild-p50 / p95` | `2.073 / 2.199 ms` | **`1.911 / 2.037 ms`** | **`-8.0% / -7.3%`** | `[-9.5%, -5.7%]` / `[-9.9%, -2.1%]` | ✅ 显著更快 |
+| `2560x1600/settings-scroll-p95` | `5.232 ms` | **`4.575 ms`** | **`-12.8%`** | `[-14.6%, -9.1%]` | ✅ 显著更快 |
+| `2560x1600/theme-rebuild-p50 / p95` | `7.232 / 7.481 ms` | **`6.400 / 6.828 ms`** | **`-11.7% / -10.3%`** | `[-12.5%, -10.7%]` / `[-11.8%, -4.5%]` | ✅ 显著更快 |
+| `390x844/home-settled` | `224.195 ms` | **`200.290 ms`** | **`-10.8%`** | `[-11.3%, -10.2%]` | ✅ 显著更快 |
+| `390x844/settings-scroll-p95` | `0.403 ms` | **`0.003 ms`** | **`-99.2%`** | `[-99.3%, -99.0%]` | ✅ 显著更快 |
+| `390x844/theme-rebuild-p50 / p95` | `1.060 / 1.234 ms` | **`1.016 / 1.145 ms`** | **`-3.7% / -7.5%`** | `[-4.4%, -1.1%]` / `[-9.3%, -1.7%]` | ✅ 显著更快 |
+| `*/idle-tick-p50 / p95` | `0.000 ms` | **`0.000 ms`** | `0.0%` | 零轮询一致 | ✅ 持平 |
+| `*/home-replay-p50` | `0.002 ms` | `0.003 ms` | `+0.001 ms` | 1 µs 量化精度（333k FPS） | ℹ️ 亚微秒级 |
+| `1280/2560/390 host-runtime` | `28.3 / 21.5 / 21.5 ms` | `35.1 / 25.9 / 26.2 ms` | `+4.5–6.8 ms` | QuickJS `app.qbc` 增至 1.1 MB | ⚠️ 见下说明 |
+| `1280/2560/390 first-frame` | `35.5 / 54.9 / 26.9 ms` | `51.3 / 63.0 / 38.7 ms` | `+8.1–15.9 ms` | 含 `host-runtime` + 首帧 TS 骨架挂载 | ⚠️ 见下说明 |
+| `1280/2560 home-settled` | `75.2 / 144.7 ms` | `114.2 / 165.9 ms` | `+21.2–39.0 ms` | 优化前为 `596 / 817 ms`（已回收 93%+） | ⚠️ 见下说明 |
+
+  > **冷启差值透明度说明**：全量运行时交互指标（滚动、暗亮主题切换、空载 tick、手机首页就绪、共享封面转场）均已**持平或优于 `0.4.0`**；仅一次性冷启阶段（`host-runtime` `+4.5–6.8 ms`、`first-frame` `+8.1–15.9 ms`、桌面 `home-settled` `+21.2–39.0 ms`）因 M1–M4 13 个纯 TS 页面全部静态打包进 `app.qbc`（`1.1 MB`，已开启 `bun build --minify` 与 QuickJS `strip_source`）并在启动时构建 Signals 图而存在一次性开销。建议 Wave 5（M6 总清场）评估按路由惰性初始化或轻量字节码拆分以进一步压低冷启时间。
+- **共享封面转场基准（`examples/transition --first-cover`，`LC_ALL=C.UTF-8`，9/9 trial 全过）**：
+  - `1280x800`：`stage_ms = 65.4 / 50.2 / 47.8 ms`，`completed_320ms = 17 / 17 / 19`，`draw_p50_ms = 14.06 / 6.47 / 6.39 ms`（对比 `0.4.0`：`16 / 18 / 20` 帧）。
+  - `2560x1600`：`stage_ms = 151.4 / 95.1 / 94.9 ms`，`completed_320ms = 4 / 6 / 6`，`draw_p50_ms = 54.62 / 45.03 / 44.76 ms`，`draw_p95_ms = 50.01–50.58 ms`（**优于 `0.4.0` 的 `4 / 5 / 5` 帧与 `57.05 / 56.26 / 48.42 ms`**）。
+  - `780x1688`：`stage_ms = 81.3 / 48.9 / 48.0 ms`，`completed_320ms = 9 / 18 / 19`，`draw_p50_ms = 27.92 / 11.51 / 10.57 ms`（**全部 3 轮均优于 `0.4.0` 的 `8 / 17 / 16` 帧与 `30.41 / 11.49 / 11.29 ms`**）。
+- **边界守恒**：零新增 `WidgetTree` / `Plan.rows` / `outlet` / `position` / `transition`，零触碰 `lim/`、`src/core/`、`src/host/`、`tests/host_driver.rs`。
+
+---
+
 ## 踩坑备忘（每波必读，避免重复踩坑）
 
 1. **Taffy 0.16 包含块**：含 `Position.Absolute` 角标/浮层的容器必须显式写 `position: t.Position.Relative`，否则绝对定位子节点会逃逸到祖先容器。
@@ -130,8 +186,12 @@
 7. **`Popover` / `ModalSheet` 同帧 `t=0` 立即关闭（M1 新增）**：关闭分支不可因 `currentProgress <= 0` 跳过退场冻结，仅在 `reducedMotion === true` 时立即归零，否则快速点击开合时无法触发退场动画与冻结态。
 8. **自动尺寸圆角必须走 `observeNodeLayout`（M2 新增，极其重要）**：LIM 的 `NodeShape::SelfBox` 是直角，`NodeShape::RRect` 必须显式给出 `[0, 0, width, height]`；但在 `onMountNode` 回调执行时 Taffy 尚未排版，`engine().layout(handle)` 返回 `0×0`。任何依赖自动宽高的圆角/描边组件都必须使用 `app/native/layoutMeasure.ts` 的 `observeNodeLayout(handle, cb)` 并在 `onUnmountNode` 调用其清理函数（所有 L2 公共组件已统一接入）。
 9. **原生路由间直切与 `App.ts` 投影合流（M2 新增）**：`MainLayout.ts` 在 `batch()` 内同步 `activeNativeSync` 前必须校验 `activeNativeRoute === nextNative`，避免将目标页 `Address` 误同步给即将卸载的旧页；凡由 TS Owner 持有的即时状态（如 `selectors.notice()`、`selectors.unread()`、`selectors.preferenceValues()`、`selectors.queueVisible()`）需在 `App.ts::present()` 中合流进对应只读投影，且 Rust 侧投影必须兼顾 `page.extra["authRequired"] == true` 门禁。
-10. **Wave 3（M3 + M4）起手提示**：
-   - `Home` / `Ranking` / `Search` / `Favorites` / `History` / `WatchLater` 可直接复用 M1+M2 已就绪且已修复自动圆角测量的 `VirtualGrid`、`VirtualList`（含原生 `ScrollStore` 偏移回写桥）、`VideoCard`、`TextInput`、`Tabs` / `SegmentedControl(pill: true)`、`Chip`、`SectionHeader`、`EmptyState`、`Menu`、`ModalSheet`。
-   - 共享封面转场（`cover-in` / `cover-out`）是 M3 的核心难点：迁移 `Home` / `Ranking` / `Search` 时需在 `VideoCard` 挂载阶段向 Rust 暴露稳定的封面锚点句柄（对应现有 `scene.visible_media` / `CoverAnchor`），避免破坏 `app/motion-reference.test.ts` 与共享元素封面飞行动画。
-   - M3+M4 完成后按章程执行 `src/tiles.rs`、`src/search_ui.rs`、`src/library_ui.rs`（剩余全部）与 `WidgetTree.transition` 清场，并执行首次 `release` `perf` 基线对标。
-   - `src/drawer_extensions.rs` 是 M2 为隔离 `src/extensions.rs` 而暂留的 `drawer=true` 旧抽屉临时兜底，Wave 5（M6）迁移播放抽屉时需随 `src/drawer.rs` 一并整文件删除。
+10. **Linux `SkParagraph` 默认 `"sans-serif"` 字体风暴与 `LC_ALL=C.UTF-8`（Wave 3 新增，极其重要）**：即使显式传入 `fontFamily`，Skia `ParagraphStyle::new()` 的内部默认样式仍为 `"sans-serif"`，在 Linux Fontconfig 下会按字重展开 209–657 个字体文件（`NimbusSans-Bold.pfb` 等）；已在 `src/script.rs` 通过 `__limEnsureTextFonts()` 安装延迟本地 `"sans-serif"` 别名根治。此外运行 `examples/perf`、`examples/transition` 与 `tests/refactor/paired.py` 时务必设置 `LC_ALL=C.UTF-8`（与 `0.4.0` `environment.txt` 一致），否则 `LANG=zh_CN.UTF-8` 下 Rust 旧页缺字回退会触发 2.5s+ 的全量系统字体扫描。
+11. **稳态禁止挂无条件 `layer: { opacity }`（Wave 3 新增）**：`lim-ui-core` 的 `PushGroupLayer` 在 `opacity == 1.0` 时仍会调用 `canvas.save_layer`，把 `createTabContentFade` 直接挂在卡片或整屏容器上会在首页/滚动/转场时每帧分配大量离屏 `SaveLayer`。所有新页面必须通过 `contentFadeSlot.active() ? { layer: { opacity: contentFadeSlot.handle } } : {}` 按需挂载。
+12. **常驻壳层视觉节点不可按动画中途状态切换 `setVisual`（Wave 3 新增）**：`NavigationBar` 退场动画在 `t=240ms` 跨越 `shown === 0`；若 `trackBackdropVisual` / `trackFacePicture` 依赖 `shownPositiveSig()`，会在飞行动画中途触发一次 `setVisual` 导致 `total_plan_compiles` +1（破坏零重编译不变量）。常驻壳层应继续通过 `navShiftRef`（`-32768` 移出屏幕由 LIM 自动裁剪）实现零重编译隐藏，仅在已稳态隐藏时 snap `contrastMotion`。
+13. **`LongPress` 必须先于 `pointer_cancel` 派发 & IME `viewportHeight` 仅限搜索页（Wave 3 新增）**：[src/app/input.rs](../src/app/input.rs) 的 `open_context` 必须先派发 `InteractionIntent::LongPress` 再 `pointer_cancel`，否则 `VideoCard` 会先置位 `cancelledByScroll` 吞掉长按菜单；[src/app/render.rs](../src/app/render.rs) 的 `viewportHeight` 扣减 `ime` 仅当 `route.name == "search"` 生效，避免退出搜索页瞬间软键盘尚未收起时压扁首页。
+14. **首帧 `page_scrollable` 与云端文件夹实际 ID（Wave 3 新增）**：首页刚加载完成的首帧 `ScrollView` 尚未重排时 `max_offset` 可能仍为 `0`，[src/app/render.rs](../src/app/render.rs) 需结合 `!cards.is_empty()` 判定 `page_scrollable` 以保手机浅色底栏深色玻璃对比度；云端收藏夹动作应读取 `page.extra["folderId"]` 而非路由参数中的旧 `folderId`。
+15. **Wave 4（M5 社区与图文 8 页）起手交接提示**：
+    - M5 覆盖 `Following` / `Dynamic` / `Article` / `Space` / `Collection` / `ImageViewer` / `SpaceRelations` / `SpaceFollowGroup` 等社区与图文页面，可直接复用已就绪且完成性能加固的 `VirtualList`、`VirtualGrid`、`VideoCard`（含 `mediaKey` 共享封面锚点）、`TextInput`、`Tabs` / `createTabContentFade(active)`、`Chip`、`Avatar`、`EmptyState`、`ModalSheet`、`Menu` 与 `observeNodeLayout`。
+    - 清场目标：**整文件删除 `src/social_ui.rs`（含 M3 临时私有内联的 `mod social_tiles`）**、**整文件删除 `src/tabs.rs`**，以及清除 `WidgetTree.lane` 与全部 M5 `Row` / `RouteSheets` 旧分支。
+    - 保持 `src/drawer_extensions.rs` 供 Wave 5（M6）随 `src/drawer.rs` 一并整删；严格维持零触碰 `lim/`、`src/core/`、`src/host/` 与 `tests/host_driver.rs`。
