@@ -27,6 +27,7 @@ export interface FeedTabProjection {
 export interface FeedCardProjection {
   readonly index: number;
   readonly mediaKey: string;
+  readonly aid?: number | null | undefined;
   readonly coverAsset: string;
   readonly title: string;
   readonly author: string;

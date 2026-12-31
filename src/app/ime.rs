@@ -107,6 +107,7 @@ impl App {
             if target.search {
                 self.search_suggest_composing = false;
                 self.search_suggest_synced = false;
+                self.search_suggest_direct = false;
                 self.editor.composing = false;
                 self.editor.preedit.clear();
             }
@@ -136,6 +137,7 @@ impl App {
             self.cancel_suggestions();
             self.search_suggest_composing = false;
             self.search_suggest_synced = false;
+            self.search_suggest_direct = false;
             self.editor.active = false;
             self.editor.composing = false;
             self.editor.preedit.clear();
@@ -216,18 +218,24 @@ impl App {
         {
             return;
         }
+        let direct = crate::projections::search::is_jump(text);
+        let direct_changed = direct || self.search_suggest_direct;
         self.suggest_at = None;
         self.search_suggest_query.clear();
         self.search_suggest_query.push_str(text);
         self.search_suggest_composing = composing;
         self.search_suggest_synced = true;
+        self.search_suggest_direct = direct;
         self.program_event(json!({
             "type": "edit",
             "page": self.generation,
             "text": text,
             "composing": composing,
-            "direct": crate::projections::search::is_jump(text),
+            "direct": direct,
         }));
+        if direct_changed {
+            self.invalidate();
+        }
     }
 
     pub(super) fn notify_ts_search_text_change(
@@ -291,6 +299,7 @@ impl App {
         let Some(state) = state else {
             return;
         };
+        self.ts_input_text_cache = Some(state.text.clone());
         if target.connection_id.is_some()
             && self.host_io.is_ime_open()
             && self.host_io.active_ime_connection() == target.connection_id
@@ -604,6 +613,7 @@ impl App {
             let Some(state) = state else {
                 return;
             };
+            self.ts_input_text_cache = Some(state.text.clone());
             let prog_dirty = {
                 let mut bridge = self.scene.script.text_input_bridge().borrow_mut();
                 let _ = bridge.take_focus_changed();
@@ -671,12 +681,6 @@ impl App {
     pub(crate) fn input_connection(&mut self) -> Result<(u64, bool, bool)> {
         if let Some(target) = self.active_ts_text_target() {
             let config = Self::ts_ime_config(&target);
-            if let Some(conn) = target.connection_id
-                && self.host_io.active_ime_connection() == Some(conn)
-                && self.host_io.ime_session().config() == Some(&config)
-            {
-                return Ok((conn.0, target.search, target.multiline));
-            }
             let state = {
                 let bridge = self.scene.script.text_input_bridge().borrow();
                 let store = self.scene.script.text_input_store().borrow();
@@ -685,6 +689,12 @@ impl App {
                     .unwrap_or_else(|| ImeState::from_text_end(String::new()))
             };
             self.ts_input_text_cache = Some(state.text.clone());
+            if let Some(conn) = target.connection_id
+                && self.host_io.active_ime_connection() == Some(conn)
+                && self.host_io.ime_session().config() == Some(&config)
+            {
+                return Ok((conn.0, target.search, target.multiline));
+            }
             let conn = self.host_io.open_ime(config, state, None)?;
             {
                 let mut bridge = self.scene.script.text_input_bridge().borrow_mut();

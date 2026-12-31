@@ -158,7 +158,18 @@ export type CatalogPart =
   | { kind: 'heading'; label: string }
   | { kind: 'failure' | 'skeleton' | 'installed' }
   | { kind: 'empty'; label: string };
+export interface TileMenuFactsProjection {
+  readonly videoId: string;
+  readonly aid?: number | null | undefined;
+  readonly inWatchLater?: boolean | null | undefined;
+  readonly isAuthorBlocked?: boolean | null | undefined;
+  readonly cachedPresent?: boolean | null | undefined;
+  readonly cachedBlocked?: boolean | null | undefined;
+  readonly laterFailed?: boolean | undefined;
+  readonly blockFailed?: boolean | undefined;
+}
 export interface Snapshot {
+  tileMenuFacts?: TileMenuFactsProjection | null | undefined;
   me?: import('./me').MeProjection | null | undefined;
   settingsData?: import('./settings').SettingsProjection | null | undefined;
   loginData?: import('./account').LoginProjection | null | undefined;

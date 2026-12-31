@@ -266,7 +266,13 @@ impl App {
                     Ok(v) => v["error"].as_str().unwrap_or("无法读取插件状态").to_owned(),
                     Err(e) => e,
                 };
-                self.notify(public_error(&err));
+                let sanitized = public_error(&err);
+                self.notify(sanitized.clone());
+                if matches!(method, "state" | "refresh") {
+                    self.extensions.state["error"] = json!(sanitized);
+                    self.extensions.state["loading"] = json!(false);
+                    self.invalidate();
+                }
                 if matches!(method, "remove" | "rollback") {
                     self.ext_bridge.removal = None;
                 }

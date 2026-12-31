@@ -30,6 +30,7 @@ import {
   type LimHostIoGlobal,
 } from '@lim/signals-widgets';
 import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
+import { createTsOverlayStore } from '../../stores/overlay';
 import type {
   GlassSurfaceMode,
   TextInputInstance,
@@ -1093,17 +1094,19 @@ describe('SearchStore, TS formatting & layout math', () => {
 
   test('store covers all semantic actions and optimistic follow reconciliation + rollback', () => {
     const intents: UiIntent[] = [];
+    const overlay = createTsOverlayStore((intent) => intents.push(intent));
     const store = createSearchStore(
+      { emitIntent: (intent) => intents.push(intent), overlay, queueVisible: () => true },
       makeProjection({
         query: '初音',
         draft: '初音',
         activeTab: 'user',
         filterRows: makeUserFilters(),
         users: makeUsers(2),
+        videos: makeVideos(2),
         hasMore: true,
         history: ['旧词'],
       }),
-      (intent) => intents.push(intent),
     );
 
     expect(store.activeTab()).toBe('user');
@@ -1179,8 +1182,19 @@ describe('SearchStore, TS formatting & layout math', () => {
       { kind: 'searchAction', op: 'searchAsKeyword' },
       { kind: 'searchAction', op: 'openResult', index: 1 },
       { kind: 'searchAction', op: 'openResultAuthor', mid: '2000' },
-      { kind: 'searchAction', op: 'openResultMenu', index: 1, anchor: [10, 20, 100, 40] },
     ]);
+
+    // A4: openResultMenu on video tab opens pure-TS overlay menu and emits queryCardFacts
+    store.sync(
+      makeProjection({ query: '初音', draft: '初音', activeTab: 'video', videos: makeVideos(2) }),
+    );
+    intents.length = 0;
+    store.openResultMenu(1, [10, 20, 100, 40]);
+    expect(overlay.activeKind()).toBe('menu');
+    expect(intents.filter((i) => i.kind === 'searchAction')).toEqual([
+      { kind: 'searchAction', op: 'queryCardFacts', videoId: 'BV1test000001' },
+    ]);
+    overlay.dismiss(true);
   });
 
   test('handles long Chinese queries (120+ chars), clamps overlong inputs, and reconciles TOO_LONG without throwing', () => {
@@ -1826,7 +1840,9 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
     const width = signal(1440);
     const height = signal(900);
     const dark = signal(false);
+    const overlay = createTsOverlayStore((i) => h.intents.push(i));
     const store = createSearchStore(
+      { emitIntent: (i) => h.intents.push(i), overlay, queueVisible: () => true },
       makeProjection({
         query: '音乐',
         draft: '音乐',
@@ -1911,9 +1927,11 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
         secondary: true,
       }),
     ).toBe(true);
-    expect(h.intents.some((i) => i.kind === 'searchAction' && i.op === 'openResultMenu')).toBe(
+    expect(overlay.activeKind()).toBe('menu');
+    expect(h.intents.some((i) => i.kind === 'searchAction' && i.op === 'queryCardFacts')).toBe(
       true,
     );
+    overlay.dismiss(true);
 
     // Trigger end reached on VirtualGrid -> loadMore
     expect(videoCtrl).not.toBeNull();

@@ -36,7 +36,12 @@ import {
   type FavoritesActionIntent,
   type UiIntentEmitter,
 } from '../../native/uiIntents';
-import { openLibraryCardMenu } from '../../features/videoCard/libraryMenu';
+import {
+  canOpenLibraryAuthor,
+  confirmLibraryVideoRemove,
+  hasLibraryCardMenu,
+  openLibraryCardMenu,
+} from '../../features/videoCard/libraryMenu';
 import { clamp01, sanitizeCount, sanitizeNonNegative } from '../../utils/collections';
 import {
   formatDurationMs,
@@ -106,6 +111,8 @@ export interface FavoritesFolderCardItem {
 }
 
 export interface FavoritesVideoItem extends LibraryVideoItemProjection {
+  readonly canOpenAuthor: boolean;
+  readonly hasMenu: boolean;
   readonly durationText: string;
   readonly playCountText: string;
   readonly statusText: string;
@@ -536,6 +543,8 @@ export function formatFavoritesVideoItem(
 
   return {
     ...item,
+    canOpenAuthor: canOpenLibraryAuthor(item, scope),
+    hasMenu: hasLibraryCardMenu(item),
     durationText,
     playCountText,
     statusText: '',
@@ -682,7 +691,6 @@ function sameVideo(a: LibraryVideoItemProjection, b: LibraryVideoItemProjection)
     a.title === b.title &&
     a.author === b.author &&
     a.authorId === b.authorId &&
-    a.canOpenAuthor === b.canOpenAuthor &&
     a.durationMs === b.durationMs &&
     a.positionMs === b.positionMs &&
     a.playCount === b.playCount &&
@@ -697,7 +705,6 @@ function sameVideo(a: LibraryVideoItemProjection, b: LibraryVideoItemProjection)
     a.canOpen === b.canOpen &&
     a.canPlay === b.canPlay &&
     a.canOrganize === b.canOrganize &&
-    a.hasMenu === b.hasMenu &&
     a.canRemove === b.canRemove
   );
 }
@@ -1956,7 +1963,9 @@ export function createFavoritesStore(
     if (overlay === undefined) return;
     const parentId = typeof parentIdOrAnchor === 'string' ? parentIdOrAnchor.trim() : undefined;
     const anchor: AnchorBoxTuple | undefined =
-      typeof parentIdOrAnchor === 'string' ? maybeAnchor : parentIdOrAnchor;
+      parentIdOrAnchor !== undefined && typeof parentIdOrAnchor !== 'string'
+        ? parentIdOrAnchor
+        : maybeAnchor;
 
     if (scope === 'local') {
       const hasParent = parentId !== undefined && parentId.length > 0;
@@ -2089,16 +2098,23 @@ export function createFavoritesStore(
     emitFavorites({ kind: 'favoritesAction', op: 'openVideo', id: video.id });
   }
 
+  function emitRemoveVideo(id: string): void {
+    emitFavorites({
+      kind: 'favoritesAction',
+      op: 'removeVideo',
+      id,
+    });
+  }
+
   function removeVideo(id: string): void {
     if (untrack(pendingSig)) return;
     const video = findActiveVideoById(id);
     if (video === undefined || !video.canRemove) {
       return;
     }
-    emitFavorites({
-      kind: 'favoritesAction',
-      op: 'removeVideo',
-      id: video.id,
+    const source = untrack(modeSig) === 'cloud' ? 'cloud' : 'local';
+    confirmLibraryVideoRemove(overlay, source, 'folder', () => {
+      emitRemoveVideo(video.id);
     });
   }
 
@@ -2140,7 +2156,7 @@ export function createFavoritesStore(
         emitFavorites({ kind: 'favoritesAction', op: 'organizeVideo', id: video.id, mode });
       },
       onRemove: () => {
-        removeVideo(video.id);
+        emitRemoveVideo(video.id);
       },
     });
   }

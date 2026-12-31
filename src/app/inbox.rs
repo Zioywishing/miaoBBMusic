@@ -120,6 +120,8 @@ impl App {
         self.search_suggest_query.clear();
         self.search_suggest_composing = false;
         self.search_suggest_synced = false;
+        self.search_suggest_direct = false;
+        self.tile_menu_facts = None;
         self.drain_effects();
         self.read_at = crate::motion::now();
     }

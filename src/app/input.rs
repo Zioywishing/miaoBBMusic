@@ -301,6 +301,7 @@ impl App {
         self.search_suggest_query.clear();
         self.search_suggest_composing = false;
         self.search_suggest_synced = false;
+        self.search_suggest_direct = false;
         self.program_event(json!({"type":"blur"}));
     }
     pub(super) fn close_input_session(&mut self) {
@@ -399,9 +400,23 @@ impl App {
                 }
                 UiIntent::ExtensionAction(ref op) => self.extensions.resolve_intent(op),
                 UiIntent::FeedAction(ref op) => {
+                    if let crate::bindings::ui_intents::FeedActionOp::CardMenu(
+                        crate::bindings::ui_intents::CardMenuOp::QueryFacts { video_id },
+                    ) = op
+                    {
+                        self.query_card_menu_facts(video_id);
+                        continue;
+                    }
                     crate::projections::feed::resolve_feed_action(op, &self.screen.page)
                 }
                 UiIntent::SearchAction(ref op) => {
+                    if let crate::bindings::ui_intents::SearchActionOp::CardMenu(
+                        crate::bindings::ui_intents::CardMenuOp::QueryFacts { video_id },
+                    ) = op
+                    {
+                        self.query_card_menu_facts(video_id);
+                        continue;
+                    }
                     use crate::projections::search::SearchResolution;
                     let program = self.scene.script.program();
                     let route = self.search_projection(self.screen.route.clone());
@@ -1330,8 +1345,32 @@ impl App {
         }
     }
 
+    fn query_card_menu_facts(&mut self, video_id: &str) {
+        let Some(mut item) =
+            crate::projections::feed::card_menu_item_payload(&self.screen.page, video_id)
+        else {
+            return;
+        };
+        item["auth"] = self.auth.clone();
+        let cached = crate::tile_menu::cached_facts(&self.host, &item);
+        self.tile_menu_facts = Some((self.generation, cached));
+        self.invalidate();
+        let (tx, host, id, auth) = (
+            self.tx.clone(),
+            self.host.clone(),
+            self.generation,
+            self.auth.clone(),
+        );
+        self.runtime.spawn(async move {
+            let state = crate::tile_menu::state(&host, &item).await;
+            if !state.is_null() {
+                let _ = tx.send(Event::TileFacts(id, auth, state));
+            }
+        });
+    }
+
     fn menu_key(&mut self, engine: &mut UiEngine, key: Key) -> bool {
-        let is_menu = matches!(self.modal, Some(Modal::Menu(..)))
+        let is_menu = (matches!(self.modal, Some(Modal::Menu(..))) && !self.editor.active)
             || self.scene.script.ts_overlay_kind() == Some(crate::script::TsOverlayKind::Menu);
         if !is_menu {
             return false;
@@ -1380,7 +1419,7 @@ impl App {
             if self.menu_key(engine, key) {
                 return true;
             }
-            if (matches!(self.modal, Some(Modal::Menu(..)))
+            if ((matches!(self.modal, Some(Modal::Menu(..))) && !self.editor.active)
                 || self.scene.script.ts_overlay_kind()
                     == Some(crate::script::TsOverlayKind::Menu))
                 && matches!(

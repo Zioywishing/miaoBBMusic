@@ -70,6 +70,7 @@ pub(super) enum Event {
     Mutated(u64, u64, &'static str, crate::model::Result<String>),
     Scenes(u64, u64, u64, &'static str, crate::model::Result<Value>),
     Tile(u64, u64, Value, Value),
+    TileFacts(u64, Value, Value),
     LaterButton(u64, u64, Value, usize, Value),
     DownloadOptions(u64, crate::model::Result<Value>),
     Snapshot(u64, Value, Value),
@@ -689,6 +690,19 @@ impl App {
                     self.invalidate();
                 }
             }
+            Event::TileFacts(id, auth, state) if id == self.generation && auth == self.auth => {
+                let later_failed = state["laterFailed"] == true;
+                let block_failed = state["blockFailed"] == true;
+                if later_failed && block_failed {
+                    self.notify("稍后再看和屏蔽状态暂不可用");
+                } else if later_failed {
+                    self.notify("稍后再看状态暂不可用");
+                } else if block_failed {
+                    self.notify("屏蔽状态暂不可用");
+                }
+                self.tile_menu_facts = Some((id, state));
+                self.invalidate();
+            }
             Event::Tile(id, menu_id, item, state)
                 if id == self.generation
                     && menu_id == self.menu_id
@@ -934,6 +948,7 @@ impl App {
         }
         self.following.transition.stop();
         self.search_flight = None;
+        self.tile_menu_facts = None;
         let interrupted = self.previous.is_some()
             || self.media.transition.is_some()
             || self
@@ -1404,6 +1419,24 @@ impl App {
                 "retryable": true,
             }));
         }
+        if matches!(self.screen.route.name, "plugins" | "plugin")
+            && let Some(message) = self.extensions.state["error"]
+                .as_str()
+                .filter(|m| !m.trim().is_empty())
+        {
+            let phase = if self.extensions.items().is_empty()
+                && self.extensions.state["scanned"] != true
+            {
+                LoadFailurePhase::Initial
+            } else {
+                LoadFailurePhase::Refresh
+            };
+            return Some(json!({
+                "phase": phase,
+                "message": message,
+                "retryable": true,
+            }));
+        }
         None
     }
 
@@ -1428,7 +1461,14 @@ impl App {
         self.error = None;
         self.error_phase = None;
         self.retry = None;
-        if matches!(self.screen.route.name, "plugins" | "plugin") {
+        if self.screen.route.name == "plugins" {
+            self.extensions.state["error"] = Value::Null;
+            self.extension_request("refresh", &json!({}));
+            self.invalidate();
+            return;
+        }
+        if self.screen.route.name == "plugin" {
+            self.extensions.state["error"] = Value::Null;
             self.extensions_changed();
             self.invalidate();
             return;
@@ -1615,7 +1655,9 @@ impl App {
             None|Some(commands::Dismiss::Keep)=>return,
             Some(commands::Dismiss::Modal)=>{}
         }
-        self.detach_ts_text_input();
+        if self.scene.script.ts_overlay_kind() != Some(crate::script::TsOverlayKind::Input) {
+            self.detach_ts_text_input();
+        }
         self.close_input_session();
         self.close_modal(true);
         self.editor = Editor::from_route(&self.screen.route);

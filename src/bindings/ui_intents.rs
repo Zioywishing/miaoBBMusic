@@ -153,10 +153,21 @@ pub(crate) enum ExtensionActionOp {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub(crate) enum CardMenuOp {
+    QueryFacts { video_id: String },
+    QueueNext { video_id: String },
+    Enqueue { video_id: String },
+    AddWatchLater { video_id: String, aid: Option<u64> },
+    RemoveWatchLater { video_id: String, aid: Option<u64> },
+    BlockAuthor { video_id: String },
+    UnblockAuthor { video_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum FeedActionOp {
     OpenVideo { index: usize },
     OpenAuthor { mid: String },
-    OpenTileMenu { index: usize, anchor: [f32; 4] },
+    CardMenu(CardMenuOp),
     SelectCategory { category: String },
     SelectBoard { board: String },
     SelectWeeklyIssue { weekly_number: u32, weekly_name: String },
@@ -180,7 +191,7 @@ pub(crate) enum SearchActionOp {
     SearchAsKeyword,
     OpenResult { index: usize },
     OpenResultAuthor { mid: String },
-    OpenResultMenu { index: usize, anchor: [f32; 4] },
+    CardMenu(CardMenuOp),
     ToggleFollowUser { index: usize, mid: String, follow: bool },
     LoadMore,
 }
@@ -424,6 +435,7 @@ fn allowed_command(command: &str) -> Option<&'static str> {
         "history.articleNotice" => Some("history.articleNotice"),
         "ui.dismiss" => Some("ui.dismiss"),
         "ui.dismissSessionExpired" => Some("ui.dismissSessionExpired"),
+        "ui.loginHint" => Some("ui.loginHint"),
         "ui.update.check" => Some("ui.update.check"),
         "ui.update.start" => Some("ui.update.start"),
         "ui.update.cancel" => Some("ui.update.cancel"),
@@ -806,36 +818,6 @@ fn req_unit_f32(obj: &Object<'_>, field: &str) -> Result<f32, String> {
     Ok(num as f32)
 }
 
-fn parse_anchor_tuple(val: &JsValue<'_>, field: &str) -> Result<[f32; 4], String> {
-    let Some(arr) = val.as_array() else {
-        return Err(format!(
-            "TypeMismatch: '{field}' must be a 4-number tuple, got {:?}",
-            val.type_of()
-        ));
-    };
-    if arr.len() != 4 {
-        return Err(format!("InvalidParams: '{field}' must have 4 elements"));
-    }
-    let mut out = [0.0_f32; 4];
-    for (idx, slot) in out.iter_mut().enumerate() {
-        let item: JsValue<'_> = arr.get(idx).map_err(|e| format!("JsError: {e}"))?;
-        let num = item
-            .as_float()
-            .or_else(|| item.as_int().map(f64::from))
-            .ok_or_else(|| {
-                format!(
-                    "TypeMismatch: '{field}[{idx}]' must be a number, got {:?}",
-                    item.type_of()
-                )
-            })?;
-        if !num.is_finite() || num.abs() > 100_000.0 {
-            return Err(format!("InvalidParams: '{field}[{idx}]' out of range"));
-        }
-        *slot = num as f32;
-    }
-    Ok(out)
-}
-
 fn req_token_str(obj: &Object<'_>, field: &str, max_bytes: usize) -> Result<String, String> {
     let text = req_nonempty_str(obj, field, max_bytes)?;
     if !text
@@ -969,8 +951,75 @@ fn parse_route_params(val: &JsValue<'_>) -> Result<JsonValue, String> {
     Ok(JsonValue::Object(map))
 }
 
+fn parse_card_menu_op(
+    obj: &Object<'_>,
+    scope_name: &str,
+    op: &str,
+) -> Option<Result<CardMenuOp, ParseError>> {
+    let parse_aid = |obj: &Object<'_>| -> Result<Option<u64>, ParseError> {
+        let val: JsValue<'_> = obj.get("aid").map_err(|e| format!("JsError: {e}"))?;
+        if val.is_undefined() || val.is_null() {
+            return Ok(None);
+        }
+        parse_nonneg_u64(&val, "aid", u64::MAX)
+            .map(|n| (n > 0).then_some(n))
+            .map_err(Into::into)
+    };
+    let res = match op {
+        "queryCardFacts" => (|| {
+            check_allowed_keys(obj, scope_name, &["kind", "op", "videoId"])?;
+            Ok(CardMenuOp::QueryFacts {
+                video_id: req_nonempty_str(obj, "videoId", 128)?,
+            })
+        })(),
+        "queueNext" => (|| {
+            check_allowed_keys(obj, scope_name, &["kind", "op", "videoId"])?;
+            Ok(CardMenuOp::QueueNext {
+                video_id: req_nonempty_str(obj, "videoId", 128)?,
+            })
+        })(),
+        "enqueue" => (|| {
+            check_allowed_keys(obj, scope_name, &["kind", "op", "videoId"])?;
+            Ok(CardMenuOp::Enqueue {
+                video_id: req_nonempty_str(obj, "videoId", 128)?,
+            })
+        })(),
+        "addWatchLater" => (|| {
+            check_allowed_keys(obj, scope_name, &["kind", "op", "videoId", "aid"])?;
+            Ok(CardMenuOp::AddWatchLater {
+                video_id: req_nonempty_str(obj, "videoId", 128)?,
+                aid: parse_aid(obj)?,
+            })
+        })(),
+        "removeWatchLater" => (|| {
+            check_allowed_keys(obj, scope_name, &["kind", "op", "videoId", "aid"])?;
+            Ok(CardMenuOp::RemoveWatchLater {
+                video_id: req_nonempty_str(obj, "videoId", 128)?,
+                aid: parse_aid(obj)?,
+            })
+        })(),
+        "blockAuthor" => (|| {
+            check_allowed_keys(obj, scope_name, &["kind", "op", "videoId"])?;
+            Ok(CardMenuOp::BlockAuthor {
+                video_id: req_nonempty_str(obj, "videoId", 128)?,
+            })
+        })(),
+        "unblockAuthor" => (|| {
+            check_allowed_keys(obj, scope_name, &["kind", "op", "videoId"])?;
+            Ok(CardMenuOp::UnblockAuthor {
+                video_id: req_nonempty_str(obj, "videoId", 128)?,
+            })
+        })(),
+        _ => return None,
+    };
+    Some(res)
+}
+
 fn parse_feed_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
     let op = req_nonempty_str(obj, "op", 32)?;
+    if let Some(card_op) = parse_card_menu_op(obj, "feedAction.cardMenu", op.as_str()) {
+        return card_op.map(|c| UiIntent::FeedAction(FeedActionOp::CardMenu(c)));
+    }
     match op.as_str() {
         "openVideo" => {
             check_allowed_keys(obj, "feedAction.openVideo", &["kind", "op", "index"])?;
@@ -981,21 +1030,6 @@ fn parse_feed_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
             check_allowed_keys(obj, "feedAction.openAuthor", &["kind", "op", "mid"])?;
             let mid = parse_decimal_mid(obj)?;
             Ok(UiIntent::FeedAction(FeedActionOp::OpenAuthor { mid }))
-        }
-        "openTileMenu" => {
-            check_allowed_keys(
-                obj,
-                "feedAction.openTileMenu",
-                &["kind", "op", "index", "anchor"],
-            )?;
-            let index = req_usize(obj, "index", 20_000)?;
-            let anchor_val: JsValue<'_> =
-                obj.get("anchor").map_err(|e| format!("JsError: {e}"))?;
-            let anchor = parse_anchor_tuple(&anchor_val, "anchor")?;
-            Ok(UiIntent::FeedAction(FeedActionOp::OpenTileMenu {
-                index,
-                anchor,
-            }))
         }
         "selectCategory" => {
             check_allowed_keys(
@@ -1178,21 +1212,6 @@ fn parse_search_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
                 mid,
             }))
         }
-        "openResultMenu" => {
-            check_allowed_keys(
-                obj,
-                "searchAction.openResultMenu",
-                &["kind", "op", "index", "anchor"],
-            )?;
-            let index = req_usize(obj, "index", 20_000)?;
-            let anchor_val: JsValue<'_> =
-                obj.get("anchor").map_err(|e| format!("JsError: {e}"))?;
-            let anchor = parse_anchor_tuple(&anchor_val, "anchor")?;
-            Ok(UiIntent::SearchAction(SearchActionOp::OpenResultMenu {
-                index,
-                anchor,
-            }))
-        }
         "toggleFollowUser" => {
             check_allowed_keys(
                 obj,
@@ -1208,7 +1227,12 @@ fn parse_search_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
                 follow,
             }))
         }
-        other => Err(format!("InvalidIntent: unsupported searchAction op '{other}'").into()),
+        other => {
+            if let Some(card_op) = parse_card_menu_op(obj, "searchAction.cardMenu", other) {
+                return card_op.map(|c| UiIntent::SearchAction(SearchActionOp::CardMenu(c)));
+            }
+            Err(format!("InvalidIntent: unsupported searchAction op '{other}'").into())
+        }
     }
 }
 
@@ -2582,7 +2606,8 @@ mod tests {
             __lim_ui_intents.emit({ kind: 'feedAction', op: 'selectBoard', board: 'weekly' });
             __lim_ui_intents.emit({ kind: 'feedAction', op: 'selectWeeklyIssue', weeklyNumber: 370, weeklyName: 'Issue 370' });
             __lim_ui_intents.emit({ kind: 'feedAction', op: 'openVideo', index: 2 });
-            __lim_ui_intents.emit({ kind: 'feedAction', op: 'openTileMenu', index: 1, anchor: [10, 20, 100, 60] });
+            __lim_ui_intents.emit({ kind: 'feedAction', op: 'queryCardFacts', videoId: 'BV123' });
+            __lim_ui_intents.emit({ kind: 'feedAction', op: 'queueNext', videoId: 'BV123' });
             __lim_ui_intents.emit({ kind: 'feedAction', op: 'refresh' });
             __lim_ui_intents.emit({ kind: 'feedAction', op: 'loadMore' });
             __lim_ui_intents.emit({ kind: 'searchAction', op: 'syncQueryForSuggest', query: 'concert' });
@@ -2594,13 +2619,17 @@ mod tests {
             "#,
         )?;
         let drained = store.borrow_mut().take_all();
-        assert_eq!(drained.len(), 13);
+        assert_eq!(drained.len(), 14);
         assert!(matches!(
-            &drained[7],
-            UiIntent::SearchAction(SearchActionOp::SyncQueryForSuggest { query }) if query == "concert"
+            &drained[4],
+            UiIntent::FeedAction(FeedActionOp::CardMenu(CardMenuOp::QueryFacts { video_id })) if video_id == "BV123"
         ));
         assert!(matches!(
             &drained[8],
+            UiIntent::SearchAction(SearchActionOp::SyncQueryForSuggest { query }) if query == "concert"
+        ));
+        assert!(matches!(
+            &drained[9],
             UiIntent::SearchAction(SearchActionOp::Submit { query, accept_suggestion: false }) if query == "concert"
         ));
         Ok(())

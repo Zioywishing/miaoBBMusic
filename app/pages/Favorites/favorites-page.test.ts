@@ -147,7 +147,6 @@ function makeVideo(
     title: `收藏视频标题 #${index + 1}`,
     author: `UP主${index + 1}`,
     authorId: `${20000 + index}`,
-    canOpenAuthor: true,
     durationMs: (index + 1) * 120_000,
     positionMs: index === 0 ? 54_000 : 0,
     playCount: 85_000,
@@ -162,7 +161,6 @@ function makeVideo(
     canOpen,
     canPlay: !unavailable && canOpen,
     canOrganize: false,
-    hasMenu: true,
     canRemove: true,
     ...overrides,
   };
@@ -258,13 +256,11 @@ function makeLocalProjection(
       makeVideo(0, {
         title: 'Rust 异步引擎实战',
         author: '系统架构师',
-        canOpenAuthor: false,
         durationMs: 300_000,
       }),
       makeVideo(1, {
         title: 'Skia 渲染管线解析',
         author: '图形研究员',
-        canOpenAuthor: false,
         durationMs: 900_000,
       }),
       makeVideo(2, {
@@ -273,7 +269,6 @@ function makeLocalProjection(
         durationMs: 120_000,
         unavailable: true,
         canOpen: false,
-        hasMenu: false,
         canRemove: true,
         coverAsset: '',
       }),
@@ -1218,7 +1213,6 @@ describe('createFavoritesStore', () => {
               id: 'BV1MENU0',
               author: '测试作者',
               authorId: '551122',
-              canOpenAuthor: true,
               canPlay: true,
               canOrganize: true,
               canRemove: true,
@@ -1298,7 +1292,6 @@ describe('createFavoritesStore', () => {
               id: 'BV1CLOUDMENU',
               author: '云端UP',
               authorId: '778899',
-              canOpenAuthor: true,
               canPlay: true,
               canOrganize: false,
               canRemove: true,
@@ -1695,6 +1688,8 @@ describe('FavoritesView — Local mode', () => {
     expect(h.overlay.activeKind()).toBe('menu');
     h.overlay.dismiss();
     h.clickA11y('移除失效视频 已下架旧视频');
+    expect(h.overlay.activeKind()).toBe('confirm');
+    expect(h.overlay.confirmActive()).toBe(true);
 
     expect(h.intents).toContainEqual({
       kind: 'favoritesAction',
@@ -2843,6 +2838,113 @@ describe('mountFavoritesPage — themes, responsive breakpoints, mode switching 
     expect(h.findA11yNodes((s) => s.label === '已显示全部 2 部')).toHaveLength(0);
     h.clickA11y('重试');
     expect(h.intents).toEqual([{ kind: 'retry', phase: 'append' }]);
+
+    activeApp.unmount();
+    activeApp = null;
+    h.assertZeroLeaks();
+  });
+
+  test('B5: clicking remove on unavailable cloud favorite opens TS confirm before emitting removeVideo', () => {
+    const h = setupHarness(1280, 800);
+    activeHarness = h;
+    const store = createFavoritesStore(
+      { overlay: h.overlay, queueVisible: () => true },
+      makeProjection({
+        mode: 'cloud',
+        cloud: makeCloudProjection({
+          videos: [
+            makeVideo(0, {
+              id: 'BV1INVALID01',
+              title: '已失效视频',
+              unavailable: true,
+              canOpen: false,
+              canPlay: false,
+              canRemove: true,
+            }),
+          ],
+        }),
+      }),
+    );
+
+    activeApp = mountInHarness(h, (scope) =>
+      FavoritesView(scope, {
+        width: () => 1280,
+        height: () => 800,
+        viewportHeight: () => 800,
+        frame: () => makeFrame(1280, 800),
+        dark: () => false,
+        reduced: () => false,
+        store,
+        interactions: h.interactions,
+      }),
+    );
+    flushAll();
+
+    h.intents.length = 0;
+    h.clickA11y('移除失效视频 已失效视频');
+    expect(h.overlay.activeKind()).toBe('confirm');
+    expect(h.intents.filter((i) => i.kind === 'favoritesAction')).toEqual([]);
+
+    expect(h.overlay.confirmActive()).toBe(true);
+    expect(h.intents).toContainEqual({
+      kind: 'favoritesAction',
+      op: 'removeVideo',
+      id: 'BV1INVALID01',
+    });
+
+    activeApp.unmount();
+    activeApp = null;
+    h.assertZeroLeaks();
+  });
+
+  test('B6: cloud "+" trigger with (cloud, undefined, anchor) opens public/private menu instead of skipping to input', () => {
+    const h = setupHarness(1280, 800);
+    activeHarness = h;
+    const store = createFavoritesStore(
+      { overlay: h.overlay, queueVisible: () => true },
+      makeProjection({ mode: 'cloud', cloud: makeCloudProjection({ canCreate: true }) }),
+    );
+
+    store.createFolder('cloud', undefined, [100, 120, 44, 44]);
+    expect(h.overlay.activeKind()).toBe('menu');
+    const active = h.overlay.active();
+    expect(active?.kind).toBe('menu');
+    if (active?.kind === 'menu') {
+      expect(active.items.map((item) => item.label)).toEqual(['新建公开收藏夹', '新建私密收藏夹']);
+    }
+
+    h.overlay.dismiss(true);
+    h.assertZeroLeaks();
+  });
+
+  test('A7: desktop QueueBar Play All and Enqueue buttons keep 36dp visual pill inside >=44dp hit target', () => {
+    const h = setupHarness(1280, 800);
+    activeHarness = h;
+    const store = createFavoritesStore(
+      { overlay: h.overlay, queueVisible: () => true },
+      makeProjection({ mode: 'local' }),
+    );
+    activeApp = mountInHarness(h, (scope) =>
+      FavoritesView(scope, {
+        width: () => 1280,
+        height: () => 800,
+        viewportHeight: () => 800,
+        frame: () => makeFrame(1280, 800),
+        dark: () => false,
+        reduced: () => false,
+        store,
+        interactions: h.interactions,
+      }),
+    );
+    flushAll();
+
+    for (const label of ['播放全部', '加入队列']) {
+      const btn = h.findA11yNodes((s) => s.label === label)[0]!;
+      const outerStyle = h.mock.getNodeStyle(btn);
+      expect(dimLength(outerStyle?.minSize?.height)).toBeGreaterThanOrEqual(44);
+      const inner = h.mock.core.engine.children(btn)[0]!;
+      expect(dimLength(h.mock.getNodeStyle(inner)?.size?.height)).toBe(36);
+    }
 
     activeApp.unmount();
     activeApp = null;

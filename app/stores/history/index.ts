@@ -16,7 +16,11 @@ import {
   type AnchorBoxTuple,
   type UiIntentEmitter,
 } from '../../native/uiIntents';
-import { openLibraryCardMenu } from '../../features/videoCard/libraryMenu';
+import {
+  canOpenLibraryAuthor,
+  hasLibraryCardMenu,
+  openLibraryCardMenu,
+} from '../../features/videoCard/libraryMenu';
 import {
   chunkIntoRows,
   clamp01,
@@ -58,6 +62,8 @@ export interface HistoryBusinessFilterItem {
 }
 
 export interface HistoryVideoItem extends LibraryVideoItemProjection {
+  readonly canOpenAuthor: boolean;
+  readonly hasMenu: boolean;
   readonly isLive: boolean;
   readonly isArticle: boolean;
   readonly durationText: string;
@@ -296,6 +302,8 @@ export function formatHistoryVideoItem(
 
   return {
     ...item,
+    canOpenAuthor: canOpenLibraryAuthor(item, 'history'),
+    hasMenu: hasLibraryCardMenu(item),
     isLive,
     isArticle,
     durationText,
@@ -405,7 +413,6 @@ function sameVideoItem(a: LibraryVideoItemProjection, b: LibraryVideoItemProject
     a.title === b.title &&
     a.author === b.author &&
     a.authorId === b.authorId &&
-    a.canOpenAuthor === b.canOpenAuthor &&
     a.durationMs === b.durationMs &&
     a.positionMs === b.positionMs &&
     a.playCount === b.playCount &&
@@ -420,7 +427,6 @@ function sameVideoItem(a: LibraryVideoItemProjection, b: LibraryVideoItemProject
     a.canOpen === b.canOpen &&
     a.canPlay === b.canPlay &&
     a.canOrganize === b.canOrganize &&
-    a.hasMenu === b.hasMenu &&
     a.canRemove === b.canRemove
   );
 }

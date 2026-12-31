@@ -194,6 +194,9 @@ impl<'a> Target<'a> {
     }
 }
 
+/// Legacy M5 (`src/social_ui.rs`) video card menu builder; slated for removal in Wave 4.
+/// Migrated M3 pages (`Home`/`Ranking`/`Search`) render card menus in TS `TsOverlayHost`
+/// via `cached_facts` + async `state`.
 pub(crate) fn buttons(
     program: &Program,
     host: &Host,
@@ -233,6 +236,23 @@ pub(crate) fn buttons(
             .map(|spec| target.bind(spec))
             .collect::<crate::model::Result<_>>()?,
         notice: plan.notice,
+    })
+}
+
+/// Synchronous cached watch-later & blocklist facts for TS `feedMenu.ts`.
+pub(crate) fn cached_facts(host: &Host, item: &Value) -> Value {
+    let target = Target::read(item, None);
+    let (cached_present, cached_aid, cached_blocked) =
+        if target.authenticated != Some(false) && !target.user.is_empty() {
+            cached_state(host, &target.user, &target.video, target.mid)
+        } else {
+            (None, None, None)
+        };
+    json!({
+        "videoId": target.video.id,
+        "aid": target.video.aid.or(cached_aid),
+        "cachedPresent": cached_present,
+        "cachedBlocked": cached_blocked,
     })
 }
 

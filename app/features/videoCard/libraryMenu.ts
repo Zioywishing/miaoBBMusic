@@ -17,6 +17,53 @@ import { tileMenuEvent } from './menu';
 export type LibraryCardMenuSource = 'local' | 'cloud' | 'later' | 'history';
 export type LibraryCardMenuRemoval = 'none' | 'folder' | 'localHistory' | 'cloudHistory' | 'later';
 
+export function canOpenLibraryAuthor(
+  item: Pick<LibraryVideoItemProjection, 'unavailable' | 'business' | 'authorId'>,
+  source: LibraryCardMenuSource,
+): boolean {
+  const isLive = source === 'history' && item.business === 'live';
+  const mid = item.authorId.trim();
+  return (
+    !isLive &&
+    !item.unavailable &&
+    mid.length > 0 &&
+    mid !== '0' &&
+    item.business !== 'pgc' &&
+    source !== 'local'
+  );
+}
+
+export function hasLibraryCardMenu(
+  item: Pick<
+    LibraryVideoItemProjection,
+    'unavailable' | 'canRemove' | 'canPlay' | 'canOrganize' | 'authorId'
+  >,
+): boolean {
+  if (item.unavailable) {
+    return item.canRemove;
+  }
+  const mid = item.authorId.trim();
+  return item.canPlay || item.canOrganize || item.canRemove || (mid.length > 0 && mid !== '0');
+}
+
+export function confirmLibraryVideoRemove(
+  overlay: TsOverlayStore | undefined,
+  source: LibraryCardMenuSource,
+  remove: LibraryCardMenuRemoval,
+  onConfirm: () => void,
+): void {
+  const confirm = deleteConfirmSpec(source, remove);
+  if (overlay !== undefined && confirm !== null) {
+    overlay.openConfirm({
+      ...confirm,
+      danger: true,
+      onConfirm,
+    });
+  } else {
+    onConfirm();
+  }
+}
+
 export interface OpenLibraryCardMenuOptions {
   readonly overlay: TsOverlayStore | undefined;
   readonly item: LibraryVideoItemProjection;

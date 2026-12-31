@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { ClipScope, DrawOpKind, NodeShapeKind, PictureCmdOp } from '@lim/ui-core';
+import { ClipScope, DrawOpKind, NodeShapeKind, PictureCmdOp, taffy } from '@lim/ui-core';
 import type {
   LimCoreGlobal,
   Matrix3,
@@ -1567,6 +1567,13 @@ describe('TextInput host focus/IME bridge', () => {
 
     // 2. Clicking clear button while focused triggers notifyProgrammaticSync once, resets selection & scroll.
     const clearBtnNode = mock.core.engine.children(container)[1]!;
+    // A7: Clear button outer interactive hit target is >=44x44dp while inner visual circle stays 24x24dp.
+    const clearOuterStyle = mock.getNodeStyle(clearBtnNode);
+    expect(clearOuterStyle?.minSize?.width).toEqual(taffy().Dimension.length(44));
+    expect(clearOuterStyle?.minSize?.height).toEqual(taffy().Dimension.length(44));
+    const clearInnerVisual = mock.core.engine.children(clearBtnNode)[0]!;
+    expect(mock.getNodeStyle(clearInnerVisual)?.size?.width).toEqual(taffy().Dimension.length(24));
+    expect(mock.getNodeStyle(clearInnerVisual)?.size?.height).toEqual(taffy().Dimension.length(24));
     interactions.bridge.dispatchNodeClick(clearBtnNode);
     flushAll();
 
@@ -1922,6 +1929,13 @@ describe('TextInput host focus/IME bridge', () => {
     expect(changeSources).toEqual([['abXcd', 'host']]);
 
     const clearBtnNode = mock.core.engine.children(container)[1]!;
+    // A7: Clear button outer interactive hit target is >=44x44dp while inner visual circle stays 24x24dp.
+    const clearOuterStyle = mock.getNodeStyle(clearBtnNode);
+    expect(clearOuterStyle?.minSize?.width).toEqual(taffy().Dimension.length(44));
+    expect(clearOuterStyle?.minSize?.height).toEqual(taffy().Dimension.length(44));
+    const clearInnerVisual = mock.core.engine.children(clearBtnNode)[0]!;
+    expect(mock.getNodeStyle(clearInnerVisual)?.size?.width).toEqual(taffy().Dimension.length(24));
+    expect(mock.getNodeStyle(clearInnerVisual)?.size?.height).toEqual(taffy().Dimension.length(24));
     interactions.bridge.dispatchNodeClick(clearBtnNode);
     flushAll();
     expect(changeSources).toEqual([

@@ -31,7 +31,9 @@ import {
   type AnchorBoxTuple,
   type UiIntentEmitter,
 } from '../../native/uiIntents';
+import { openFeedCardMenu } from '../../features/videoCard/feedMenu';
 import { DURATION } from '../../theme/motion';
+import type { TsOverlayStore } from '../overlay';
 import {
   sameArrayBy,
   sameStringList,
@@ -120,6 +122,8 @@ export interface SearchLiveItemView extends SearchLiveItemProjection {
 export interface SearchStoreDeps {
   readonly emitIntent?: UiIntentEmitter | undefined;
   readonly suggestVisible?: ((generation: number) => boolean) | undefined;
+  readonly overlay?: TsOverlayStore | undefined;
+  readonly queueVisible?: Accessor<boolean> | (() => boolean) | undefined;
 }
 
 interface TabCopyDefaults {
@@ -268,7 +272,7 @@ export interface SearchStore {
   focus(): void;
   blur(): void;
   cancel(): void;
-  submit(overrideQuery?: string): void;
+  submit(overrideQuery?: string, fromInput?: boolean): void;
   clearInput(): void;
   selectTab(tab: SearchTabId): void;
   toggleFilters(open?: boolean): void;
@@ -666,6 +670,8 @@ function isSearchProjectionCandidate(value: unknown): value is SearchProjection 
 interface ResolvedCreateArgs {
   readonly emitIntent: UiIntentEmitter;
   readonly suggestVisible?: ((generation: number) => boolean) | undefined;
+  readonly overlay?: TsOverlayStore | undefined;
+  readonly queueVisible?: Accessor<boolean> | (() => boolean) | undefined;
   readonly initial?: SearchProjection | null | undefined;
   readonly initialLoadFailure?: LoadFailure | null | undefined;
 }
@@ -688,6 +694,8 @@ function resolveCreateArgs(
       return {
         emitIntent: deps.emitIntent ?? emitUiIntent,
         suggestVisible: deps.suggestVisible,
+        overlay: deps.overlay,
+        queueVisible: deps.queueVisible,
         initial: second as SearchProjection | null | undefined,
         initialLoadFailure: third,
       };
@@ -723,6 +731,8 @@ export function createSearchStore(
   const resolved = resolveCreateArgs(first, second, third);
   const emitIntent = resolved.emitIntent;
   const suggestVisibleFn = resolved.suggestVisible;
+  const overlay = resolved.overlay;
+  const readQueueVisible = resolved.queueVisible;
 
   const rawLiteral = signal<boolean>(DEFAULT_SEARCH_PROJECTION.literal);
   const rawLinkFlag = signal<boolean>(DEFAULT_SEARCH_PROJECTION.linkFlag);
@@ -1275,11 +1285,13 @@ export function createSearchStore(
     emitIntent({ kind: 'searchAction', op: 'cancel' });
   }
 
-  function submit(overrideQuery?: string): void {
+  function submit(overrideQuery?: string, fromInput = false): void {
     const raw = overrideQuery !== undefined ? overrideQuery : untrack(draftSig);
     const bounded = clampUnicodeChars(raw, UI_INTENT_LIMITS.editDraft);
     const acceptSuggestion =
-      overrideQuery === undefined && untrack(showSuggestions) && untrack(activeSuggestion) !== null;
+      (overrideQuery === undefined || fromInput) &&
+      untrack(showSuggestions) &&
+      untrack(activeSuggestion) !== null;
     if (overrideQuery !== undefined && untrack(draftSig) !== bounded) {
       draftSig(bounded);
     }
@@ -1289,17 +1301,22 @@ export function createSearchStore(
 
   function clearInput(): void {
     const isIdle = untrack(idle);
-    const alreadySyncedEmpty = untrack(draftSig) === '' && lastSuggestSyncedQuery === '';
+    const hadDraft = untrack(draftSig) !== '';
+    const hadSuggestions =
+      untrack(rawSuggestions).length > 0 || untrack(rawActiveSuggestion) !== null;
+    const needsHostClear = hadDraft || lastSuggestSyncedQuery !== '' || hadSuggestions;
     localDraftDirty = true;
     batch(() => {
-      if (untrack(draftSig) !== '') draftSig('');
+      if (hadDraft) draftSig('');
+      if (untrack(rawSuggestions).length > 0) rawSuggestions(EMPTY_STRINGS);
+      if (untrack(rawActiveSuggestion) !== null) rawActiveSuggestion(null);
       if (untrack(suggestionsDismissedSig)) suggestionsDismissedSig(false);
       if (!untrack(editingSig)) editingSig(true);
     });
     if (!isIdle) {
       lastSuggestSyncedQuery = '';
       emitIntent({ kind: 'replace', route: 'search' });
-    } else if (!alreadySyncedEmpty) {
+    } else if (needsHostClear) {
       lastSuggestSyncedQuery = '';
       emitIntent({ kind: 'searchAction', op: 'syncQueryForSuggest', query: '' });
     }
@@ -1408,11 +1425,42 @@ export function createSearchStore(
 
   function openResultMenu(index: number, anchor: AnchorBoxTuple): void {
     if (!Number.isFinite(index) || index < 0) return;
-    emitIntent({
-      kind: 'searchAction',
-      op: 'openResultMenu',
-      index: Math.floor(index),
+    const targetIdx = Math.floor(index);
+    const card = untrack(videos).find((c) => c.index === targetIdx);
+    if (card === undefined || !card.canOpenMenu) return;
+    openFeedCardMenu({
+      overlay,
+      target: {
+        videoId: card.mediaKey,
+        aid: card.aid,
+        author: card.author,
+        authorId: card.authorId,
+      },
+      queueVisible: readQueueVisible !== undefined ? Boolean(untrack(readQueueVisible)) : true,
       anchor,
+      emitIntent,
+      onQueryFacts: (videoId) =>
+        emitIntent({ kind: 'searchAction', op: 'queryCardFacts', videoId }),
+      onQueueNext: (videoId) => emitIntent({ kind: 'searchAction', op: 'queueNext', videoId }),
+      onEnqueue: (videoId) => emitIntent({ kind: 'searchAction', op: 'enqueue', videoId }),
+      onAddWatchLater: (videoId, aid) =>
+        emitIntent({
+          kind: 'searchAction',
+          op: 'addWatchLater',
+          videoId,
+          ...(aid != null ? { aid } : {}),
+        }),
+      onRemoveWatchLater: (videoId, aid) =>
+        emitIntent({
+          kind: 'searchAction',
+          op: 'removeWatchLater',
+          videoId,
+          ...(aid != null ? { aid } : {}),
+        }),
+      onOpenAuthor: openResultAuthor,
+      onBlockAuthor: (videoId) => emitIntent({ kind: 'searchAction', op: 'blockAuthor', videoId }),
+      onUnblockAuthor: (videoId) =>
+        emitIntent({ kind: 'searchAction', op: 'unblockAuthor', videoId }),
     });
   }
 

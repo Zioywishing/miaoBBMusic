@@ -22,7 +22,7 @@ use crate::{
 
 use super::{
     decimal_id,
-    feed::{project_feed_card, tile_menu_action},
+    feed::{project_feed_card, resolve_card_menu_op},
     list, num, project_issues, s,
 };
 
@@ -927,28 +927,22 @@ pub(crate) fn resolve_search_action(
                 SearchResolution::Action(Action::None)
             }
         }
-        SearchActionOp::OpenResultMenu { index, anchor } => {
-            let Some(card) = page.cards().get(*index) else {
-                return SearchResolution::Action(Action::None);
-            };
-            let params = match &card.action {
-                Action::Go(r) | Action::Replace(r) if r.name == "detail" => &r.params,
-                _ => return SearchResolution::Action(Action::None),
-            };
-            if s(&params["videoId"]).is_empty() {
-                return SearchResolution::Action(Action::None);
-            }
-            SearchResolution::Action(tile_menu_action(card, params, *anchor))
+        SearchActionOp::CardMenu(card_op) => {
+            SearchResolution::Action(resolve_card_menu_op(card_op, page))
         }
         SearchActionOp::ToggleFollowUser { index, mid, follow } => {
-            let target_mid = list(&page.extra["items"])
-                .get(*index)
-                .map(|dto| dto["mid"].clone())
-                .filter(|v| !v.is_null())
-                .or_else(|| mid.trim().parse::<u64>().ok().map(Value::from));
-            let Some(target_mid) = target_mid else {
+            let Some(requested_mid) = mid.trim().parse::<u64>().ok().filter(|&v| v > 0) else {
                 return SearchResolution::Action(Action::None);
             };
+            let items = list(&page.extra["items"]);
+            let matched = items
+                .get(*index)
+                .filter(|dto| num(&dto["mid"]) == requested_mid)
+                .or_else(|| items.iter().find(|dto| num(&dto["mid"]) == requested_mid));
+            let Some(dto) = matched else {
+                return SearchResolution::Action(Action::None);
+            };
+            let target_mid = dto["mid"].clone();
             let intent = if *follow { "follow" } else { "unfollow" };
             SearchResolution::Action(Action::Run(
                 "video.interact",
@@ -1222,6 +1216,42 @@ mod tests {
                 &page,
             ),
             SearchResolution::SyncSuggest(q) if q == "abc"
+        ));
+
+        // A5: ToggleFollowUser must strictly bind to a matching user mid in current page items.
+        let mut user_page = Page::default();
+        user_page.extra = json!({
+            "items": [
+                { "mid": 10001, "name": "Alice" },
+                { "mid": 10002, "name": "Bob" }
+            ]
+        });
+        assert!(matches!(
+            resolve_search_action(
+                &SearchActionOp::ToggleFollowUser {
+                    index: 0,
+                    mid: "10001".into(),
+                    follow: true,
+                },
+                &program,
+                &route,
+                &user_page,
+            ),
+            SearchResolution::Action(Action::Run("video.interact", ref payload))
+                if payload["targetMid"] == 10001 && payload["action"] == "follow"
+        ));
+        assert!(matches!(
+            resolve_search_action(
+                &SearchActionOp::ToggleFollowUser {
+                    index: 0,
+                    mid: "99999".into(),
+                    follow: true,
+                },
+                &program,
+                &route,
+                &user_page,
+            ),
+            SearchResolution::Action(Action::None)
         ));
     }
 }

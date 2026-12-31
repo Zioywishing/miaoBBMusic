@@ -33,6 +33,7 @@ import {
   type FeedActionIntent,
   type UiIntentEmitter,
 } from '../../native/uiIntents';
+import { openFeedCardMenu } from '../../features/videoCard/feedMenu';
 import { DURATION, easeCurve } from '../../theme/motion';
 import { NARROW_BREAKPOINT, WIDE_BREAKPOINT } from '../../theme/tokens';
 import {
@@ -658,6 +659,7 @@ function sameCard(a: FeedCardProjection, b: FeedCardProjection): boolean {
     a.progress === b.progress &&
     a.editorialNote === b.editorialNote &&
     a.rank === b.rank &&
+    a.aid === b.aid &&
     a.canOpenMenu === b.canOpenMenu
   );
 }
@@ -680,6 +682,7 @@ export type FeedContentMode = 'skeleton' | 'empty' | 'grid' | 'error';
 export interface HomeStoreDeps {
   readonly emitIntent?: UiIntentEmitter | undefined;
   readonly overlay?: TsOverlayStore | undefined;
+  readonly queueVisible?: Accessor<boolean> | (() => boolean) | undefined;
 }
 
 export interface RankingStoreDeps {
@@ -781,6 +784,8 @@ export function createHomeStore(
   third?: LoadFailure | null | undefined,
 ): HomeStore {
   let emitIntent: UiIntentEmitter = emitUiIntent;
+  let overlay: TsOverlayStore | undefined;
+  let readQueueVisible: Accessor<boolean> | (() => boolean) | undefined;
   let initial: HomeProjection | null | undefined;
   const initialLoadFailure: LoadFailure | null | undefined = third;
 
@@ -792,6 +797,8 @@ export function createHomeStore(
   } else {
     const deps = first as HomeStoreDeps | undefined;
     emitIntent = deps?.emitIntent ?? emitUiIntent;
+    overlay = deps?.overlay;
+    readQueueVisible = deps?.queueVisible;
     initial = second as HomeProjection | null | undefined;
   }
 
@@ -941,13 +948,39 @@ export function createHomeStore(
   function openTileMenu(index: number, anchor: AnchorBoxTuple): void {
     const card = findCard(index);
     if (card === undefined || !card.canOpenMenu) return;
-    const intent: FeedActionIntent = {
-      kind: 'feedAction',
-      op: 'openTileMenu',
-      index: card.index,
+    openFeedCardMenu({
+      overlay,
+      target: {
+        videoId: card.mediaKey,
+        aid: card.aid,
+        author: card.author,
+        authorId: card.authorId,
+      },
+      queueVisible: readQueueVisible !== undefined ? Boolean(untrack(readQueueVisible)) : true,
       anchor: sanitizeAnchorTuple(anchor),
-    };
-    emitIntent(intent);
+      emitIntent,
+      onQueryFacts: (videoId) => emitIntent({ kind: 'feedAction', op: 'queryCardFacts', videoId }),
+      onQueueNext: (videoId) => emitIntent({ kind: 'feedAction', op: 'queueNext', videoId }),
+      onEnqueue: (videoId) => emitIntent({ kind: 'feedAction', op: 'enqueue', videoId }),
+      onAddWatchLater: (videoId, aid) =>
+        emitIntent({
+          kind: 'feedAction',
+          op: 'addWatchLater',
+          videoId,
+          ...(aid != null ? { aid } : {}),
+        }),
+      onRemoveWatchLater: (videoId, aid) =>
+        emitIntent({
+          kind: 'feedAction',
+          op: 'removeWatchLater',
+          videoId,
+          ...(aid != null ? { aid } : {}),
+        }),
+      onOpenAuthor: openAuthor,
+      onBlockAuthor: (videoId) => emitIntent({ kind: 'feedAction', op: 'blockAuthor', videoId }),
+      onUnblockAuthor: (videoId) =>
+        emitIntent({ kind: 'feedAction', op: 'unblockAuthor', videoId }),
+    });
   }
 
   function loadMore(): void {
@@ -1319,13 +1352,39 @@ export function createRankingStore(
   function openTileMenu(index: number, anchor: AnchorBoxTuple): void {
     const card = findCard(index);
     if (card === undefined || !card.canOpenMenu) return;
-    const intent: FeedActionIntent = {
-      kind: 'feedAction',
-      op: 'openTileMenu',
-      index: card.index,
+    openFeedCardMenu({
+      overlay,
+      target: {
+        videoId: card.mediaKey,
+        aid: card.aid,
+        author: card.author,
+        authorId: card.authorId,
+      },
+      queueVisible: readQueueVisible !== undefined ? Boolean(untrack(readQueueVisible)) : true,
       anchor: sanitizeAnchorTuple(anchor),
-    };
-    emitIntent(intent);
+      emitIntent,
+      onQueryFacts: (videoId) => emitIntent({ kind: 'feedAction', op: 'queryCardFacts', videoId }),
+      onQueueNext: (videoId) => emitIntent({ kind: 'feedAction', op: 'queueNext', videoId }),
+      onEnqueue: (videoId) => emitIntent({ kind: 'feedAction', op: 'enqueue', videoId }),
+      onAddWatchLater: (videoId, aid) =>
+        emitIntent({
+          kind: 'feedAction',
+          op: 'addWatchLater',
+          videoId,
+          ...(aid != null ? { aid } : {}),
+        }),
+      onRemoveWatchLater: (videoId, aid) =>
+        emitIntent({
+          kind: 'feedAction',
+          op: 'removeWatchLater',
+          videoId,
+          ...(aid != null ? { aid } : {}),
+        }),
+      onOpenAuthor: openAuthor,
+      onBlockAuthor: (videoId) => emitIntent({ kind: 'feedAction', op: 'blockAuthor', videoId }),
+      onUnblockAuthor: (videoId) =>
+        emitIntent({ kind: 'feedAction', op: 'unblockAuthor', videoId }),
+    });
   }
 
   function loadMore(): void {

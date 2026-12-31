@@ -4,7 +4,6 @@ import {
   Show,
   computed,
   fixed,
-  untrack,
   type Accessor,
   type LimChild,
   type Scope,
@@ -448,15 +447,15 @@ export function QueueBarView(_scope: Scope, props: QueueBarProps): LimChild {
                 label: fixed('播放全部'),
                 fontSize: fixed(13),
                 fontWeight: fixed(550),
-                minHitHeight: untrack(props.ctlHeight),
+                minHitHeight: HIT_TARGET_MIN,
+                visualHeight: props.ctlHeight,
                 disabled: disabledQueue,
                 palette: props.palette,
                 interactions: props.interactions,
                 reduced: props.reduced,
                 onClick: props.onPlayAll,
                 pressInScroll: true,
-                style: () => ({
-                  size: { height: t.Dimension.length(props.ctlHeight()) },
+                style: fixed({
                   padding: {
                     left: t.LengthPercentage.length(15),
                     right: t.LengthPercentage.length(15),
@@ -473,15 +472,15 @@ export function QueueBarView(_scope: Scope, props: QueueBarProps): LimChild {
                 fontSize: fixed(13),
                 fontWeight: fixed(500),
                 color: () => props.palette().secondary,
-                minHitHeight: untrack(props.ctlHeight),
+                minHitHeight: HIT_TARGET_MIN,
+                visualHeight: props.ctlHeight,
                 disabled: disabledQueue,
                 palette: props.palette,
                 interactions: props.interactions,
                 reduced: props.reduced,
                 onClick: props.onEnqueueAll,
                 pressInScroll: true,
-                style: () => ({
-                  size: { height: t.Dimension.length(props.ctlHeight()) },
+                style: fixed({
                   padding: {
                     left: t.LengthPercentage.length(12),
                     right: t.LengthPercentage.length(12),

@@ -89,7 +89,12 @@ export interface TsOverlayStore {
   readonly isOpen: Accessor<boolean>;
   readonly activeKind: Accessor<'menu' | 'confirm' | 'input' | null>;
   readonly immediateSnapToken: Accessor<number>;
-  openMenu(req: TsOverlayMenuRequest): void;
+  openMenu(req: TsOverlayMenuRequest): number;
+  updateMenuItems(
+    overlayId: number,
+    items: readonly MenuItemSpec[],
+    onSelect?: (index: number) => void,
+  ): boolean;
   openConfirm(req: TsOverlayConfirmRequest): void;
   openInput(req: TsOverlayInputRequest): void;
   selectMenu(index: number): boolean;
@@ -132,8 +137,8 @@ export function createTsOverlayStore(
     emitIntent({ kind: 'run', command: 'ui.dismiss' });
   }
 
-  function openMenu(req: TsOverlayMenuRequest): void {
-    if (req.items.length === 0) return;
+  function openMenu(req: TsOverlayMenuRequest): number {
+    if (req.items.length === 0) return 0;
     detachActiveHostTextInput();
     dismissHostModalIfNeeded();
     const id = nextId++;
@@ -148,6 +153,24 @@ export function createTsOverlayStore(
       onSelect: req.onSelect,
       onDismiss: req.onDismiss,
     });
+    return id;
+  }
+
+  function updateMenuItems(
+    overlayId: number,
+    items: readonly MenuItemSpec[],
+    onSelect?: (index: number) => void,
+  ): boolean {
+    const cur = untrack(activeSig);
+    if (cur === null || cur.kind !== 'menu' || cur.id !== overlayId || items.length === 0) {
+      return false;
+    }
+    activeSig({
+      ...cur,
+      items: items.slice(),
+      onSelect: onSelect ?? cur.onSelect,
+    });
+    return true;
   }
 
   function openConfirm(req: TsOverlayConfirmRequest): void {
@@ -251,6 +274,7 @@ export function createTsOverlayStore(
     activeKind,
     immediateSnapToken: immediateSnapTokenSig,
     openMenu,
+    updateMenuItems,
     openConfirm,
     openInput,
     selectMenu,

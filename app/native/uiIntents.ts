@@ -17,6 +17,7 @@ export type UiIntentCommand =
   | 'history.articleNotice'
   | 'ui.dismiss'
   | 'ui.dismissSessionExpired'
+  | 'ui.loginHint'
   | 'ui.update.check'
   | 'ui.update.start'
   | 'ui.update.cancel'
@@ -210,15 +211,21 @@ export type ExtensionActionIntent =
 
 export type AnchorBoxTuple = readonly [x: number, y: number, width: number, height: number];
 
+export type CardMenuActionOp =
+  | {
+      readonly op: 'queryCardFacts' | 'queueNext' | 'enqueue' | 'blockAuthor' | 'unblockAuthor';
+      readonly videoId: string;
+    }
+  | {
+      readonly op: 'addWatchLater' | 'removeWatchLater';
+      readonly videoId: string;
+      readonly aid?: number | null | undefined;
+    };
+
 export type FeedActionIntent =
   | { readonly kind: 'feedAction'; readonly op: 'openVideo'; readonly index: number }
   | { readonly kind: 'feedAction'; readonly op: 'openAuthor'; readonly mid: string }
-  | {
-      readonly kind: 'feedAction';
-      readonly op: 'openTileMenu';
-      readonly index: number;
-      readonly anchor: AnchorBoxTuple;
-    }
+  | ({ readonly kind: 'feedAction' } & CardMenuActionOp)
   | { readonly kind: 'feedAction'; readonly op: 'selectCategory'; readonly category: string }
   | { readonly kind: 'feedAction'; readonly op: 'selectBoard'; readonly board: string }
   | {
@@ -263,12 +270,7 @@ export type SearchActionIntent =
     }
   | { readonly kind: 'searchAction'; readonly op: 'openResult'; readonly index: number }
   | { readonly kind: 'searchAction'; readonly op: 'openResultAuthor'; readonly mid: string }
-  | {
-      readonly kind: 'searchAction';
-      readonly op: 'openResultMenu';
-      readonly index: number;
-      readonly anchor: AnchorBoxTuple;
-    }
+  | ({ readonly kind: 'searchAction' } & CardMenuActionOp)
   | {
       readonly kind: 'searchAction';
       readonly op: 'toggleFollowUser';

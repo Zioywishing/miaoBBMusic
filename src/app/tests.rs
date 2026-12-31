@@ -4456,13 +4456,17 @@ fn tile_long_press_opens_menu_once_and_drag_cancels_it() {
     b.app.pointer_move(&mut b.engine, pt.x, pt.y - 20.);
     b.app
         .poll_input(&mut b.engine, Instant::now() + Duration::from_secs(1));
-    assert!(b.app.modal.is_none());
+    assert!(!b.app.has_active_modal());
     b.app.pointer_cancel(&mut b.engine);
     b.app.pointer_down(&mut b.engine, pt.x, pt.y);
     b.app
         .poll_input(&mut b.engine, Instant::now() + Duration::from_secs(1));
     b.app.pointer_up(&mut b.engine, pt.x, pt.y);
-    assert!(matches!(b.app.modal, Some(Modal::Menu(..))));
+    assert!(b.app.modal.is_none());
+    assert_eq!(
+        b.app.scene.script.ts_overlay_kind(),
+        Some(crate::script::TsOverlayKind::Menu)
+    );
     assert_eq!(b.app.screen.route.name, "home");
 }
 
@@ -4491,19 +4495,27 @@ fn tile_long_press_uses_input_time_when_frames_are_delayed() {
     touch(&mut b, 1650, Up, 20.);
     touch(&mut b, 2000, Down, 0.);
     touch(&mut b, 2650, Cancel, 0.);
-    assert!(b.app.modal.is_none());
+    assert!(!b.app.has_active_modal());
     assert_eq!(b.app.screen.route.name, "home");
     touch(&mut b, 3000, Down, 0.);
     touch(&mut b, 3499, Move, 1.);
-    assert!(b.app.modal.is_none());
+    assert!(!b.app.has_active_modal());
     touch(&mut b, 3500, Move, 2.);
-    assert!(matches!(b.app.modal, Some(Modal::Menu(..))));
+    assert!(b.app.modal.is_none());
+    assert_eq!(
+        b.app.scene.script.ts_overlay_kind(),
+        Some(crate::script::TsOverlayKind::Menu)
+    );
     touch(&mut b, 3650, Up, 2.);
     assert!(b.app.back(&mut b.engine));
     b.settled();
     touch(&mut b, 4000, Down, 0.);
     touch(&mut b, 4650, Up, 0.);
-    assert!(matches!(b.app.modal, Some(Modal::Menu(..))));
+    assert!(b.app.modal.is_none());
+    assert_eq!(
+        b.app.scene.script.ts_overlay_kind(),
+        Some(crate::script::TsOverlayKind::Menu)
+    );
     assert_eq!(b.app.screen.route.name, "home");
     assert!(b.app.back(&mut b.engine));
     b.settled();
@@ -7096,7 +7108,11 @@ fn w31a_p02_secondary_click_never_activates_switch_button_or_watch_later_remove(
     );
     let ctx_res = b.app.handle_pointer_event(&mut b.engine, ctx_ev);
     assert!(ctx_res.handled);
-    assert!(matches!(b.app.modal, Some(Modal::Menu(..))));
+    assert!(b.app.modal.is_none());
+    assert_eq!(
+        b.app.scene.script.ts_overlay_kind(),
+        Some(crate::script::TsOverlayKind::Menu)
+    );
 }
 
 #[test]
@@ -9731,5 +9747,272 @@ fn w32_c104_search_single_edit_per_keystroke_and_zero_draft_roundtrip() {
     assert!(
         b.app.suggest_at.is_none(),
         "C1-04: Android IME edit must not trigger duplicate edit via TS SyncQueryForSuggest roundtrip"
+    );
+}
+
+#[test]
+fn w32fix_b1_ts_input_modal_autofocus_survives_queued_dismiss() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    b.app
+        .navigate(&mut b.engine, Route::root("favorites"), false);
+    b.settled();
+
+    let (_, create_rect) = find_ts_clickable_by_label(&mut b, "新建收藏夹")
+        .expect("local favorites must expose '新建收藏夹' button");
+    b.tap(create_rect.center_x(), create_rect.center_y());
+    b.draw();
+
+    assert_eq!(
+        b.app.scene.script.ts_overlay_kind(),
+        Some(crate::script::TsOverlayKind::Input),
+        "B1: clicking '新建收藏夹' must open TS Input overlay"
+    );
+    // Without clicking the modal input a second time, it must remain focused immediately.
+    assert!(
+        b.app.active_ts_text_target().is_some(),
+        "B1: TS Input modal initial autofocus must NOT be detached by queued ui.dismiss"
+    );
+    b.app.text_with_engine(&mut b.engine, "新建夹");
+    b.draw();
+    assert_eq!(
+        b.app.active_input_text().as_deref(),
+        Some("新建夹"),
+        "B1: typing immediately after opening TS Input modal must populate its TextInput"
+    );
+    assert!(b.app.key(&mut b.engine, Key::Enter));
+    b.settled();
+    assert!(!b.app.scene.script.ts_overlay_open());
+    let folders_json = b.app.screen.page.extra["favorites"].to_string();
+    assert!(
+        folders_json.contains("新建夹"),
+        "B1: pressing Enter must submit new folder '新建夹', got {folders_json}"
+    );
+}
+
+#[test]
+fn w32fix_b2_command_palette_editing_keys_work() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    let mut keys = crate::app::shortcuts::Shortcuts::default();
+    assert!(keys.press(
+        &mut b.app,
+        &mut b.engine,
+        crate::app::shortcuts::Shortcut::Palette,
+        false,
+    ));
+    assert!(b.app.editor.active);
+    assert!(matches!(b.app.modal, Some(Modal::Menu(..))));
+
+    b.app.text_with_engine(&mut b.engine, "ab");
+    assert_eq!(b.app.editor.text, "ab");
+
+    // Backspace must delete 'b', not be swallowed by Modal::Menu.
+    assert!(b.app.key(&mut b.engine, Key::Backspace));
+    assert_eq!(
+        b.app.editor.text, "a",
+        "B2: Backspace in command palette must edit self.editor"
+    );
+
+    // Left/Right arrow must move caret inside command palette draft.
+    b.app.text_with_engine(&mut b.engine, "c");
+    assert_eq!(b.app.editor.text, "ac");
+    assert!(b.app.key(&mut b.engine, Key::Left));
+    b.app.text_with_engine(&mut b.engine, "b");
+    assert_eq!(
+        b.app.editor.text, "abc",
+        "B2: Left arrow in command palette must move caret inside self.editor"
+    );
+    assert!(b.app.key(&mut b.engine, Key::Right));
+    b.app.text_with_engine(&mut b.engine, "d");
+    assert_eq!(
+        b.app.editor.text, "abcd",
+        "B2: Right arrow in command palette must move caret inside self.editor"
+    );
+
+    // SelectAll + Backspace must clear command palette draft.
+    assert!(b.app.key(&mut b.engine, Key::SelectAll));
+    assert!(b.app.key(&mut b.engine, Key::Backspace));
+    assert_eq!(
+        b.app.editor.text, "",
+        "B2: SelectAll + Backspace in command palette must clear self.editor"
+    );
+}
+
+#[test]
+fn w32fix_b3_search_enter_submits_highlighted_suggestion_when_open() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    b.app.navigate(&mut b.engine, Route::root("search"), false);
+    b.settled();
+    assert!(b.app.active_ts_text_target().is_some());
+
+    b.app.text_with_engine(&mut b.engine, "晴天");
+    b.draw();
+    b.app
+        .poll_input(&mut b.engine, crate::motion::now() + Duration::from_secs(1));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while b.app.suggestions["_suggestions"]
+        .as_array()
+        .is_none_or(Vec::is_empty)
+        && Instant::now() < deadline
+    {
+        if b.tick() {
+            b.draw();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    b.draw();
+    let first_suggestion = b.app.suggestions["_suggestions"][0]
+        .as_str()
+        .expect("fixture search suggestions must arrive")
+        .to_owned();
+    assert_ne!(first_suggestion, "晴天");
+
+    // Highlight suggestion #0 and KEEP suggestion panel open, then press Enter.
+    assert!(b.app.key(&mut b.engine, Key::Down));
+    b.draw();
+    assert_eq!(b.app.suggestions["_activeSuggestion"], json!(0));
+    assert!(
+        find_ts_clickable_by_label(&mut b, &first_suggestion).is_some(),
+        "suggestion panel must still be open before pressing Enter"
+    );
+    assert!(b.app.key(&mut b.engine, Key::Enter));
+    b.settled();
+    assert_eq!(
+        b.app.screen.route.params["query"],
+        json!(first_suggestion),
+        "B3: Enter with visible highlighted suggestion must submit highlighted suggestion"
+    );
+}
+
+#[test]
+fn w32fix_b4_idle_search_paste_bvid_refreshes_direct_jump_card() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    b.app.navigate(&mut b.engine, Route::root("search"), false);
+    b.settled();
+    assert!(b.app.active_ts_text_target().is_some());
+
+    // Paste BV id into settled idle Search without pressing Enter.
+    b.app.text_with_engine(&mut b.engine, "BV1xx411c7mD");
+    b.tick();
+    b.draw();
+
+    let has_direct_jump = find_ts_clickable_by_label(&mut b, "BV1xx411c7mD").is_some();
+    assert!(
+        has_direct_jump,
+        "B4: pasting BV1xx411c7mD into settled idle Search must refresh and show DirectJumpCard"
+    );
+}
+
+#[test]
+fn w32fix_a2_programmatic_search_clear_updates_public_input_text() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    b.app.navigate(&mut b.engine, Route::root("search"), false);
+    b.settled();
+    b.app.text_with_engine(&mut b.engine, "晴天");
+    b.draw();
+    assert_eq!(b.app.input_text(), Some("晴天"));
+
+    let clear_rect = b
+        .ts_clickable_nodes()
+        .into_iter()
+        .find_map(|(node, rect)| {
+            let store = b.app.scene.script.a11y_store().borrow();
+            store
+                .tree()
+                .get_node(node)
+                .filter(|sem| sem.label.as_deref() == Some("清除"))
+                .map(|_| rect)
+        })
+        .expect("search clear button must exist with exact a11y label '清除'");
+    b.tap(clear_rect.center_x(), clear_rect.center_y());
+    b.draw();
+    assert_eq!(
+        b.app.input_text(),
+        Some(""),
+        "A2: programmatic clear via clear button must immediately update public App::input_text() to empty"
+    );
+}
+
+#[test]
+fn w32fix_a3_plugins_and_plugin_detail_real_load_failure_and_retry_ops() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.settled();
+
+    // 1. Plugins catalog failure feeds unified LoadFailure and shows RetryState.
+    b.app
+        .navigate(&mut b.engine, Route::root("plugins"), false);
+    b.settled();
+    b.app.extensions.state["scanned"] = json!(false);
+    b.app.extensions.state["items"] = json!([]);
+    assert!(!b.app.apply_extension_reply("refresh", Err("扩展扫描失败".into())));
+    b.draw();
+    let failure = b
+        .app
+        .current_load_failure(&b.app.screen.page)
+        .expect("A3: failed plugins refresh must surface unified LoadFailure");
+    assert_eq!(failure["phase"], "initial");
+    assert_eq!(failure["message"], "扩展扫描失败");
+    assert!(
+        find_ts_clickable_by_label(&mut b, "重试").is_some(),
+        "A3: Plugins page must render RetryState retry button on real extension error"
+    );
+    b.app.retry_current_load(Some(
+        crate::bindings::ui_intents::LoadFailurePhase::Initial,
+    ));
+    assert_ne!(
+        b.app.extensions.state["error"],
+        json!("扩展扫描失败"),
+        "A3: retrying Plugins must clear stale extension error and re-request refresh"
+    );
+
+    // 2. Plugin detail failure also feeds unified LoadFailure and retries via state.
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("plugin", json!({"pluginId": "demo.plugin"})),
+        false,
+    );
+    b.settled();
+    b.app.extensions.state["scanned"] = json!(false);
+    b.app.extensions.state["items"] = json!([]);
+    assert!(!b.app.apply_extension_reply("state", Err("详情状态读取失败".into())));
+    b.draw();
+    let detail_failure = b
+        .app
+        .current_load_failure(&b.app.screen.page)
+        .expect("A3: failed plugin state must surface unified LoadFailure");
+    assert_eq!(detail_failure["phase"], "initial");
+    assert_eq!(detail_failure["message"], "详情状态读取失败");
+    assert!(
+        find_ts_clickable_by_label(&mut b, "重试").is_some(),
+        "A3: Plugin detail page must render RetryState retry button on real extension error"
+    );
+    b.app.retry_current_load(Some(
+        crate::bindings::ui_intents::LoadFailurePhase::Initial,
+    ));
+    assert_ne!(
+        b.app.extensions.state["error"],
+        json!("详情状态读取失败"),
+        "A3: retrying Plugin detail must clear stale error and re-request state"
     );
 }

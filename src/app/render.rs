@@ -1559,6 +1559,11 @@ impl App {
                 )
             });
             ui.scene.script.media_images().borrow_mut().end_lease_scope();
+            let tile_menu_facts = self
+                .tile_menu_facts
+                .as_ref()
+                .filter(|(page_gen, _)| *page_gen == self.generation)
+                .map(|(_, state)| state);
             let view = json!({
                 "loading":ui.loading,"forceDark":self.override_dark,
                 "video":video,"safeLeft":sl,"safeRight":sr,"generation":self.generation.to_string(),"failed":self.error.is_some()&&self.retry.is_some(),
@@ -1569,6 +1574,8 @@ impl App {
                     "standalone":route.params["standalone"],"searchResults":!s(&route.params["query"]).trim().is_empty()},
                 "w":w,"snapshot":{
                     "bar":chrome::metrics(w,h,&route,&settings).0>0.,"frame":{"x":layout.x,"y":layout.y,"width":layout.w,"height":layout.h,"top":st,"bottom":bottom+mini_h+reserve+sb},
+                    "authenticated":self.auth["status"]=="authenticated",
+                    "tileMenuFacts":tile_menu_facts,
                     "me":me,
                     "homeData":home_data,
                     "rankingData":ranking_data,

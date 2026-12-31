@@ -15,7 +15,11 @@ import {
   type UiIntentEmitter,
   type WatchLaterActionIntent,
 } from '../../native/uiIntents';
-import { openLibraryCardMenu } from '../../features/videoCard/libraryMenu';
+import {
+  canOpenLibraryAuthor,
+  hasLibraryCardMenu,
+  openLibraryCardMenu,
+} from '../../features/videoCard/libraryMenu';
 import {
   chunkIntoRows,
   clamp01,
@@ -50,6 +54,8 @@ export interface WatchLaterFilterTab {
 }
 
 export interface WatchLaterVideoItem extends LibraryVideoItemProjection {
+  readonly canOpenAuthor: boolean;
+  readonly hasMenu: boolean;
   readonly durationText: string;
   readonly playCountText: string;
   readonly statusText: string;
@@ -207,6 +213,8 @@ export function formatWatchLaterVideoItem(item: LibraryVideoItemProjection): Wat
 
   return {
     ...item,
+    canOpenAuthor: canOpenLibraryAuthor(item, 'later'),
+    hasMenu: hasLibraryCardMenu(item),
     watched: effectiveWatched,
     effectiveWatched,
     durationText,
@@ -226,7 +234,6 @@ function sameVideoItem(a: LibraryVideoItemProjection, b: LibraryVideoItemProject
     a.title === b.title &&
     a.author === b.author &&
     a.authorId === b.authorId &&
-    a.canOpenAuthor === b.canOpenAuthor &&
     a.durationMs === b.durationMs &&
     a.positionMs === b.positionMs &&
     a.playCount === b.playCount &&
@@ -241,7 +248,6 @@ function sameVideoItem(a: LibraryVideoItemProjection, b: LibraryVideoItemProject
     a.canOpen === b.canOpen &&
     a.canPlay === b.canPlay &&
     a.canOrganize === b.canOrganize &&
-    a.hasMenu === b.hasMenu &&
     a.canRemove === b.canRemove
   );
 }

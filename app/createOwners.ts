@@ -14,6 +14,7 @@ import { FavoriteDrafts } from './features/favorites/selection';
 import { createLibrary } from './features/library';
 import { PageScopes } from './router/scopes';
 import { createMediaTray } from './features/playback/trayOwner';
+import { resetFeedCardMenuSession } from './features/videoCard/feedMenu';
 import { createChromeStore } from './stores/chrome';
 import { createTsOverlayStore } from './stores/overlay';
 import { createMeStore } from './stores/me';
@@ -127,10 +128,12 @@ export function createOwners(api: Capabilities) {
   });
   const pluginsCatalog = createPluginsCatalogStore({ emitIntent: emitUiIntent });
   const pluginDetail = createPluginDetailStore({ emitIntent: emitUiIntent, overlay });
-  const home = createHomeStore({ emitIntent: emitUiIntent, overlay });
+  const home = createHomeStore({ emitIntent: emitUiIntent, overlay, queueVisible });
   const ranking = createRankingStore({ emitIntent: emitUiIntent, overlay, queueVisible });
   const search = createSearchStore({
     emitIntent: emitUiIntent,
+    overlay,
+    queueVisible,
     suggestVisible: (generation: number) => {
       if (!uiMounted) {
         return suggestVisible(generation);
@@ -165,6 +168,7 @@ export function createOwners(api: Capabilities) {
   const resetUiStores = () => {
     lastTrackedSuggestGen = null;
     lastTrackedSuggestVis = false;
+    resetFeedCardMenuSession();
     overlay.reset();
     chrome.cancelAllGestures();
     downloadsDomain.page.reset();

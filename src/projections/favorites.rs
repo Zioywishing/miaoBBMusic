@@ -946,45 +946,28 @@ pub(crate) fn resolve_favorites_action(
             let Some(fid) = folder_id.trim().parse::<u64>().ok().filter(|&v| v > 0) else {
                 return Action::None;
             };
-            let folder = list(&page.extra["folders"])
+            let Some(folder) = list(&page.extra["folders"])
                 .iter()
-                .find(|f| num(&f["id"]) == fid);
-            if folder.is_some_and(|f| f["ownership"] == "collected") {
+                .find(|f| num(&f["id"]) == fid)
+            else {
                 return Action::None;
-            }
-            let is_default = folder.is_some_and(|f| f["isDefault"] == true);
-            let existing_title = folder
-                .map(|f| s(&f["title"]))
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| s(&page.extra["title"]));
-            let existing_intro = folder
-                .map(|f| s(&f["intro"]))
-                .unwrap_or_else(|| s(&page.extra["intro"]));
-            let existing_private = folder.is_some_and(|f| f["isPrivate"] == true);
-            if is_default
-                && title
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|next| next != existing_title)
-                && intro.is_none()
-                && is_private.is_none()
-            {
-                return Action::None;
-            }
-            let next_title = if is_default {
-                existing_title
-            } else {
-                title.as_deref().map(str::trim).unwrap_or(existing_title)
             };
+            if folder["ownership"] == "collected" || folder["isDefault"] == true {
+                return Action::None;
+            }
+            let ownership = s(&folder["ownership"]);
+            if ownership.is_empty() {
+                return Action::None;
+            }
+            let existing_title = s(&folder["title"]);
+            let existing_intro = s(&folder["intro"]);
+            let existing_private = folder["isPrivate"] == true;
+            let next_title = title.as_deref().map(str::trim).unwrap_or(existing_title);
             if next_title.is_empty() {
                 return Action::None;
             }
             let next_intro = intro.as_deref().unwrap_or(existing_intro);
             let next_private = is_private.unwrap_or(existing_private);
-            let ownership = folder
-                .map(|f| s(&f["ownership"]))
-                .filter(|v| !v.is_empty())
-                .unwrap_or("created");
             Action::Run(
                 "cloudFavorites.edit",
                 json!({
@@ -992,7 +975,7 @@ pub(crate) fn resolve_favorites_action(
                     "title": next_title,
                     "intro": next_intro,
                     "isPrivate": next_private,
-                    "isDefault": is_default,
+                    "isDefault": false,
                     "ownership": ownership,
                 }),
             )
@@ -1001,15 +984,22 @@ pub(crate) fn resolve_favorites_action(
             let Some(fid) = folder_id.trim().parse::<u64>().ok().filter(|&v| v > 0) else {
                 return Action::None;
             };
-            let folder = list(&page.extra["folders"])
+            let Some(folder) = list(&page.extra["folders"])
                 .iter()
-                .find(|f| num(&f["id"]) == fid);
-            if folder.is_some_and(|f| f["ownership"] == "collected" || f["isDefault"] == true) {
+                .find(|f| num(&f["id"]) == fid)
+            else {
+                return Action::None;
+            };
+            if folder["ownership"] == "collected" || folder["isDefault"] == true {
+                return Action::None;
+            }
+            let ownership = s(&folder["ownership"]);
+            if ownership.is_empty() {
                 return Action::None;
             }
             Action::Run(
                 "cloudFavorites.delete",
-                json!({ "folderId": fid, "isDefault": false, "ownership": "created" }),
+                json!({ "folderId": fid, "isDefault": false, "ownership": ownership }),
             )
         }
         FavoritesActionOp::UnsubscribeCloudFolder { folder_id } => {
@@ -1858,6 +1848,81 @@ mod tests {
                     "ownership": "created",
                 }),
             )
+        );
+        // A6: EditCloudFolder & DeleteCloudFolder reject missing, default, and collected folders.
+        for bad_id in ["9999", "1001"] {
+            assert_eq!(
+                resolve_favorites_action(
+                    &FavoritesActionOp::EditCloudFolder {
+                        folder_id: bad_id.into(),
+                        title: Some("Hack".into()),
+                        intro: None,
+                        is_private: None,
+                    },
+                    &vm,
+                    &picker_route,
+                    &picker_page,
+                    false,
+                    true,
+                ),
+                Action::None,
+                "A6: EditCloudFolder must reject missing/default folder {bad_id}"
+            );
+            assert_eq!(
+                resolve_favorites_action(
+                    &FavoritesActionOp::DeleteCloudFolder {
+                        folder_id: bad_id.into(),
+                    },
+                    &vm,
+                    &picker_route,
+                    &picker_page,
+                    false,
+                    true,
+                ),
+                Action::None,
+                "A6: DeleteCloudFolder must reject missing/default folder {bad_id}"
+            );
+        }
+        let mut collected_page = picker_page.clone();
+        collected_page.extra["folders"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "id": 3003,
+                "title": "Subscribed",
+                "intro": "",
+                "isDefault": false,
+                "isPrivate": false,
+                "ownership": "collected"
+            }));
+        assert_eq!(
+            resolve_favorites_action(
+                &FavoritesActionOp::EditCloudFolder {
+                    folder_id: "3003".into(),
+                    title: Some("Hack".into()),
+                    intro: None,
+                    is_private: None,
+                },
+                &vm,
+                &picker_route,
+                &collected_page,
+                false,
+                true,
+            ),
+            Action::None
+        );
+        assert_eq!(
+            resolve_favorites_action(
+                &FavoritesActionOp::DeleteCloudFolder {
+                    folder_id: "3003".into(),
+                },
+                &vm,
+                &picker_route,
+                &collected_page,
+                false,
+                true,
+            ),
+            Action::None
         );
         assert_eq!(
             resolve_favorites_action(

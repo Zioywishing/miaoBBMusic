@@ -20,6 +20,7 @@ import { watchFromFacts, type WatchFacts } from './features/playback/watch';
 import { drawerEvent } from './features/playback/drawer';
 import { socialControls } from './features/community/controls';
 import { tileMenuEvent } from './features/videoCard/menu';
+import { setFeedMenuAuthenticated, syncFeedCardMenuFacts } from './features/videoCard/feedMenu';
 import { resumePrompt } from './features/playback/resume';
 import { keyboardEvent } from './features/commands/keyboard';
 import { commandEvent } from './features/commands';
@@ -615,6 +616,10 @@ export const bridge = {
       thread: media.discussion.thread,
       compose: media.discussion.compose,
     };
+    if (address.snapshot?.authenticated !== undefined) {
+      setFeedMenuAuthenticated(address.snapshot.authenticated === true);
+    }
+    syncFeedCardMenuFacts(address.snapshot?.tileMenuFacts);
     const page = app.present({
       ...address,
       reading,

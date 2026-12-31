@@ -32,6 +32,7 @@ export interface ButtonProps {
   readonly icon?: MaybeProp<IconName | undefined> | undefined;
   readonly trailingIcon?: MaybeProp<IconName | undefined> | undefined;
   readonly minHitHeight?: number | undefined;
+  readonly visualHeight?: MaybeProp<number | undefined> | undefined;
   readonly disabled?: MaybeProp<boolean | undefined> | undefined;
   readonly palette: Accessor<ThemePalette>;
   readonly interactions: InteractionRegistry;
@@ -168,12 +169,7 @@ export function Button(scope: Scope, props: ButtonProps): LimChild {
     return spec;
   };
 
-  return LimNode(
-    {
-      style,
-      visual,
-      attach: interactive.attach,
-    },
+  const contentChildren: LimChild[] = [
     Show({
       when: () => resolveMaybeProp(props.icon) ?? null,
       children: (childScope, name) =>
@@ -206,5 +202,54 @@ export function Button(scope: Scope, props: ButtonProps): LimChild {
           color: foregroundColor,
         }),
     }),
+  ];
+
+  if (props.visualHeight !== undefined) {
+    const outerStyle = (): TaffyStyleFull => {
+      const st = t.Style.default();
+      st.display = t.Display.Flex;
+      st.flexDirection = t.FlexDirection.Row;
+      st.alignItems = t.AlignItems.Center;
+      st.justifyContent = t.JustifyContent.Center;
+      st.flexShrink = 0;
+      const vh = resolveMaybeProp(props.visualHeight);
+      const hitH = Math.max(
+        HIT_TARGET_MIN,
+        minHitHeight,
+        vh !== undefined && Number.isFinite(vh) ? vh : 0,
+      );
+      st.minSize.height = t.Dimension.length(hitH);
+      return st;
+    };
+    const innerStyle = (): TaffyStyleFull => {
+      const st = style();
+      const vh = resolveMaybeProp(props.visualHeight);
+      if (vh !== undefined && Number.isFinite(vh) && vh > 0) {
+        st.size.height = t.Dimension.length(vh);
+        st.minSize.height = t.Dimension.length(vh);
+      }
+      return st;
+    };
+    const innerVisual = (): VisualSpec => ({
+      ...visual(),
+      hit: HitMode.IgnoreSubtree,
+    });
+    return LimNode(
+      {
+        style: outerStyle,
+        visual: fixed({ hit: HitMode.Auto }),
+        attach: interactive.attach,
+      },
+      LimNode({ style: innerStyle, visual: innerVisual }, ...contentChildren),
+    );
+  }
+
+  return LimNode(
+    {
+      style,
+      visual,
+      attach: interactive.attach,
+    },
+    ...contentChildren,
   );
 }

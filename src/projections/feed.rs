@@ -78,9 +78,14 @@ pub(super) fn project_feed_card(
         String::new()
     };
     let can_open_menu = !matches!(card.action, Action::None) && !media_key.is_empty();
+    let aid = item["aid"]
+        .as_u64()
+        .or_else(|| s(&item["aid"]).parse().ok())
+        .filter(|&n| n > 0);
     json!({
         "index": index,
         "mediaKey": media_key,
+        "aid": aid,
         "coverAsset": cover_asset,
         "title": card.title,
         "author": author,
@@ -95,9 +100,22 @@ pub(super) fn project_feed_card(
     })
 }
 
-pub(super) fn tile_menu_action(card: &Card, params: &Value, anchor: [f32; 4]) -> Action {
+pub(crate) fn card_menu_item_payload(page: &Page, video_id: &str) -> Option<Value> {
+    let target = video_id.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let card = page.cards().iter().find(|card| match &card.action {
+        Action::Go(r) | Action::Replace(r) if r.name == "detail" => {
+            s(&r.params["videoId"]) == target
+        }
+        _ => false,
+    })?;
+    let (Action::Go(r) | Action::Replace(r)) = &card.action else {
+        return None;
+    };
+    let params = &r.params;
     let item = &params["tile"];
-    let video_id = s(&params["videoId"]);
     let bvid = s(&item["bvid"]);
     let author_id = if item["authorId"].is_null() {
         &params["authorId"]
@@ -109,31 +127,95 @@ pub(super) fn tile_menu_action(card: &Card, params: &Value, anchor: [f32; 4]) ->
     } else {
         &item["partId"]
     };
-    let [x, y, w, h] = anchor;
-    Action::Run(
-        "ui.tile",
+    Some(json!({
+        "videoId": target,
+        "bvid": if bvid.is_empty() { target } else { bvid },
+        "aid": item["aid"],
+        "partId": part_id,
+        "title": card.title,
+        "authorName": item["creator"],
+        "authorId": author_id,
+        "coverUrl": card.cover,
+        "durationMs": item["durationMs"]
+            .as_u64()
+            .unwrap_or_else(|| duration_ms_from_badge(&card.badge)),
+    }))
+}
+
+pub(crate) fn resolve_card_menu_op(
+    op: &crate::bindings::ui_intents::CardMenuOp,
+    page: &Page,
+) -> Action {
+    use crate::bindings::ui_intents::CardMenuOp;
+    let video_id = match op {
+        CardMenuOp::QueryFacts { video_id }
+        | CardMenuOp::QueueNext { video_id }
+        | CardMenuOp::Enqueue { video_id }
+        | CardMenuOp::AddWatchLater { video_id, .. }
+        | CardMenuOp::RemoveWatchLater { video_id, .. }
+        | CardMenuOp::BlockAuthor { video_id }
+        | CardMenuOp::UnblockAuthor { video_id } => video_id,
+    };
+    let Some(item) = card_menu_item_payload(page, video_id) else {
+        return Action::None;
+    };
+    let mid = item["authorId"]
+        .as_u64()
+        .or_else(|| s(&item["authorId"]).parse().ok())
+        .filter(|&n| n > 0);
+    let item_aid = item["aid"]
+        .as_u64()
+        .or_else(|| s(&item["aid"]).parse().ok())
+        .filter(|&n| n > 0);
+    let queued = || {
         json!({
-            "videoId": video_id,
-            "bvid": if bvid.is_empty() { video_id } else { bvid },
-            "aid": item["aid"],
-            "partId": part_id,
-            "title": card.title,
-            "authorName": item["creator"],
-            "authorId": author_id,
-            "coverUrl": card.cover,
-            "durationMs": item["durationMs"]
-                .as_u64()
-                .unwrap_or_else(|| duration_ms_from_badge(&card.badge)),
-            "anchorRect": {
-                "left": x,
-                "top": y,
-                "right": x + w,
-                "bottom": y + h,
-                "width": w,
-                "height": h,
-            }
-        }),
-    )
+            "videoId": item["videoId"],
+            "partId": item["partId"],
+            "title": item["title"],
+            "authorName": item["authorName"],
+            "authorId": mid,
+            "coverId": item["coverUrl"],
+            "durationMs": item["durationMs"],
+        })
+    };
+    match op {
+        CardMenuOp::QueryFacts { .. } => Action::None,
+        CardMenuOp::QueueNext { .. } => Action::Run("queue.insertNext", queued()),
+        CardMenuOp::Enqueue { .. } => Action::Run("ui.enqueueAll", json!({ "items": [queued()] })),
+        CardMenuOp::AddWatchLater { aid, .. } => Action::Run(
+            "watchLater.add",
+            json!({
+                "videoId": item["videoId"],
+                "bvid": item["bvid"],
+                "aid": aid.or(item_aid),
+            }),
+        ),
+        CardMenuOp::RemoveWatchLater { aid, .. } => Action::Run(
+            "watchLater.remove",
+            json!({
+                "videoId": item["videoId"],
+                "aid": aid.or(item_aid),
+            }),
+        ),
+        CardMenuOp::BlockAuthor { .. } => {
+            let Some(mid) = mid else {
+                return Action::None;
+            };
+            let author_name = s(&item["authorName"]);
+            let name = if author_name.is_empty() {
+                format!("UID {mid}")
+            } else {
+                author_name.to_owned()
+            };
+            Action::Run("blocklist.addUp", json!({ "mid": mid, "name": name }))
+        }
+        CardMenuOp::UnblockAuthor { .. } => {
+            let Some(mid) = mid else {
+                return Action::None;
+            };
+            Action::Run("blocklist.removeUp", json!({ "mid": mid }))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -304,19 +386,7 @@ pub(crate) fn resolve_feed_action(op: &FeedActionOp, page: &Page) -> Action {
                 Action::None
             }
         }
-        FeedActionOp::OpenTileMenu { index, anchor } => {
-            let Some(card) = page.cards().get(*index) else {
-                return Action::None;
-            };
-            let params = match &card.action {
-                Action::Go(r) | Action::Replace(r) if r.name == "detail" => &r.params,
-                _ => return Action::None,
-            };
-            if s(&params["videoId"]).is_empty() {
-                return Action::None;
-            }
-            tile_menu_action(card, params, *anchor)
-        }
+        FeedActionOp::CardMenu(card_op) => resolve_card_menu_op(card_op, page),
         FeedActionOp::SelectCategory { category } => {
             Action::Replace(Route::new("home", json!({ "category": category })))
         }
@@ -393,19 +463,52 @@ mod tests {
         assert_eq!(projected_card["editorialNote"], "Editor pick");
         assert_eq!(projected_card["mediaKey"], "BV123");
 
-        let Action::Run("ui.tile", menu) = resolve_feed_action(
-            &FeedActionOp::OpenTileMenu {
-                index: 0,
-                anchor: [10.0, 20.0, 200.0, 180.0],
-            },
+        let Action::Run("queue.insertNext", queued) = resolve_feed_action(
+            &FeedActionOp::CardMenu(crate::bindings::ui_intents::CardMenuOp::QueueNext {
+                video_id: "BV123".into(),
+            }),
             &page,
         ) else {
-            panic!("expected ui.tile action");
+            panic!("expected queue.insertNext action");
         };
-        assert_eq!(menu["bvid"], "BV123");
-        assert_eq!(menu["authorId"], "10001");
-        assert_eq!(menu["partId"], "42");
-        assert_eq!(menu["durationMs"], 3_901_000);
-        assert_eq!(menu["coverUrl"], "http://127.0.0.1:18080/media/secret");
+        assert_eq!(queued["videoId"], "BV123");
+        assert_eq!(queued["authorId"], 10001);
+        assert_eq!(queued["partId"], "42");
+        assert_eq!(queued["durationMs"], 3_901_000);
+        assert_eq!(queued["coverId"], "http://127.0.0.1:18080/media/secret");
+        assert_eq!(
+            resolve_feed_action(
+                &FeedActionOp::CardMenu(crate::bindings::ui_intents::CardMenuOp::AddWatchLater {
+                    video_id: "BV123".into(),
+                    aid: None,
+                }),
+                &page,
+            ),
+            Action::Run(
+                "watchLater.add",
+                json!({"videoId": "BV123", "bvid": "BV123", "aid": 200}),
+            )
+        );
+        assert_eq!(
+            resolve_feed_action(
+                &FeedActionOp::CardMenu(crate::bindings::ui_intents::CardMenuOp::BlockAuthor {
+                    video_id: "BV123".into(),
+                }),
+                &page,
+            ),
+            Action::Run(
+                "blocklist.addUp",
+                json!({"mid": 10001, "name": "Music Live"}),
+            )
+        );
+        assert_eq!(
+            resolve_feed_action(
+                &FeedActionOp::CardMenu(crate::bindings::ui_intents::CardMenuOp::QueueNext {
+                    video_id: "BV_MISSING".into(),
+                }),
+                &page,
+            ),
+            Action::None
+        );
     }
 }

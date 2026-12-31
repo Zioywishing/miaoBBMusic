@@ -265,11 +265,6 @@ pub(super) fn project_library_video_item(
     let is_live = source == Source::History && business == "live";
     let live_online = is_live && item["liveStatus"] == 1;
     let author_num = num(&item["authorId"]);
-    let can_open_author = !is_live
-        && !invalid
-        && author_num > 0
-        && business != "pgc"
-        && source != Source::Local;
 
     let cover_asset = if invalid || v.row.image.is_empty() {
         String::new()
@@ -287,13 +282,6 @@ pub(super) fn project_library_video_item(
         String::new()
     };
     let can_remove = v.row.buttons.iter().any(|b| is_removal(&b.action));
-    let has_menu = if invalid {
-        can_remove
-    } else {
-        !v.row.buttons.is_empty()
-            || v.row.route().is_some_and(|r| r.name == "detail")
-            || author_num > 0
-    };
 
     json!({
         "index": index,
@@ -303,7 +291,6 @@ pub(super) fn project_library_video_item(
         "title": v.row.title,
         "author": v.author(),
         "authorId": if author_num > 0 { author_num.to_string() } else { String::new() },
-        "canOpenAuthor": can_open_author,
         "durationMs": num(&item["durationMs"]),
         "positionMs": num(&item["positionMs"]).max(num(&item["progressMs"])),
         "playCount": num(&item["playCount"]),
@@ -318,7 +305,6 @@ pub(super) fn project_library_video_item(
         "canOpen": !invalid && v.row.open != &Action::None,
         "canPlay": can_play,
         "canOrganize": transfer_route.is_some(),
-        "hasMenu": has_menu,
         "canRemove": can_remove,
     })
 }

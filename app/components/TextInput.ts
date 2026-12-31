@@ -59,7 +59,7 @@ import {
   type TextInputControllerHandle,
   type TextInputHostFocusOptions,
 } from '../native/textInput';
-import { TYPOGRAPHY, color4f, type ThemePalette } from '../theme/tokens';
+import { HIT_TARGET_MIN, TYPOGRAPHY, color4f, type ThemePalette } from '../theme/tokens';
 import {
   isReactiveAccessor,
   mergeTaffyStyle,
@@ -1250,6 +1250,21 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
       st.alignItems = t.AlignItems.Center;
       st.justifyContent = t.JustifyContent.Center;
       st.flexShrink = 0;
+      st.size.width = t.Dimension.length(HIT_TARGET_MIN);
+      st.size.height = t.Dimension.length(HIT_TARGET_MIN);
+      st.minSize.width = t.Dimension.length(HIT_TARGET_MIN);
+      st.minSize.height = t.Dimension.length(HIT_TARGET_MIN);
+      return st;
+    })(),
+  );
+
+  const clearVisualStyle = fixed<TaffyStyle>(
+    (() => {
+      const st = t.Style.default();
+      st.display = t.Display.Flex;
+      st.alignItems = t.AlignItems.Center;
+      st.justifyContent = t.JustifyContent.Center;
+      st.flexShrink = 0;
       st.size.width = t.Dimension.length(24);
       st.size.height = t.Dimension.length(24);
       return st;
@@ -1413,7 +1428,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
               rect: { x: 0, y: 0, width: 24, height: 24 },
               radius: 12,
             },
-            hit: HitMode.Auto,
+            hit: HitMode.IgnoreSubtree,
             ...(underlay.length > 0 ? { underlay } : {}),
             ...(pressed ? { layer: { opacity: 0.72 } } : {}),
           };
@@ -1421,14 +1436,20 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
         return LimNode(
           {
             style: clearButtonStyle,
-            visual: clearVisual,
+            visual: fixed({ hit: HitMode.Auto }),
             attach: clearInteractive.attach,
           },
-          Icon(branchScope, {
-            name: fixed('close'),
-            size: fixed(14),
-            color: () => color4f(props.palette().tertiary),
-          }),
+          LimNode(
+            {
+              style: clearVisualStyle,
+              visual: clearVisual,
+            },
+            Icon(branchScope, {
+              name: fixed('close'),
+              size: fixed(14),
+              color: () => color4f(props.palette().tertiary),
+            }),
+          ),
         );
       },
     }),

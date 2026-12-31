@@ -174,7 +174,6 @@ function makeHistoryItem(
     title: `历史视频标题 ${index}`,
     author: `UP主_${index}`,
     authorId: `${10000 + index}`,
-    canOpenAuthor: true,
     durationMs: 754_000,
     positionMs: 260_000,
     playCount: 32_000,
@@ -189,7 +188,6 @@ function makeHistoryItem(
     canOpen,
     canPlay: !unavailable && canOpen && business !== 'live' && business !== 'article',
     canOrganize: false,
-    hasMenu: true,
     canRemove: true,
     ...rest,
   };
@@ -625,7 +623,6 @@ describe('History store and virtual row slicer', () => {
         id: 'BV1hist0',
         order: 10,
         canOpen: true,
-        hasMenu: true,
         canRemove: true,
       }),
       makeHistoryItem({
@@ -634,7 +631,6 @@ describe('History store and virtual row slicer', () => {
         order: 30,
         unavailable: true,
         canOpen: false,
-        hasMenu: false,
         canRemove: true,
       }),
       makeHistoryItem({
@@ -643,7 +639,6 @@ describe('History store and virtual row slicer', () => {
         order: 20,
         business: 'article',
         canOpen: true,
-        hasMenu: true,
         canRemove: true,
       }),
     ];
@@ -684,7 +679,6 @@ describe('History store and virtual row slicer', () => {
     store.openAuthor('10000');
     store.openAuthor('   '); // blank -> ignored
     store.removeItem('BV1hist1');
-    store.openItemMenu('BV1hist1'); // hasMenu: false -> ignored
     store.goLogin();
 
     expect(intents).toEqual([
@@ -1413,7 +1407,6 @@ describe('HistoryView mounted UI and interactions', () => {
         title: '普通视频条目',
         author: '影视飓风',
         authorId: '946974',
-        canOpenAuthor: true,
         durationMs: 1_085_000,
         positionMs: 650_000,
       }),
@@ -1424,7 +1417,6 @@ describe('HistoryView mounted UI and interactions', () => {
         title: '深度长文专栏',
         author: '技术编辑部',
         authorId: '88888',
-        canOpenAuthor: true,
         business: 'article',
         durationMs: 0,
         positionMs: 0,
@@ -1436,7 +1428,6 @@ describe('HistoryView mounted UI and interactions', () => {
         title: '直播间标题',
         author: '某主播',
         authorId: '77777',
-        canOpenAuthor: false,
         business: 'live',
         liveOnline: true,
         durationMs: 0,
@@ -1449,10 +1440,8 @@ describe('HistoryView mounted UI and interactions', () => {
         title: '已失效视频',
         author: '已注销',
         authorId: '',
-        canOpenAuthor: false,
         unavailable: true,
         canOpen: false,
-        hasMenu: false,
         canRemove: true,
       }),
       makeHistoryItem({
@@ -1462,7 +1451,6 @@ describe('HistoryView mounted UI and interactions', () => {
         title: '未开播房间',
         author: '休息主播',
         authorId: '88889',
-        canOpenAuthor: false,
         business: 'live',
         liveOnline: false,
         durationMs: 0,

@@ -52,6 +52,11 @@ import {
   type LimScrollGlobal,
 } from '../../native/scroll';
 import { emitUiIntent, setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
+import {
+  resetFeedCardMenuSession,
+  setFeedMenuAuthenticated,
+  syncFeedCardMenuFacts,
+} from '../../features/videoCard/feedMenu';
 import { createTsOverlayStore } from '../../stores/overlay';
 import {
   DEFAULT_HOME_CATEGORIES,
@@ -899,7 +904,9 @@ describe('Home FeedGridView & mountHomePage', () => {
     const dark = signal(false);
     const reduced = signal(false);
 
+    const overlay = createTsOverlayStore((intent) => intents.push(intent));
     const store = createHomeStore(
+      { emitIntent: (intent) => intents.push(intent), overlay, queueVisible: () => true },
       makeHomeProjection({
         showCategories: true,
         activeCategory: 'rcmd',
@@ -993,29 +1000,49 @@ describe('Home FeedGridView & mountHomePage', () => {
       card0Btn,
       makePointer({ device: 'mouse', phase: 'up', secondary: true, viewportPos: [210, 180] }),
     );
-    expect(intents[2]).toEqual({
+    expect(overlay.activeKind()).toBe('menu');
+    expect(intents).toContainEqual({
       kind: 'feedAction',
-      op: 'openTileMenu',
-      index: 0,
-      anchor: [0, 0, expect.any(Number), expect.any(Number)],
+      op: 'queryCardFacts',
+      videoId: 'BV1TEST00000',
     });
 
-    // Long press also triggers openTileMenu
+    // A4: async host facts live-update the open TS menu in-place, and selecting block opens confirm.
+    setFeedMenuAuthenticated(true);
+    syncFeedCardMenuFacts({
+      videoId: 'BV1TEST00000',
+      aid: 9001,
+      inWatchLater: true,
+      isAuthorBlocked: false,
+    });
+    const updatedMenu = overlay.active();
+    expect(updatedMenu?.kind).toBe('menu');
+    if (updatedMenu?.kind === 'menu') {
+      expect(updatedMenu.items.map((it) => it.label)).toContain('移出稍后再看');
+      const removeIdx = updatedMenu.items.findIndex((it) => it.label === '移出稍后再看');
+      intents.length = 0;
+      expect(overlay.selectMenu(removeIdx)).toBe(true);
+      expect(intents).toContainEqual({
+        kind: 'feedAction',
+        op: 'removeWatchLater',
+        videoId: 'BV1TEST00000',
+        aid: 9001,
+      });
+    }
+
+    // Long press opens TS menu and emits queryCardFacts
     intents.length = 0;
     harness.interactions.dispatchLongPress(
       card0Btn,
       makePointer({ device: 'touch', phase: 'move', viewportPos: [140, 220] }),
     );
-    expect(intents).toEqual([
-      {
-        kind: 'feedAction',
-        op: 'openTileMenu',
-        index: 0,
-        anchor: [0, 0, expect.any(Number), expect.any(Number)],
-      },
+    expect(overlay.activeKind()).toBe('menu');
+    expect(intents.filter((i) => i.kind === 'feedAction')).toEqual([
+      { kind: 'feedAction', op: 'queryCardFacts', videoId: 'BV1TEST00000' },
     ]);
+    overlay.dismiss(true);
 
-    // Desktop hover-more button on VideoCard emits openTileMenu with anchor tuple
+    // Desktop hover-more button on VideoCard opens TS menu and emits queryCardFacts
     intents.length = 0;
     harness.interactions.dispatchHover(card0Btn);
     flushAll();
@@ -1023,14 +1050,12 @@ describe('Home FeedGridView & mountHomePage', () => {
       (s) => s.role === A11yRole.Button && s.label === '更多操作',
     )[0]!;
     harness.interactions.dispatchClick(moreBtn);
-    expect(intents).toEqual([
-      {
-        kind: 'feedAction',
-        op: 'openTileMenu',
-        index: 0,
-        anchor: [0, 0, expect.any(Number), expect.any(Number)],
-      },
+    expect(overlay.activeKind()).toBe('menu');
+    expect(intents.filter((i) => i.kind === 'feedAction')).toEqual([
+      { kind: 'feedAction', op: 'queryCardFacts', videoId: 'BV1TEST00000' },
     ]);
+    overlay.dismiss(true);
+    resetFeedCardMenuSession();
     harness.interactions.dispatchHover([]);
     flushAll();
 
@@ -1909,7 +1934,9 @@ describe('Wave 3.1-A: VideoCard context menu isolation, primary scroll, and Feed
     const intents: UiIntent[] = [];
     setTestUiIntentSink((intent) => intents.push(intent));
 
+    const overlay = createTsOverlayStore((intent) => intents.push(intent));
     const store = createHomeStore(
+      { emitIntent: (intent) => intents.push(intent), overlay, queueVisible: () => true },
       makeHomeProjection({
         showCategories: true,
         activeCategory: 'rcmd',
@@ -2013,7 +2040,7 @@ describe('Wave 3.1-A: VideoCard context menu isolation, primary scroll, and Feed
     ).toBeTrue();
     expect(intents).toEqual([{ kind: 'feedAction', op: 'openVideo', index: 0 }]);
 
-    // Secondary click on Card 0 routes via onContextMenu -> openTileMenu ONLY (never openVideo).
+    // Secondary click on Card 0 routes via onContextMenu -> TS overlay menu ONLY (never openVideo).
     intents.length = 0;
     expect(
       harness.interactions.dispatchClick(
@@ -2021,14 +2048,11 @@ describe('Wave 3.1-A: VideoCard context menu isolation, primary scroll, and Feed
         makePointer({ device: 'mouse', phase: 'up', secondary: true, viewportPos: [200, 180] }),
       ),
     ).toBeTrue();
-    expect(intents).toEqual([
-      {
-        kind: 'feedAction',
-        op: 'openTileMenu',
-        index: 0,
-        anchor: [0, 0, expect.any(Number), expect.any(Number)],
-      },
+    expect(overlay.activeKind()).toBe('menu');
+    expect(intents.filter((i) => i.kind === 'feedAction')).toEqual([
+      { kind: 'feedAction', op: 'queryCardFacts', videoId: 'BV1TEST00000' },
     ]);
+    overlay.dismiss(true);
 
     // Secondary click on Card 1 (no onContextMenu) returns false and fires NOTHING.
     intents.length = 0;
@@ -2057,14 +2081,12 @@ describe('Wave 3.1-A: VideoCard context menu isolation, primary scroll, and Feed
         makePointer({ device: 'mouse', phase: 'up', secondary: true, viewportPos: [150, 260] }),
       ),
     ).toBeTrue();
-    expect(intents).toEqual([
-      {
-        kind: 'feedAction',
-        op: 'openTileMenu',
-        index: 0,
-        anchor: [0, 0, expect.any(Number), expect.any(Number)],
-      },
+    expect(overlay.activeKind()).toBe('menu');
+    expect(intents.filter((i) => i.kind === 'feedAction')).toEqual([
+      { kind: 'feedAction', op: 'queryCardFacts', videoId: 'BV1TEST00000' },
     ]);
+    overlay.dismiss(true);
+    resetFeedCardMenuSession();
 
     activeApp.unmount();
     activeApp = null;

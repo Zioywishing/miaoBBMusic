@@ -18,7 +18,6 @@ export interface LibraryVideoItemProjection {
   readonly title: string;
   readonly author: string;
   readonly authorId: string;
-  readonly canOpenAuthor: boolean;
   readonly durationMs: number;
   readonly positionMs: number;
   readonly playCount: number;
@@ -33,6 +32,5 @@ export interface LibraryVideoItemProjection {
   readonly canOpen: boolean;
   readonly canPlay: boolean;
   readonly canOrganize: boolean;
-  readonly hasMenu: boolean;
   readonly canRemove: boolean;
 }
