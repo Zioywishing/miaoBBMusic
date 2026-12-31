@@ -1469,7 +1469,7 @@ export function DownloadsView(scope: Scope, props: DownloadsViewProps): LimChild
         shape,
         hit: HitMode.PassThroughSelf,
         underlay,
-        layer: { opacity: contentFadeSlot.handle },
+        ...(contentFadeSlot.active() ? { layer: { opacity: contentFadeSlot.handle } } : {}),
       };
     };
 
@@ -2105,9 +2105,9 @@ export function DownloadsView(scope: Scope, props: DownloadsViewProps): LimChild
             flexShrink: 0,
             size: { width: t.Dimension.length(contentWidth()) },
           }),
-          visual: fixed({
+          visual: () => ({
             hit: HitMode.PassThroughSelf,
-            layer: { opacity: contentFadeSlot.handle },
+            ...(contentFadeSlot.active() ? { layer: { opacity: contentFadeSlot.handle } } : {}),
           }),
         },
         Show({

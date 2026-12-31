@@ -14,6 +14,7 @@ import { LimNode, computed, fixed } from '@lim/signals-runtime';
 import type { LimChild, Prop, Scope } from '@lim/signals-runtime';
 import { LimText, TextAlign } from '@lim/signals-widgets';
 import type { LimTextA11yRole } from '@lim/signals-widgets';
+import { ensureTextFonts } from '../native/fonts';
 import { TYPOGRAPHY } from '../theme/tokens';
 import {
   isReactiveAccessor,
@@ -337,6 +338,7 @@ export function Text(scope: Scope, props: TextProps): LimChild {
       ? computed(computeDisplayedText)
       : fixed(computeDisplayedText());
 
+  ensureTextFonts();
   const fontFamilyProp = toOptionalSignalProp(props.fontFamily);
   const letterSpacingProp = toOptionalSignalProp(props.letterSpacing);
   const maxLinesProp = toOptionalSignalProp(props.maxLines);

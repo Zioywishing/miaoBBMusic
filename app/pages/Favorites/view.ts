@@ -2887,9 +2887,9 @@ export function FavoritesView(scope: Scope, props: FavoritesViewProps): LimChild
             columns: videoCols,
             columnGap: 16,
             width: opts.paneWidth,
-            visual: fixed({
+            visual: () => ({
               hit: HitMode.PassThroughSelf,
-              layer: { opacity: orderFadeSlot.handle },
+              ...(orderFadeSlot.active() ? { layer: { opacity: orderFadeSlot.handle } } : {}),
             }),
           },
           Show({

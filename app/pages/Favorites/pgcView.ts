@@ -1104,9 +1104,9 @@ export function PgcFollowView(scope: Scope, props: PgcViewProps): LimChild {
           columns,
           columnGap: 16,
           width: props.contentWidth,
-          visual: fixed({
+          visual: () => ({
             hit: HitMode.PassThroughSelf,
-            layer: { opacity: contentFadeSlot.handle },
+            ...(contentFadeSlot.active() ? { layer: { opacity: contentFadeSlot.handle } } : {}),
           }),
         },
         Show({
@@ -1620,9 +1620,9 @@ export function PgcTimelineView(scope: Scope, props: PgcViewProps): LimChild {
           columns,
           columnGap: 13.6,
           width: props.contentWidth,
-          visual: fixed({
+          visual: () => ({
             hit: HitMode.PassThroughSelf,
-            layer: { opacity: contentFadeSlot.handle },
+            ...(contentFadeSlot.active() ? { layer: { opacity: contentFadeSlot.handle } } : {}),
           }),
         },
         Show({

@@ -1627,6 +1627,7 @@ export function FeedGridView(scope: Scope, props: FeedGridViewProps): LimChild {
       columnGap: () => metrics().columnGap,
       rowGap: () => metrics().rowGap,
       rowHeight: () => metrics().rowHeight,
+      overscanRows: 1,
       width: props.width,
       viewportHeight: props.viewportHeight,
       padding: gridPadding,
@@ -1664,9 +1665,11 @@ export function FeedGridView(scope: Scope, props: FeedGridViewProps): LimChild {
                     flexShrink: 0,
                     size: { width: t.Dimension.length(contentWidth()) },
                   })),
-                  visual: fixed({
+                  visual: () => ({
                     hit: HitMode.PassThroughSelf,
-                    layer: { opacity: contentFadeSlot.handle },
+                    ...(contentFadeSlot.active()
+                      ? { layer: { opacity: contentFadeSlot.handle } }
+                      : {}),
                   }),
                 },
                 For({
@@ -1704,9 +1707,9 @@ export function FeedGridView(scope: Scope, props: FeedGridViewProps): LimChild {
                 height: t.Dimension.length(metrics().rowHeight),
               },
             })),
-            visual: fixed({
+            visual: () => ({
               hit: HitMode.PassThroughSelf,
-              layer: { opacity: contentFadeSlot.handle },
+              ...(contentFadeSlot.active() ? { layer: { opacity: contentFadeSlot.handle } } : {}),
             }),
           },
           VideoCard(itemScope, {
@@ -1765,9 +1768,9 @@ export function FeedGridView(scope: Scope, props: FeedGridViewProps): LimChild {
               flexShrink: 0,
               size: { width: t.Dimension.length(contentWidth()) },
             })),
-            visual: fixed({
+            visual: () => ({
               hit: HitMode.PassThroughSelf,
-              layer: { opacity: contentFadeSlot.handle },
+              ...(contentFadeSlot.active() ? { layer: { opacity: contentFadeSlot.handle } } : {}),
             }),
           },
           Show({

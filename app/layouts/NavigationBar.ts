@@ -1124,7 +1124,8 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
         visibilityMotion.to(enabled ? 1 : 0, false);
       }
 
-      if (reduced) {
+      const hiddenAndSettled = !enabled && !untrack(shownPositiveSig);
+      if (reduced || hiddenAndSettled) {
         contrastMotion.snap(light ? 1 : 0);
       } else {
         contrastMotion.to(light ? 1 : 0, false);

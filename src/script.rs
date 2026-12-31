@@ -167,6 +167,41 @@ impl Motion {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn install_linux_sans_serif_alias(store: &TextAdapterStore) {
+    use skia_safe::{
+        FontMgr, FontStyle,
+        font_style::{Slant, Weight, Width},
+        textlayout::TypefaceFontProvider,
+    };
+    // SkParagraph resolves its default paragraph style ("sans-serif") before
+    // measuring the first run. Linux Fontconfig expands "sans-serif" to
+    // hundreds of faces per weight. Alias it locally to the primary installed
+    // CJK/Latin sans family while keeping system fallback for missing glyphs.
+    let system = FontMgr::new();
+    for name in ["Noto Sans CJK SC", "Noto Sans", "DejaVu Sans"] {
+        let mut family = system.match_family(name);
+        if family.count() == 0 {
+            continue;
+        }
+        let mut alias = TypefaceFontProvider::new();
+        for weight in [400, 500, 600, 700] {
+            let style = FontStyle::new(Weight::from(weight), Width::NORMAL, Slant::Upright);
+            if let Some(face) = family.match_style(style) {
+                alias.register_typeface(face, Some("sans-serif"));
+            }
+        }
+        store
+            .font_collection()
+            .clone()
+            .set_dynamic_font_manager(Some(alias.into()));
+        break;
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn install_linux_sans_serif_alias(_store: &TextAdapterStore) {}
+
 pub struct Script {
     vm: Rc<LimJsRuntime>,
     pub(crate) port: crate::bindings::Port,
@@ -227,6 +262,19 @@ impl Script {
             let _phase = handle.enter_phase(EnginePhase::Script)?;
             vm.with_ctx(|ctx| {
                 let texts = Rc::new(RefCell::new(TextAdapterStore::new()));
+                let texts_for_fonts = Rc::clone(&texts);
+                let fonts_aliased = Rc::new(std::cell::Cell::new(false));
+                let ensure_fonts = Function::new(ctx.clone(), move || {
+                    if !fonts_aliased.replace(true) {
+                        install_linux_sans_serif_alias(&texts_for_fonts.borrow());
+                    }
+                })
+                .catch(&ctx)
+                .map_err(|e| anyhow!("create __limEnsureTextFonts: {e}"))?;
+                ctx.globals()
+                    .set("__limEnsureTextFonts", ensure_fonts)
+                    .catch(&ctx)
+                    .map_err(|e| anyhow!("set __limEnsureTextFonts: {e}"))?;
                 lim_text_rquickjs::install(&ctx, handle.clone(), texts)
                     .catch(&ctx)
                     .map_err(|e| anyhow!("install LIM text: {e}"))?;

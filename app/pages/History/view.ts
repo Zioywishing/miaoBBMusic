@@ -2432,9 +2432,9 @@ export function HistoryView(scope: Scope, props: HistoryViewProps): LimChild {
         width: props.width,
         height: bodyViewportHeight,
         shrink: 0,
-        visual: fixed({
+        visual: () => ({
           hit: HitMode.PassThroughSelf,
-          layer: { opacity: tabContentFade.handle },
+          ...(tabContentFade.active() ? { layer: { opacity: tabContentFade.handle } } : {}),
         }),
       },
       Show({

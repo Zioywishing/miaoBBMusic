@@ -7,6 +7,7 @@ import {
   useInteractive,
   type InteractionRegistry,
 } from '@lim/signals-widgets';
+import { ensureTextFonts } from '../native/fonts';
 import { emitUiIntent } from '../native/uiIntents';
 import { colors } from '../theme/layout';
 import { DURATION, easeCurve } from '../theme/motion';
@@ -116,16 +117,19 @@ export function SessionBanner(scope: Scope, ui: Shell, interactions: Interaction
             style: () => box(16, 13, width() - 64, 21),
             visual: fixed({ hit: HitMode.IgnoreSubtree }),
           },
-          LimText(childScope, {
-            text: fixed('登录已过期，点此重新登录'),
-            fontSize: fixed(14),
-            fontWeight: fixed(400),
-            lineHeight: fixed(20.3),
-            textAlign: fixed(TextAlign.Left),
-            maxWidth: () => Math.max(1, width() - 64),
-            maxLines: fixed(1),
-            color: () => hexColor4f(palette().ink),
-          }),
+          (() => {
+            ensureTextFonts();
+            return LimText(childScope, {
+              text: fixed('登录已过期，点此重新登录'),
+              fontSize: fixed(14),
+              fontWeight: fixed(400),
+              lineHeight: fixed(20.3),
+              textAlign: fixed(TextAlign.Left),
+              maxWidth: () => Math.max(1, width() - 64),
+              maxLines: fixed(1),
+              color: () => hexColor4f(palette().ink),
+            });
+          })(),
         ),
         LimNode({
           attach: loginInteractive.attach,

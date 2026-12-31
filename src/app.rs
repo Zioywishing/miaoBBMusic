@@ -658,6 +658,7 @@ pub struct App {
     ts_hover: Option<NodeId>,
     ts_scroll_animating: bool,
     ts_scroll_tracked: std::collections::HashMap<u32, f32>,
+    cached_primary_scroll: std::cell::Cell<Option<(NodeId, u32)>>,
     scroll_reset_token: u64,
     focus: Option<usize>,
     editor: Editor,
@@ -865,6 +866,7 @@ impl App {
             ts_hover: None,
             ts_scroll_animating: false,
             ts_scroll_tracked: std::collections::HashMap::new(),
+            cached_primary_scroll: std::cell::Cell::new(None),
             scroll_reset_token: 0,
             focus: None,
             editor: Editor::default(),
@@ -966,7 +968,20 @@ impl App {
     pub(super) fn primary_ts_scroll_id(&self, engine: &UiEngine) -> Option<u32> {
         let store = self.scene.script.scroll_store().borrow();
         if store.is_empty() {
+            self.cached_primary_scroll.set(None);
             return None;
+        }
+        if let Some((node, sid)) = self.cached_primary_scroll.get()
+            && engine.contains_node(node)
+            && store.find_by_node(node) == Some(sid)
+            && store.get(sid).is_some_and(|binding| {
+                matches!(
+                    binding.state.config().axes,
+                    lim_scroll::ScrollAxes::Vertical | lim_scroll::ScrollAxes::Both
+                )
+            })
+        {
+            return Some(sid);
         }
         let mut stack = vec![self.scene.root];
         while let Some(node) = stack.pop() {
@@ -977,12 +992,14 @@ impl App {
                     lim_scroll::ScrollAxes::Vertical | lim_scroll::ScrollAxes::Both
                 )
             {
+                self.cached_primary_scroll.set(Some((node, sid)));
                 return Some(sid);
             }
             if let Ok(children) = engine.children(node) {
                 stack.extend(children.iter().rev().copied());
             }
         }
+        self.cached_primary_scroll.set(None);
         None
     }
 
@@ -1899,6 +1916,16 @@ impl App {
     }
 
     pub(crate) fn maybe_autofill(&mut self, engine: &UiEngine) {
+        if self.rebuild
+            || self.fills >= 2
+            || self.screen.page.next.is_none()
+            || self.fetching
+            || self.appending
+            || self.error.is_some()
+            || self.modal.is_some()
+        {
+            return;
+        }
         let lane_id = if self.screen.route.name == "space"
             && crate::social_ui::is_drawer(&self.screen.route)
         {
@@ -1920,15 +1947,7 @@ impl App {
         } else {
             false
         };
-        if !self.rebuild
-            && self.fills < 2
-            && self.screen.page.next.is_some()
-            && !self.fetching
-            && !self.appending
-            && self.error.is_none()
-            && self.modal.is_none()
-            && near_end
-        {
+        if near_end {
             self.fills += 1;
             self.append();
         }

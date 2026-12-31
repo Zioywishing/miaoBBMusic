@@ -21,6 +21,7 @@ import {
   type NodeHandle,
 } from '@lim/ui-core';
 import { LimText, TextAlign, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
+import { ensureTextFonts } from '../native/fonts';
 import { screen, colors } from '../theme/layout';
 import { DURATION, easeCurve } from '../theme/motion';
 import { color4f, resolvePalette } from '../theme/tokens';
@@ -355,16 +356,19 @@ export function Dialog(owner: Scope, p: Props) {
                       hit: HitMode.IgnoreSubtree,
                     }),
                   },
-                  LimText(itemOwner, {
-                    text: fixed(p.labels[primary ? 1 : 0]),
-                    fontSize: fixed(14),
-                    fontWeight: fixed(700),
-                    lineHeight: fixed(20.3),
-                    maxWidth: () => Math.max(1, Math.ceil(width())),
-                    maxLines: fixed(1),
-                    textAlign: fixed(TextAlign.Center),
-                    color: () => hexColor4f(primary ? palette().label : palette().ink),
-                  }),
+                  (() => {
+                    ensureTextFonts();
+                    return LimText(itemOwner, {
+                      text: fixed(p.labels[primary ? 1 : 0]),
+                      fontSize: fixed(14),
+                      fontWeight: fixed(700),
+                      lineHeight: fixed(20.3),
+                      maxWidth: () => Math.max(1, Math.ceil(width())),
+                      maxLines: fixed(1),
+                      textAlign: fixed(TextAlign.Center),
+                      color: () => hexColor4f(primary ? palette().label : palette().ink),
+                    });
+                  })(),
                 ),
               );
             },

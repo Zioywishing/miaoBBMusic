@@ -995,9 +995,9 @@ export function MessagesView(scope: Scope, props: MessagesViewProps): LimChild {
           width: props.width,
           height: listViewportHeight,
           shrink: 0,
-          visual: fixed({
+          visual: () => ({
             hit: HitMode.PassThroughSelf,
-            layer: { opacity: contentFadeSlot.handle },
+            ...(contentFadeSlot.active() ? { layer: { opacity: contentFadeSlot.handle } } : {}),
           }),
         },
         Show({

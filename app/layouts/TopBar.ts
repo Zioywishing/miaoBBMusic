@@ -12,6 +12,7 @@ import {
   SlotKind,
   taffy,
   type Color4f,
+  type ReactivePaintHandle,
   type TaffyStyle,
   type VisualSpec,
 } from '@lim/ui-core';
@@ -30,6 +31,7 @@ import {
 import {
   A11yRole,
   envelopeBounds,
+  rectShape,
   shapeOp,
   useInteractive,
   type InteractionRegistry,
@@ -175,23 +177,31 @@ export function TopBar(scope: Scope, props: TopBarProps): LimChild {
     };
   });
 
-  // Scope-owned shader + uniform slots (zero offscreen SaveLayer, zero recompile on theme switch).
-  const fadeEffect = createRuntimeShader(scope, TOP_FADE_MASK_SKSL);
-  const fadeColorSlot = createDerivedSlot(scope, SlotKind.Vec4, () => {
-    const c = color4f(palette().bg);
-    return [c[0], c[1], c[2], c[3]] as const;
-  });
-  const fadeDimsSlot = createDerivedSlot(scope, SlotKind.Vec4, () => {
-    const m = metrics();
-    return [m.solidH, m.fadeH, m.totalH, 0] as const;
-  });
-  const fadePaint = createShaderPaint(scope, {
-    effect: fadeEffect.handle,
-    uniforms: {
-      u_color: fadeColorSlot.handle,
-      u_dims: fadeDimsSlot.handle,
-    },
-  });
+  // Lazily allocate the Scope-owned fade shader & paint only when TopBar is actually visible,
+  // avoiding SkSL compilation on routes where TopBar is hidden (e.g. Home startup).
+  let fadePaintHandle: ReactivePaintHandle | null = null;
+  function ensureFadePaint(): ReactivePaintHandle {
+    if (fadePaintHandle !== null) {
+      return fadePaintHandle;
+    }
+    const fadeEffect = createRuntimeShader(scope, TOP_FADE_MASK_SKSL);
+    const fadeColorSlot = createDerivedSlot(scope, SlotKind.Vec4, () => {
+      const c = color4f(palette().bg);
+      return [c[0], c[1], c[2], c[3]] as const;
+    });
+    const fadeDimsSlot = createDerivedSlot(scope, SlotKind.Vec4, () => {
+      const m = metrics();
+      return [m.solidH, m.fadeH, m.totalH, 0] as const;
+    });
+    fadePaintHandle = createShaderPaint(scope, {
+      effect: fadeEffect.handle,
+      uniforms: {
+        u_color: fadeColorSlot.handle,
+        u_dims: fadeDimsSlot.handle,
+      },
+    }).handle;
+    return fadePaintHandle;
+  }
 
   const rootStyle = computed<TaffyStyle>(() => {
     const m = metrics();
@@ -233,13 +243,29 @@ export function TopBar(scope: Scope, props: TopBarProps): LimChild {
     if (m.mode === 'hidden' || m.width <= 0 || m.totalH <= 0) {
       return { hit: HitMode.IgnoreSubtree };
     }
+    const content = [];
+    if (m.solidH > 0) {
+      content.push(
+        shapeOp(
+          { color: color4f(palette().bg) },
+          {
+            geometry: rectShape(0, 0, m.width, m.solidH),
+            bounds: envelopeBounds([0, 0, m.width, m.solidH]),
+          },
+        ),
+      );
+    }
+    if (m.fadeH > 0) {
+      content.push(
+        shapeOp(ensureFadePaint(), {
+          geometry: rectShape(0, m.solidH, m.width, m.fadeH),
+          bounds: envelopeBounds([0, m.solidH, m.width, m.totalH]),
+        }),
+      );
+    }
     return {
       hit: HitMode.IgnoreSubtree,
-      content: [
-        shapeOp(fadePaint.handle, {
-          bounds: envelopeBounds([0, 0, m.width, m.totalH]),
-        }),
-      ],
+      content,
     };
   });
 

@@ -99,17 +99,24 @@ const SEGMENTED_OUTER_RADIUS = 12;
 const SEGMENTED_INNER_RADIUS = 9;
 const CONTENT_FADE_START_ALPHA = 0.45;
 
+export interface TabContentFadeHandle extends LimSlotRef<SlotKind.Scalar> {
+  /** True only after a non-reduced tab switch triggers a fade; omit `layer` when false to avoid offscreen SaveLayers at rest. */
+  readonly active: Accessor<boolean>;
+}
+
 /**
  * Shared 160 ms fade-in `Slot<Scalar>` synchronized with tab/segment indicator changes.
- * Starts settled at `1.0`; on each `activeKey` transition, dips to `0.45` and springs
- * back to `1.0` unless `reducedMotion` is enabled (in which case it snaps immediately to `1.0`).
+ * Starts settled at `1.0` with `active() === false` (zero offscreen `SaveLayer` at rest);
+ * on each `activeKey` transition, activates the layer, dips to `0.45`, and springs back
+ * to `1.0` unless `reducedMotion` is enabled.
  */
 export function createTabContentFade(
   scope: Scope,
   activeKey: Accessor<string>,
   reduced: Accessor<boolean>,
-): LimSlotRef<SlotKind.Scalar> {
+): TabContentFadeHandle {
   const opacitySlot = createSlot(scope, SlotKind.Scalar, 1.0);
+  const active = signal(false);
   const spring = createSpringController(scope, opacitySlot.handle, {
     stiffness: SPRING_PRESETS.standard.stiffness,
     damping: SPRING_PRESETS.standard.damping,
@@ -119,8 +126,10 @@ export function createTabContentFade(
 
   watch(scope, activeKey, () => {
     if (untrack(reduced)) {
+      active(false);
       spring.snap(1.0);
     } else {
+      active(true);
       spring.snap(CONTENT_FADE_START_ALPHA);
       spring.setTarget(1.0);
     }
@@ -128,11 +137,12 @@ export function createTabContentFade(
 
   watch(scope, reduced, (isReduced) => {
     if (isReduced) {
+      active(false);
       spring.snap(1.0);
     }
   });
 
-  return opacitySlot;
+  return Object.assign(opacitySlot, { active });
 }
 
 export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T>): LimChild {

@@ -2367,9 +2367,11 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
           width: props.width,
           height: resultsViewportHeight,
           shrink: 0,
-          visual: fixed({
+          visual: () => ({
             hit: HitMode.PassThroughSelf,
-            layer: { opacity: tabContentFadeSlot.handle },
+            ...(tabContentFadeSlot.active()
+              ? { layer: { opacity: tabContentFadeSlot.handle } }
+              : {}),
           }),
         },
         Show({

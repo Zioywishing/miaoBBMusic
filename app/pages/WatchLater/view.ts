@@ -1737,9 +1737,9 @@ export function WatchLaterView(scope: Scope, props: WatchLaterViewProps): LimChi
           width: props.width,
           height: listViewportHeight,
           shrink: 0,
-          visual: fixed({
+          visual: () => ({
             hit: HitMode.PassThroughSelf,
-            layer: { opacity: contentFadeSlot.handle },
+            ...(contentFadeSlot.active() ? { layer: { opacity: contentFadeSlot.handle } } : {}),
           }),
         },
         VirtualList(authScope, {

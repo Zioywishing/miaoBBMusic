@@ -8,6 +8,7 @@ import {
   type Scope,
 } from '@lim/signals-runtime';
 import { LimText, TextAlign } from '@lim/signals-widgets';
+import { ensureTextFonts } from '../native/fonts';
 
 type Props = {
   width: Accessor<number>;
@@ -30,8 +31,14 @@ export function RetryCard(scope: Scope, p: Props) {
     underlay: [{ op: 'shape' as const, paint: { color: hexColor4f(color), antiAlias: true } }],
   });
   const width = computed(() => Math.max(1, Math.min(448, p.width())));
-  const caption = (text: string, font: number, maxWidth: Accessor<number>, ink: Accessor<string>) =>
-    LimText(scope, {
+  const caption = (
+    text: string,
+    font: number,
+    maxWidth: Accessor<number>,
+    ink: Accessor<string>,
+  ) => {
+    ensureTextFonts();
+    return LimText(scope, {
       text: fixed(text),
       fontSize: fixed(font),
       fontWeight: fixed(700),
@@ -41,6 +48,7 @@ export function RetryCard(scope: Scope, p: Props) {
       textAlign: fixed(TextAlign.Center),
       color: () => hexColor4f(ink()),
     });
+  };
   const centered = { alignItems: t.AlignItems.Center, justifyContent: t.JustifyContent.Center };
   const node = LimNode(
     {

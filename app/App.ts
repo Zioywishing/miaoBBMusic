@@ -23,6 +23,7 @@ import { commandEvent } from './features/commands';
 import { compose } from './router/pages';
 import { MainLayout } from './layouts/MainLayout';
 import { colors, fill, screen } from './theme/layout';
+import { ensureTextFonts } from './native/fonts';
 import { createAppInteractions } from './native/interactions';
 import { markObservedLayoutsDirty, syncObservedLayouts } from './native/layoutMeasure';
 import { nativeLayers } from './native/attachments';
@@ -186,16 +187,19 @@ function Toast(ui: Shell) {
               };
             },
           },
-          LimText(scope, {
-            text,
-            fontSize: fixed(14),
-            lineHeight: fixed(21),
-            fontWeight: fixed(500),
-            maxWidth: () => Math.max(1, Math.min(ui.width() - 60, 440)),
-            maxLines: fixed(3),
-            textAlign: fixed(TextAlign.Center),
-            color: () => hexColor4f(ui.dark() ? '#0e0f12' : '#fff'),
-          }),
+          (() => {
+            ensureTextFonts();
+            return LimText(scope, {
+              text,
+              fontSize: fixed(14),
+              lineHeight: fixed(21),
+              fontWeight: fixed(500),
+              maxWidth: () => Math.max(1, Math.min(ui.width() - 60, 440)),
+              maxLines: fixed(3),
+              textAlign: fixed(TextAlign.Center),
+              color: () => hexColor4f(ui.dark() ? '#0e0f12' : '#fff'),
+            });
+          })(),
         ),
       );
     },
