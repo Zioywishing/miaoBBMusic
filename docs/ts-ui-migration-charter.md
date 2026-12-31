@@ -1,0 +1,133 @@
+# MiaoBili 0.4.1 纯 TS Signals UI 全量迁移总体章程
+
+> **基线提交**：`refactor/0.4.0`（`6d8dfcadf1c041ff101e9b6ec061bf6bc3f515af`）  
+> **工作分支**：`refactor/0.4.1`（隔离 Paseo Worktree，严禁触碰原 `refactor/0.4.0` 本地工作区）  
+> **适用角色**：本文件为顶层章程（架构规范、阶段边界、前置风险清单、验收门禁与 Paseo 调度规则）。各阶段（含 M0）的具体代码实现设计由执行时的**总调度 Agent** 自主细化，并通过 **Paseo MCP** 调度子 **Gemini Neon (Extra)** 并行落地。
+
+---
+
+## 一、总目标与永久职责边界
+
+将当前滞留在 Rust 侧的 **~4.5 万行业务 UI 绘制与手工排版代码** 全量迁至 **LIM TS Signals**，并在迁移过程中**渐进收敛直至彻底移除 `WidgetTree`、`Plan.rows`、`src/ui.rs`、`src/components.rs` 与 `scene.actions`**。
+
+### 1. 永久留在 Rust（宿主引擎与底层服务）
+- LIM 渲染内核（Skia / Taffy 0.16）与跨语言官方适配器（`lim/bindings/adapters/*`）
+- 视频解码与视频帧表面、全屏/画中画、音频播放引擎
+- 渐进图片解码与多级缓存（`src/images.rs`：ThumbHash T0 / LQIP / AVIF / 磁盘与内存 LRU / 160 ms 淡入）
+- 120Hz 物理滚动、弹簧、液态透镜、共享元素时钟采样（通过原生 Slot 驱动，零每帧 JS 重入）
+- 系统手势区保护、原生 IME 组合态、SQLite/网络/下载器、MBX 3 插件隔离宿主
+
+### 2. 全部迁至 TS（应用 UI 与业务层）
+- 全部 24 个业务页面与全局壳层（液态玻璃导航栏、顶栏、迷你播放器、菜单、弹窗、提示、抽屉外围控件）的节点树、布局约束、视觉样式、状态派生、交互事件与 Scope 生命周期。
+
+---
+
+## 二、四大核心架构规范
+
+### 1. 布局与渲染选型规范（杜绝“全手算绝对坐标”与“万物硬塞 Flex”双极端）
+
+| 机制 | 原则 | 适用场景 | 明确禁止（反模式） |
+|---|---|---|---|
+| **Taffy Flexbox**<br>(`display: Flex`) | 一维、由内容驱动（Content-out） | 单轴行/列：列表行、按钮图文、工具栏、表单项、卡片内部结构、标签栏、页面纵向区块流 | 禁止用多层 Flex 嵌套 + 手算百分比宽度硬凑二维多列网格对齐 |
+| **Taffy CSS Grid**<br>(`display: Grid`) | 二维、由结构驱动（Layout-in） | 双轴严格对齐：视频卡片多列网格、等分快捷入口矩阵、宽屏双栏分屏（左视频 + 右信息栏）、表情网格 | 禁止在简单单行图文上滥用 Grid |
+| **绝对定位**<br>(`position: Absolute`) | 脱离文档流、叠层锚定 | 封面角标/进度条、红点徽标、悬浮导航/迷你播放器、居中弹窗/锚点菜单/抽屉、模糊背景遮罩、转场共享元素壳 | **禁止拿 `Absolute` + 手算 `y += h` 拼常规页面文档流**（不允许把旧 Rust 坐标公式直译进 TS） |
+| **合成层 Slot**<br>(`Matrix / Scalar / Vec2`) | 零重排、120Hz 合成期更新 | 一切逐帧变化的位移、缩放、透明度、滚动偏移、下拉进度、液态玻璃光学与透镜参数 | **禁止在动效或滚动过程中每帧修改 Taffy 布局属性**（`width`/`height`/`inset`/`margin`/`padding`） |
+| **原生表面 / 虚拟窗口** | 重图形留宿主、长列表按视口挂载 | 视频帧、弹幕画布、逐行歌词采样、大图双指缩放画布、渐进图片槽；长列表仅挂可视窗口切片 | 禁止 TS 软解图片或逐帧画弹幕；禁止将数百上千条数据全量 `For` 挂进 Taffy 树 |
+
+### 2. 严格单向数据流与业务 Store 响应式通信标准
+
+```text
+             ┌────────────────────────────────────────┐
+             │  Domain Store / Page Model（唯一写入者） │
+             │  私有 Signal + computed + 公开语义方法   │
+             └────────────┬───────────────▲───────────┘
+      只读 Accessor<T>    │               │ 调用 Store 公开方法
+      (响应式自动同步)     ▼               │（仅 Page / Feature 业务容器）
+             ┌────────────────────────────┴───────────┐
+             │      父容器 / 兄弟区块 / 跨页壳层        │
+             └────────────┬───────────────▲───────────┘
+     只读 props + 事件回调 │               │ onClick / onChange 语义意图
+                          ▼               │
+             ┌────────────────────────────┴───────────┐
+             │     app/components/ 纯 UI 子组件        │
+             │  （仅持自身 Scope 瞬态：hover / press）  │
+             └────────────────────────────────────────┘
+```
+
+- **局部 UI 瞬态不外泄**：`pressed`、`hovered`、组件内部微动效进度只留在子组件自身 `Scope` 内消化。
+- **通用 UI 组件保持纯净**：`app/components/` 下的通用原语与组件**严禁直接 import 或修改任何 `stores` / `features` / `layouts`**，一律只接收只读 props / `Accessor<T>`，并通过显式事件回调（`onClick / onSelect / onChange`）向上抛出语义意图。
+- **真实需要“子影响父 / 兄弟 / 跨页”的业务场景 → 统一走业务 Store 响应式闭环**：
+  - 凡属真实业务状态联动（如播放触发迷你栏更新、筛选改动驱动顶栏计数与列表刷新、列表勾选驱动底栏批量操作、编辑草稿影响保存按钮状态），**严禁子组件直接修改父级私有变量/Signal，严禁透传裸 Signal setter，严禁向父级可变 `Map` 反向注册句柄或坐标**（彻底淘汰旧 `tree.position` / `tree.handle` / `tree.outlet` 模式）；
+  - 统一由 **Page 容器** 或 **`app/features/` 下的业务连接组件** 调用对应 **Domain Store / 页面域 Model** 的公开语义方法 → Store 内部校验并在 `batch()` 中更新私有 `Signal` → 父、子、兄弟各自只读订阅 Store 暴露的 `Accessor<T>` 自动同步更新。
+
+### 3. 渐进收敛并彻底消灭 `WidgetTree`
+- **入口分流**：在 `app/layouts/MainLayout.ts` 按路由区分“已迁纯 TS 页面（标准 `(scope, props) => LimChild`，不创建也不传入 `WidgetTree`）”与“待迁旧页”；
+- **只减不增**：严禁向 `WidgetTree`、`Plan.rows`、`src/bindings/view.rs` 新增任何字段、方法或变体；
+- **谁走谁删**：每迁完一个里程碑，立即删除已无消费者的 `Row` 变体、`outlet` 键和 `WidgetTree` 方法，不等到 M6 大爆破。
+
+### 4. 视觉、动效与安全契约基准
+- 严格遵守 `docs/ui-guidelines.md`（断点 `≤750` / `750–1280` / `≥1280`、4 dp 间距基准、12/16/20/28 dp 圆角、≥44 dp 热区、安全区、玻璃材质）与 `docs/motion-guidelines.md`（120 / 160 / 240–320 ms 三档时长、五条曲线、五条架构不变量、`reducedMotion`）；
+- **视觉误差策略**：允许从旧 Rust 绝对坐标迁向 Taffy Flex/Grid 带来的 `≤ 1~2 dp` 非结构性细微误差，但**零破版、零重叠、零缺图/缺图标、零主题错色、零热区偏离**；
+- 严格遵守 `tests/test_vm_contract.py` 与 `tests/refactor/ownership.py`，不向 TS 泄露私有本地路径、凭据或开放式泛型方法。
+
+---
+
+## 三、阶段划分：M0 试点 + M1–M6 全量接力
+
+### 阶段 A：M0 试点（目标 1~2 小时，审阅放行后再开全量）
+
+- **范围边界**：
+  1. **原生底座就绪**：启用仓库已有 LIM 官方适配器（`lim/bindings/adapters/` 下的 `lim-liquid-glass-rquickjs`、`lim-app-interaction-rquickjs`、`lim-scroll-rquickjs`、`lim-motion-rquickjs`，同步更新根 `Cargo.lock`），打通 `src/app/input.rs` 交互双轨优先回退链（TS `InteractionRegistry` 优先，未命中回退旧 `scene.actions`）、受 `Scope` 管理的渐进图片槽绑定（复用 `src/images.rs`）与全量 Lucide TS 图标（对齐 `src/icons.rs`）；
+  2. **第一批纯 TS 基础组件原语（`app/components/`）**：覆盖基础 Flex/Grid 布局、Text/Icon/Image/Avatar/CoverCard/Skeleton、Card/Button/ListRow、ScrollView、GlassSurface；
+  3. **试点真实页面彻底拔管：`Me`（「我的」页面）**：纯 TS 实现头像资料卡、4 格快捷入口、设置入口、横向滚动「最近观看」封面与进度条/骨架屏、点击跳转与深浅色；**完整删除 `src/me.rs`**，删除 `src/app/render.rs`、`src/bindings/view.rs` 与 `app/contracts/sections.ts` 中 `Profile / Links / Shortcuts / Recent` 四个旧项。
+- **明确不做**：不动全局导航壳层、不动播放器/抽屉、不提前铺开其他 23 页。
+- **6 个前置实坑提醒（总调度 Agent 必须提前纳入 M0 设计）**：
+  1. **先拍基线图再动代码**：`tests/compare.py` 未内置 `me` 用例，但 `src/main.rs` 完整支持 `--fixture --route me --size WxH [--coarse] [--dark] --screenshot`。M0 动刀前必须在未改代码的基线上用 `just headless` 固化 4 组 `me` 基线 PNG（手机 `390x844` 浅/深 + 平板 `1138x711` 浅/深，保存至 `artifacts/ts-ui-m0/baseline/`）；
+  2. **补齐 `Me` 视图数据投影**：当前 `account_facts` 仅在 `settings` 路由输出，「最近观看」仅在 Rust `page.extra["recent"]`（`src/library/activity.rs`）。需为 `Me` 提供受控、无私有路径/原始敏感 URL 的不透明视图数据投影；
+  3. **纵向滚动接管**：脱离 `WidgetTree` 后，`Me` 不再经过 Rust `ui.mounted_lane`；其纵向滚动由 TS `ScrollView`（接 `lim-scroll-rquickjs`）由 Taffy 自动测高、Rust `ScrollStore` 驱动 120Hz 物理滚动，与旧 `WidgetTree` 页双轨共存；
+  4. **升级耦合 `scene.actions` 的旧测试**：`src/app/tests.rs` 中 `me_opens_a_settings_section_and_returns_without_top_level_navigation` 直接断言内部 `scene.actions` 表，需升级为等价的真实点击/路由行为断言（不降覆盖度），同时保留原 `src/me.rs` 的“加载骨架态 → 就绪态高度零跳变”断言；
+  5. **锁定离线依赖**：`just check` 运行 `cargo +1.95.0 test --locked`，新增引用 `lim/bindings/adapters/*` 本地 crate 后须同步更新根 `Cargo.lock`，不得引入新增外部 crates.io 依赖；
+  6. **契约护栏兼容**：新增 UI 原生能力走 LIM 标准 global adapter 或同步更新 `entry!` + 契约测试，禁止往 `app/native/tasks.ts` 的 `Port` 塞入开放方法或禁止词。
+- **M0 止步与交接**：跑通全部 M0 门禁、将代码整洁提交至 `refactor/0.4.1`，并输出简明复盘报告（耗时、删除 Rust 行数、4 组截图对比结论、组件复用度与发现的缺口）后**停止**，等待人工审阅放行再启动 M1–M6。
+
+### 阶段 B：全量长程接力（M1 ~ M6，M0 获批后启动）
+
+| 里程碑 | 迁移范围 | 必须清场的 Rust UI 与过渡胶水 |
+|---|---|---|
+| **M1 · 壳层与浮层** | 液态玻璃底/侧导航、顶栏、迷你播放器、右键/更多菜单、更新与全局弹层 | `chrome.rs`、`chrome/navigation.rs`、`menu_ui.rs`、`app/popup.rs`、UI 侧 `glass.rs` |
+| **M2 · 设置、账号与工具** | `Settings`、`Login`、`Messages`、`Downloads`、`Plugins`、`Plugin` | `settings_ui.rs`、`extensions.rs`（UI）、对应 `Row` 与 `WidgetTree.position` |
+| **M3 · 发现流与搜索** | 通用虚拟化网格 `VirtualGrid` + `Home`、`Ranking`、`Search`（接 `lim-text-input-rquickjs`） | `tiles.rs`、`search_ui.rs`、对应 `Row` 与 `WidgetTree.transition` |
+| **M4 · 媒体库** | `Favorites`、`History`、`WatchLater`（选择器、追番日历、批选） | `library_ui.rs`、对应 `Row` |
+| **M5 · 社区与图文** | `Following`、`Space`、`Collection`、`Groups`、`Dynamic`、`Article`、`Comments`、`Image` | `social_ui.rs`、`tabs.rs`、对应 `Row` |
+| **M6 · 播放核心与总清场** | `VideoDetail`、`Player`、`Drawer`、`Live`（视频帧/弹幕画布/歌词采样槽留 Rust，全部布局与控件进 TS）；**总清场过渡层** | `watch.rs`（UI）、`drawer.rs`、`controls.rs`、`tracks/panel.rs`、`ui.rs`、`components.rs`、`WidgetTree`、`Plan.rows`、`scene.actions` |
+
+---
+
+## 四、统一 6 道验收门禁（高效、脚本化、禁止低效静态审计）
+
+明确**严禁自造或运行类似 `tests/refactor/coverage.py` 的低信噪比全仓静态映射审计清单**。每棒（含 M0）统一只按以下门禁收口：
+
+1. **减法与收敛门禁**：目标清单中的 Rust UI 文件/绘制分支已实质删除；零新增 `WidgetTree` / `Plan.rows` / `outlet` / `position`，并在汇报中列出本棒删掉的具体文件、行数与胶水项。
+2. **布局与单向流门禁**：符合五类布局选型表；新组件遵守“只读 props/Accessor 向下、语义意图向上、跨层级统一经业务 Store 响应式收敛”，零子改父。
+3. **工程与契约门禁**：`just check` 全绿（`typecheck`、`lint`、`oxfmt`、`bun test ./app`、`tests/test_vm_contract.py`、`tests/refactor/ownership.py --check`、`cargo +1.95.0 test --locked --workspace --features fixtures`、MBX 测试）。
+4. **显示对齐门禁（切片高速比对）**：
+   - 已有 `compare.py` 用例页：运行 `python3 tests/compare.py --cases <本阶段页面>`（注：主仓参考资产位于 `/home/miaospring/Documents/code/javascript/miaoBBMusic/artifacts`）；
+   - 未收录页（如 M0 的 `Me`）：对照动刀前拍下的 4 组 `just headless` 基线 PNG 做视觉 diff；
+   - 覆盖手机 `390×844` + 平板 `1138×711` + 浅/深色；允许 `≤ 1~2 dp` 细微误差，零破版/重叠/错色/缺图/缺图标。
+5. **动效与生命周期门禁**：
+   - `app/motion-reference.test.ts` 全绿；
+   - 真实 LIM 引擎测试覆盖核心点击、按压、滚动、路由进出与 `reducedMotion`，并断言 **Scope 卸载后原生节点、Slot、事件注册完全清零、无过期命中**。
+6. **全量终验加项（仅 M6 结束执行一次）**：全量 `tests/compare.py` + `tests/motion_report.py` + 桌面/Android APK 构建与平板核心路径回归。
+
+---
+
+## 五、Paseo 调度与隔离运行机制
+
+- **隔离工作区**：位于 Paseo Worktree（`wks_62b77089b1254056`，分支 `refactor/0.4.1`），与原 `refactor/0.4.0` 工作区完全隔离。
+- **强制经 Paseo MCP 派发子 Agent**：总调度 Agent 必须通过 **Paseo MCP 的 `create_agent`** 派发所有并行子 Agent（禁止使用隐式内置 subagent），确保每个子 Agent 在 Paseo 中独立可见、可追踪、可审计、可独立停止。
+- **统一模型配置**：总调度 Agent 与所有 Paseo 子 Agent 统一使用：
+  - `provider`: `"antigravity/gemini-4-neon"`
+  - `settings`: `{ "modeId": "full-access", "thinkingOptionId": "xhigh" }`
+  - `notifyOnFinish`: `true`
+- **并发防冲突纪律**：在同一 worktree 并行派发多个 Paseo 子 Agent 时，总调度 Agent 必须先明确划分**互不重叠的文件/目录写入边界**（或为高冲突子任务单独建子 worktree 后合并）；共享集成文件（`Cargo.toml`、`Cargo.lock`、`src/script.rs`、`app/layouts/MainLayout.ts`、`src/app/render.rs`）及最终 `just check` / `git commit` 统一由总调度 Agent 收口。
+- **防衰减交接**：M0 结束必须停下回报复盘；进入 M1–M6 后，每棒结束须提交 Git 并更新进度交接文档 `docs/ts-ui-migration-progress.md`，下一棒通过 Paseo 拉起干净上下文的新 Gemini Neon (Extra) 接力执行。
