@@ -444,7 +444,16 @@ describe('Popover', () => {
     const overlayRoot = mock.core.engine.children(root)[0]!;
     expect(mock.getNodeVisual(overlayRoot)?.zIndex).toBe(40);
     const [backdropNode, animLayerNode] = mock.core.engine.children(overlayRoot);
-    const panelNode = mock.core.engine.children(animLayerNode!)[0]!;
+    const [shadowNode, panelNode] = mock.core.engine.children(animLayerNode!);
+    expect(shadowNode).toBeDefined();
+    expect(panelNode).toBeDefined();
+    expect(mock.getNodeVisual(shadowNode!)?.hit).toBe(HitMode.IgnoreSubtree);
+    expect(mock.getNodeVisual(shadowNode!)?.underlay).toHaveLength(1);
+    const shadowStyle = mock.getNodeStyle(shadowNode!) as TaffyStyleFull;
+    expect(readDimLength(shadowStyle.inset.left)).toBe(100);
+    expect(readDimLength(shadowStyle.inset.top)).toBe(120);
+    expect(readDimLength(shadowStyle.size.width)).toBe(220);
+    expect(readDimLength(shadowStyle.size.height)).toBe(180);
     const matrixSlot = mock.getNodeVisual(animLayerNode!)?.transform;
     const opacitySlot = mock.getNodeVisual(animLayerNode!)?.layer?.opacity;
     expect(typeof matrixSlot).toBe('object');
@@ -498,7 +507,7 @@ describe('Popover', () => {
     expect(mock.getNodeVisual(backdropNode!)?.hit).toBe(HitMode.IgnoreSubtree);
 
     // Panel kept original frozen position (100, 120) instead of jumping to (900, 600)
-    const frozenPanelStyle = mock.getNodeStyle(panelNode) as TaffyStyleFull;
+    const frozenPanelStyle = mock.getNodeStyle(panelNode!) as TaffyStyleFull;
     expect(readDimLength(frozenPanelStyle.inset.left)).toBe(100);
     expect(readDimLength(frozenPanelStyle.inset.top)).toBe(120);
 
@@ -535,14 +544,28 @@ describe('Popover', () => {
     expect(handle.active()).toBe(false);
     expect(mock.core.engine.children(root)).toHaveLength(0);
 
-    // 踩坑备忘 #7: Same-frame t=0 open + immediate close MUST NOT bypass exit freeze!
+    // P1-08: Same-frame t=0 open + immediate close snaps directly to 0 with zero 0.01 flash!
     open(true);
     flushAll();
+    expect(mock.core.engine.getSlot(opacitySlot as never)).toBe(0);
+    open(false);
+    flushAll();
+    expect(mock.core.engine.getSlot(opacitySlot as never)).toBe(0);
+    expect(handle.isClosing()).toBe(false);
+    expect(handle.active()).toBe(false);
+    expect(mock.core.engine.children(root)).toHaveLength(0);
+
+    // Non-zero frame interrupted close smoothly exits from live alpha to 0.
+    open(true);
+    flushAll();
+    stepMockTweens(0.04);
+    const liveAlpha = mock.core.engine.getSlot(opacitySlot as never) as number;
+    expect(liveAlpha).toBeGreaterThan(0);
     open(false);
     flushAll();
     expect(handle.isClosing()).toBe(true);
     expect(handle.active()).toBe(true);
-    expect(mock.core.engine.children(root)).toHaveLength(1);
+    expect(mock.core.engine.getSlot(opacitySlot as never) as number).toBeCloseTo(liveAlpha, 5);
     expect(stepMockTweens(0.16)).toBe(false);
     flushAll();
     expect(handle.isClosing()).toBe(false);
@@ -673,7 +696,7 @@ describe('Menu', () => {
     // Video menu width is reserved in [212, 256] dp so async backfill doesn't jump width.
     const overlayRoot = mock.core.engine.children(root)[0]!;
     const animLayer = mock.core.engine.children(overlayRoot)[1]!;
-    const panelNode = mock.core.engine.children(animLayer)[0]!;
+    const panelNode = mock.core.engine.children(animLayer)[1]!;
     const widthBeforeBackfill = readDimLength(
       (mock.getNodeStyle(panelNode) as TaffyStyleFull).size.width,
     );
@@ -803,7 +826,7 @@ describe('Menu', () => {
 
     const overlayRoot = mock.core.engine.children(root)[0]!;
     const animLayer = mock.core.engine.children(overlayRoot)[1]!;
-    const panelNode = mock.core.engine.children(animLayer)[0]!;
+    const panelNode = mock.core.engine.children(animLayer)[1]!;
 
     // Select with anchor.width=110 -> clamped up to >= 144 dp
     expect(readDimLength((mock.getNodeStyle(panelNode) as TaffyStyleFull).size.width)).toBe(144);
@@ -973,17 +996,31 @@ describe('ModalSheet', () => {
     expect(stepMockTweens(0.16)).toBe(false);
     expect(mock.core.engine.getSlot(handle.opacitySlot)).toBe(1);
 
-    // 5. Same-frame t=0 immediate close preserves exit freeze (踩坑备忘 #7)
+    // 5. P1-08: Same-frame t=0 immediate close snaps directly to 0 with zero 0.01 flash!
     reduced(true);
     open(false);
     flushAll();
     reduced(false);
     open(true);
     flushAll();
+    expect(mock.core.engine.getSlot(handle.opacitySlot)).toBe(0);
+    open(false);
+    flushAll();
+    expect(mock.core.engine.getSlot(handle.opacitySlot)).toBe(0);
+    expect(handle.isClosing()).toBe(false);
+    expect(handle.active()).toBe(false);
+    expect(mock.core.engine.children(root)).toHaveLength(0);
+
+    // Non-zero frame interrupted close smoothly exits from live alpha to 0.
+    open(true);
+    flushAll();
+    stepMockTweens(0.04);
+    const liveModalAlpha = mock.core.engine.getSlot(handle.opacitySlot) as number;
+    expect(liveModalAlpha).toBeGreaterThan(0);
     open(false);
     flushAll();
     expect(handle.isClosing()).toBe(true);
-    expect(mock.core.engine.children(root)).toHaveLength(1);
+    expect(mock.core.engine.getSlot(handle.opacitySlot) as number).toBeCloseTo(liveModalAlpha, 5);
     stepMockTweens(0.16);
     flushAll();
     expect(handle.isClosing()).toBe(false);

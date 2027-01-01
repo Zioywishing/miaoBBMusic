@@ -76,7 +76,6 @@ export const DRAWER_SPLIT_WIDTH = 360;
 const DRAWER_PAD_X = 16;
 const STANDARD_DURATION_SECS = DURATION.standard / 1000;
 const OPEN_MATRIX: Vec4 = [1, 1, 0, 0];
-const IMMEDIATE_CLOSE_MIN_ALPHA = 0.01;
 const DEFAULT_SAFE_AREA: readonly [number, number, number, number] = Object.freeze([0, 0, 0, 0]);
 
 export type DrawerLayoutMode = 'closed' | 'livePopup' | 'split' | 'embedded' | 'modal';
@@ -799,12 +798,16 @@ export function PlayerDrawerHost(scope: Scope, props: PlayerDrawerHostProps): Li
     const frozen = untrack(frozenDockedGeom);
     const closedMatrix: Vec4 = [1, 1, frozen.width, 0];
 
-    // Snap immediately on reducedMotion or when switching directly to another active surface
-    // (`livePopup` / `modal`) so two drawer hosts never double-mount concurrently.
-    if (isReduced || curMode !== 'closed') {
-      dockedPhase = 'closed';
-      dockedClosing(false);
-      dockedMounted(false);
+    const curOpacity = dockedOpacityTween.current();
+
+    // Snap immediately on reducedMotion, t=0 immediate close (zero 0.01 flash), or when
+    // switching directly to another active surface (`livePopup` / `modal`).
+    if (isReduced || curMode !== 'closed' || curOpacity <= 1e-4) {
+      batch(() => {
+        dockedPhase = 'closed';
+        dockedClosing(false);
+        dockedMounted(false);
+      });
       dockedMatrixTween.snap(closedMatrix, [0, 0]);
       dockedOpacityTween.snap(0);
       return;
@@ -813,8 +816,6 @@ export function PlayerDrawerHost(scope: Scope, props: PlayerDrawerHostProps): Li
     if (dockedPhase !== 'closing') {
       dockedPhase = 'closing';
       dockedClosing(true);
-      const curOpacity = dockedOpacityTween.current();
-      const fromOpacity = curOpacity <= 1e-4 ? IMMEDIATE_CLOSE_MIN_ALPHA : undefined;
       dockedMatrixTween.start(closedMatrix, {
         durationSecs: STANDARD_DURATION_SECS,
         curve: 'ease',
@@ -826,7 +827,6 @@ export function PlayerDrawerHost(scope: Scope, props: PlayerDrawerHostProps): Li
         {
           durationSecs: STANDARD_DURATION_SECS,
           curve: 'ease',
-          ...(fromOpacity !== undefined ? { from: fromOpacity } : {}),
           reducedMotion: false,
         },
         handleDockedCloseSettled,

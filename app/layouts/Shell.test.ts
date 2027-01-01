@@ -577,9 +577,19 @@ describe('ToastLayer (native lim-motion)', () => {
     expect(toast.active()).toBeFalse();
     expect(mock.core.engine.children(root)).toHaveLength(0);
 
-    // Same-frame t=0 open + immediate clear still runs exit freeze cleanly via onSettled.
+    // Same-frame t=0 open + immediate clear closes immediately without artificial 0.01 alpha flash (P1-08).
     text('闪现测试');
     flushAll();
+    text(false);
+    flushAll();
+    expect(toast.isClosing()).toBeFalse();
+    expect(toast.active()).toBeFalse();
+    expect(mock.core.engine.children(root)).toHaveLength(0);
+
+    // Mid-enter open + clear smoothly fades out from current non-zero alpha via onSettled.
+    text('中途取消');
+    flushAll();
+    stepMockTweens(0.06);
     text(false);
     flushAll();
     expect(toast.isClosing()).toBeTrue();
@@ -924,14 +934,14 @@ describe('reference motion', () => {
       50,
     );
     near(ui.animation().rect, [0, 54.8281, 390, 520.9063]);
-    expect(ui.animation().radius).toBeCloseTo(2.06571, 4);
+    expect(ui.animation().radius).toBe(0);
     expect(ui.animation().image).toBeNull();
     ui.update(
       { ...phone, transition: { kind: 'fullscreen-out', elapsedMs: 160, from: screen, to: stage } },
       100,
     );
     near(ui.animation().rect, [0, 100.4531, 390, 252.0938]);
-    expect(ui.animation().radius).toBeCloseTo(3.78432, 4);
+    expect(ui.animation().radius).toBe(0);
     ui.update(
       {
         ...phone,

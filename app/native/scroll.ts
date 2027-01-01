@@ -7,10 +7,65 @@
  */
 
 import { engine } from '@lim/ui-core';
-import type { NodeHandle, SlotHandle } from '@lim/ui-core';
+import type { Matrix3, NodeHandle, SlotHandle } from '@lim/ui-core';
 import type { Scope } from '@lim/signals-runtime';
 
 export type ScrollAxes = 'vertical' | 'horizontal' | 'both';
+export type ScrollAxis = 'x' | 'y';
+export type ScrollDerivedSource = 'x' | 'y' | 'pullOffset' | 'pullProgress';
+
+export type ScrollTransformSpec =
+  | { readonly kind: 'sticky'; readonly axis: ScrollAxis; readonly threshold: number }
+  | {
+      readonly kind: 'translate';
+      readonly source: ScrollDerivedSource;
+      readonly axis: ScrollAxis;
+      readonly factor?: number | undefined;
+      readonly offset?: number | undefined;
+    }
+  | {
+      readonly kind: 'scale';
+      readonly source: ScrollDerivedSource;
+      readonly from: number;
+      readonly to: number;
+      readonly start: number;
+      readonly end: number;
+      readonly pivot?: readonly [number, number] | undefined;
+    }
+  | {
+      readonly kind: 'rotate';
+      readonly source: ScrollDerivedSource;
+      readonly fromDeg: number;
+      readonly toDeg: number;
+      readonly start: number;
+      readonly end: number;
+      readonly pivot?: readonly [number, number] | undefined;
+    };
+
+export interface PullOverscrollConfig {
+  readonly deadzone: number;
+  readonly triggerDistance: number;
+  readonly cancelDistance: number;
+  readonly resistance: number;
+  readonly maxOffset: number;
+  readonly progressDistance?: number | undefined;
+  readonly enabled?: boolean | undefined;
+  readonly offsetSlot: SlotHandle<'scalar'>;
+  readonly progressSlot: SlotHandle<'scalar'>;
+  readonly armedSlot: SlotHandle<'scalar'>;
+}
+
+export interface DerivedBindingHandle {
+  dispose(): void;
+}
+
+export interface DerivedStickyBindingHandle extends DerivedBindingHandle {
+  update(threshold: number): void;
+}
+
+export interface DerivedRampBindingHandle extends DerivedBindingHandle {
+  update(from: number, to: number, start: number, end: number): void;
+}
 
 export type ScrollOverscroll =
   | 'clamp'
@@ -41,6 +96,7 @@ export interface ScrollCreateConfig {
   readonly node?: NodeHandle | undefined;
   readonly autoBounds?: boolean | undefined;
   readonly initialOffset?: readonly [number, number] | undefined;
+  readonly pull?: PullOverscrollConfig | undefined;
 }
 
 export type ScrollChangeReason = 'drag' | 'wheel' | 'animation' | 'jump' | 'bounds' | 'restore';
@@ -55,6 +111,10 @@ export interface ScrollStateEvent {
   readonly reason: ScrollChangeReason;
   readonly active: boolean;
   readonly settled: boolean;
+  readonly pullActive?: boolean | undefined;
+  readonly pullArmed?: boolean | undefined;
+  readonly pullTriggered?: boolean | undefined;
+  readonly pullOffset?: number | undefined;
 }
 
 export interface ScrollStateSnapshot {
@@ -66,6 +126,10 @@ export interface ScrollStateSnapshot {
   readonly active: boolean;
   readonly dragging: boolean;
   readonly animating: boolean;
+  readonly pullActive?: boolean | undefined;
+  readonly pullArmed?: boolean | undefined;
+  readonly pullOffset?: number | undefined;
+  readonly pullEnabled?: boolean | undefined;
 }
 
 export interface LimScrollGlobal {
@@ -90,6 +154,34 @@ export interface LimScrollGlobal {
   setEventThreshold?(id: number, threshold: number): void;
   state?(id: number): ScrollStateSnapshot;
   drainEvents?(): readonly ScrollStateEvent[];
+  setPullEnabled?(id: number, enabled: boolean): void;
+  resetPull?(id: number): void;
+  bindStickyTransform?(
+    id: number,
+    slot: SlotHandle<'matrix'>,
+    axis: ScrollAxis,
+    threshold: number,
+  ): number;
+  updateStickyTransform?(id: number, bindingId: number, threshold: number): void;
+  bindScrollRamp?(
+    id: number,
+    slot: SlotHandle<'scalar'>,
+    source: ScrollDerivedSource,
+    from: number,
+    to: number,
+    start: number,
+    end: number,
+  ): number;
+  updateScrollRamp?(
+    id: number,
+    bindingId: number,
+    from: number,
+    to: number,
+    start: number,
+    end: number,
+  ): void;
+  bindScrollTransform?(id: number, slot: SlotHandle<'matrix'>, spec: ScrollTransformSpec): number;
+  unbindDerived?(id: number, bindingId: number): void;
 }
 
 export interface ScrollControllerHandle {
@@ -102,6 +194,22 @@ export interface ScrollControllerHandle {
   subscribe(listener: (event: ScrollStateEvent) => void, threshold?: number): () => void;
   setEventThreshold(threshold: number): void;
   state(): ScrollStateSnapshot;
+  setPullEnabled(enabled: boolean): void;
+  resetPull(): void;
+  bindStickyTransform(
+    slot: SlotHandle<'matrix'>,
+    axis: ScrollAxis,
+    threshold: number,
+  ): DerivedStickyBindingHandle;
+  bindScrollRamp(
+    slot: SlotHandle<'scalar'>,
+    source: ScrollDerivedSource,
+    from: number,
+    to: number,
+    start: number,
+    end: number,
+  ): DerivedRampBindingHandle;
+  bindScrollTransform(slot: SlotHandle<'matrix'>, spec: ScrollTransformSpec): DerivedBindingHandle;
   destroy(): void;
 }
 
@@ -370,6 +478,7 @@ function buildNativeConfig(config?: ScrollCreateConfig): ScrollCreateConfig | un
     node?: NodeHandle;
     autoBounds?: boolean;
     initialOffset?: readonly [number, number];
+    pull?: PullOverscrollConfig;
   } = {};
   if (config.axes !== undefined) out.axes = config.axes;
   if (config.overscroll !== undefined) out.overscroll = config.overscroll;
@@ -377,6 +486,7 @@ function buildNativeConfig(config?: ScrollCreateConfig): ScrollCreateConfig | un
   if (config.node !== undefined) out.node = config.node;
   if (config.autoBounds !== undefined) out.autoBounds = config.autoBounds;
   if (config.initialOffset !== undefined) out.initialOffset = config.initialOffset;
+  if (config.pull !== undefined) out.pull = config.pull;
   return out;
 }
 
@@ -390,6 +500,94 @@ function trySyncSlot(slot: SlotHandle<'vec2'>, offset: readonly [number, number]
     engine().setSlot(slot, offset);
   } catch {
     // Engine or slot may already be torn down during shutdown.
+  }
+}
+
+function trySyncScalarSlot(slot: SlotHandle<'scalar'>, value: number): void {
+  try {
+    engine().setSlot(slot, value);
+  } catch {
+    // Engine or slot may already be torn down during shutdown.
+  }
+}
+
+function trySyncMatrixSlot(slot: SlotHandle<'matrix'>, value: Matrix3): void {
+  try {
+    engine().setSlot(slot, value);
+  } catch {
+    // Engine or slot may already be torn down during shutdown.
+  }
+}
+
+function evalDerivedRamp(
+  value: number,
+  from: number,
+  to: number,
+  start: number,
+  end: number,
+): number {
+  const span = end - start;
+  const t =
+    Math.abs(span) <= 1e-6
+      ? value >= end
+        ? 1
+        : 0
+      : Math.max(0, Math.min(1, (value - start) / span));
+  return from + (to - from) * t;
+}
+
+function readDerivedSourceValue(
+  source: ScrollDerivedSource,
+  offset: readonly [number, number],
+  pullOffset = 0,
+  pullProgress = 0,
+): number {
+  switch (source) {
+    case 'x':
+      return offset[0];
+    case 'y':
+      return offset[1];
+    case 'pullOffset':
+      return pullOffset;
+    case 'pullProgress':
+      return pullProgress;
+  }
+}
+
+function evalDerivedTransform(
+  spec: ScrollTransformSpec,
+  offset: readonly [number, number],
+  pullOffset = 0,
+  pullProgress = 0,
+): Matrix3 {
+  switch (spec.kind) {
+    case 'sticky': {
+      const v = spec.axis === 'x' ? offset[0] : offset[1];
+      const shift = Math.max(0, v - spec.threshold);
+      return spec.axis === 'x' ? [1, 0, shift, 0, 1, 0, 0, 0, 1] : [1, 0, 0, 0, 1, shift, 0, 0, 1];
+    }
+    case 'translate': {
+      const v = readDerivedSourceValue(spec.source, offset, pullOffset, pullProgress);
+      const shift = v * (spec.factor ?? 1) + (spec.offset ?? 0);
+      return spec.axis === 'x' ? [1, 0, shift, 0, 1, 0, 0, 0, 1] : [1, 0, 0, 0, 1, shift, 0, 0, 1];
+    }
+    case 'scale': {
+      const v = readDerivedSourceValue(spec.source, offset, pullOffset, pullProgress);
+      const s = evalDerivedRamp(v, spec.from, spec.to, spec.start, spec.end);
+      const px = spec.pivot?.[0] ?? 0;
+      const py = spec.pivot?.[1] ?? 0;
+      return [s, 0, px * (1 - s), 0, s, py * (1 - s), 0, 0, 1];
+    }
+    case 'rotate': {
+      const v = readDerivedSourceValue(spec.source, offset, pullOffset, pullProgress);
+      const deg = evalDerivedRamp(v, spec.fromDeg, spec.toDeg, spec.start, spec.end);
+      const rad = (deg * Math.PI) / 180;
+      const c = Math.cos(rad);
+      const s = Math.sin(rad);
+      const px = spec.pivot?.[0] ?? 0;
+      const py = spec.pivot?.[1] ?? 0;
+      return [c, -s, px * (1 - c) + py * s, s, c, py * (1 - c) - px * s, 0, 0, 1];
+    }
   }
 }
 
@@ -571,6 +769,103 @@ export function createScrollController(
           animating: lastAnimating,
         };
       },
+      setPullEnabled(enabled) {
+        if (destroyed) return;
+        api.setPullEnabled?.(rawId, enabled);
+      },
+      resetPull() {
+        if (destroyed) return;
+        api.resetPull?.(rawId);
+      },
+      bindStickyTransform(targetSlot, axis, threshold) {
+        if (destroyed || typeof api.bindStickyTransform !== 'function') {
+          let curThreshold = threshold;
+          const sync = () =>
+            trySyncMatrixSlot(
+              targetSlot,
+              evalDerivedTransform({ kind: 'sticky', axis, threshold: curThreshold }, lastOffset),
+            );
+          sync();
+          return {
+            update(nextThreshold) {
+              curThreshold = nextThreshold;
+              sync();
+            },
+            dispose() {},
+          };
+        }
+        const bid = api.bindStickyTransform(rawId, targetSlot, axis, threshold);
+        let active = true;
+        return {
+          update(nextThreshold) {
+            if (!active || destroyed) return;
+            api.updateStickyTransform?.(rawId, bid, nextThreshold);
+          },
+          dispose() {
+            if (!active) return;
+            active = false;
+            if (!destroyed) {
+              api.unbindDerived?.(rawId, bid);
+            }
+          },
+        };
+      },
+      bindScrollRamp(targetSlot, source, from, to, start, end) {
+        if (destroyed || typeof api.bindScrollRamp !== 'function') {
+          let cur = { from, to, start, end };
+          const sync = () =>
+            trySyncScalarSlot(
+              targetSlot,
+              evalDerivedRamp(
+                readDerivedSourceValue(source, lastOffset),
+                cur.from,
+                cur.to,
+                cur.start,
+                cur.end,
+              ),
+            );
+          sync();
+          return {
+            update(nextFrom, nextTo, nextStart, nextEnd) {
+              cur = { from: nextFrom, to: nextTo, start: nextStart, end: nextEnd };
+              sync();
+            },
+            dispose() {},
+          };
+        }
+        const bid = api.bindScrollRamp(rawId, targetSlot, source, from, to, start, end);
+        let active = true;
+        return {
+          update(nextFrom, nextTo, nextStart, nextEnd) {
+            if (!active || destroyed) return;
+            api.updateScrollRamp?.(rawId, bid, nextFrom, nextTo, nextStart, nextEnd);
+          },
+          dispose() {
+            if (!active) return;
+            active = false;
+            if (!destroyed) {
+              api.unbindDerived?.(rawId, bid);
+            }
+          },
+        };
+      },
+      bindScrollTransform(targetSlot, spec) {
+        if (destroyed || typeof api.bindScrollTransform !== 'function') {
+          trySyncMatrixSlot(targetSlot, evalDerivedTransform(spec, lastOffset));
+          return { dispose() {} };
+        }
+        const bid = api.bindScrollTransform(rawId, targetSlot, spec);
+        let active = true;
+        return {
+          dispose() {
+            if (!active) return;
+            active = false;
+            if (!destroyed) {
+              api.unbindDerived?.(rawId, bid);
+            }
+          },
+        };
+      },
       destroy() {
         if (destroyed) return;
         // Destroy native controller first; only mark destroyed and drop local state after success.
@@ -597,9 +892,11 @@ export function createScrollController(
   const allowX = axes === 'horizontal' || axes === 'both';
   const allowY = axes === 'vertical' || axes === 'both';
   const fallbackListeners = new Set<ScrollStateListener>();
+  const fallbackDerivedSyncs = new Set<() => void>();
   let destroyed = false;
   let hasBounds = false;
   let pendingRestore = config?.initialOffset !== undefined;
+  let pullEnabled = config?.pull !== undefined ? (config.pull.enabled ?? true) : false;
   let viewportSize: readonly [number, number] = [0, 0];
   let contentSize: readonly [number, number] = [0, 0];
   let maxX = Number.POSITIVE_INFINITY;
@@ -618,6 +915,12 @@ export function createScrollController(
   if (config?.initialOffset !== undefined) {
     trySyncSlot(slot, curOffset);
   }
+
+  const syncAllFallbackDerived = (): void => {
+    for (const fn of fallbackDerivedSyncs) {
+      fn();
+    }
+  };
 
   const resolveTarget = (target: readonly [number, number]): readonly [number, number] => {
     const x = hasBounds
@@ -671,6 +974,7 @@ export function createScrollController(
       maxY = Math.max(0, contentSize[1] - viewportSize[1]);
       curOffset = resolveTarget(curOffset);
       trySyncSlot(slot, curOffset);
+      syncAllFallbackDerived();
       emitFallbackEvent(isInitialRestore ? 'restore' : 'bounds');
     },
     scrollTo(offset) {
@@ -678,6 +982,7 @@ export function createScrollController(
       pendingRestore = false;
       curOffset = resolveTarget(offset);
       trySyncSlot(slot, curOffset);
+      syncAllFallbackDerived();
       emitFallbackEvent('jump');
     },
     animateTo(target, _stiffness, _damping) {
@@ -685,12 +990,14 @@ export function createScrollController(
       pendingRestore = false;
       curOffset = resolveTarget(target);
       trySyncSlot(slot, curOffset);
+      syncAllFallbackDerived();
       emitFallbackEvent('animation');
     },
     cancel() {
       if (destroyed) return;
       curOffset = resolveTarget(curOffset);
       trySyncSlot(slot, curOffset);
+      syncAllFallbackDerived();
       emitFallbackEvent('jump');
     },
     offset(): readonly [number, number] {
@@ -719,12 +1026,92 @@ export function createScrollController(
         active: false,
         dragging: false,
         animating: false,
+        pullActive: false,
+        pullArmed: false,
+        pullOffset: 0,
+        pullEnabled,
+      };
+    },
+    setPullEnabled(enabled) {
+      if (destroyed) return;
+      pullEnabled = enabled && config?.pull !== undefined;
+      if (!pullEnabled && config?.pull !== undefined) {
+        trySyncScalarSlot(config.pull.offsetSlot, 0);
+        trySyncScalarSlot(config.pull.progressSlot, 0);
+        trySyncScalarSlot(config.pull.armedSlot, 0);
+      }
+    },
+    resetPull() {
+      if (destroyed || config?.pull === undefined) return;
+      trySyncScalarSlot(config.pull.offsetSlot, 0);
+      trySyncScalarSlot(config.pull.progressSlot, 0);
+      trySyncScalarSlot(config.pull.armedSlot, 0);
+    },
+    bindStickyTransform(targetSlot, axis, threshold) {
+      let curThreshold = threshold;
+      const sync = () =>
+        trySyncMatrixSlot(
+          targetSlot,
+          evalDerivedTransform({ kind: 'sticky', axis, threshold: curThreshold }, curOffset),
+        );
+      if (!destroyed) {
+        fallbackDerivedSyncs.add(sync);
+        sync();
+      }
+      return {
+        update(nextThreshold) {
+          curThreshold = nextThreshold;
+          if (!destroyed) sync();
+        },
+        dispose() {
+          fallbackDerivedSyncs.delete(sync);
+        },
+      };
+    },
+    bindScrollRamp(targetSlot, source, from, to, start, end) {
+      let cur = { from, to, start, end };
+      const sync = () =>
+        trySyncScalarSlot(
+          targetSlot,
+          evalDerivedRamp(
+            readDerivedSourceValue(source, curOffset),
+            cur.from,
+            cur.to,
+            cur.start,
+            cur.end,
+          ),
+        );
+      if (!destroyed) {
+        fallbackDerivedSyncs.add(sync);
+        sync();
+      }
+      return {
+        update(nextFrom, nextTo, nextStart, nextEnd) {
+          cur = { from: nextFrom, to: nextTo, start: nextStart, end: nextEnd };
+          if (!destroyed) sync();
+        },
+        dispose() {
+          fallbackDerivedSyncs.delete(sync);
+        },
+      };
+    },
+    bindScrollTransform(targetSlot, spec) {
+      const sync = () => trySyncMatrixSlot(targetSlot, evalDerivedTransform(spec, curOffset));
+      if (!destroyed) {
+        fallbackDerivedSyncs.add(sync);
+        sync();
+      }
+      return {
+        dispose() {
+          fallbackDerivedSyncs.delete(sync);
+        },
       };
     },
     destroy() {
       if (destroyed) return;
       destroyed = true;
       fallbackListeners.clear();
+      fallbackDerivedSyncs.clear();
     },
   };
 

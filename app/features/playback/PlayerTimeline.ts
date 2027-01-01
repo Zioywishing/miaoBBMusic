@@ -50,9 +50,11 @@ import { Image } from '../../components/Image';
 import { Text } from '../../components/Text';
 import type { PlayerStageProjection } from '../../contracts/player';
 import { observeNodeLayout } from '../../native/layoutMeasure';
+import { createMatrixTweenController } from '../../native/motion';
 import { hostStageSurface, type StageTimelineSpec } from '../../native/stageSurface';
 import type { PlayerActionIntent } from '../../native/uiIntents';
 import type { PlayerControlsStore } from '../../stores/player/controls';
+import { DURATION } from '../../theme/motion';
 import { HIT_TARGET_MIN, color4f } from '../../theme/tokens';
 import { formatDurationMs } from '../../utils/format';
 
@@ -70,8 +72,10 @@ export interface PlayerTimelineProps {
   readonly onAction: (intent: PlayerActionIntent) => void;
 }
 
-const RAIL_HEIGHT = 4;
+const RAIL_REST_HEIGHT = 3;
 const RAIL_ACTIVE_HEIGHT = 5;
+const RAIL_REST_SCALE_Y = RAIL_REST_HEIGHT / RAIL_ACTIVE_HEIGHT;
+const RAIL_HEIGHT_DURATION_SECS = DURATION.micro / 1000;
 const THUMB_SIZE = 12;
 const INK_HEX = '#f2f3f5';
 const HUD_HEX = '#121318';
@@ -301,10 +305,39 @@ export function PlayerTimeline(scope: Scope, props: PlayerTimelineProps): LimChi
     }),
   });
 
-  const railHeight = computed<number>(() =>
-    props.controls.scrubMs() !== null || interactive.hovered() ? RAIL_ACTIVE_HEIGHT : RAIL_HEIGHT,
+  const railExpanded = computed<boolean>(
+    () => props.controls.scrubMs() !== null || interactive.hovered(),
   );
-  const railTop = computed<number>(() => (HIT_TARGET_MIN - railHeight()) * 0.5);
+  const railHeightTop = (HIT_TARGET_MIN - RAIL_ACTIVE_HEIGHT) * 0.5;
+  const railPivotY = RAIL_ACTIVE_HEIGHT * 0.5;
+  const initialRailSy = untrack(railExpanded) ? 1 : RAIL_REST_SCALE_Y;
+  const railHeightMatrixSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const railHeightTween = createMatrixTweenController(scope, railHeightMatrixSlot.handle, {
+    pivot: [0, railPivotY],
+    initial: [1, initialRailSy, 0, 0],
+    curve: 'ease',
+    durationSecs: RAIL_HEIGHT_DURATION_SECS,
+  });
+
+  watch(
+    scope,
+    () => [railExpanded(), props.reduced()] as const,
+    ([expanded, isReduced]) => {
+      const targetSy = expanded ? 1 : RAIL_REST_SCALE_Y;
+      if (isReduced) {
+        railHeightTween.snap([1, targetSy, 0, 0], [0, railPivotY]);
+      } else {
+        railHeightTween.start([1, targetSy, 0, 0], {
+          durationSecs: RAIL_HEIGHT_DURATION_SECS,
+          curve: 'ease',
+          pivot: [0, railPivotY],
+          reducedMotion: false,
+        });
+      }
+    },
+    { equals: shallowArrayEqual },
+  );
+
   const thumbTop = (HIT_TARGET_MIN - THUMB_SIZE) * 0.5;
 
   const chapterTicks = computed<readonly { readonly key: string; readonly ratio: number }[]>(() => {
@@ -364,37 +397,54 @@ export function PlayerTimeline(scope: Scope, props: PlayerTimelineProps): LimChi
     flexShrink: 0,
   }));
 
-  const fullRailStyle = computed<TaffyStyle>(() => ({
+  const railGroupStyle = fixed<TaffyStyle>({
     position: t.Position.Absolute,
     inset: {
       left: t.LengthPercentageAuto.length(0),
-      top: t.LengthPercentageAuto.length(railTop()),
+      top: t.LengthPercentageAuto.length(railHeightTop),
     },
     size: {
       width: t.Dimension.percent(1),
-      height: t.Dimension.length(railHeight()),
+      height: t.Dimension.length(RAIL_ACTIVE_HEIGHT),
     },
-  }));
+  });
 
-  const trackBgVisual = computed<VisualSpec>(() => ({
+  const fullRailStyle = fixed<TaffyStyle>({
+    position: t.Position.Absolute,
+    inset: {
+      left: t.LengthPercentageAuto.length(0),
+      top: t.LengthPercentageAuto.length(0),
+    },
+    size: {
+      width: t.Dimension.percent(1),
+      height: t.Dimension.percent(1),
+    },
+  });
+
+  const railGroupVisual = fixed<VisualSpec>({
     hit: HitMode.IgnoreSubtree,
-    shape: { kind: 'SelfRRect', radius: railHeight() * 0.5 },
-    content: [{ op: 'shape', paint: { color: color4f('#ffffff', 0.22), antiAlias: true } }],
-  }));
+    transform: railHeightMatrixSlot.handle,
+  });
 
-  const bufferedVisual = computed<VisualSpec>(() => ({
+  const trackBgVisual = fixed<VisualSpec>({
+    hit: HitMode.IgnoreSubtree,
+    shape: { kind: 'SelfRRect', radius: RAIL_ACTIVE_HEIGHT * 0.5 },
+    content: [{ op: 'shape', paint: { color: color4f('#ffffff', 0.22), antiAlias: true } }],
+  });
+
+  const bufferedVisual = fixed<VisualSpec>({
     hit: HitMode.IgnoreSubtree,
     transform: bufferedMatrixSlot.handle,
-    shape: { kind: 'SelfRRect', radius: railHeight() * 0.5 },
+    shape: { kind: 'SelfRRect', radius: RAIL_ACTIVE_HEIGHT * 0.5 },
     content: [{ op: 'shape', paint: { color: color4f('#ffffff', 0.36), antiAlias: true } }],
-  }));
+  });
 
-  const playedVisual = computed<VisualSpec>(() => ({
+  const playedVisual = fixed<VisualSpec>({
     hit: HitMode.IgnoreSubtree,
     transform: playedMatrixSlot.handle,
-    shape: { kind: 'SelfRRect', radius: railHeight() * 0.5 },
+    shape: { kind: 'SelfRRect', radius: RAIL_ACTIVE_HEIGHT * 0.5 },
     content: [{ op: 'shape', paint: { color: color4f(INK_HEX), antiAlias: true } }],
-  }));
+  });
 
   const thumbVisual = computed<VisualSpec>(() => {
     const showThumb =
@@ -454,47 +504,51 @@ export function PlayerTimeline(scope: Scope, props: PlayerTimelineProps): LimChi
         }),
         attach: interactive.attach,
       },
-      // 1. Background rail
-      LimNode({ style: fullRailStyle, visual: trackBgVisual }),
-      // 2. Native-slot-driven buffered bar
-      LimNode({
-        style: fullRailStyle,
-        visual: bufferedVisual,
-        onMountNode: (h) => bufferedNodeSig(h),
-        onUnmountNode: () => bufferedNodeSig(null),
-      }),
-      // 3. Native-slot-driven played bar
-      LimNode({
-        style: fullRailStyle,
-        visual: playedVisual,
-        onMountNode: (h) => playedNodeSig(h),
-        onUnmountNode: () => playedNodeSig(null),
-      }),
-      // 4. Optional A-B loop segment highlight
-      Show({
-        when: loopRange,
-        children: (_loopScope, range) =>
-          LimNode({
-            style: computed<TaffyStyle>(() => ({
-              position: t.Position.Absolute,
-              inset: {
-                left: t.LengthPercentageAuto.length(range().left),
-                top: t.LengthPercentageAuto.length(railTop()),
-              },
-              size: {
-                width: t.Dimension.length(range().width),
-                height: t.Dimension.length(railHeight()),
-              },
-            })),
-            visual: fixed({
-              hit: HitMode.IgnoreSubtree,
-              shape: { kind: 'SelfRRect', radius: 2.5 },
-              content: [
-                { op: 'shape', paint: { color: color4f('#edeef0', 0.72), antiAlias: true } },
-              ],
+      // 1-4. Rail group animated smoothly between 3 dp (rest) and 5 dp (hover/scrub) over 120 ms
+      LimNode(
+        { style: railGroupStyle, visual: railGroupVisual },
+        // 1. Background rail
+        LimNode({ style: fullRailStyle, visual: trackBgVisual }),
+        // 2. Native-slot-driven buffered bar
+        LimNode({
+          style: fullRailStyle,
+          visual: bufferedVisual,
+          onMountNode: (h) => bufferedNodeSig(h),
+          onUnmountNode: () => bufferedNodeSig(null),
+        }),
+        // 3. Native-slot-driven played bar
+        LimNode({
+          style: fullRailStyle,
+          visual: playedVisual,
+          onMountNode: (h) => playedNodeSig(h),
+          onUnmountNode: () => playedNodeSig(null),
+        }),
+        // 4. Optional A-B loop segment highlight
+        Show({
+          when: loopRange,
+          children: (_loopScope, range) =>
+            LimNode({
+              style: computed<TaffyStyle>(() => ({
+                position: t.Position.Absolute,
+                inset: {
+                  left: t.LengthPercentageAuto.length(range().left),
+                  top: t.LengthPercentageAuto.length(0),
+                },
+                size: {
+                  width: t.Dimension.length(range().width),
+                  height: t.Dimension.percent(1),
+                },
+              })),
+              visual: fixed({
+                hit: HitMode.IgnoreSubtree,
+                shape: { kind: 'SelfRRect', radius: RAIL_ACTIVE_HEIGHT * 0.5 },
+                content: [
+                  { op: 'shape', paint: { color: color4f('#edeef0', 0.72), antiAlias: true } },
+                ],
+              }),
             }),
-          }),
-      }),
+        }),
+      ),
       // 5. Chapter marker ticks
       For({
         each: chapterTicks,

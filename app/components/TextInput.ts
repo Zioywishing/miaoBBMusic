@@ -86,6 +86,8 @@ export interface TextInputProps {
   readonly imeAction?: 'done' | 'search' | undefined;
   readonly multiline?: boolean | undefined;
   readonly suppressSoftKeyboard?: MaybeProp<boolean | undefined> | undefined;
+  readonly richEmotes?: MaybeProp<boolean | undefined> | undefined;
+  readonly sending?: MaybeProp<boolean | undefined> | undefined;
   readonly onSoftKeyboardRequest?: (() => void) | undefined;
   readonly readOnly?: MaybeProp<boolean | undefined> | undefined;
   readonly disabled?: MaybeProp<boolean | undefined> | undefined;
@@ -399,6 +401,8 @@ function hostFocusOptionsEqual(
     a.multiline === b.multiline &&
     a.search === b.search &&
     Boolean(a.suppressSoftKeyboard) === Boolean(b.suppressSoftKeyboard) &&
+    Boolean(a.richEmotes) === Boolean(b.richEmotes) &&
+    Boolean(a.sending) === Boolean(b.sending) &&
     a.placeholder === b.placeholder &&
     a.fontSize === b.fontSize &&
     a.inkArgb === b.inkArgb &&
@@ -611,6 +615,8 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
       multiline,
       search: props.imeAction === 'search',
       suppressSoftKeyboard: resolveMaybeProp(props.suppressSoftKeyboard) === true,
+      richEmotes: resolveMaybeProp(props.richEmotes) === true,
+      sending: resolveMaybeProp(props.sending) === true,
       placeholder: resolveMaybeProp(props.placeholder) ?? '',
       fontSize: resolvedFontSize(),
       inkArgb: hexToArgbInt(palette.ink),
@@ -720,13 +726,15 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     }
   });
 
-  // Refresh host editor metadata (theme palette / placeholder / fontSize / soft keyboard suppression) while focused.
+  // Refresh host editor metadata (theme palette / placeholder / fontSize / soft keyboard / richEmotes / sending) while focused.
   watch(
     scope,
     () => {
       const palette = props.palette();
       return [
         resolveMaybeProp(props.suppressSoftKeyboard) === true,
+        resolveMaybeProp(props.richEmotes) === true,
+        resolveMaybeProp(props.sending) === true,
         resolveMaybeProp(props.placeholder) ?? '',
         resolvedFontSize(),
         palette.ink,

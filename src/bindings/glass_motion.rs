@@ -26,6 +26,24 @@ use lim_ui_core::{
 };
 
 const PAUSE_DURATION: Duration = Duration::from_millis((crate::motion::SPATIAL * 1000.0) as u64);
+const SEARCH_NAV_ICON_SIZE: f32 = 25.0;
+const SEARCH_BAR_ICON_SIZE: f32 = 20.0;
+const SEARCH_NAV_MAX_WIDTH: f32 = 60.5;
+
+fn centered_scale_matrix(scale: f32, base_size: f32) -> Matrix {
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    if (s - 1.0).abs() <= 1e-4 {
+        return Matrix::new_identity();
+    }
+    let pivot = base_size * 0.5;
+    let mut m = Matrix::new_identity();
+    m.set_scale_translate((s, s), (pivot * (1.0 - s), pivot * (1.0 - s)));
+    m
+}
 
 fn glass_space_transform(space_scale: f32, anchor: (f32, f32), field: (f32, f32)) -> Matrix {
     let s = if space_scale.is_finite() && space_scale > 0.0 {
@@ -324,6 +342,8 @@ struct SearchFlightSlots {
     search_chrome_alpha: Option<Slot<f32>>,
     pill_translation: Option<Slot<Matrix>>,
     pill_shape_rect: Option<Slot<[f32; 4]>>,
+    icon_scale: Option<Slot<Matrix>>,
+    tone_alpha: Option<Slot<f32>>,
     overlay_hide: Option<Slot<Matrix>>,
     nav_search_hide: Option<Slot<Matrix>>,
     glass: Option<GlassBackdropSlots>,
@@ -336,13 +356,17 @@ struct SearchFlightSpec {
     #[allow(dead_code)]
     dpr: f32,
     space_scale: f32,
-    light: bool,
+    nav_light: bool,
+    search_light: bool,
+    icon_base_size: f32,
     performance: bool,
 }
 
 struct SearchFlightBinding {
     slots: SearchFlightSlots,
     spec: SearchFlightSpec,
+    was_in_flight: bool,
+    flight_start_width: Option<f32>,
 }
 
 /// Sampled frame state of the active or returning search pill flight passed
@@ -364,7 +388,7 @@ pub(crate) struct SearchFlightSample {
 }
 
 impl SearchFlightBinding {
-    fn apply(&self, engine: &mut UiEngine, sample: &SearchFlightSample) -> Result<()> {
+    fn apply(&mut self, engine: &mut UiEngine, sample: &SearchFlightSample) -> Result<()> {
         let s = if self.spec.space_scale.is_finite() && self.spec.space_scale > 0.0 {
             self.spec.space_scale
         } else {
@@ -376,6 +400,16 @@ impl SearchFlightBinding {
             SearchFlightRole::Active => sample.active && !sample.finished,
             SearchFlightRole::Returning => sample.returning && !sample.finished,
         };
+
+        if in_flight {
+            if !self.was_in_flight {
+                self.flight_start_width =
+                    (sample.field.width() > 0.5).then_some(sample.field.width());
+            }
+        } else {
+            self.flight_start_width = None;
+        }
+        self.was_in_flight = in_flight;
 
         let (field, anchor) = if in_flight {
             let a = if sample.dest.width() > 0.5 && sample.dest.height() > 0.5 {
@@ -425,6 +459,62 @@ impl SearchFlightBinding {
             set_f32(engine, self.slots.search_chrome_alpha, 1.0)?;
         }
 
+        let (tone_alpha, icon_scale) = match self.spec.role {
+            SearchFlightRole::Active => {
+                if in_flight
+                    && let Some(start_w) = self.flight_start_width
+                    && start_w <= SEARCH_NAV_MAX_WIDTH
+                    && anchor.width() > SEARCH_NAV_MAX_WIDTH
+                {
+                    let span = (anchor.width() - start_w).max(1.0);
+                    let p = ((field.width() - start_w) / span).clamp(0.0, 1.0);
+                    let visual_size = SEARCH_NAV_ICON_SIZE
+                        + (SEARCH_BAR_ICON_SIZE - SEARCH_NAV_ICON_SIZE) * p;
+                    (
+                        p,
+                        centered_scale_matrix(
+                            visual_size / self.spec.icon_base_size,
+                            self.spec.icon_base_size,
+                        ),
+                    )
+                } else {
+                    (1.0, Matrix::new_identity())
+                }
+            }
+            SearchFlightRole::Returning => {
+                if in_flight {
+                    let body_ty = sample.body_motion.translate_y();
+                    let p = if body_ty > 1e-4 {
+                        (body_ty / 16.0).clamp(0.0, 1.0)
+                    } else if (1.0 - sample.search_body_alpha).abs() <= 1e-4
+                        && (1.0 - sample.search_chrome_alpha).abs() <= 1e-4
+                    {
+                        0.0
+                    } else if let Some(start_w) = self.flight_start_width
+                        && (start_w - anchor.width()).abs() > 1.0
+                        && (start_w - field.width()).abs() > 1e-3
+                    {
+                        ((start_w - field.width()) / (start_w - anchor.width())).clamp(0.0, 1.0)
+                    } else {
+                        (1.0 - sample.search_body_alpha).clamp(0.0, 1.0)
+                    };
+                    let visual_size = SEARCH_BAR_ICON_SIZE
+                        + (SEARCH_NAV_ICON_SIZE - SEARCH_BAR_ICON_SIZE) * p;
+                    (
+                        (1.0 - p).clamp(0.0, 1.0),
+                        centered_scale_matrix(
+                            visual_size / self.spec.icon_base_size,
+                            self.spec.icon_base_size,
+                        ),
+                    )
+                } else {
+                    (0.0, Matrix::new_identity())
+                }
+            }
+        };
+        set_f32(engine, self.slots.tone_alpha, tone_alpha)?;
+        set_mat(engine, self.slots.icon_scale, icon_scale)?;
+
         let pill_translation =
             glass_space_transform(s, (anchor.left, anchor.top), (field.left, field.top));
         set_mat(engine, self.slots.pill_translation, pill_translation)?;
@@ -438,6 +528,9 @@ impl SearchFlightBinding {
             let b = (field.height() * 0.5).max(0.5);
             let r = (a.min(b) - 0.45).max(0.5);
             let (oa, ob) = glass_optics(r, self.spec.performance);
+            let nav_tone = if self.spec.nav_light { 1.0_f32 } else { 0.0_f32 };
+            let search_tone = if self.spec.search_light { 1.0_f32 } else { 0.0_f32 };
+            let glass_tone = nav_tone + (search_tone - nav_tone) * tone_alpha;
             engine.set_slot(
                 gs.track_geom,
                 [a, b, (a - 0.45).max(0.5), (b - 0.45).max(0.5)],
@@ -446,12 +539,7 @@ impl SearchFlightBinding {
             engine.set_slot(gs.optics_b, ob)?;
             engine.set_slot(
                 gs.viewport_meta,
-                [
-                    field.left,
-                    field.top,
-                    0.0,
-                    if self.spec.light { 1.0 } else { 0.0 },
-                ],
+                [field.left, field.top, 0.0, glass_tone],
             )?;
             engine.set_slot(
                 gs.pointer_light,
@@ -535,7 +623,7 @@ impl GlassMotionStore {
         if self.search_flights.is_empty() {
             return Ok(());
         }
-        for binding in self.search_flights.values() {
+        for binding in self.search_flights.values_mut() {
             binding.apply(engine, sample)?;
         }
         Ok(())
@@ -711,12 +799,22 @@ fn parse_search_flight_spec(val: &JsValue<'_>) -> std::result::Result<SearchFlig
             ));
         }
     };
+    let light = parse_opt_bool(&obj, "light", true)?;
+    let nav_light = parse_opt_bool(&obj, "navLight", light)?;
+    let search_light = parse_opt_bool(&obj, "searchLight", light)?;
+    let default_icon_base = match role {
+        SearchFlightRole::Active => SEARCH_BAR_ICON_SIZE,
+        SearchFlightRole::Returning => SEARCH_NAV_ICON_SIZE,
+    };
+    let icon_base_size = parse_opt_f32(&obj, "iconBaseSize", default_icon_base)?.max(1.0);
     Ok(SearchFlightSpec {
         role,
         dest_rect: parse_rect4(&obj, "destRect")?,
         dpr: clamp_glass_dpr(parse_opt_f32(&obj, "dpr", 1.0)?),
         space_scale: parse_opt_f32(&obj, "spaceScale", 1.0)?.max(0.01),
-        light: parse_opt_bool(&obj, "light", true)?,
+        nav_light,
+        search_light,
+        icon_base_size,
         performance: parse_opt_bool(&obj, "performance", false)?,
     })
 }
@@ -915,6 +1013,8 @@ pub(crate) fn install<'js>(
                         )?,
                         pill_translation: opt_slot_matrix(&ctx, &eng, &sobj, "pillTranslation")?,
                         pill_shape_rect: opt_slot_vec4(&ctx, &eng, &sobj, "pillShapeRect")?,
+                        icon_scale: opt_slot_matrix(&ctx, &eng, &sobj, "iconScale")?,
+                        tone_alpha: opt_slot_scalar(&ctx, &eng, &sobj, "toneAlpha")?,
                         overlay_hide: opt_slot_matrix(&ctx, &eng, &sobj, "overlayHide")?,
                         nav_search_hide: opt_slot_matrix(&ctx, &eng, &sobj, "navSearchHide")?,
                         glass: parse_optional_glass_slots(&ctx, &eng, &sobj)?,
@@ -922,9 +1022,15 @@ pub(crate) fn install<'js>(
                     let spec = parse_search_flight_spec(&spec_val).map_err(|e| throw_js(&ctx, e))?;
                     let mut guard = st.borrow_mut();
                     let id = guard.alloc_id();
-                    guard
-                        .search_flights
-                        .insert(id, SearchFlightBinding { slots, spec });
+                    guard.search_flights.insert(
+                        id,
+                        SearchFlightBinding {
+                            slots,
+                            spec,
+                            was_in_flight: false,
+                            flight_start_width: None,
+                        },
+                    );
                     let res = Object::new(ctx.clone())?;
                     res.set("id", id)?;
                     Ok(res)
@@ -1049,6 +1155,8 @@ mod tests {
         let nav_search_hide = engine.create_slot(Matrix::new_identity());
         let pill_translation = engine.create_slot(Matrix::new_identity());
         let pill_shape_rect = engine.create_slot([0.0; 4]);
+        let icon_scale = engine.create_slot(Matrix::new_identity());
+        let tone_alpha = engine.create_slot(1.0_f32);
         let slots = SearchFlightSlots {
             search_shift: None,
             search_icon_shift: None,
@@ -1059,6 +1167,8 @@ mod tests {
             search_chrome_alpha: None,
             pill_translation: Some(pill_translation),
             pill_shape_rect: Some(pill_shape_rect),
+            icon_scale: Some(icon_scale),
+            tone_alpha: Some(tone_alpha),
             overlay_hide: Some(overlay_hide),
             nav_search_hide: Some(nav_search_hide),
             glass: None,
@@ -1074,31 +1184,52 @@ mod tests {
                     dest_rect: [314.0, 756.0, 60.0, 60.0],
                     dpr: 2.0,
                     space_scale: 2.0,
-                    light: true,
+                    nav_light: false,
+                    search_light: true,
+                    icon_base_size: SEARCH_NAV_ICON_SIZE,
                     performance: false,
                 },
+                was_in_flight: false,
+                flight_start_width: None,
             },
         );
-        let mid_sample = SearchFlightSample {
+        // Frame 0 (p = 0): matches leaving search bar (20dp icon -> scale 0.8 around 12.5, toneAlpha = 1.0).
+        let start_sample = SearchFlightSample {
             active: false,
             returning: true,
             finished: false,
-            field: Rect::from_xywh(100.0, 400.0, 200.0, 56.0),
+            field: Rect::from_xywh(16.0, 200.0, 294.0, 52.0),
             dest: Rect::from_xywh(314.0, 756.0, 60.0, 60.0),
             field_motion: Matrix::new_identity(),
             icon_motion: Matrix::new_identity(),
             text_motion: Matrix::new_identity(),
             body_motion: Matrix::new_identity(),
-            search_body_alpha: 0.5,
+            search_body_alpha: 1.0,
             search_chrome_shift: Matrix::new_identity(),
+            search_chrome_alpha: 1.0,
+        };
+        store.sync_search_flight(&mut engine, &start_sample)?;
+        assert!((*engine.get_slot(tone_alpha)? - 1.0).abs() < 1e-4);
+        assert!((engine.get_slot(icon_scale)?.scale_x() - 0.8).abs() < 1e-4);
+        assert!((engine.get_slot(icon_scale)?.translate_x() - 2.5).abs() < 1e-4);
+
+        // Mid-flight (p = 0.5, body_ty = 8.0): toneAlpha = 0.5, icon size = 22.5dp (scale 0.9).
+        let mid_sample = SearchFlightSample {
+            field: Rect::from_xywh(100.0, 400.0, 200.0, 56.0),
+            body_motion: Matrix::translate((0.0, 8.0)),
+            search_body_alpha: 0.5,
             search_chrome_alpha: 0.5,
+            ..start_sample
         };
         store.sync_search_flight(&mut engine, &mid_sample)?;
         assert_eq!(*engine.get_slot(overlay_hide)?, Matrix::new_identity());
         assert_eq!(*engine.get_slot(nav_search_hide)?, crate::scene::hidden_shift());
         assert_eq!(*engine.get_slot(pill_shape_rect)?, [0.0, 0.0, 400.0, 112.0]);
         assert!((engine.get_slot(pill_translation)?.scale_x() - 0.5).abs() < 1e-5);
+        assert!((*engine.get_slot(tone_alpha)? - 0.5).abs() < 1e-4);
+        assert!((engine.get_slot(icon_scale)?.scale_x() - 0.9).abs() < 1e-4);
 
+        // Completion (p = 1, finished): toneAlpha = 0.0 (nav tone), iconScale = 1.0 (25dp), atomic handoff.
         let end_sample = SearchFlightSample {
             finished: true,
             ..mid_sample
@@ -1106,7 +1237,129 @@ mod tests {
         store.sync_search_flight(&mut engine, &end_sample)?;
         assert_eq!(*engine.get_slot(overlay_hide)?, crate::scene::hidden_shift());
         assert_eq!(*engine.get_slot(nav_search_hide)?, Matrix::new_identity());
+        assert!(engine.get_slot(tone_alpha)?.abs() < 1e-4);
+        assert_eq!(*engine.get_slot(icon_scale)?, Matrix::new_identity());
         assert_eq!(store.search_flight_len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn active_search_flight_interpolates_icon_scale_and_tone_only_from_nav_button() -> Result<()> {
+        let mut engine = UiEngine::new();
+        let icon_scale = engine.create_slot(Matrix::new_identity());
+        let tone_alpha = engine.create_slot(1.0_f32);
+        let viewport_meta = engine.create_slot([0.0; 4]);
+        let track_geom = engine.create_slot([0.0; 4]);
+        let lens_geom = engine.create_slot([0.0; 4]);
+        let lens_state = engine.create_slot([0.0; 4]);
+        let lens_lift = engine.create_slot(0.0_f32);
+        let orb_geom = engine.create_slot([0.0; 4]);
+        let optics_a = engine.create_slot([0.0; 4]);
+        let optics_b = engine.create_slot([0.0; 4]);
+        let pointer_light = engine.create_slot([0.0; 4]);
+        let rim_color = engine.create_slot([0.0; 4]);
+        let slots = SearchFlightSlots {
+            search_shift: None,
+            search_icon_shift: None,
+            search_text_shift: None,
+            search_body_shift: None,
+            search_body_alpha: None,
+            search_chrome_shift: None,
+            search_chrome_alpha: None,
+            pill_translation: None,
+            pill_shape_rect: None,
+            icon_scale: Some(icon_scale),
+            tone_alpha: Some(tone_alpha),
+            overlay_hide: None,
+            nav_search_hide: None,
+            glass: Some(GlassBackdropSlots {
+                viewport_meta,
+                track_geom,
+                lens_geom,
+                lens_state,
+                lens_lift,
+                orb_geom,
+                optics_a,
+                optics_b,
+                pointer_light,
+                rim_color,
+            }),
+        };
+        let mut store = GlassMotionStore::new();
+        let id = store.alloc_id();
+        store.search_flights.insert(
+            id,
+            SearchFlightBinding {
+                slots,
+                spec: SearchFlightSpec {
+                    role: SearchFlightRole::Active,
+                    dest_rect: [16.0, 200.0, 300.0, 52.0],
+                    dpr: 2.0,
+                    space_scale: 2.0,
+                    nav_light: false,
+                    search_light: true,
+                    icon_base_size: SEARCH_BAR_ICON_SIZE,
+                    performance: false,
+                },
+                was_in_flight: false,
+                flight_start_width: None,
+            },
+        );
+
+        let dest = Rect::from_xywh(16.0, 200.0, 300.0, 52.0);
+        // Opening from 60x60 nav search button at p = 0: tone = 0 (dark nav), icon = 25dp (1.25x around 10).
+        let open_start = SearchFlightSample {
+            active: true,
+            returning: false,
+            finished: false,
+            field: Rect::from_xywh(314.0, 756.0, 60.0, 60.0),
+            dest,
+            field_motion: Matrix::new_identity(),
+            icon_motion: Matrix::new_identity(),
+            text_motion: Matrix::new_identity(),
+            body_motion: Matrix::new_identity(),
+            search_body_alpha: 0.0,
+            search_chrome_shift: Matrix::new_identity(),
+            search_chrome_alpha: 0.0,
+        };
+        store.sync_search_flight(&mut engine, &open_start)?;
+        assert!(engine.get_slot(tone_alpha)?.abs() < 1e-4);
+        assert!(engine.get_slot(viewport_meta)?[3].abs() < 1e-4);
+        assert!((engine.get_slot(icon_scale)?.scale_x() - 1.25).abs() < 1e-4);
+        assert!((engine.get_slot(icon_scale)?.translate_x() + 2.5).abs() < 1e-4);
+
+        // Mid-flight (width = 180 = 60 + 0.5 * 240 -> p = 0.5): tone = 0.5, icon = 22.5dp (1.125x).
+        let open_mid = SearchFlightSample {
+            field: Rect::from_xywh(165.0, 478.0, 180.0, 56.0),
+            ..open_start
+        };
+        store.sync_search_flight(&mut engine, &open_mid)?;
+        assert!((*engine.get_slot(tone_alpha)? - 0.5).abs() < 1e-4);
+        assert!((engine.get_slot(viewport_meta)?[3] - 0.5).abs() < 1e-4);
+        assert!((engine.get_slot(icon_scale)?.scale_x() - 1.125).abs() < 1e-4);
+
+        // Settled at search bar: tone = 1.0 (light search bar), icon = 20dp (identity).
+        let open_end = SearchFlightSample {
+            finished: true,
+            ..open_mid
+        };
+        store.sync_search_flight(&mut engine, &open_end)?;
+        assert!((*engine.get_slot(tone_alpha)? - 1.0).abs() < 1e-4);
+        assert!((engine.get_slot(viewport_meta)?[3] - 1.0).abs() < 1e-4);
+        assert_eq!(*engine.get_slot(icon_scale)?, Matrix::new_identity());
+
+        // Subsequent Idle -> Results morph (start width 300 > 60.5): tone stays 1.0, icon stays identity.
+        let idle_to_results = SearchFlightSample {
+            active: true,
+            returning: false,
+            finished: false,
+            field: Rect::from_xywh(16.0, 200.0, 300.0, 52.0),
+            dest: Rect::from_xywh(60.0, 24.0, 320.0, 48.0),
+            ..open_start
+        };
+        store.sync_search_flight(&mut engine, &idle_to_results)?;
+        assert!((*engine.get_slot(tone_alpha)? - 1.0).abs() < 1e-4);
+        assert_eq!(*engine.get_slot(icon_scale)?, Matrix::new_identity());
         Ok(())
     }
 }

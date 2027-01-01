@@ -136,6 +136,8 @@ pub(crate) struct ActiveTextFieldTarget {
     pub(crate) multiline: bool,
     pub(crate) search: bool,
     pub(crate) suppress_soft_keyboard: bool,
+    pub(crate) rich_emotes: bool,
+    pub(crate) sending: bool,
     pub(crate) placeholder: String,
     pub(crate) font_size: f32,
     pub(crate) ink_argb: i32,
@@ -195,6 +197,8 @@ impl ActiveTextFieldBridge {
         multiline: bool,
         search: bool,
         suppress_soft_keyboard: bool,
+        rich_emotes: bool,
+        sending: bool,
         placeholder: String,
         font_size: f32,
         ink_argb: i32,
@@ -208,11 +212,15 @@ impl ActiveTextFieldBridge {
             && existing.search == search
         {
             let meta_changed = existing.suppress_soft_keyboard != suppress_soft_keyboard
+                || existing.rich_emotes != rich_emotes
+                || existing.sending != sending
                 || existing.placeholder != placeholder
                 || (existing.font_size - font_size).abs() > 1e-3
                 || existing.ink_argb != ink_argb
                 || existing.muted_argb != muted_argb;
             existing.suppress_soft_keyboard = suppress_soft_keyboard;
+            existing.rich_emotes = rich_emotes;
+            existing.sending = sending;
             existing.placeholder = placeholder;
             existing.font_size = font_size;
             existing.ink_argb = ink_argb;
@@ -235,6 +243,8 @@ impl ActiveTextFieldBridge {
             multiline,
             search,
             suppress_soft_keyboard,
+            rich_emotes,
+            sending,
             placeholder,
             font_size,
             ink_argb,
@@ -469,6 +479,14 @@ pub(crate) fn install<'js>(
                         .and_then(|o| o.get::<_, Value<'_>>("suppressSoftKeyboard").ok())
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                    let rich_emotes = opts_obj
+                        .and_then(|o| o.get::<_, Value<'_>>("richEmotes").ok())
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let sending = opts_obj
+                        .and_then(|o| o.get::<_, Value<'_>>("sending").ok())
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     let placeholder = opts_obj
                         .map(|o| parse_string_default(o, "placeholder"))
                         .unwrap_or_default();
@@ -490,6 +508,8 @@ pub(crate) fn install<'js>(
                         multiline,
                         search,
                         suppress_soft_keyboard,
+                        rich_emotes,
+                        sending,
                         placeholder,
                         font_size,
                         ink_argb,
@@ -706,6 +726,8 @@ mod tests {
                 __lim_text_input.focus(id, __testNode, {
                     multiline: false,
                     search: true,
+                    richEmotes: true,
+                    sending: true,
                     placeholder: '搜索',
                     fontSize: 15,
                     inkArgb: -1,
@@ -721,7 +743,23 @@ mod tests {
             assert_eq!(target.controller_id, id);
             assert_eq!(target.node_id, root);
             assert!(target.search);
+            assert!(target.rich_emotes);
+            assert!(target.sending);
             assert_eq!(target.placeholder, "搜索");
+        }
+        // Metadata update (sending: true -> false) updates target in-place without dropping connection_id.
+        assert!(bridge.borrow_mut().set_connection_id(id, 0, Some(ImeConnectionId(3))));
+        let _ = bridge.borrow_mut().take_focus_changed();
+        vm.eval::<()>(&format!(
+            "__lim_text_input.focus({id}, __testNode, {{ multiline: false, search: true, richEmotes: true, sending: false, placeholder: '搜索', fontSize: 15, inkArgb: -1, mutedArgb: -2 }});"
+        ))?;
+        {
+            let mut br = bridge.borrow_mut();
+            assert!(br.take_focus_changed());
+            let target = br.active_target().expect("active target");
+            assert_eq!(target.connection_id, Some(ImeConnectionId(3)));
+            assert!(target.rich_emotes);
+            assert!(!target.sending);
         }
 
         let ime = to_ime_state(&store.borrow(), id).expect("controller exists");
@@ -785,7 +823,7 @@ mod tests {
         assert_eq!(bridge.active(), None);
         assert!(bridge.to_ime_state(&store).is_none());
 
-        bridge.focus(id, node, false, true, false, String::new(), 15.0, -1, -2);
+        bridge.focus(id, node, false, true, false, false, false, String::new(), 15.0, -1, -2);
         assert_eq!(bridge.active(), Some(id));
         assert!(bridge.set_connection_id(id, 0, Some(ImeConnectionId(7))));
         assert!(bridge.matches_connection(ImeConnectionId(7)).is_some());
@@ -873,7 +911,7 @@ mod tests {
         let mut store = TextInputAdapterStore::new();
         let id = store.create(TextDocumentConfig::default())?;
         let mut bridge = ActiveTextFieldBridge::new();
-        bridge.focus(id, node, false, false, false, String::new(), 14.0, -1, -2);
+        bridge.focus(id, node, false, false, false, false, false, String::new(), 14.0, -1, -2);
 
         let (fx, state) = bridge
             .apply_host_edit_command(&mut store, TextEditAction::InsertText("你好🌱".to_owned()))?

@@ -8,6 +8,14 @@ import type { NodeHandle, SlotHandle, SlotKind } from '@lim/ui-core';
 
 export type StageAspectMode = 'fit' | 'fill' | '16:9' | '4:3';
 
+/** `[top, right, bottom, left]` safe-area inset tuple in logical dp. */
+export type StageSafeInsetsTuple = readonly [
+  top: number,
+  right: number,
+  bottom: number,
+  left: number,
+];
+
 export interface StageSurfaceNodes {
   readonly clipNode: NodeHandle;
   readonly videoNode: NodeHandle;
@@ -45,6 +53,16 @@ export interface StageSurfaceSpec {
   readonly mirror: boolean;
   readonly active: boolean;
   readonly audioOnly: boolean;
+  /** Opaque poster asset key bound to the stage for zero-seam poster rendering inside `videoNode`. */
+  readonly posterAsset?: string | undefined;
+  /** Safe-area insets `[top, right, bottom, left]` at flight start (`p = 0`). */
+  readonly fromSafe?: StageSafeInsetsTuple | undefined;
+  /** Resting/target safe-area insets `[top, right, bottom, left]` (`p = 1`). */
+  readonly toSafe?: StageSafeInsetsTuple | undefined;
+  /** Optional top inset above the embedded stage (e.g. phone black status filler). */
+  readonly stageTopInset?: number | undefined;
+  /** Optional non-safe bottom bar base padding so `max(baseBottom, safeBottom)` interpolates cleanly. */
+  readonly bottomBaseInset?: number | undefined;
   readonly topScrimHeight?: number | undefined;
   readonly bottomScrimHeight?: number | undefined;
   readonly topRightToolsWidth?: number | undefined;

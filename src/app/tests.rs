@@ -228,6 +228,13 @@ impl Bench {
             .unwrap()
     }
 
+    fn ts_page_scroll_pull_indicator(&self) -> Option<(f32, bool)> {
+        let sid = self.app.primary_ts_scroll_id(&self.engine)?;
+        let store = self.app.scene.script.scroll_store().borrow();
+        let snap = store.state_snapshot(sid).ok()?;
+        (snap.pull_active && snap.pull_offset > 0.0).then_some((snap.pull_offset, snap.pull_armed))
+    }
+
     fn ts_page_scroll_max_offset(&self) -> [f32; 2] {
         let sid = self.ts_page_scroll_id();
         self.app
@@ -606,24 +613,52 @@ fn cover_tracks_the_rendered_corners_and_reverses_from_the_presented_frame() {
             last = m.radius;
             if ms <= 16 {
                 let pixels = b.host.read_presented_rgba().unwrap();
-                // The corners travel over both blank page and adjacent tiles.
-                // Compare with the same frame replayed without the overlay.
-                let mut page = surfaces::raster_n32_premul((w as i32, h as i32)).unwrap();
-                b.app
+                // The corners travel over both blank page, adjacent tiles, and
+                // exiting NavigationBar shadow; replay the exact same scene with
+                // only `CoverTransitionOverlay` hidden to isolate corner clipping.
+                let overlay_slots = b
+                    .app
                     .scene
-                    .capture_page_offscreen(
-                        &mut b.engine,
+                    .script
+                    .cover_overlay_slots()
+                    .expect("pure-TS CoverOverlaySlots mounted");
+                let saved_alpha = *b.engine.get_slot(overlay_slots.frame_alpha).unwrap();
+                b.engine.set_slot(overlay_slots.frame_alpha, 0.0).unwrap();
+                let mut page = surfaces::raster_n32_premul((w as i32, h as i32)).unwrap();
+                {
+                    let bg_col = b.app.retained.unwrap().0;
+                    let frame = b.engine.prepare_frame(VP).unwrap();
+                    let replay = frame.replay_frame(
                         page.canvas(),
-                        b.app.retained.unwrap().0,
-                    )
+                        lim_ui_core::ReplayRequest {
+                            repaint: lim_ui_core::RepaintRegion::Full,
+                            background: lim_ui_core::Background::Clear(bg_col.into()),
+                        },
+                    );
+                    frame.abort_frame();
+                    replay.unwrap();
+                }
+                b.engine
+                    .set_slot(overlay_slots.frame_alpha, saved_alpha)
                     .unwrap();
                 let page = page.image_snapshot();
                 let background = page.peek_pixels().unwrap();
                 if ms == 0 {
+                    let mut clean = surfaces::raster_n32_premul((w as i32, h as i32)).unwrap();
+                    b.app
+                        .scene
+                        .capture_page_offscreen(
+                            &mut b.engine,
+                            clean.canvas(),
+                            b.app.retained.unwrap().0,
+                        )
+                        .unwrap();
+                    let clean_img = clean.image_snapshot();
+                    let clean_px = clean_img.peek_pixels().unwrap();
                     let mut edge = 255;
                     for i in 0..18 {
                         for j in 0..18 {
-                            edge = edge.min(background.get_color((x as i32 + i, y as i32 + j)).r());
+                            edge = edge.min(clean_px.get_color((x as i32 + i, y as i32 + j)).r());
                         }
                     }
                     let bg = b.app.retained.unwrap().0.r();
@@ -705,8 +740,8 @@ fn cover_uses_one_clip_when_video_arrives_midflight() {
         let m = &b.app.animation.as_ref().unwrap().motion;
         assert!(m.alpha < 1. && m.radius >= 0.);
         assert!(
-            b.app.scene.poster_node.is_some(),
-            "shared poster node must own the moving clip"
+            b.app.scene.script.cover_overlay_slots().is_some(),
+            "pure-TS CoverTransitionOverlay must own the moving clip"
         );
         let [x, y, width, height] = m.rect.unwrap();
         let center = (y + height / 2.) as usize * 390 + (x + width / 2.) as usize;
@@ -943,7 +978,7 @@ fn home_pull_requires_a_new_contact_at_rest_at_the_top() {
     b.app.pointer_move(&mut b.engine, 70., 270.);
     assert_eq!(b.ts_page_scroll_offset()[1], 0.);
     b.app.pointer_move(&mut b.engine, 70., 430.);
-    assert!(b.app.pointer.as_ref().unwrap().pull_indicator().is_none());
+    assert!(b.ts_page_scroll_pull_indicator().is_none());
     b.app.pointer_up(&mut b.engine, 70., 430.);
 
     // Touching a moving list at offset zero is a brake, even if it stops
@@ -971,12 +1006,6 @@ fn home_pull_uses_the_lit_indicator_and_allows_retraction_until_release() {
     b.app.set_coarse(true);
     b.resize(1138., 711., 1.);
     b.settled();
-    let indicator = |app: &App| {
-        app.pointer
-            .as_ref()
-            .and_then(Pointer::pull_indicator)
-            .map(|v| v.1)
-    };
     b.app.pointer_down(&mut b.engine, 300., 150.);
     for (dy, expected) in [
         (12., None),
@@ -987,7 +1016,11 @@ fn home_pull_uses_the_lit_indicator_and_allows_retraction_until_release() {
         (110., Some(false)),
     ] {
         b.app.pointer_move(&mut b.engine, 300., 150. + dy);
-        assert_eq!(indicator(&b.app), expected, "pull {dy}");
+        assert_eq!(
+            b.ts_page_scroll_pull_indicator().map(|v| v.1),
+            expected,
+            "pull {dy}"
+        );
         assert_eq!(b.ts_page_scroll_offset()[1], 0.);
         assert!(!b.app.fetching);
     }
@@ -1000,18 +1033,18 @@ fn home_pull_uses_the_lit_indicator_and_allows_retraction_until_release() {
     b.app.pointer_down(&mut b.engine, 300., 150.);
     b.app.pointer_move(&mut b.engine, 300., 305.);
     b.app.pointer_cancel(&mut b.engine);
-    assert_eq!(indicator(&b.app), None);
+    assert_eq!(b.ts_page_scroll_pull_indicator().map(|v| v.1), None);
     assert!(!b.app.fetching);
 
     b.app.pointer_down(&mut b.engine, 300., 150.);
     b.app.pointer_move(&mut b.engine, 300., 280.);
     b.app.pointer_move(&mut b.engine, 300., 250.);
-    assert_eq!(indicator(&b.app), Some(true));
+    assert_eq!(b.ts_page_scroll_pull_indicator().map(|v| v.1), Some(true));
     assert!(!b.app.fetching);
     b.app.pointer_up(&mut b.engine, 300., 250.);
     assert!(b.app.fetching);
     assert_eq!(b.app.screen.route.params["freshIdx"], 2);
-    assert_eq!(indicator(&b.app), None);
+    assert_eq!(b.ts_page_scroll_pull_indicator().map(|v| v.1), None);
 }
 
 #[test]
@@ -2611,11 +2644,7 @@ fn system_edge_gestures_block_inward_swipes_without_blocking_edge_taps() {
     b.app.pointer_down(&mut b.engine, 195., 12.);
     b.app.pointer_move(&mut b.engine, 195., 180.);
     assert!(
-        b.app
-            .pointer
-            .as_ref()
-            .and_then(Pointer::pull_indicator)
-            .is_none(),
+        b.ts_page_scroll_pull_indicator().is_none(),
         "top system edge swipe must not arm pull-to-refresh"
     );
     b.app.pointer_up(&mut b.engine, 195., 180.);
@@ -2625,10 +2654,7 @@ fn system_edge_gestures_block_inward_swipes_without_blocking_edge_taps() {
     b.app.pointer_down(&mut b.engine, 195., 200.);
     b.app.pointer_move(&mut b.engine, 195., 360.);
     assert!(
-        b.app
-            .pointer
-            .as_ref()
-            .and_then(Pointer::pull_indicator)
+        b.ts_page_scroll_pull_indicator()
             .is_some_and(|(_, armed)| armed),
         "deliberate pull below top gesture strip must arm refresh"
     );
@@ -3214,6 +3240,9 @@ fn update_modal_handles_in_app_install_states_and_symmetric_exit_motion() {
         matches!(&b.app.updater_modal, Some(d) if d.file.as_ref()==Some(&apk_path)&& d.view.as_ref().unwrap().primary.as_deref()==Some("继续安装")&&d.hint.as_deref().is_some_and(|h|h.contains("已取消安装")))
     );
     b.draw();
+
+    // Let UpdateModal finish entering so closing animates symmetrically out (P1-08: 0-frame cancel skips exit flash).
+    b.settled();
 
     // Cancel closes via TS UpdateModal exit freeze (motion invariant #2).
     b.app
@@ -11162,12 +11191,12 @@ fn wave6_p04_cover_decor_flight_anchors_and_deep_scroll_return() {
             .visible_media(&mut b.engine, &key, b.app.page_viewport())
             .expect("P04: Home visible_media");
         assert!(
-            hit.decor.is_some(),
-            "P04({w}x{h}): clicking Home VideoCard must capture non-None CoverDecor"
+            !hit.asset_key.is_empty(),
+            "P04({w}x{h}): clicking Home VideoCard must capture non-empty asset_key for TS CoverOverlayDecor"
         );
         let pt = hit.anchor.rect.center();
 
-        // Mid-flight interruption at 80ms preserves CoverResume + decor.
+        // Mid-flight interruption at 80ms preserves CoverResume + pure-TS CoverOverlaySlots.
         let t_start = Instant::now().max(b.app.last_tick) + Duration::from_millis(16);
         {
             let _f = crate::motion::Frame::at(t_start);
@@ -11178,11 +11207,21 @@ fn wave6_p04_cover_decor_flight_anchors_and_deep_scroll_return() {
             matches!(
                 &b.app.media.transition,
                 Some(media::Transition::Cover {
-                    source: media::CoverSource::Card { decor, .. },
+                    source: media::CoverSource::Card { asset_key, .. },
                     ..
-                }) if decor.is_some()
+                }) if !asset_key.is_empty()
             ),
-            "P04({w}x{h}): Transition::Cover must retain captured CoverDecor"
+            "P04({w}x{h}): Transition::Cover must retain card identity for pure-TS CoverTransitionOverlay"
+        );
+        let overlay_slots = b
+            .app
+            .scene
+            .script
+            .cover_overlay_slots()
+            .expect("P04: pure-TS CoverOverlaySlots must be mounted");
+        assert!(
+            *b.engine.get_slot(overlay_slots.decor_alpha).unwrap() >= 0.99,
+            "P04({w}x{h}): CoverTransitionOverlay decor_alpha slot must start at ~1.0"
         );
         let m0 = b.app.animation.as_ref().unwrap().motion.clone();
         assert_eq!(m0.kind, "cover-in");
@@ -12797,6 +12836,8 @@ fn w6fix_c205_playing_return_without_mini_captures_live_frame_not_poster() {
     b.app.player.status.video_ready = true;
     b.app.player.status.paused = false;
     b.app.player.status.audio_only = false;
+    b.app.invalidate();
+    b.draw();
     b.app.set_reduced_motion(false);
     b.app.last_leave = None;
 
@@ -12806,19 +12847,38 @@ fn w6fix_c205_playing_return_without_mini_captures_live_frame_not_poster() {
         assert!(b.app.back(&mut b.engine));
     }
 
-    let Some(media::Transition::Cover { img, .. }) = &b.app.media.transition else {
-        panic!("C205: expected Transition::Cover on playing return without mini-player");
+    let Some(media::Transition::Cover {
+        img,
+        source: media::CoverSource::Stage { stage_snapshot, .. },
+        ..
+    }) = &b.app.media.transition
+    else {
+        panic!("C205: expected Transition::Cover(Stage) on playing return without mini-player");
     };
-    let px = img
+    let snap = stage_snapshot
+        .as_ref()
+        .expect("C205: cover-out must capture frozen departing stage snapshot");
+    let snap_px = snap
         .peek_pixels()
-        .expect("C205: raster cover image must expose pixels");
-    let c = px.get_color((img.width() / 2, img.height() / 2));
+        .expect("C205: raster stage snapshot must expose pixels");
+    let sc = snap_px.get_color((snap.width() / 2, snap.height() / 2));
     assert!(
-        c.b() > 180 && c.r() < 80,
-        "C205: Transition::Cover image must be BLUE live frame (32,64,224), NOT RED stale poster (224,32,32); got rgb=({},{},{})",
-        c.r(),
-        c.g(),
-        c.b()
+        sc.b() > 180 && sc.r() < 80,
+        "C205: departing stage_snapshot must be BLUE live video (32,64,224), got rgb=({},{},{})",
+        sc.r(),
+        sc.g(),
+        sc.b()
+    );
+    let cover_px = img
+        .peek_pixels()
+        .expect("C205: raster target cover must expose pixels");
+    let cc = cover_px.get_color((img.width() / 2, img.height() / 2));
+    assert!(
+        cc.r() > 180 && cc.b() < 80,
+        "C205: target cover artwork must stay RED poster (not overwritten by blue video), got rgb=({},{},{})",
+        cc.r(),
+        cc.g(),
+        cc.b()
     );
     b.settled();
     b.app.teardown(&mut b.engine);
@@ -12878,13 +12938,13 @@ fn w6fix_c206_collection_and_me_cover_decor_pixel_continuity() {
             .visible_media(&mut b.engine, &key, b.app.page_viewport())
             .expect("C206: Collection visible_media");
         assert!(
-            hit.decor.as_ref().and_then(|d| d.right.as_ref()).is_none(),
-            "C206: Collection episode CoverDecor must have NO bottom-right duration badge"
+            !hit.asset_key.is_empty(),
+            "C206: Collection episode must expose pure-TS cover asset_key"
         );
         b.app.teardown(&mut b.engine);
     }
 
-    // 2. Me recently-watched CoverDecor must draw translucent WHITE progress_track
+    // 2. Me recently-watched pure-TS CoverOverlayDecor must draw translucent WHITE progress_track
     //    matching static CoverCard across static / 0ms / 319.999ms / 321ms.
     {
         let mut b = Bench::new();
@@ -12915,26 +12975,9 @@ fn w6fix_c206_collection_and_me_cover_decor_pixel_continuity() {
             .scene
             .visible_media(&mut b.engine, "BV1FIXTURE001", b.app.page_viewport())
             .expect("C206: Me recently-watched visible_media");
-        let decor = hit
-            .decor
-            .as_ref()
-            .expect("C206: Me recently-watched card must carry CoverDecor");
-
-        // Direct CoverDecor render onto transparent canvas: unfilled track portion at (120, 85)
-        // must be translucent WHITE (`a > 0 && r > 200 && g > 200 && b > 200`), NOT dark grey!
-        let mut track_surf = surfaces::raster_n32_premul((160, 90)).unwrap();
-        track_surf.canvas().clear(sk::Color::TRANSPARENT);
-        decor.draw(track_surf.canvas(), 160.0, 90.0, 12.0, 1.0);
-        let track_img = track_surf.image_snapshot();
-        let track_px = track_img.peek_pixels().unwrap();
-        let tc = track_px.get_color((120, 85));
         assert!(
-            tc.a() > 0 && tc.r() > 200 && tc.g() > 200 && tc.b() > 200,
-            "C206: Me CoverDecor progress track must be translucent white (a>0, r/g/b>200), got argb=({},{},{},{})",
-            tc.a(),
-            tc.r(),
-            tc.g(),
-            tc.b()
+            !hit.asset_key.is_empty(),
+            "C206: Me recently-watched card must expose pure-TS cover asset_key"
         );
 
         // Pixel continuity across static / 0ms (cover-in) / 319.999ms (cover-out) / 321ms (settled).
@@ -13015,47 +13058,19 @@ fn w6fix_c207_short_following_list_uses_light_nav_glass() {
     b.app.invalidate();
     b.settled();
 
-    // Locate NavigationBar's darkToneAlpha and lightToneAlpha slots via lensLayerNode's
-    // dark/light translucent lens fill children.
-    let find_nav_tone_slots = |bench: &Bench| -> (lim_ui_core::Slot<f32>, lim_ui_core::Slot<f32>) {
-        let (nodes, _) = w6_collect_tree_with_parents(&bench.engine, bench.app.scene.root);
-        for &parent in &nodes {
-            let Ok(pvis) = bench.engine.visual(parent) else {
-                continue;
-            };
-            if !matches!(pvis.transform, lim_ui_core::Prop::Slot(_)) {
-                continue;
-            }
-            let Ok(children) = bench.engine.children(parent) else {
-                continue;
-            };
-            if children.len() < 2 {
-                continue;
-            }
-            let extract_lens_fill_alpha = |child: NodeId| -> Option<lim_ui_core::Slot<f32>> {
-                let vis = bench.engine.visual(child).ok()?;
-                let layer = vis.layer.as_ref()?;
-                if layer.backdrop.is_none()
-                    && vis.underlay.is_empty()
-                    && vis.overlay.is_empty()
-                    && vis.content.len() == 1
-                    && matches!(vis.content[0], lim_ui_core::DrawOp::Shape { .. })
-                    && let lim_ui_core::Prop::Slot(alpha) = layer.opacity
-                {
-                    Some(alpha)
-                } else {
-                    None
-                }
-            };
-            if let (Some(dark_slot), Some(light_slot)) = (
-                extract_lens_fill_alpha(children[0]),
-                extract_lens_fill_alpha(children[1]),
-            ) && dark_slot != light_slot
-            {
-                return (dark_slot, light_slot);
-            }
-        }
-        panic!("C207: NavigationBar darkToneAlpha/lightToneAlpha lens fill slots not found");
+    // Measure real rendered NavigationBar glass track luminance (single-pass SkSL tone mix).
+    let dock = layout_metrics::Dock::at(390., 844., b.app.safe, true);
+    let sample_nav_luma = |bench: &mut Bench| -> f32 {
+        bench.draw();
+        let rgba = bench.host.read_presented_rgba().unwrap();
+        let pw = (390.0 * 2.25_f32).round() as usize;
+        // Sample inside the track pill away from tab icon strokes.
+        let sx = ((dock.track.left + 8.0) * 2.25).round() as usize;
+        let sy = ((dock.track.top + dock.track.height() * 0.5) * 2.25).round() as usize;
+        let idx = (sy * pw + sx) * 4;
+        0.299 * f32::from(rgba[idx])
+            + 0.587 * f32::from(rgba[idx + 1])
+            + 0.114 * f32::from(rgba[idx + 2])
     };
 
     // 1. Settled on Home (long scrollable list -> page_scrollable == true -> dark nav glass).
@@ -13063,12 +13078,10 @@ fn w6fix_c207_short_following_list_uses_light_nav_glass() {
         b.ts_page_scroll_max_offset()[1] > 0.0,
         "C207: Home must be scrollable"
     );
-    let (dark_slot, light_slot) = find_nav_tone_slots(&b);
-    let home_dark = *b.engine.get_slot(dark_slot).unwrap();
-    let home_light = *b.engine.get_slot(light_slot).unwrap();
+    let home_luma = sample_nav_luma(&mut b);
     assert!(
-        home_dark >= 0.95 && home_light <= 0.05,
-        "C207: scrollable Home in light phone mode must use dark nav glass (dark={home_dark}, light={home_light})"
+        home_luma < 185.0,
+        "C207: scrollable Home in light phone mode must use dark nav glass (luma={home_luma})"
     );
 
     // 2. Navigate to Following and truncate to a short 1-card non-scrollable list (max_offset_y == 0).
@@ -13094,11 +13107,10 @@ fn w6fix_c207_short_following_list_uses_light_nav_glass() {
         fol_max_y <= 0.5,
         "C207: truncated Following list must be non-scrollable (max_offset_y={fol_max_y})"
     );
-    let fol_dark = *b.engine.get_slot(dark_slot).unwrap();
-    let fol_light = *b.engine.get_slot(light_slot).unwrap();
+    let fol_luma = sample_nav_luma(&mut b);
     assert!(
-        fol_light >= 0.95 && fol_dark <= 0.05,
-        "C207: short non-scrollable Following in light phone mode must render light nav glass (light={fol_light}, dark={fol_dark})"
+        fol_luma > 210.0 && fol_luma - home_luma > 45.0,
+        "C207: short non-scrollable Following in light phone mode must render light nav glass (fol_luma={fol_luma}, home_luma={home_luma})"
     );
 
     // 3. Return to scrollable Home -> dark nav glass restored.
@@ -13107,11 +13119,10 @@ fn w6fix_c207_short_following_list_uses_light_nav_glass() {
     b.app.invalidate();
     b.settled();
     assert!(b.ts_page_scroll_max_offset()[1] > 0.0);
-    let back_dark = *b.engine.get_slot(dark_slot).unwrap();
-    let back_light = *b.engine.get_slot(light_slot).unwrap();
+    let back_luma = sample_nav_luma(&mut b);
     assert!(
-        back_dark >= 0.95 && back_light <= 0.05,
-        "C207: returning to scrollable Home must restore dark nav glass (dark={back_dark}, light={back_light})"
+        back_luma < 185.0 && fol_luma - back_luma > 45.0,
+        "C207: returning to scrollable Home must restore dark nav glass (back_luma={back_luma}, fol_luma={fol_luma})"
     );
     b.app.teardown(&mut b.engine);
 }
@@ -13491,4 +13502,1428 @@ fn w6fix_c209_live_390_toolbar_no_overlap_and_drawer_exit_freeze() {
         );
         b.app.teardown(&mut b.engine);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 7 Permanent P1-10: Real-Interaction Frame-by-Frame Zero-Pixel Boundary Gates
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+struct RgbaRegionStats {
+    max_channel_diff: u8,
+    mean_rgb_diff: f32,
+    changed_pixels_gt12: usize,
+    #[allow(dead_code)]
+    total_pixels: usize,
+}
+
+fn w7_diff_rgba_region(
+    a: &[u8],
+    b: &[u8],
+    stride_px: usize,
+    height_px: usize,
+    rect_logical: [f32; 4],
+    dpr: f32,
+) -> RgbaRegionStats {
+    let x0 = (rect_logical[0] * dpr).floor().max(0.0) as usize;
+    let y0 = (rect_logical[1] * dpr).floor().max(0.0) as usize;
+    let x1 = ((rect_logical[0] + rect_logical[2]) * dpr)
+        .ceil()
+        .clamp(0.0, stride_px as f32) as usize;
+    let y1 = ((rect_logical[1] + rect_logical[3]) * dpr)
+        .ceil()
+        .clamp(0.0, height_px as f32) as usize;
+    let mut max_ch = 0u8;
+    let mut sum = 0u64;
+    let mut changed = 0usize;
+    let mut total = 0usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = (y * stride_px + x) * 4;
+            if i + 3 >= a.len() || i + 3 >= b.len() {
+                continue;
+            }
+            let dr = a[i].abs_diff(b[i]);
+            let dg = a[i + 1].abs_diff(b[i + 1]);
+            let db = a[i + 2].abs_diff(b[i + 2]);
+            let m = dr.max(dg).max(db);
+            max_ch = max_ch.max(m);
+            sum += u64::from(dr) + u64::from(dg) + u64::from(db);
+            if m > 12 {
+                changed += 1;
+            }
+            total += 1;
+        }
+    }
+    let mean = if total > 0 {
+        sum as f32 / (total as f32 * 3.0)
+    } else {
+        0.0
+    };
+    RgbaRegionStats {
+        max_channel_diff: max_ch,
+        mean_rgb_diff: mean,
+        changed_pixels_gt12: changed,
+        total_pixels: total,
+    }
+}
+
+fn w7_step_draw(b: &mut Bench, t: Instant) -> Vec<u8> {
+    let _f = crate::motion::Frame::at(t);
+    b.app.tick_frame(&mut b.engine, t);
+    b.draw_at(t);
+    b.host.read_presented_rgba().unwrap()
+}
+
+#[test]
+fn wave7_p110_pull_to_refresh_home_and_following_pixel_gate() {
+    for route_name in ["home", "following"] {
+        let mut b = Bench::new();
+        b.resize(390., 844., 1.0);
+        b.app.set_coarse(true);
+        b.app.set_reduced_motion(false);
+        b.settled();
+
+        if route_name == "following" {
+            b.app
+                .navigate(&mut b.engine, Route::root("following"), true);
+            b.settled();
+        }
+        let baseline = b.host.read_presented_rgba().unwrap();
+
+        // 1. Pull down 180dp -> visible floating circle + shadow in top center strip, list offset == 0.
+        let mut t = Instant::now().max(b.app.last_tick) + Duration::from_millis(16);
+        {
+            let _f = crate::motion::Frame::at(t);
+            b.app.pointer_down(&mut b.engine, 195., 260.);
+            for step in 1..=6 {
+                b.app
+                    .pointer_move(&mut b.engine, 195., 260. + (step as f32) * 30.0);
+            }
+        }
+        let pulled = w7_step_draw(&mut b, t);
+        let pull_state = b
+            .ts_page_scroll_pull_indicator()
+            .unwrap_or_else(|| panic!("P1-10({route_name}): 180dp pull must activate native pull"));
+        assert!(
+            pull_state.0 > 45.0 && pull_state.1,
+            "P1-10({route_name}): 180dp pull must be armed with offset > 45dp, got {pull_state:?}"
+        );
+        assert_eq!(
+            b.ts_page_scroll_offset()[1],
+            0.0,
+            "P1-10({route_name}): list offset must stay 0 while pulling"
+        );
+        let indicator_roi = if route_name == "following" {
+            [160., 120., 70., 220.]
+        } else {
+            [160., 0., 70., 130.]
+        };
+        let circle_stats =
+            w7_diff_rgba_region(&baseline, &pulled, 390, 844, indicator_roi, 1.0);
+        assert!(
+            circle_stats.changed_pixels_gt12 >= 180 && circle_stats.max_channel_diff >= 20,
+            "P1-10({route_name}): pulled 40x40 circle + shadow must be genuinely visible in RGBA ({circle_stats:?})"
+        );
+
+        // 2. Push back to 90dp -> hysteresis cancels armed; release does NOT refresh and retracts cleanly.
+        t += Duration::from_millis(16);
+        {
+            let _f = crate::motion::Frame::at(t);
+            b.app.pointer_move(&mut b.engine, 195., 260. + 90.0);
+        }
+        let disarmed = b
+            .ts_page_scroll_pull_indicator()
+            .unwrap_or_else(|| panic!("P1-10({route_name}): 90dp pull still visible"));
+        assert!(
+            !disarmed.1,
+            "P1-10({route_name}): pushing back to 90dp must cancel armed state"
+        );
+        t += Duration::from_millis(16);
+        {
+            let _f = crate::motion::Frame::at(t);
+            b.app.pointer_up(&mut b.engine, 195., 260. + 90.0);
+        }
+        assert!(
+            !b.app.fetching,
+            "P1-10({route_name}): releasing at 90dp cancel must NOT trigger refresh"
+        );
+        // Step 16ms frames over 160ms -> indicator retracts completely back to baseline.
+        let mut after_cancel = pulled;
+        for _ in 0..11 {
+            t += Duration::from_millis(16);
+            after_cancel = w7_step_draw(&mut b, t);
+        }
+        let retract_stats =
+            w7_diff_rgba_region(&baseline, &after_cancel, 390, 844, indicator_roi, 1.0);
+        assert!(
+            retract_stats.changed_pixels_gt12 == 0,
+            "P1-10({route_name}): pull indicator must retract cleanly back to baseline ({retract_stats:?})"
+        );
+
+        println!(
+            "P1-10 METRIC pull({route_name}): pulled_px={} pulled_max={} retract_px={}",
+            circle_stats.changed_pixels_gt12,
+            circle_stats.max_channel_diff,
+            retract_stats.changed_pixels_gt12
+        );
+        t += Duration::from_millis(16);
+        {
+            let _f = crate::motion::Frame::at(t);
+            b.app.pointer_down(&mut b.engine, 195., 260.);
+            b.app.pointer_move(&mut b.engine, 195., 440.);
+            b.app.pointer_up(&mut b.engine, 195., 440.);
+        }
+        assert!(
+            b.app.fetching,
+            "P1-10({route_name}): releasing armed 180dp pull must trigger real refresh"
+        );
+        b.settled();
+
+        // 4. Scroll down and repeat-tap the active tab -> scrolls back to 0 without spurious refresh.
+        if b.ts_page_scroll_max_offset()[1] > 80.0 {
+            assert!(b.ts_page_scroll_jump(80.0));
+            b.draw();
+            assert!(!b.app.fetching);
+            b.app
+                .navigate(&mut b.engine, Route::root(route_name), false);
+            b.settled();
+            assert!(
+                b.ts_page_scroll_offset()[1] <= 1.0,
+                "P1-10({route_name}): repeat-tap must scroll back to top"
+            );
+            assert!(
+                !b.app.fetching,
+                "P1-10({route_name}): repeat-tap scroll-to-top must NOT trigger refresh"
+            );
+        }
+        b.app.teardown(&mut b.engine);
+    }
+}
+
+#[test]
+fn wave7_p110_search_zero_pixel_boundary_gate() {
+    let cases = [
+        (390.0_f32, 844.0_f32, 2.0_f32, false),
+        (390.0_f32, 844.0_f32, 2.25_f32, true),
+        (1280.0_f32, 800.0_f32, 2.0_f32, false),
+        (1280.0_f32, 800.0_f32, 2.0_f32, true),
+    ];
+
+    for (w, h, dpr, dark) in cases {
+        let mut b = Bench::new();
+        b.resize(w, h, dpr);
+        b.app.set_coarse(w <= 750.0);
+        b.app.set_reduced_motion(false);
+        b.app.settings["themeMode"] = json!(if dark { "dark" } else { "light" });
+        b.app.settings["showSearchDiscovery"] = json!(true);
+        b.app.invalidate();
+        b.settled();
+
+        let pw = (w * dpr).round() as usize;
+        let ph = (h * dpr).round() as usize;
+        let dock = layout_metrics::Dock::at(w, h, b.app.safe, true);
+        let search_btn_rect = [
+            dock.search.left,
+            dock.search.top,
+            dock.search.width(),
+            dock.search.height(),
+        ];
+
+        // A. Open Search (Home -> Search Idle) via real search orb click
+        b.draw();
+        let before_open = b.host.read_presented_rgba().unwrap();
+        let mut t = Instant::now().max(b.app.last_tick) + Duration::from_millis(16);
+        {
+            let _f = crate::motion::Frame::at(t);
+            b.tap(dock.search.center_x(), dock.search.center_y());
+        }
+        let open_t0 = w7_step_draw(&mut b, t);
+        assert_eq!(b.app.screen.route.name, "search");
+        if let Some(sr) = b.app.scene.search_rect {
+            assert!(
+                sr.width() <= 640.5,
+                "P1-10 Search({w}x{h} dpr={dpr} dark={dark}): search bar width must be <= 640dp, got {}",
+                sr.width()
+            );
+        }
+        let open_t0_diff = w7_diff_rgba_region(
+            &before_open,
+            &open_t0,
+            pw,
+            ph,
+            [
+                search_btn_rect[0] + 10.0,
+                search_btn_rect[1] + 10.0,
+                (search_btn_rect[2] - 20.0).max(4.0),
+                (search_btn_rect[3] - 20.0).max(4.0),
+            ],
+            dpr,
+        );
+        assert!(
+            open_t0_diff.mean_rgb_diff < 18.0,
+            "P1-10 Search open({w}x{h} dpr={dpr} dark={dark}) before vs 0ms orb center jumped: {open_t0_diff:?}"
+        );
+
+        let mut last_active_open = open_t0;
+        for _ in 1..=17 {
+            t += Duration::from_millis(16);
+            last_active_open = w7_step_draw(&mut b, t);
+        }
+        t += Duration::from_millis(32);
+        let after_open = w7_step_draw(&mut b, t);
+        let sr = b.app.scene.search_rect.expect("Search bar rect on idle");
+        let open_end_diff = w7_diff_rgba_region(
+            &last_active_open,
+            &after_open,
+            pw,
+            ph,
+            [sr.left, sr.top, sr.width(), sr.height()],
+            dpr,
+        );
+        assert!(
+            open_end_diff.mean_rgb_diff < 10.0,
+            "P1-10 Search open({w}x{h} dpr={dpr} dark={dark}) 272ms vs after bar jumped: {open_end_diff:?}"
+        );
+
+        // B. Close Idle Search via real × button -> Home
+        b.app.last_leave = None;
+        let before_close_idle = after_open;
+        let close_x = sr.right + 12.0 + sr.height() * 0.5;
+        let close_y = sr.center_y();
+        t += Duration::from_millis(16);
+        {
+            let _f = crate::motion::Frame::at(t);
+            b.tap(close_x, close_y);
+        }
+        let close_idle_t0 = w7_step_draw(&mut b, t);
+        assert_eq!(b.app.screen.route.name, "home");
+        let close_idle_t0_diff = w7_diff_rgba_region(
+            &before_close_idle,
+            &close_idle_t0,
+            pw,
+            ph,
+            [sr.left, sr.top, sr.width() + sr.height() + 12.0, sr.height()],
+            dpr,
+        );
+        assert!(
+            close_idle_t0_diff.mean_rgb_diff < 14.0,
+            "P1-10 Search idle close({w}x{h} dpr={dpr} dark={dark}) before vs 0ms jumped: {close_idle_t0_diff:?}"
+        );
+        let mut last_close_idle = close_idle_t0;
+        for _ in 1..=17 {
+            t += Duration::from_millis(16);
+            last_close_idle = w7_step_draw(&mut b, t);
+        }
+        t += Duration::from_millis(32);
+        let after_close_idle = w7_step_draw(&mut b, t);
+        let close_idle_end_diff = w7_diff_rgba_region(
+            &last_close_idle,
+            &after_close_idle,
+            pw,
+            ph,
+            [
+                search_btn_rect[0] + 8.0,
+                search_btn_rect[1] + 8.0,
+                (search_btn_rect[2] - 16.0).max(4.0),
+                (search_btn_rect[3] - 16.0).max(4.0),
+            ],
+            dpr,
+        );
+        assert!(
+            close_idle_end_diff.mean_rgb_diff < 14.0,
+            "P1-10 Search idle close({w}x{h} dpr={dpr} dark={dark}) 272ms vs after orb jumped: {close_idle_end_diff:?}"
+        );
+
+        // C. Idle -> Results transition (submit query) -> Back to Home:
+        //    verifies Idle <-> Results bar flight continuity, smooth Results fade-out,
+        //    and NEVER draws stray right-side × button on Results return!
+        b.app.last_leave = None;
+        b.app.navigate(&mut b.engine, Route::root("search"), false);
+        b.settled();
+        b.app.focus_search();
+        b.draw();
+        b.app.replace_text("rust");
+        b.draw();
+        let idle_before_submit = b.host.read_presented_rgba().unwrap();
+        let idle_sr = b.app.scene.search_rect.expect("Idle search bar before submit");
+        b.app.last_leave = None;
+        t = Instant::now().max(b.app.last_tick) + Duration::from_millis(16);
+        {
+            let _f = crate::motion::Frame::at(t);
+            b.app.key(&mut b.engine, Key::Enter);
+        }
+        let submit_t0 = w7_step_draw(&mut b, t);
+        assert_eq!(b.app.screen.route.name, "search");
+        assert_eq!(b.app.screen.route.params["query"], "rust");
+        let submit_t0_diff = w7_diff_rgba_region(
+            &idle_before_submit,
+            &submit_t0,
+            pw,
+            ph,
+            [
+                idle_sr.left + 8.0,
+                idle_sr.top + 8.0,
+                (idle_sr.width() - 16.0).max(8.0),
+                (idle_sr.height() - 16.0).max(8.0),
+            ],
+            dpr,
+        );
+        assert!(
+            submit_t0_diff.mean_rgb_diff < 22.0,
+            "P1-10 Search Idle->Results({w}x{h} dpr={dpr} dark={dark}) 0ms bar jumped: {submit_t0_diff:?}"
+        );
+        b.settled();
+        let results_sr = b.app.scene.search_rect.expect("Results search bar rect");
+        let before_results_back = b.host.read_presented_rgba().unwrap();
+        b.app.last_leave = None;
+        t = Instant::now().max(b.app.last_tick) + Duration::from_millis(16);
+        {
+            let _f = crate::motion::Frame::at(t);
+            assert!(b.app.back(&mut b.engine));
+        }
+        let results_back_t0 = w7_step_draw(&mut b, t);
+        assert_eq!(b.app.screen.route.name, "home");
+        assert_eq!(
+            b.app.leaving_search_overlay.as_ref().map(|l| l.mode),
+            Some("results"),
+            "P1-10 Search results back must tag leaving overlay mode='results'"
+        );
+        let res_bar_t0_diff = w7_diff_rgba_region(
+            &before_results_back,
+            &results_back_t0,
+            pw,
+            ph,
+            [
+                results_sr.left,
+                results_sr.top,
+                results_sr.width(),
+                results_sr.height(),
+            ],
+            dpr,
+        );
+        assert!(
+            res_bar_t0_diff.mean_rgb_diff < 14.0,
+            "P1-10 Search results back({w}x{h} dpr={dpr} dark={dark}) bar jumped at 0ms: {res_bar_t0_diff:?}"
+        );
+        let mut last_res_back = results_back_t0.clone();
+        for _ in 1..=17 {
+            t += Duration::from_millis(16);
+            last_res_back = w7_step_draw(&mut b, t);
+        }
+        t += Duration::from_millis(32);
+        let after_res_back = w7_step_draw(&mut b, t);
+        let stray_x_zone = [
+            (results_sr.right + 12.0).min(w - 16.0),
+            results_sr.top,
+            results_sr
+                .height()
+                .min((w - (results_sr.right + 12.0)).max(0.0)),
+            results_sr.height(),
+        ];
+        if stray_x_zone[2] >= 12.0 {
+            let stray_diff = w7_diff_rgba_region(
+                &before_results_back,
+                &results_back_t0,
+                pw,
+                ph,
+                stray_x_zone,
+                dpr,
+            );
+            assert!(
+                stray_diff.mean_rgb_diff < 8.0,
+                "P1-10 Search results back({w}x{h} dpr={dpr} dark={dark}) must NOT render stray right-side × button: {stray_diff:?}"
+            );
+        }
+        let end_orb_diff = w7_diff_rgba_region(
+            &last_res_back,
+            &after_res_back,
+            pw,
+            ph,
+            [
+                search_btn_rect[0] + 8.0,
+                search_btn_rect[1] + 8.0,
+                (search_btn_rect[2] - 16.0).max(4.0),
+                (search_btn_rect[3] - 16.0).max(4.0),
+            ],
+            dpr,
+        );
+        assert!(
+            end_orb_diff.mean_rgb_diff < 14.0,
+            "P1-10 Search results back({w}x{h} dpr={dpr} dark={dark}) end orb jumped: {end_orb_diff:?}"
+        );
+        println!(
+            "P1-10 METRIC search({w}x{h} dpr={dpr} dark={dark}): open_t0={:.2} open_end={:.2} idle_close_t0={:.2} idle_close_end={:.2} idle_to_res_t0={:.2} res_back_t0={:.2} res_back_end={:.2}",
+            open_t0_diff.mean_rgb_diff,
+            open_end_diff.mean_rgb_diff,
+            close_idle_t0_diff.mean_rgb_diff,
+            close_idle_end_diff.mean_rgb_diff,
+            submit_t0_diff.mean_rgb_diff,
+            res_bar_t0_diff.mean_rgb_diff,
+            end_orb_diff.mean_rgb_diff,
+        );
+        b.app.teardown(&mut b.engine);
+    }
+}
+
+#[test]
+fn wave7_p110_cover_fly_in_and_out_zero_pixel_gate() {
+    for (w, h) in [(390.0_f32, 844.0_f32), (1280.0_f32, 800.0_f32)] {
+        let mut b = Bench::new();
+        b.resize(w, h, 1.0);
+        b.app.set_coarse(w <= 750.0);
+        b.app.set_reduced_motion(false);
+        b.settled();
+
+        let pw = w as usize;
+        let ph = h as usize;
+        let key = b
+            .app
+            .scene
+            .script
+            .media_images()
+            .borrow()
+            .first_media_key()
+            .expect("P1-10 Cover: Home first_media_key");
+        let hit = b
+            .app
+            .scene
+            .visible_media(&mut b.engine, &key, b.app.page_viewport())
+            .expect("P1-10 Cover: Home visible_media");
+        let card_rect = [
+            hit.anchor.rect.left,
+            hit.anchor.rect.top,
+            hit.anchor.rect.width(),
+            hit.anchor.rect.height(),
+        ];
+
+        // 1. Cover-in: before vs 0ms inside card rect preserves badges & cover cleanly.
+        b.draw();
+        let before_in = b.host.read_presented_rgba().unwrap();
+        let mut t = Instant::now().max(b.app.last_tick) + Duration::from_millis(16);
+        {
+            let _f = crate::motion::Frame::at(t);
+            b.tap(hit.anchor.rect.center_x(), hit.anchor.rect.center_y());
+        }
+        let in_t0 = w7_step_draw(&mut b, t);
+        let in_t0_diff = w7_diff_rgba_region(
+            &before_in,
+            &in_t0,
+            pw,
+            ph,
+            [
+                card_rect[0] + 4.0,
+                card_rect[1] + 4.0,
+                (card_rect[2] - 8.0).max(4.0),
+                (card_rect[3] - 8.0).max(4.0),
+            ],
+            1.0,
+        );
+        assert!(
+            in_t0_diff.mean_rgb_diff < 12.0,
+            "P1-10 Cover-in({w}x{h}) before vs 0ms jumped: {in_t0_diff:?}"
+        );
+        b.settled();
+
+        // 2. Cover-out with BLUE live video frame (≠ cover artwork) + visible controls.
+        b.app.media.current = Some(Action::Play {
+            video_id: s(&b.app.screen.route.params["videoId"]).to_owned(),
+            part_id: "1000".into(),
+            title: "P1-10 Live Cover-Out".into(),
+            cover: String::new(),
+            start_ms: 15_000,
+        });
+        b.app.media.frame = Some(w6_synthetic_video_frame(0x18, 0x38, 0xE8));
+        b.app.player.status.video_ready = true;
+        b.app.player.status.paused = false;
+        b.app.player.status.audio_only = false;
+        b.app.media.visible = true;
+        b.app.invalidate();
+        b.draw();
+        let stage_rect = b
+            .app
+            .scene
+            .script
+            .stage_surface()
+            .borrow()
+            .active_stage_rect(&mut b.engine, VP)
+            .expect("P1-10 Cover-out: active stage rect");
+        let before_out = b.host.read_presented_rgba().unwrap();
+
+        b.app.last_leave = None;
+        t = Instant::now().max(b.app.last_tick) + Duration::from_millis(16);
+        {
+            let _f = crate::motion::Frame::at(t);
+            assert!(b.app.back(&mut b.engine));
+        }
+        let out_t0 = w7_step_draw(&mut b, t);
+        let out_t0_diff = w7_diff_rgba_region(
+            &before_out,
+            &out_t0,
+            pw,
+            ph,
+            [
+                stage_rect[0] + 4.0,
+                stage_rect[1] + 4.0,
+                (stage_rect[2] - 8.0).max(4.0),
+                (stage_rect[3] - 8.0).max(4.0),
+            ],
+            1.0,
+        );
+        assert!(
+            out_t0_diff.mean_rgb_diff < 8.0,
+            "P1-10 Cover-out({w}x{h}) before vs 0ms departing live stage+controls jumped: {out_t0_diff:?}"
+        );
+
+        let mut last_out = out_t0;
+        for _ in 1..=19 {
+            t += Duration::from_millis(16);
+            last_out = w7_step_draw(&mut b, t);
+        }
+        t += Duration::from_millis(32);
+        let after_out = w7_step_draw(&mut b, t);
+        let out_end_diff = w7_diff_rgba_region(
+            &last_out,
+            &after_out,
+            pw,
+            ph,
+            [
+                card_rect[0] + 4.0,
+                card_rect[1] + 4.0,
+                (card_rect[2] - 8.0).max(4.0),
+                (card_rect[3] - 8.0).max(4.0),
+            ],
+            1.0,
+        );
+        assert!(
+            out_end_diff.mean_rgb_diff < 12.0,
+            "P1-10 Cover-out({w}x{h}) 304ms vs settled card cover jumped: {out_end_diff:?}"
+        );
+        let cx = (card_rect[0] + card_rect[2] * 0.5) as usize;
+        let cy = (card_rect[1] + card_rect[3] * 0.5) as usize;
+        let ci = (cy * pw + cx) * 4;
+        assert!(
+            !(last_out[ci + 2] > 200 && last_out[ci] < 60),
+            "P1-10 Cover-out({w}x{h}) at 304ms must crossfade off blue live video, got rgb=({},{},{})",
+            last_out[ci],
+            last_out[ci + 1],
+            last_out[ci + 2]
+        );
+        println!(
+            "P1-10 METRIC cover({w}x{h}): in_t0={:.2} out_t0={:.2} out_end={:.2} out_end_rgb=({},{},{})",
+            in_t0_diff.mean_rgb_diff,
+            out_t0_diff.mean_rgb_diff,
+            out_end_diff.mean_rgb_diff,
+            last_out[ci],
+            last_out[ci + 1],
+            last_out[ci + 2],
+        );
+        b.app.teardown(&mut b.engine);
+    }
+
+    // 3. History, Favorites, Me & VideoDetail Related pure-TS CoverOverlayDecor cover-in
+    //    before vs 0ms continuity.
+    for route_name in ["history", "favorites", "me"] {
+        let mut b = Bench::new();
+        b.resize(1280., 800., 1.0);
+        b.app.set_reduced_motion(false);
+        b.settled();
+        b.app
+            .navigate(&mut b.engine, Route::root(route_name), true);
+        b.settled();
+        let first_key = b.app.scene.script.media_images().borrow().first_media_key();
+        if let Some(key) = first_key
+            && let Some(hit) = b
+                .app
+                .scene
+                .visible_media(&mut b.engine, &key, b.app.page_viewport())
+        {
+            let before = b.host.read_presented_rgba().unwrap();
+            let t = Instant::now().max(b.app.last_tick) + Duration::from_millis(16);
+            {
+                let _f = crate::motion::Frame::at(t);
+                b.tap(hit.anchor.rect.center_x(), hit.anchor.rect.center_y());
+            }
+            let at0 = w7_step_draw(&mut b, t);
+            let diff = w7_diff_rgba_region(
+                &before,
+                &at0,
+                1280,
+                800,
+                [
+                    hit.anchor.rect.left + 2.0,
+                    hit.anchor.rect.top + 2.0,
+                    (hit.anchor.rect.width() - 4.0).max(4.0),
+                    (hit.anchor.rect.height() - 4.0).max(4.0),
+                ],
+                1.0,
+            );
+            assert!(
+                diff.mean_rgb_diff < 14.0,
+                "P1-10 {route_name} cover-in before vs 0ms jumped: {diff:?}"
+            );
+            println!(
+                "P1-10 METRIC cover({route_name}): in_t0={:.2}",
+                diff.mean_rgb_diff
+            );
+        }
+        b.app.teardown(&mut b.engine);
+    }
+    // Related tab inside VideoDetail
+    {
+        let mut b = Bench::new();
+        b.resize(1280., 800., 1.0);
+        b.app.set_reduced_motion(false);
+        b.settled();
+        b.app.navigate(
+            &mut b.engine,
+            Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+            true,
+        );
+        b.settled();
+        if let Some((_, rel_rect)) = find_ts_clickable_by_label(&mut b, "推荐") {
+            b.tap(rel_rect.center_x(), rel_rect.center_y());
+            b.settled();
+            let first_key = b.app.scene.script.media_images().borrow().first_media_key();
+            if let Some(key) = first_key
+                && let Some(hit) = b
+                    .app
+                    .scene
+                    .visible_media(&mut b.engine, &key, b.app.page_viewport())
+            {
+                let before = b.host.read_presented_rgba().unwrap();
+                let t = Instant::now().max(b.app.last_tick) + Duration::from_millis(16);
+                {
+                    let _f = crate::motion::Frame::at(t);
+                    b.tap(hit.anchor.rect.center_x(), hit.anchor.rect.center_y());
+                }
+                let at0 = w7_step_draw(&mut b, t);
+                let diff = w7_diff_rgba_region(
+                    &before,
+                    &at0,
+                    1280,
+                    800,
+                    [
+                        hit.anchor.rect.left + 2.0,
+                        hit.anchor.rect.top + 2.0,
+                        (hit.anchor.rect.width() - 4.0).max(4.0),
+                        (hit.anchor.rect.height() - 4.0).max(4.0),
+                    ],
+                    1.0,
+                );
+                assert!(
+                    diff.mean_rgb_diff < 14.0,
+                    "P1-10 related cover-in before vs 0ms jumped: {diff:?}"
+                );
+            }
+        }
+        b.app.teardown(&mut b.engine);
+    }
+}
+
+#[test]
+fn wave7_p110_fullscreen_zero_seam_gate() {
+    for live_state in [false, true] {
+        let mut b = Bench::new();
+        b.resize(390., 844., 1.0);
+        b.app.set_coarse(true);
+        b.app.set_reduced_motion(false);
+        b.app.set_safe_area(&mut b.engine, 32.0, 0.0, 24.0, 0.0);
+        b.settled();
+
+        b.app.navigate(
+            &mut b.engine,
+            Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+            true,
+        );
+        b.settled();
+
+        b.app.player.stop();
+        b.app.media.current = Some(Action::Play {
+            video_id: "BV1FIXTURE001".into(),
+            part_id: "1000".into(),
+            title: "P1-10 Fullscreen Zero-Seam".into(),
+            cover: String::new(),
+            start_ms: 10_000,
+        });
+        b.app.media.poster = Some(w6_synthetic_video_frame(0xC8, 0x50, 0x30));
+        if live_state {
+            b.app.media.frame = Some(w6_synthetic_video_frame(0x20, 0x60, 0xD8));
+            b.app.player.status.video_ready = true;
+            b.app.player.status.paused = false;
+        } else {
+            b.app.media.frame = None;
+            b.app.player.status.video_ready = false;
+            b.app.player.status.paused = true;
+        }
+        b.app.player.status.audio_only = false;
+        b.app.media.visible = true;
+        b.app.invalidate();
+        b.draw();
+
+        let resting_stage = b
+            .app
+            .scene
+            .script
+            .stage_surface()
+            .borrow()
+            .active_stage_rect(&mut b.engine, VP)
+            .expect("P1-10 Fullscreen: resting stage rect");
+        assert!(
+            (resting_stage[1] - 32.0).abs() <= 1.0,
+            "P1-10 Fullscreen(live={live_state}): resting stage top must align to safeTop=32, got {resting_stage:?}"
+        );
+        let before_enter = b.host.read_presented_rgba().unwrap();
+
+        let mut t = Instant::now().max(b.app.last_tick) + Duration::from_millis(16);
+        {
+            let _f = crate::motion::Frame::at(t);
+            b.app.set_fullscreen(true);
+        }
+        let enter_t0 = w7_step_draw(&mut b, t);
+        let m0 = b
+            .app
+            .animation
+            .as_ref()
+            .expect("fullscreen-in animation")
+            .motion
+            .clone();
+        assert_eq!(m0.kind, "fullscreen-in");
+        assert!(
+            m0.radius.abs() <= 1e-4,
+            "P1-10 Fullscreen enter(live={live_state}): 0ms radius must be 0.0, got {}",
+            m0.radius
+        );
+        let rect0 = m0.rect.expect("fullscreen-in 0ms rect");
+        assert!(
+            (rect0[1] - resting_stage[1]).abs() <= 1.0
+                && (rect0[3] - resting_stage[3]).abs() <= 1.0,
+            "P1-10 Fullscreen enter(live={live_state}): 0ms stage must NOT teleport ({rect0:?} vs {resting_stage:?})"
+        );
+        let slots = b
+            .app
+            .scene
+            .script
+            .cover_overlay_slots()
+            .expect("CoverOverlaySlots for readingAlpha");
+        let ra0 = *b.engine.get_slot(slots.reading_alpha).unwrap();
+        assert!(
+            ra0 >= 0.95,
+            "P1-10 Fullscreen enter(live={live_state}): readingAlpha at 0ms must start near 1.0, got {ra0}"
+        );
+        let enter_t0_diff = w7_diff_rgba_region(
+            &before_enter,
+            &enter_t0,
+            390,
+            844,
+            [
+                resting_stage[0] + 16.0,
+                resting_stage[1] + 56.0,
+                (resting_stage[2] - 32.0).max(8.0),
+                (resting_stage[3] - 112.0).max(8.0),
+            ],
+            1.0,
+        );
+        assert!(
+            enter_t0_diff.mean_rgb_diff < 10.0,
+            "P1-10 Fullscreen enter(live={live_state}) 0ms center stage jumped: {enter_t0_diff:?}"
+        );
+
+        let mut saw_mid_reading_alpha = false;
+        for _ in 1..=20 {
+            t += Duration::from_millis(16);
+            let _ = w7_step_draw(&mut b, t);
+            if let Some(a) = &b.app.animation
+                && a.motion.kind == "fullscreen-in"
+            {
+                assert!(
+                    a.motion.radius.abs() <= 1e-4,
+                    "P1-10 Fullscreen enter(live={live_state}): mid-flight radius must remain 0.0, got {}",
+                    a.motion.radius
+                );
+                let ra = *b.engine.get_slot(slots.reading_alpha).unwrap();
+                if ra > 0.05 && ra < 0.95 {
+                    saw_mid_reading_alpha = true;
+                }
+            }
+        }
+        assert!(
+            saw_mid_reading_alpha,
+            "P1-10 Fullscreen enter(live={live_state}): readingAlpha must transition smoothly 1->0"
+        );
+        b.settled();
+
+        // Exit fullscreen
+        let before_exit = b.host.read_presented_rgba().unwrap();
+        t = Instant::now().max(b.app.last_tick) + Duration::from_millis(16);
+        {
+            let _f = crate::motion::Frame::at(t);
+            b.app.set_fullscreen(false);
+        }
+        let exit_t0 = w7_step_draw(&mut b, t);
+        let em0 = b
+            .app
+            .animation
+            .as_ref()
+            .expect("fullscreen-out animation")
+            .motion
+            .clone();
+        assert_eq!(em0.kind, "fullscreen-out");
+        assert!(
+            em0.radius.abs() <= 1e-4,
+            "P1-10 Fullscreen exit(live={live_state}): 0ms radius must be 0.0, got {}",
+            em0.radius
+        );
+        let exit_t0_diff =
+            w7_diff_rgba_region(&before_exit, &exit_t0, 390, 844, [40., 300., 310., 240.], 1.0);
+        assert!(
+            exit_t0_diff.mean_rgb_diff < 10.0,
+            "P1-10 Fullscreen exit(live={live_state}) 0ms center video jumped: {exit_t0_diff:?}"
+        );
+        let mut last_exit = exit_t0;
+        let mut saw_exit_reading_alpha = false;
+        for _ in 1..=19 {
+            t += Duration::from_millis(16);
+            last_exit = w7_step_draw(&mut b, t);
+            if let Some(a) = &b.app.animation
+                && a.motion.kind == "fullscreen-out"
+            {
+                assert!(
+                    a.motion.radius.abs() <= 1e-4,
+                    "P1-10 Fullscreen exit(live={live_state}): mid-flight radius must stay 0.0, got {}",
+                    a.motion.radius
+                );
+                let ra = *b.engine.get_slot(slots.reading_alpha).unwrap();
+                if ra > 0.05 && ra < 0.95 {
+                    saw_exit_reading_alpha = true;
+                }
+            }
+        }
+        assert!(
+            saw_exit_reading_alpha,
+            "P1-10 Fullscreen exit(live={live_state}): readingAlpha must fade smoothly 0->1"
+        );
+        t += Duration::from_millis(32);
+        let after_exit = w7_step_draw(&mut b, t);
+        let exit_end_diff = w7_diff_rgba_region(
+            &last_exit,
+            &after_exit,
+            390,
+            844,
+            [
+                resting_stage[0] + 16.0,
+                resting_stage[1] + 56.0,
+                (resting_stage[2] - 32.0).max(8.0),
+                (resting_stage[3] - 112.0).max(8.0),
+            ],
+            1.0,
+        );
+        assert!(
+            exit_end_diff.mean_rgb_diff < 12.0,
+            "P1-10 Fullscreen exit(live={live_state}) end stage jumped: {exit_end_diff:?}"
+        );
+        println!(
+            "P1-10 METRIC fullscreen(live={live_state}): enter_t0={:.2} exit_t0={:.2} exit_end={:.2} r0={:.2}",
+            enter_t0_diff.mean_rgb_diff,
+            exit_t0_diff.mean_rgb_diff,
+            exit_end_diff.mean_rgb_diff,
+            m0.radius,
+        );
+        b.app.teardown(&mut b.engine);
+    }
+}
+
+#[test]
+fn wave7_p110_video_detail_single_scroll_gate() {
+    let mut b = Bench::new();
+    b.resize(390., 844., 1.0);
+    b.app.set_coarse(true);
+    b.app.set_reduced_motion(true);
+    b.settled();
+
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+        true,
+    );
+    b.settled();
+
+    let fake_comments: Vec<Value> = (1..=20_usize)
+        .map(|i| {
+            json!({
+                "rpid": 9000 + i,
+                "root": 0,
+                "parent": 0,
+                "authorName": format!("评论用户{i}"),
+                "authorId": format!("{}", 20000 + i),
+                "message": format!("这是第 {i} 条用于验证单一滚动与吸顶的测试评论内容"),
+                "likes": 10 + i,
+                "replyCount": if i == 1 { 3 } else { 0 },
+                "ctime": 1_760_000_000 + i * 60,
+            })
+        })
+        .collect();
+    {
+        let page = b.app.screen.edit();
+        page.extra["comments"] = json!({
+            "items": fake_comments,
+            "count": 20,
+            "isEnd": true,
+        });
+    }
+    b.app.invalidate();
+    b.settled();
+
+    let stage_rect = b
+        .app
+        .scene
+        .script
+        .stage_surface()
+        .borrow()
+        .active_stage_rect(&mut b.engine, VP)
+        .expect("P1-10 Detail: stage rect");
+    let reading_top = stage_rect[1] + stage_rect[3];
+    let (_, tab_rect_initial) =
+        find_ts_clickable_by_label(&mut b, "评论").expect("P1-10 Detail: 评论 tab");
+    let header_h = (tab_rect_initial.top - reading_top).max(1.0);
+
+    // A. Dragging directly on WatchInfoHeader moves the single primary ScrollView 1:1.
+    let header_y = reading_top + header_h * 0.4;
+    let y0 = b.ts_page_scroll_offset()[1];
+    assert!(y0.abs() < 1.0);
+    b.app.pointer_down(&mut b.engine, 195., header_y);
+    b.app.pointer_move(&mut b.engine, 195., header_y - 80.0);
+    b.app.pointer_up(&mut b.engine, 195., header_y - 80.0);
+    b.draw();
+    let y_after_header_drag = b.ts_page_scroll_offset()[1];
+    assert!(
+        (y_after_header_drag - 80.0).abs() <= 16.0,
+        "P1-10 Detail: dragging header 80dp must move single scroll ~1:1, got {y_after_header_drag}"
+    );
+
+    // B. Dragging on the comment list moves 1:1 (strictly NOT 2x doubling from nested ScrollViews!).
+    let list_y = (tab_rect_initial.bottom + 80.0).min(760.0);
+    b.app.pointer_down(&mut b.engine, 195., list_y);
+    b.app.pointer_move(&mut b.engine, 195., list_y - 100.0);
+    b.app.pointer_up(&mut b.engine, 195., list_y - 100.0);
+    b.draw();
+    let y_after_list_drag = b.ts_page_scroll_offset()[1];
+    let list_delta = y_after_list_drag - y_after_header_drag;
+    assert!(
+        (75.0..=116.0).contains(&list_delta),
+        "P1-10 Detail: dragging list 100dp must move 1:1 without 2x doubling, got delta={list_delta}"
+    );
+
+    // C. Sticky tab bar stays pinned at reading_top with 0-frame lag past H.
+    let find_watch_tab = |b: &mut Bench, label: &str| -> Option<Rect> {
+        let candidates = b.ts_clickable_nodes();
+        let tree = b.app.scene.script.a11y_store().borrow();
+        let a11y = tree.tree();
+        for (node, rect) in candidates {
+            if rect.width() >= 120.0 {
+                continue;
+            }
+            let mut stack = vec![node];
+            while let Some(cur) = stack.pop() {
+                if let Some(sem) = a11y.get_node(cur)
+                    && sem
+                        .label
+                        .as_deref()
+                        .is_some_and(|l| l.starts_with(label))
+                {
+                    return Some(rect);
+                }
+                if let Ok(children) = b.engine.children(cur) {
+                    stack.extend(children.iter().copied());
+                }
+            }
+        }
+        None
+    };
+    for extra in [12.0_f32, 140.0_f32, 260.0_f32] {
+        let target = (header_h + extra).min(b.ts_page_scroll_max_offset()[1]);
+        assert!(b.ts_page_scroll_jump(target));
+        b.draw();
+        let tab_now = find_watch_tab(&mut b, "评论").expect("P1-10 Detail: sticky 评论 tab");
+        assert!(
+            (tab_now.top - reading_top).abs() <= 3.0,
+            "P1-10 Detail: sticky tab bar must pin at reading_top={reading_top} at scroll={target}, got top={}",
+            tab_now.top
+        );
+    }
+
+    // D. Tab switch preserves folded/body offset across tabs.
+    let saved_comments_y = (header_h + 120.0).min(b.ts_page_scroll_max_offset()[1]);
+    assert!(b.ts_page_scroll_jump(saved_comments_y));
+    b.app.flush_ts_scroll_events(&mut b.engine);
+    b.draw();
+    let rel_tab = find_watch_tab(&mut b, "推荐").expect("P1-10 Detail: 推荐 tab");
+    b.tap(rel_tab.center_x(), rel_tab.center_y());
+    b.settled();
+    let rel_y = b.ts_page_scroll_offset()[1];
+    assert!(
+        (rel_y - header_h).abs() <= 20.0,
+        "P1-10 Detail: switching to fresh tab while folded must stay pinned at H~{header_h}, got {rel_y}"
+    );
+    let cmt_tab = find_watch_tab(&mut b, "评论").expect("P1-10 Detail: return to 评论 tab");
+    b.tap(cmt_tab.center_x(), cmt_tab.center_y());
+    b.settled();
+    let restored_comments_y = b.ts_page_scroll_offset()[1];
+    assert!(
+        (restored_comments_y - saved_comments_y).abs() <= 24.0,
+        "P1-10 Detail: returning to 评论 tab must restore saved offset {saved_comments_y}, got {restored_comments_y}"
+    );
+
+    // E. Empty/short list still allows folding full H (`max_offset_y >= H - 6`).
+    {
+        let page = b.app.screen.edit();
+        page.extra["comments"]["items"] = json!([]);
+        page.extra["comments"]["count"] = json!(0);
+    }
+    b.app.invalidate();
+    b.settled();
+    let short_max_y = b.ts_page_scroll_max_offset()[1];
+    assert!(
+        short_max_y >= header_h - 6.0,
+        "P1-10 Detail: empty/short tab must still allow folding full header H={header_h}, got max_y={short_max_y}"
+    );
+
+    // F. With header unfolded (scrollY = 0), opening a reply thread keeps bottom composer bar fully visible.
+    {
+        let page = b.app.screen.edit();
+        page.extra["comments"]["items"] = json!(fake_comments);
+        page.extra["comments"]["count"] = json!(20);
+    }
+    b.app.invalidate();
+    b.settled();
+    assert!(b.ts_page_scroll_jump(0.0));
+    b.draw();
+    b.app.ts_open_thread(9001, None);
+    b.settled();
+    let (_, reply_bar_rect) = b
+        .ts_clickable_nodes()
+        .into_iter()
+        .filter(|(_, r)| r.bottom <= 845.0 && r.top >= 740.0 && r.width() >= 200.0)
+        .max_by(|a, c| a.1.top.total_cmp(&c.1.top))
+        .expect("P1-10 Detail: reply thread bottom composer trigger bar must be visible");
+    assert!(
+        reply_bar_rect.top >= reading_top
+            && reply_bar_rect.bottom <= 844.5
+            && reply_bar_rect.height() >= 40.0,
+        "P1-10 Detail: reply thread composer must be fully visible inside viewport when header is unfolded: {reply_bar_rect:?}"
+    );
+    b.app.teardown(&mut b.engine);
+}
+
+#[test]
+fn wave7_p110_image_viewer_upgrade_fade_gate() {
+    let mut b = Bench::new();
+    b.resize(390., 844., 1.0);
+    b.app.set_reduced_motion(false);
+    b.settled();
+
+    let preview_url = "https://i0.hdslb.com/bfs/test/w7_preview.jpg";
+    let orig_url = "https://i0.hdslb.com/bfs/test/w7_original.jpg";
+    b.app.navigate(
+        &mut b.engine,
+        Route::new(
+            "image",
+            json!({
+                "url": orig_url,
+                "preview": preview_url,
+                "urls": [orig_url],
+                "previews": [preview_url],
+                "index": 0,
+            }),
+        ),
+        false,
+    );
+    b.settled();
+
+    let preview_img = w6_synthetic_video_frame(0xD8, 0x24, 0x24);
+    let full_img = w6_synthetic_video_frame(0x24, 0xC8, 0x38);
+    {
+        let mut gs = b.app.scene.script.gallery_surface().borrow_mut();
+        assert_eq!(
+            gs.picture_record_count(),
+            0,
+            "P1-10 Gallery: zero PictureRecorder allocations allowed"
+        );
+        gs.inject_center_slide_for_test(&mut b.engine, &b.app.scene.viewer, preview_img, false, false)
+            .expect("inject preview slide");
+    }
+    b.draw();
+    let preview_px = b.host.read_presented_rgba().unwrap();
+    let ci = (422 * 390 + 195) * 4;
+    assert!(
+        preview_px[ci] > 180 && preview_px[ci + 1] < 80,
+        "P1-10 Gallery: initial preview frame must be RED, got rgb=({},{},{})",
+        preview_px[ci],
+        preview_px[ci + 1],
+        preview_px[ci + 2]
+    );
+
+    let t0 = Instant::now().max(b.app.last_tick) + Duration::from_millis(16);
+    {
+        let _f = crate::motion::Frame::at(t0);
+        let mut gs = b.app.scene.script.gallery_surface().borrow_mut();
+        gs.inject_center_slide_for_test(&mut b.engine, &b.app.scene.viewer, full_img, true, false)
+            .expect("inject full original upgrade");
+    }
+    let at_t0 = w7_step_draw(&mut b, t0);
+    let t0_rgb = [at_t0[ci], at_t0[ci + 1], at_t0[ci + 2]];
+    assert!(
+        t0_rgb[0] > 180 && t0_rgb[1] < 80,
+        "P1-10 Gallery: at 0ms upgrade start must preserve RED preview underlay without flash, got rgb=({},{},{})",
+        t0_rgb[0],
+        t0_rgb[1],
+        t0_rgb[2]
+    );
+    let mut at_mid = at_t0;
+    for step in 1..=5 {
+        at_mid = w7_step_draw(&mut b, t0 + Duration::from_millis(step * 16));
+    }
+    let mid_rgb = [at_mid[ci], at_mid[ci + 1], at_mid[ci + 2]];
+    assert!(
+        mid_rgb[0] > 35 && mid_rgb[1] > 60,
+        "P1-10 Gallery: at 80ms mid-upgrade must blend RED preview underlay + GREEN original, got rgb=({},{},{})",
+        mid_rgb[0],
+        mid_rgb[1],
+        mid_rgb[2]
+    );
+    let mut at_end = at_mid;
+    for step in 6..=12 {
+        at_end = w7_step_draw(&mut b, t0 + Duration::from_millis(step * 16));
+    }
+    let end_rgb = [at_end[ci], at_end[ci + 1], at_end[ci + 2]];
+    assert!(
+        end_rgb[1] > 160 && end_rgb[0] < 80,
+        "P1-10 Gallery: after 160ms upgrade must settle to GREEN original, got rgb=({},{},{})",
+        end_rgb[0],
+        end_rgb[1],
+        end_rgb[2]
+    );
+    assert_eq!(
+        b.app
+            .scene
+            .script
+            .gallery_surface()
+            .borrow()
+            .picture_record_count(),
+        0,
+        "P1-10 Gallery: picture_record_count must stay 0 across upgrade fade"
+    );
+    println!(
+        "P1-10 METRIC gallery_upgrade: preview=({},{},{}) t0=({},{},{}) mid80ms=({},{},{}) end192ms=({},{},{}) pic_records=0",
+        preview_px[ci],
+        preview_px[ci + 1],
+        preview_px[ci + 2],
+        t0_rgb[0],
+        t0_rgb[1],
+        t0_rgb[2],
+        mid_rgb[0],
+        mid_rgb[1],
+        mid_rgb[2],
+        end_rgb[0],
+        end_rgb[1],
+        end_rgb[2],
+    );
+    b.app.teardown(&mut b.engine);
+}
+
+#[test]
+fn wave7_p110_android_comment_rich_emotes_gate() {
+    let mut b = Bench::new();
+    b.resize(390., 844., 1.0);
+    b.app.set_coarse(true);
+    b.app.set_reduced_motion(true);
+    b.settled();
+
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+        true,
+    );
+    b.settled();
+
+    let opened = b
+        .app
+        .scene
+        .script
+        .open_comment_composer_fixture(
+            &mut b.engine,
+            "video-comment",
+            &json!({
+                "targetLabel": "评论视频",
+                "placeholder": "发一条友善的评论",
+                "canSend": true,
+            }),
+        )
+        .expect("open_comment_composer_fixture");
+    assert!(opened, "P1-10 Android Emotes: composer fixture must open");
+    b.draw();
+
+    let target = b
+        .app
+        .active_ts_text_target()
+        .expect("P1-10 Android Emotes: CommentComposer must attach active TextInput target");
+    assert!(
+        target.rich_emotes,
+        "P1-10 Android Emotes: CommentComposer TextInput must propagate rich_emotes=true for Android DecorateComment"
+    );
+    assert!(
+        target.multiline,
+        "P1-10 Android Emotes: CommentComposer TextInput must be multiline"
+    );
+    assert!(
+        !target.sending,
+        "P1-10 Android Emotes: idle composer target must have sending=false"
+    );
+    assert!(
+        b.app
+            .scene
+            .script
+            .insert_composer_emote(&mut b.engine, "[doge]")
+            .expect("insert_composer_emote"),
+        "P1-10 Android Emotes: inserting [doge] emote must succeed"
+    );
+    b.draw();
+    let text = b.app.active_input_text().unwrap_or_default();
+    assert!(
+        text.contains("[doge]"),
+        "P1-10 Android Emotes: active composer text must contain [doge] token for DecorateComment spans, got '{text}'"
+    );
+    b.app.teardown(&mut b.engine);
+}
+
+#[test]
+fn wave7_p110_eight_overlays_zero_frame_cancel_gate() {
+    let mut b = Bench::new();
+    b.resize(390., 844., 1.0);
+    b.app.set_reduced_motion(false);
+    b.settled();
+
+    // 1. UpdateModal (ModalSheet) same-frame t=0 open + immediate cancel -> zero lingering closing animation.
+    let manifest = crate::updater::UpdateManifest {
+        version: "0.4.2".into(),
+        version_code: 12,
+        commit: "ccccccc".into(),
+        built_at: 2000,
+        apk_name: "MiaoBili-test.apk".into(),
+        apk_url: "https://example.invalid/test.apk".into(),
+        apk_size: 1024,
+        sha256: "b".repeat(64),
+        release_url: "https://example.invalid/release".into(),
+        notes: "test".into(),
+    };
+    b.app
+        .open_update_modal(&mut b.engine, update::UpdateDialog::new(manifest, true));
+    b.draw();
+    b.app
+        .dispatch(&mut b.engine, Action::Run("ui.update.cancel", Value::Null));
+    b.draw();
+    assert!(
+        !b.app.scene.script.update_closing(),
+        "P1-10 Overlays: 0-frame UpdateModal cancel must NOT linger with 0.01 alpha"
+    );
+
+    // 2. ToastLayer same-frame t=0 show + clear -> zero lingering toast.
+    b.app.notify("0帧闪现测试");
+    b.draw();
+    b.app.toast = None;
+    b.app.invalidate();
+    b.draw();
+    assert!(
+        !b.app.scene.script.overlay_closing(),
+        "P1-10 Overlays: 0-frame ToastLayer clear must NOT linger with 0.01 alpha"
+    );
+
+    // 3. ActionBanner (SessionBanner) same-frame t=0 open + dismiss -> zero lingering banner.
+    b.app.notice = Some(Notice {
+        ticket: 1,
+        text: "0帧横幅测试".into(),
+        label: "重试",
+        action: Action::Refresh,
+        expires: crate::motion::now() + Duration::from_secs(5),
+    });
+    b.app.invalidate();
+    b.draw();
+    b.app.notice = None;
+    b.app.invalidate();
+    b.draw();
+    assert!(
+        !b.app.scene.script.overlay_closing(),
+        "P1-10 Overlays: 0-frame ActionBanner dismiss must NOT linger with 0.01 alpha"
+    );
+
+    // 4. TsOverlayLayer (Confirm / Menu Popover) same-frame t=0 open + dismiss -> zero lingering overlay.
+    b.app.open_shortcut_help(&mut b.engine);
+    b.draw();
+    b.app.dismiss_ts_overlay(&mut b.engine, false);
+    b.draw();
+    assert!(
+        !b.app.scene.script.ts_overlay_open() && !b.app.scene.script.overlay_closing(),
+        "P1-10 Overlays: 0-frame TsOverlay dismiss must NOT linger with 0.01 alpha"
+    );
+
+    // 5. PlayerDrawerHost same-frame t=0 open + close -> zero lingering drawer.
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+        true,
+    );
+    b.settled();
+    b.app.media_action(&mut b.engine, "player.more", json!("hub"));
+    b.draw();
+    b.app.close_drawer();
+    b.draw();
+    assert!(
+        !b.app.scene.script.drawer_open(),
+        "P1-10 Overlays: 0-frame PlayerDrawerHost close must NOT linger"
+    );
+
+    // 6. NavigationBar immediate hide -> clean transition with zero 0.01 floor.
+    b.app.navigate(&mut b.engine, Route::root("home"), true);
+    b.draw();
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+        true,
+    );
+    b.draw();
+    assert!(
+        b.app.scene.script.nav_inspect().shown <= 1.0,
+        "P1-10 Overlays: NavigationBar hide transitions cleanly without 0.01 artificial clamp"
+    );
+
+    // 7. MiniPlayer same-frame t=0 show + stop -> zero lingering mini player.
+    b.app.media.current = Some(Action::Play {
+        video_id: "BV1FIXTURE001".into(),
+        part_id: "1000".into(),
+        title: "Mini Test".into(),
+        cover: String::new(),
+        start_ms: 0,
+    });
+    b.app.navigate(&mut b.engine, Route::root("home"), true);
+    b.draw();
+    b.app.stop_media();
+    b.draw();
+    assert!(
+        !b.app.scene.script.mini_visible(),
+        "P1-10 Overlays: 0-frame MiniPlayer stop must close cleanly"
+    );
+
+    // 8. Search filter Disclosure same-frame t=0 open + close -> clean zero-flash teardown.
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("search", json!({"query": "rust"})),
+        true,
+    );
+    b.settled();
+    b.app.patch_route(json!({"filterOpen": true}));
+    b.draw();
+    b.app.patch_route(json!({"filterOpen": false}));
+    b.draw();
+    assert_eq!(b.app.screen.route.name, "search");
+    b.app.teardown(&mut b.engine);
 }

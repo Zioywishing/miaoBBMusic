@@ -2,14 +2,7 @@
  * Shared comment list panel (`CommentListPanel`) used by `Comments`, `Dynamic`, and `Article`.
  */
 
-import {
-  HitMode,
-  SlotKind,
-  taffy,
-  type SlotHandle,
-  type TaffyStyle,
-  type VisualSpec,
-} from '@lim/ui-core';
+import { HitMode, taffy, type TaffyStyle, type VisualSpec } from '@lim/ui-core';
 import {
   For,
   LimNode,
@@ -37,6 +30,7 @@ import {
   type TabItem,
   type VirtualListController,
 } from '../../components';
+import type { VirtualListExternalScroll } from '../../components/VirtualList';
 import type {
   CommentItemProjection,
   CommentSort,
@@ -71,20 +65,32 @@ export interface CommentListPanelProps {
   readonly reduced: Accessor<boolean>;
   readonly interactions: InteractionRegistry;
   readonly embedded?: boolean | undefined;
+  readonly externalScroll?: VirtualListExternalScroll | undefined;
   readonly primary?: boolean | undefined;
   readonly height?: Accessor<number> | undefined;
   readonly paddingX?: Accessor<number> | undefined;
   readonly hideHeader?: boolean | undefined;
   readonly showComposerBar?: boolean | undefined;
-  readonly composerShiftSlot?: SlotHandle<SlotKind.Matrix> | undefined;
   readonly pageHeader?: ((scope: Scope) => LimChild) | undefined;
   readonly onListController?: ((ctrl: VirtualListController) => void) | undefined;
   readonly onScrollOffsetChange?: ((offsetY: number) => void) | undefined;
 }
 
+export interface CommentComposerTriggerBarProps {
+  readonly store: DiscussionStore;
+  readonly overlay: TsOverlayStore;
+  readonly horizontalPad: Accessor<number>;
+  readonly safeBottom?: Accessor<number> | undefined;
+  readonly coarse: Accessor<boolean>;
+  readonly palette: Accessor<ThemePalette>;
+  readonly reduced: Accessor<boolean>;
+  readonly interactions: InteractionRegistry;
+}
+
 const EMPTY_COMMENTS: readonly CommentItemProjection[] = Object.freeze([]);
 const HEADER_HEIGHT = 48;
-const COMPOSER_BAR_HEIGHT = 56;
+export const COMMENT_COMPOSER_BAR_HEIGHT = 56;
+const COMPOSER_BAR_HEIGHT = COMMENT_COMPOSER_BAR_HEIGHT;
 const COMPOSER_PILL_HEIGHT = 42;
 const COMPOSER_PILL_LIGHT_HEX = '#f4f4f1';
 const COMPOSER_PILL_DARK_HEX = '#292a2e';
@@ -98,6 +104,227 @@ export function isDiscussionClosed(data: DiscussionProjection | null): boolean {
   if (data.closed) return true;
   const err = data.commentsError ?? '';
   return err.includes('关闭评论区') || err.includes('评论区已不存在');
+}
+
+/**
+ * Reusable bottom comment composer trigger bar (`CommentComposerTriggerBar`).
+ * Mounted outside `ScrollView` as a dedicated Flex sibling (`flexShrink: 0`) in single-scroll pages
+ * such as `VideoDetail` so it stays anchored to the bottom edge without floating or clipping.
+ */
+export function CommentComposerTriggerBar(
+  scope: Scope,
+  props: CommentComposerTriggerBarProps,
+): LimChild {
+  const t = taffy();
+  const data = props.store.data;
+  const authenticated = computed(() => data()?.authenticated === true);
+  const mainDraftKey = computed(() => canonicalCommentDraftKey(data()?.targetKey ?? ''));
+  const draftPreview = computed(() => props.store.getDraft(mainDraftKey()).trim());
+
+  const openMainComposer = (initialGrid: boolean): void => {
+    if (!untrack(authenticated)) {
+      props.store.goLogin();
+      return;
+    }
+    openCommentComposer({
+      overlay: props.overlay,
+      store: props.store,
+      target: {
+        targetKey: untrack(mainDraftKey),
+        initialGrid,
+      },
+      palette: props.palette,
+      reduced: props.reduced,
+      coarse: props.coarse,
+      interactions: props.interactions,
+    });
+  };
+
+  const triggerInteractive = useInteractive(scope, props.interactions, {
+    onClick: () => openMainComposer(false),
+    trackPress: true,
+    trackHover: true,
+    a11y: () => ({
+      role: A11yRole.Button,
+      label: draftPreview().length > 0 ? `继续编辑草稿 ${draftPreview()}` : '发表评论',
+    }),
+  });
+
+  const emojiInteractive = useInteractive(scope, props.interactions, {
+    onClick: () => openMainComposer(true),
+    trackPress: true,
+    trackHover: true,
+    a11y: {
+      role: A11yRole.Button,
+      label: '打开表情发表评论',
+    },
+  });
+
+  return Column(
+    scope,
+    {
+      width: '100%',
+      shrink: 0,
+      ...(props.safeBottom !== undefined
+        ? { padding: () => ({ bottom: Math.max(0, props.safeBottom!()) }) }
+        : {}),
+      visual: () => ({
+        hit: HitMode.SelfOnly,
+        underlay: [
+          {
+            op: 'shape',
+            paint: { color: color4f(props.palette().surface), antiAlias: true },
+          },
+        ],
+      }),
+    },
+    Divider(scope, { palette: props.palette }),
+    Show({
+      when: authenticated,
+      fallback: (guestScope) =>
+        Row(
+          guestScope,
+          {
+            width: '100%',
+            height: COMPOSER_BAR_HEIGHT,
+            align: 'center',
+            justify: 'between',
+            padding: () => ({ left: props.horizontalPad(), right: props.horizontalPad() }),
+          },
+          Text(guestScope, {
+            text: fixed('登录后即可发表评论'),
+            fontSize: fixed(TYPOGRAPHY.label),
+            color: () => color4f(props.palette().muted),
+          }),
+          Button(guestScope, {
+            variant: 'primary',
+            label: fixed('去登录'),
+            minHitHeight: HIT_TARGET_MIN,
+            palette: props.palette,
+            reduced: props.reduced,
+            interactions: props.interactions,
+            onClick: () => props.store.goLogin(),
+          }),
+        ),
+      children: (authScope) =>
+        Row(
+          authScope,
+          {
+            width: '100%',
+            height: COMPOSER_BAR_HEIGHT,
+            align: 'center',
+            padding: () => ({ left: props.horizontalPad(), right: props.horizontalPad() }),
+          },
+          // 0.4.0 @ 6d8dfca:src/watch/comments.rs:88-122: single 42dp rounded pill with edit + hint + inner right smile button
+          LimNode(
+            {
+              style: fixed<TaffyStyle>({
+                display: t.Display.Flex,
+                flexDirection: t.FlexDirection.Row,
+                alignItems: t.AlignItems.Center,
+                flexGrow: 1,
+                flexShrink: 1,
+                size: {
+                  width: t.Dimension.percent(1),
+                  height: t.Dimension.length(COMPOSER_PILL_HEIGHT),
+                },
+                minSize: {
+                  width: t.Dimension.length(0),
+                  height: t.Dimension.length(COMPOSER_PILL_HEIGHT),
+                },
+              }),
+              visual: () => {
+                const p = props.palette();
+                const baseFill = p.dark ? COMPOSER_PILL_DARK_HEX : COMPOSER_PILL_LIGHT_HEX;
+                const hovered =
+                  !props.reduced() && (triggerInteractive.hovered() || emojiInteractive.hovered());
+                const bg = hovered ? p.hover : baseFill;
+                return {
+                  shape: { kind: 'SelfRRect', radius: RADIUS.pill },
+                  hit: HitMode.PassThroughSelf,
+                  underlay: [{ op: 'shape', paint: { color: color4f(bg), antiAlias: true } }],
+                };
+              },
+            },
+            LimNode(
+              {
+                style: fixed<TaffyStyle>({
+                  display: t.Display.Flex,
+                  flexDirection: t.FlexDirection.Row,
+                  alignItems: t.AlignItems.Center,
+                  flexGrow: 1,
+                  flexShrink: 1,
+                  size: {
+                    width: t.Dimension.auto(),
+                    height: t.Dimension.length(COMPOSER_PILL_HEIGHT),
+                  },
+                  minSize: {
+                    width: t.Dimension.length(0),
+                    height: t.Dimension.length(COMPOSER_PILL_HEIGHT),
+                  },
+                  gap: { width: t.LengthPercentage.length(8) },
+                  padding: {
+                    left: t.LengthPercentage.length(14),
+                    right: t.LengthPercentage.length(8),
+                  },
+                }),
+                visual: () => ({
+                  hit: HitMode.Auto,
+                  ...(triggerInteractive.pressed() ? { layer: { opacity: 0.78 } } : {}),
+                }),
+                attach: triggerInteractive.attach,
+              },
+              Icon(authScope, {
+                name: fixed('edit'),
+                size: fixed(16),
+                color: () => color4f(props.palette().muted),
+              }),
+              Text(authScope, {
+                text: () => {
+                  const d = draftPreview();
+                  return d.length > 0 ? `草稿 · ${d.replace(/[\r\n]+/g, ' ')}` : '说点什么…';
+                },
+                fontSize: fixed(TYPOGRAPHY.label),
+                maxLines: fixed(1),
+                color: () =>
+                  color4f(
+                    draftPreview().length > 0 ? props.palette().secondary : props.palette().muted,
+                  ),
+                style: fixed({
+                  flexGrow: 1,
+                  flexShrink: 1,
+                  minSize: { width: t.Dimension.length(0) },
+                }),
+              }),
+            ),
+            LimNode(
+              {
+                style: fixed<TaffyStyle>({
+                  display: t.Display.Flex,
+                  alignItems: t.AlignItems.Center,
+                  justifyContent: t.JustifyContent.Center,
+                  flexShrink: 0,
+                  size: {
+                    width: t.Dimension.length(HIT_TARGET_MIN),
+                    height: t.Dimension.length(COMPOSER_PILL_HEIGHT),
+                  },
+                }),
+                visual: () => ({
+                  hit: HitMode.Auto,
+                  ...(emojiInteractive.pressed() ? { layer: { opacity: 0.72 } } : {}),
+                }),
+                attach: emojiInteractive.attach,
+              },
+              Icon(authScope, {
+                name: fixed('smile'),
+                size: fixed(22),
+                color: () => color4f(props.palette().secondary),
+              }),
+            ),
+          ),
+        ),
+    }),
+  );
 }
 
 function CommentSkeletonList(
@@ -203,25 +430,6 @@ export function CommentListPanel(scope: Scope, props: CommentListPanelProps): Li
     const excludePinned = d.pinned?.rpid ?? '';
     return d.items.filter((item) => item.rpid !== excludeFocused && item.rpid !== excludePinned);
   });
-
-  const openMainComposer = (initialGrid: boolean): void => {
-    if (!untrack(authenticated)) {
-      props.store.goLogin();
-      return;
-    }
-    openCommentComposer({
-      overlay: props.overlay,
-      store: props.store,
-      target: {
-        targetKey: untrack(mainDraftKey),
-        initialGrid,
-      },
-      palette: props.palette,
-      reduced: props.reduced,
-      coarse: props.coarse,
-      interactions: props.interactions,
-    });
-  };
 
   const openReplyComposer = (item: CommentItemProjection): void => {
     if (!untrack(authenticated)) {
@@ -732,14 +940,17 @@ export function CommentListPanel(scope: Scope, props: CommentListPanelProps): Li
       );
     }
 
-    const savedScrollY = untrack(props.store.mainListScrollY);
+    const savedScrollY =
+      props.externalScroll === undefined ? untrack(props.store.mainListScrollY) : 0;
     const hasPageHeader = props.pageHeader !== undefined;
     return VirtualList(_bodyScope, {
-      primary: props.primary ?? true,
+      ...(props.externalScroll !== undefined
+        ? { externalScroll: props.externalScroll }
+        : { primary: props.primary ?? true }),
       items: virtualItems,
       keyOf: (item) => item.rpid,
       itemHeightOf: (item) => estimateCommentRowHeight(item, untrack(innerWidth)),
-      viewportHeight: standaloneHeight,
+      viewportHeight: props.externalScroll?.viewportHeight ?? standaloneHeight,
       overscan: 5,
       ...(savedScrollY > 0 ? { initialOffset: savedScrollY } : {}),
       ...(hasPageHeader
@@ -747,7 +958,9 @@ export function CommentListPanel(scope: Scope, props: CommentListPanelProps): Li
         : { padding: () => ({ left: horizontalPad(), right: horizontalPad() }) }),
       onController: props.onListController,
       onScrollOffsetChange: (y) => {
-        props.store.setMainListScrollY(y);
+        if (props.externalScroll === undefined) {
+          props.store.setMainListScrollY(y);
+        }
         props.onScrollOffsetChange?.(y);
       },
       onEndReached: () => props.store.loadMore(),
@@ -819,202 +1032,23 @@ export function CommentListPanel(scope: Scope, props: CommentListPanelProps): Li
   const renderComposerBar = (_barScope: Scope): LimChild =>
     Show({
       when: showComposer,
-      children: (cScope) => {
-        const draftPreview = computed(() => props.store.getDraft(mainDraftKey()).trim());
-        const triggerInteractive = useInteractive(cScope, props.interactions, {
-          onClick: () => openMainComposer(false),
-          trackPress: true,
-          trackHover: true,
-          a11y: () => ({
-            role: A11yRole.Button,
-            label: draftPreview().length > 0 ? `继续编辑草稿 ${draftPreview()}` : '发表评论',
-          }),
-        });
-        const emojiInteractive = useInteractive(cScope, props.interactions, {
-          onClick: () => openMainComposer(true),
-          trackPress: true,
-          trackHover: true,
-          a11y: {
-            role: A11yRole.Button,
-            label: '打开表情发表评论',
-          },
-        });
-
-        return Column(
-          cScope,
-          {
-            width: '100%',
-            shrink: 0,
-            visual: () => ({
-              hit: HitMode.PassThroughSelf,
-              ...(props.composerShiftSlot !== undefined
-                ? { transform: props.composerShiftSlot }
-                : {}),
-              underlay: [
-                {
-                  op: 'shape',
-                  paint: { color: color4f(props.palette().surface), antiAlias: true },
-                },
-              ],
-            }),
-          },
-          Divider(cScope, { palette: props.palette }),
-          Show({
-            when: authenticated,
-            fallback: (guestScope) =>
-              Row(
-                guestScope,
-                {
-                  width: '100%',
-                  height: COMPOSER_BAR_HEIGHT,
-                  align: 'center',
-                  justify: 'between',
-                  padding: () => ({ left: horizontalPad(), right: horizontalPad() }),
-                },
-                Text(guestScope, {
-                  text: fixed('登录后即可发表评论'),
-                  fontSize: fixed(TYPOGRAPHY.label),
-                  color: () => color4f(props.palette().muted),
-                }),
-                Button(guestScope, {
-                  variant: 'primary',
-                  label: fixed('去登录'),
-                  minHitHeight: HIT_TARGET_MIN,
-                  palette: props.palette,
-                  reduced: props.reduced,
-                  interactions: props.interactions,
-                  onClick: () => props.store.goLogin(),
-                }),
-              ),
-            children: (authScope) =>
-              Row(
-                authScope,
-                {
-                  width: '100%',
-                  height: COMPOSER_BAR_HEIGHT,
-                  align: 'center',
-                  padding: () => ({ left: horizontalPad(), right: horizontalPad() }),
-                },
-                // 0.4.0 @ 6d8dfca:src/watch/comments.rs:88-122: single 42dp rounded pill with edit + hint + inner right smile button
-                LimNode(
-                  {
-                    style: fixed<TaffyStyle>({
-                      display: t.Display.Flex,
-                      flexDirection: t.FlexDirection.Row,
-                      alignItems: t.AlignItems.Center,
-                      flexGrow: 1,
-                      flexShrink: 1,
-                      size: {
-                        width: t.Dimension.percent(1),
-                        height: t.Dimension.length(COMPOSER_PILL_HEIGHT),
-                      },
-                      minSize: {
-                        width: t.Dimension.length(0),
-                        height: t.Dimension.length(COMPOSER_PILL_HEIGHT),
-                      },
-                    }),
-                    visual: () => {
-                      const p = props.palette();
-                      const baseFill = p.dark ? COMPOSER_PILL_DARK_HEX : COMPOSER_PILL_LIGHT_HEX;
-                      const hovered =
-                        !props.reduced() &&
-                        (triggerInteractive.hovered() || emojiInteractive.hovered());
-                      const bg = hovered ? p.hover : baseFill;
-                      return {
-                        shape: { kind: 'SelfRRect', radius: RADIUS.pill },
-                        hit: HitMode.PassThroughSelf,
-                        underlay: [{ op: 'shape', paint: { color: color4f(bg), antiAlias: true } }],
-                      };
-                    },
-                  },
-                  LimNode(
-                    {
-                      style: fixed<TaffyStyle>({
-                        display: t.Display.Flex,
-                        flexDirection: t.FlexDirection.Row,
-                        alignItems: t.AlignItems.Center,
-                        flexGrow: 1,
-                        flexShrink: 1,
-                        size: {
-                          width: t.Dimension.auto(),
-                          height: t.Dimension.length(COMPOSER_PILL_HEIGHT),
-                        },
-                        minSize: {
-                          width: t.Dimension.length(0),
-                          height: t.Dimension.length(COMPOSER_PILL_HEIGHT),
-                        },
-                        gap: { width: t.LengthPercentage.length(8) },
-                        padding: {
-                          left: t.LengthPercentage.length(14),
-                          right: t.LengthPercentage.length(8),
-                        },
-                      }),
-                      visual: () => ({
-                        hit: HitMode.Auto,
-                        ...(triggerInteractive.pressed() ? { layer: { opacity: 0.78 } } : {}),
-                      }),
-                      attach: triggerInteractive.attach,
-                    },
-                    Icon(authScope, {
-                      name: fixed('edit'),
-                      size: fixed(16),
-                      color: () => color4f(props.palette().muted),
-                    }),
-                    Text(authScope, {
-                      text: () => {
-                        const d = draftPreview();
-                        return d.length > 0 ? `草稿 · ${d.replace(/[\r\n]+/g, ' ')}` : '说点什么…';
-                      },
-                      fontSize: fixed(TYPOGRAPHY.label),
-                      maxLines: fixed(1),
-                      color: () =>
-                        color4f(
-                          draftPreview().length > 0
-                            ? props.palette().secondary
-                            : props.palette().muted,
-                        ),
-                      style: fixed({
-                        flexGrow: 1,
-                        flexShrink: 1,
-                        minSize: { width: t.Dimension.length(0) },
-                      }),
-                    }),
-                  ),
-                  LimNode(
-                    {
-                      style: fixed<TaffyStyle>({
-                        display: t.Display.Flex,
-                        alignItems: t.AlignItems.Center,
-                        justifyContent: t.JustifyContent.Center,
-                        flexShrink: 0,
-                        size: {
-                          width: t.Dimension.length(HIT_TARGET_MIN),
-                          height: t.Dimension.length(COMPOSER_PILL_HEIGHT),
-                        },
-                      }),
-                      visual: () => ({
-                        hit: HitMode.Auto,
-                        ...(emojiInteractive.pressed() ? { layer: { opacity: 0.72 } } : {}),
-                      }),
-                      attach: emojiInteractive.attach,
-                    },
-                    Icon(authScope, {
-                      name: fixed('smile'),
-                      size: fixed(22),
-                      color: () => color4f(props.palette().secondary),
-                    }),
-                  ),
-                ),
-              ),
-          }),
-        );
-      },
+      children: (cScope) =>
+        CommentComposerTriggerBar(cScope, {
+          store: props.store,
+          overlay: props.overlay,
+          horizontalPad,
+          coarse: props.coarse,
+          palette: props.palette,
+          reduced: props.reduced,
+          interactions: props.interactions,
+        }),
     });
 
   return Column(
     scope,
     {
       width: '100%',
+      ...(props.externalScroll !== undefined ? { shrink: 0 } : {}),
       ...(props.pageHeader !== undefined ? { grow: 1, minHeight: 0 } : {}),
       visual: () => ({
         hit: HitMode.PassThroughSelf,

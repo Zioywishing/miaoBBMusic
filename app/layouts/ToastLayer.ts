@@ -33,7 +33,6 @@ const TOAST_TRAVEL_DP = 8;
 const TOAST_DURATION_SECS = DURATION.micro / 1000;
 const CLOSED_MATRIX: Vec4 = [1, 1, 0, TOAST_TRAVEL_DP];
 const OPEN_MATRIX: Vec4 = [1, 1, 0, 0];
-const IMMEDIATE_CLOSE_MIN_ALPHA = 0.01;
 
 /**
  * Native `lim-motion` driven toast layer (zero per-frame JS re-entry).
@@ -130,7 +129,9 @@ export function ToastLayer(
         return;
       }
 
-      if (reduced) {
+      const curAlpha = alphaTween.current();
+
+      if (reduced || curAlpha <= 1e-4) {
         batch(() => {
           phase = 'closed';
           closingSig(false);
@@ -144,8 +145,6 @@ export function ToastLayer(
       if (phase !== 'closing') {
         phase = 'closing';
         closingSig(true);
-        const curAlpha = alphaTween.current();
-        const fromAlpha = curAlpha <= 1e-4 ? IMMEDIATE_CLOSE_MIN_ALPHA : undefined;
         shiftTween.start(CLOSED_MATRIX, {
           durationSecs: TOAST_DURATION_SECS,
           curve: 'ease',
@@ -156,7 +155,6 @@ export function ToastLayer(
           {
             durationSecs: TOAST_DURATION_SECS,
             curve: 'ease',
-            ...(fromAlpha !== undefined ? { from: fromAlpha } : {}),
             reducedMotion: false,
           },
           handleCloseSettled,

@@ -2,13 +2,17 @@ use super::*;
 
 pub(super) enum CoverSource {
     Card {
-        decor: Option<std::rc::Rc<crate::scene::CoverDecor>>,
         scale: f32,
         snapshot: Option<sk::Image>,
+        instance_key: Option<String>,
+        asset_key: String,
+        card_size: [f32; 2],
+        card_radius: f32,
     },
     Stage {
         live: bool,
         resume: Option<super::transition_motion::CoverResume>,
+        stage_snapshot: Option<sk::Image>,
     },
 }
 
@@ -102,7 +106,9 @@ impl Media {
         self.visible = true
     }
     pub fn expand(&mut self, key: String, from: CoverAnchor, img: sk::Image, source: CoverSource) {
-        self.poster = Some(img.clone());
+        if matches!(source, CoverSource::Card { .. }) {
+            self.poster = Some(img.clone());
+        }
         self.transition = Some(Transition::Cover {
             key,
             from,
@@ -602,6 +608,13 @@ impl App {
                 }
                 self.media.transition = None;
                 self.animation = None;
+                if let Some(slots) = self.scene.script.cover_overlay_slots() {
+                    let _ =
+                        super::transition_motion::TransitionPlayback::clear_cover_overlay_slots(
+                            engine, &slots,
+                        );
+                }
+                let _ = self.scene.script.set_cover_overlay_payload(engine, None, None);
                 self.invalidate()
             } else {
                 self.dirty = true

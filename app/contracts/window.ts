@@ -46,10 +46,17 @@ export interface WindowSafeInsetsInput {
   readonly safeLeft?: number | null | undefined;
 }
 
-const BLUR_SOFTWARE_AREA_MAX_PX = 180_000;
+export const GLASS_BLUR_SOFTWARE_AREA_MAX_PX = 180_000;
 
 function sanitizeInset(value: number | null | undefined): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+export function computeGlassAreaPx(width: number, height: number, dpr = 1): number {
+  const safeW = Number.isFinite(width) && width > 0 ? width : 0;
+  const safeH = Number.isFinite(height) && height > 0 ? height : 0;
+  const safeDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  return safeW * safeH * safeDpr * safeDpr;
 }
 
 export function resolveWindowSafeInsets(input?: WindowSafeInsetsInput | null): WindowSafeInsets {
@@ -84,7 +91,16 @@ export function resolveWindowGlassMode(
         return 'liquid';
       }
       const safeArea = Number.isFinite(areaPx) && areaPx > 0 ? areaPx : 0;
-      return safeArea <= BLUR_SOFTWARE_AREA_MAX_PX ? 'blur' : 'tint';
+      return safeArea <= GLASS_BLUR_SOFTWARE_AREA_MAX_PX ? 'blur' : 'tint';
     }
   }
+}
+
+export function resolveGlassModeForArea(
+  chrome: WindowChromeConfig | null | undefined,
+  width: number,
+  height: number,
+  dpr = 1,
+): ResolvedWindowGlassMode {
+  return resolveWindowGlassMode(chrome, computeGlassAreaPx(width, height, dpr));
 }

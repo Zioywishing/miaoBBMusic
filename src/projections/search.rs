@@ -448,7 +448,11 @@ pub(crate) fn search_bar_rect(
     } else {
         window_h
     };
-    let field_w = layout_w.min(672.);
+    let field_w = if layout_w.is_finite() {
+        layout_w.clamp(0., 640.)
+    } else {
+        0.
+    };
     let field_x = layout_x + (layout_w - field_w) * 0.5;
     let field_h = if idle { 52. } else { 48. };
     let field_y = layout_y + if idle { idle_padding(eff_h, layout_y) } else { 0. };
@@ -1254,5 +1258,27 @@ mod tests {
             ),
             SearchResolution::Action(Action::None)
         ));
+    }
+
+    #[test]
+    fn search_bar_rect_matches_640dp_cap_and_narrow_lower_bound() {
+        // Wide viewport: bar caps at 640dp centered within layout_w.
+        let wide_idle = search_bar_rect(24., 24., 976., 768., 0., 0., true);
+        assert!((wide_idle.left - (24. + (976. - 640.) * 0.5)).abs() < 1e-4);
+        assert!((wide_idle.width() - (640. - 52. - 12.)).abs() < 1e-4);
+        assert!((wide_idle.height() - 52.).abs() < 1e-4);
+
+        let wide_results = search_bar_rect(24., 24., 976., 768., 0., 0., false);
+        assert!((wide_results.left - (24. + (976. - 640.) * 0.5 + 44.)).abs() < 1e-4);
+        assert!((wide_results.width() - (640. - 44.)).abs() < 1e-4);
+        assert!((wide_results.height() - 48.).abs() < 1e-4);
+
+        // Ultra-narrow viewport (120dp): preserves exact residual pill width down to 1dp.
+        let narrow_idle = search_bar_rect(16., 16., 120., 640., 0., 0., true);
+        assert!((narrow_idle.width() - 56.).abs() < 1e-4);
+        let narrow_results = search_bar_rect(16., 16., 120., 640., 0., 0., false);
+        assert!((narrow_results.width() - 76.).abs() < 1e-4);
+        let tiny_idle = search_bar_rect(16., 16., 40., 640., 0., 0., true);
+        assert!((tiny_idle.width() - 1.).abs() < 1e-4);
     }
 }

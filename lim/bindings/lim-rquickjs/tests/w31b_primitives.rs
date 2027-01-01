@@ -872,3 +872,59 @@ fn test_js_slot_rrect_shape_geometry_and_backdrop_partial_repaint() {
         );
     }
 }
+
+#[test]
+fn test_js_reactive_self_rrect_slot_radii_zero_recompile() {
+    let engine = EngineHandle::new(UiEngine::new());
+    let rt = LimJsRuntime::new(engine.clone()).expect("init LimJsRuntime");
+
+    let ok: bool = rt
+        .eval(
+            r#"
+            const { engine, taffy } = __lim_core;
+
+            const root = engine.createViewport(1, { width: 120, height: 120 }, 1.0, {
+                size: { width: taffy.Dimension.length(120), height: taffy.Dimension.length(120) },
+            });
+            const topRadiusSlot = engine.createSlot('scalar', 24);
+            globalThis.__topRadiusSlot = topRadiusSlot;
+
+            const sheet = engine.createNode(1, {
+                position: taffy.Position.Absolute,
+                inset: { left: taffy.LengthPercentageAuto.length(10), top: taffy.LengthPercentageAuto.length(10) },
+                size: { width: taffy.Dimension.length(100), height: taffy.Dimension.length(100) },
+            }, {
+                shape: {
+                    kind: 'SelfRRect',
+                    radii: [topRadiusSlot, topRadiusSlot, topRadiusSlot, topRadiusSlot, 0, 0, 0, 0],
+                },
+                clip: 'ContentAndChildren',
+                content: [{ op: 'shape', paint: { color: [0.1, 0.7, 0.9, 1.0] } }],
+            });
+            engine.appendChild(root, sheet);
+            true;
+            "#,
+        )
+        .expect("setup reactive SelfRRect");
+    assert!(ok);
+
+    // Frame 0: top-left corner rounded (r = 24 -> pixel (12, 12) transparent), bottom-left sharp (pixel (12, 108) filled).
+    let mut s0 = render_viewport(&engine, ViewportId(1), 120, 120);
+    assert_eq!(read_pixel_unpremul(&mut s0, 12, 12)[3], 0);
+    assert!(read_pixel_unpremul(&mut s0, 12, 108)[2] > 200);
+    let stats0 = engine
+        .with_engine_ref(|e| e.viewport_stats(ViewportId(1)))
+        .expect("stats0");
+
+    // Frame 1: drive topRadiusSlot -> 0 at 120Hz (zero layout, zero RenderPlan recompile).
+    let _: bool = rt
+        .eval("__lim_core.engine.setSlot(globalThis.__topRadiusSlot, 0); true;")
+        .expect("update topRadiusSlot");
+    let mut s1 = render_viewport(&engine, ViewportId(1), 120, 120);
+    assert!(read_pixel_unpremul(&mut s1, 12, 12)[2] > 200);
+    let stats1 = engine
+        .with_engine_ref(|e| e.viewport_stats(ViewportId(1)))
+        .expect("stats1");
+    assert_eq!(stats1.total_layout_passes, stats0.total_layout_passes);
+    assert_eq!(stats1.total_plan_compiles, stats0.total_plan_compiles);
+}

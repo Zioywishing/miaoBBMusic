@@ -10,6 +10,7 @@ import type {
 } from '@lim/ui-core';
 import {
   createScope,
+  fixed,
   flushAll,
   flushDeferredDisposals,
   mountLimApp,
@@ -1322,6 +1323,8 @@ describe('TextInput host focus/IME bridge', () => {
         multiline: false,
         search: true,
         suppressSoftKeyboard: false,
+        richEmotes: false,
+        sending: false,
         placeholder: '搜索视频',
         fontSize: 15,
         inkArgb: hexToArgbInt(LIGHT_PALETTE.ink),
@@ -1948,6 +1951,68 @@ describe('TextInput host focus/IME bridge', () => {
     expect(usesNativeEditor()).toBe(false);
     detachActiveHostTextInput();
     expect(host.detachCalls).toContain(null);
+
+    app.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
+  });
+
+  test('P1-05: forwards richEmotes and reactive sending props through focusHost metadata for Android DecorateComment', () => {
+    const { mock, root } = setupMockCore();
+    const host = createMockHostTextInput(60);
+    g.__lim_text_input = host.api;
+    const interactions = createAppInteractions();
+
+    const valueSig = signal('赞 [doge]');
+    const focusedSig = signal(true);
+    const sendingSig = signal(false);
+    const paletteSig = signal<ThemePalette>(LIGHT_PALETTE);
+    const reducedSig = signal(true);
+
+    const app = mountLimApp(
+      (s) =>
+        TextInput(s, {
+          value: valueSig,
+          onChange: (v) => valueSig(v),
+          focused: focusedSig,
+          multiline: true,
+          richEmotes: fixed(true),
+          sending: sendingSig,
+          placeholder: '写评论',
+          palette: paletteSig,
+          interactions: interactions.registry,
+          reduced: reducedSig,
+        }),
+      { viewport: 0, root },
+    );
+    flushAll();
+
+    expect(host.focusCalls).toHaveLength(1);
+    expect(host.focusCalls[0]!.options.richEmotes).toBe(true);
+    expect(host.focusCalls[0]!.options.sending).toBe(false);
+    expect(host.focusCalls[0]!.options.multiline).toBe(true);
+
+    // Flipping sending -> true while focused refreshes host metadata in-place without blurring.
+    sendingSig(true);
+    flushAll();
+    expect(host.focusCalls).toHaveLength(2);
+    expect(host.focusCalls[1]!.options.richEmotes).toBe(true);
+    expect(host.focusCalls[1]!.options.sending).toBe(true);
+    expect(host.blurCalls).toEqual([]);
+
+    // Flipping sending -> false refreshes again cleanly.
+    sendingSig(false);
+    flushAll();
+    expect(host.focusCalls).toHaveLength(3);
+    expect(host.focusCalls[2]!.options.sending).toBe(false);
+
+    // Blurring prevents further metadata updates from calling focus.
+    focusedSig(false);
+    flushAll();
+    expect(host.blurCalls).toEqual([60]);
+    sendingSig(true);
+    flushAll();
+    expect(host.focusCalls).toHaveLength(3);
 
     app.unmount();
     flushDeferredDisposals();

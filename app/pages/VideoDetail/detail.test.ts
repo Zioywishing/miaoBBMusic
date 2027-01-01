@@ -1,6 +1,18 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { flushAll, mountLimApp, signal, type MountedLimApp } from '@lim/signals-runtime';
-import type { LimCoreGlobal, NodeHandle, ReactivePictureHandle, SlotHandle } from '@lim/ui-core';
+import {
+  createSlot,
+  flushAll,
+  mountLimApp,
+  signal,
+  type MountedLimApp,
+} from '@lim/signals-runtime';
+import {
+  SlotKind,
+  type LimCoreGlobal,
+  type NodeHandle,
+  type ReactivePictureHandle,
+  type SlotHandle,
+} from '@lim/ui-core';
 import {
   A11yRole,
   InteractionRegistry,
@@ -14,14 +26,17 @@ import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtim
 import type { DiscussionProjection } from '../../contracts/discussion';
 import type { PlayerStageProjection } from '../../contracts/player';
 import type { WatchProjection } from '../../contracts/watch';
-import { observedLayoutCount } from '../../native/layoutMeasure';
+import { observedLayoutCount, syncObservedLayouts } from '../../native/layoutMeasure';
 import type { LimMediaImageGlobal } from '../../native/mediaImage';
-import type { LimMotionGlobal } from '../../native/motion';
+import { resetMockTweens, stepMockTweens, type LimMotionGlobal } from '../../native/motion';
 import {
   clearPrimaryScrolls,
   clearScrollOffsetObservers,
+  dispatchScrollStateEvents,
   getPrimaryScrollId,
   type LimScrollGlobal,
+  type ScrollAxis,
+  type ScrollDerivedSource,
 } from '../../native/scroll';
 import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
 import { createDiscussionStore } from '../../stores/discussion';
@@ -234,6 +249,7 @@ function setupHarness(width = 1280, height = 800): Harness {
       resetA11yRegistry();
       clearPrimaryScrolls();
       clearScrollOffsetObservers();
+      resetMockTweens();
       setTestUiIntentSink(null);
       delete g.__lim_core;
       delete g.__lim_host_io;
@@ -619,8 +635,9 @@ describe('Watch responsive three-breakpoint geometry', () => {
     });
     expect(narrow.mode).toBe('narrow');
     expect(narrow.stageWidth).toBe(390);
-    expect(narrow.stageHeight).toBe(Math.floor((390 * 9) / 16));
-    expect(narrow.stageHeight).toBeLessThanOrEqual(Math.floor((844 - 44) * 0.52));
+    expect(narrow.stageHeight).toBe((390 * 9) / 16);
+    expect(narrow.stageHeight).toBe(219.375);
+    expect(narrow.stageHeight).toBeLessThanOrEqual((844 - 44) * 0.52);
     expect(narrow.stageRadius).toBe(0);
     expect(narrow.stageTopInset).toBe(44);
     expect(narrow.stageRect).toEqual({ x: 0, y: 44, width: 390, height: narrow.stageHeight });
@@ -1094,18 +1111,101 @@ describe('VideoDetail & Player mounted view integration', () => {
       }
     }
 
-    // 2. Narrow layout (390x844): scrolling the active reading tab must collapse the header
-    //    above the sticky tab bar (header height shrinks toward 0).
+    // 2. Narrow layout (390x844): single primary ScrollView contains WatchInfoHeader + continuous
+    //    surface Sheet (`SelfRRect` dynamic `16 -> 0` top corners) + sticky 44dp tab bar (`bindStickyTransform`, `zIndex: 2`)
+    //    + embedded tab list with ZERO Taffy layout mutations during scroll and external composer bar outside ScrollView.
     harness.cleanup();
     harness = setupHarness(390, 844);
     const scrollOffsets = new Map<number, readonly [number, number]>();
+    const stickyBindings = new Map<
+      number,
+      { id: number; slot: SlotHandle<'matrix'>; axis: ScrollAxis; threshold: number }
+    >();
+    const rampBindings = new Map<
+      number,
+      {
+        id: number;
+        slot: SlotHandle<'scalar'>;
+        source: ScrollDerivedSource;
+        from: number;
+        to: number;
+        start: number;
+        end: number;
+      }
+    >();
+    let nextDerivedBid = 1;
+    const syncDerivedFor = (id: number): void => {
+      const off = scrollOffsets.get(id) ?? [0, 0];
+      for (const b of stickyBindings.values()) {
+        if (b.id !== id) continue;
+        const shift = Math.max(0, (b.axis === 'x' ? off[0] : off[1]) - b.threshold);
+        harness!.mock.core.engine.setSlot(
+          b.slot,
+          b.axis === 'x' ? [1, 0, shift, 0, 1, 0, 0, 0, 1] : [1, 0, 0, 0, 1, shift, 0, 0, 1],
+        );
+      }
+      for (const r of rampBindings.values()) {
+        if (r.id !== id) continue;
+        const v = r.source === 'x' ? off[0] : off[1];
+        const span = r.end - r.start;
+        const t =
+          Math.abs(span) <= 1e-6
+            ? v >= r.end
+              ? 1
+              : 0
+            : Math.max(0, Math.min(1, (v - r.start) / span));
+        harness!.mock.core.engine.setSlot(r.slot, r.from + (r.to - r.from) * t);
+      }
+    };
+    const verticalScrollIds: number[] = [];
     const origScroll2 = g.__lim_scroll!;
     g.__lim_scroll = {
       ...origScroll2,
+      create(slot, cfg) {
+        const id = origScroll2.create(slot, cfg);
+        if ((cfg?.axes ?? 'vertical') !== 'horizontal') {
+          verticalScrollIds.push(id);
+        }
+        return id;
+      },
       scrollTo(id, off) {
         scrollOffsets.set(id, off);
+        syncDerivedFor(id);
       },
       offset: (id) => scrollOffsets.get(id) ?? [0, 0],
+      bindStickyTransform(id, slot, axis, threshold) {
+        const bid = nextDerivedBid++;
+        stickyBindings.set(bid, { id, slot, axis, threshold });
+        syncDerivedFor(id);
+        return bid;
+      },
+      updateStickyTransform(id, bid, threshold) {
+        const rec = stickyBindings.get(bid);
+        if (rec && rec.id === id) {
+          rec.threshold = threshold;
+          syncDerivedFor(id);
+        }
+      },
+      bindScrollRamp(id, slot, source, from, to, start, end) {
+        const bid = nextDerivedBid++;
+        rampBindings.set(bid, { id, slot, source, from, to, start, end });
+        syncDerivedFor(id);
+        return bid;
+      },
+      updateScrollRamp(id, bid, from, to, start, end) {
+        const rec = rampBindings.get(bid);
+        if (rec && rec.id === id) {
+          rec.from = from;
+          rec.to = to;
+          rec.start = start;
+          rec.end = end;
+          syncDerivedFor(id);
+        }
+      },
+      unbindDerived(_id, bid) {
+        stickyBindings.delete(bid);
+        rampBindings.delete(bid);
+      },
     };
     const narrowAddr = signal<WatchPageAddress>(makeAddress(sampleWatch(), 390, 844));
     app = mountLimApp(
@@ -1123,10 +1223,9 @@ describe('VideoDetail & Player mounted view integration', () => {
 
     const primaryId = getPrimaryScrollId();
     expect(primaryId).not.toBeNull();
-    // Initially info header container (containing title / author) has positive collapse height.
-    // Simulate scrolling reading tab down by 240 dp via native scroll event dispatch.
-    const { dispatchScrollStateEvents } =
-      require('../../native/scroll') as typeof import('../../native/scroll');
+    // Single primary vertical ScrollView for the entire reading flow (zero nested vertical ScrollView for comments)
+    expect(verticalScrollIds).toEqual([primaryId!]);
+
     const snapshotStyles = (): string =>
       JSON.stringify(
         Array.from(harness!.mock.setStyleCalls.keys()).map((n) => harness!.mock.getNodeStyle(n)),
@@ -1137,21 +1236,31 @@ describe('VideoDetail & Player mounted view integration', () => {
       for (const c of harness!.mock.core.engine.children(n)) out.push(...walk(c));
       return out;
     };
-    const sheetNode = walk(harness!.root).find(
-      (n) => harness!.mock.getNodeVisual(n)?.shape?.kind === 'SlotRRect',
-    );
+    const sheetNode = walk(harness!.root).find((n) => {
+      const sh = harness!.mock.getNodeVisual(n)?.shape;
+      return sh?.kind === 'SelfRRect' && 'radii' in sh;
+    });
     expect(sheetNode).toBeDefined();
     const sheetVisual = harness!.mock.getNodeVisual(sheetNode!)!;
-    const shiftSlot = sheetVisual.transform as SlotHandle<'matrix'>;
     const cornerRadiusSlot =
-      sheetVisual.shape?.kind === 'SlotRRect'
-        ? (sheetVisual.shape.radius as SlotHandle<'scalar'>)
+      sheetVisual.shape?.kind === 'SelfRRect' && 'radii' in sheetVisual.shape
+        ? (sheetVisual.shape.radii[0] as SlotHandle<'scalar'>)
         : undefined;
-    expect(shiftSlot).toBeDefined();
     expect(cornerRadiusSlot).toBeDefined();
-    expect(harness!.mock.core.engine.getSlot(cornerRadiusSlot!)).toBe(20);
+    expect(harness!.mock.core.engine.getSlot(cornerRadiusSlot!)).toBe(16);
 
-    // Mid-fold (final 20dp of 100dp header -> y=90): corner radius interpolates smoothly 20dp -> 10dp
+    const stickyBarNode = walk(harness!.root).find((n) => {
+      const v = harness!.mock.getNodeVisual(n);
+      return v?.zIndex === 2 && v.transform !== undefined;
+    });
+    expect(stickyBarNode).toBeDefined();
+    const stickySlot = harness!.mock.getNodeVisual(stickyBarNode!)!
+      .transform as SlotHandle<'matrix'>;
+    expect(harness!.mock.core.engine.getSlot(stickySlot)[5]).toBe(0);
+
+    // Mid-fold (final 20dp of 100dp header -> y=90): corner radius ramps smoothly 16dp -> 8dp, sticky bar still at 0
+    scrollOffsets.set(primaryId!, [0, 90]);
+    syncDerivedFor(primaryId!);
     dispatchScrollStateEvents([
       {
         id: primaryId!,
@@ -1167,9 +1276,12 @@ describe('VideoDetail & Player mounted view integration', () => {
     ]);
     flushAll();
     expect(snapshotStyles()).toBe(beforeStyles);
-    expect(harness!.mock.core.engine.getSlot(shiftSlot)[5]).toBe(-90);
-    expect(harness!.mock.core.engine.getSlot(cornerRadiusSlot!)).toBe(10);
+    expect(harness!.mock.core.engine.getSlot(cornerRadiusSlot!)).toBe(8);
+    expect(harness!.mock.core.engine.getSlot(stickySlot)[5]).toBe(0);
 
+    // Folded past header (y=240 > H=100): corner radius collapses to 0dp, sticky bar pins at +140dp, ZERO layout mutations
+    scrollOffsets.set(primaryId!, [0, 240]);
+    syncDerivedFor(primaryId!);
     dispatchScrollStateEvents([
       {
         id: primaryId!,
@@ -1184,13 +1296,9 @@ describe('VideoDetail & Player mounted view integration', () => {
       },
     ]);
     flushAll();
-    const afterStyles = snapshotStyles();
-    // C1-03: Scrolling MUST perform ZERO Taffy layout mutations on the header/reading sheet!
-    expect(afterStyles).toBe(beforeStyles);
-    // Native Slot<Matrix> translation shifts header/sheet upward by full header height and SlotRRect corner radius collapses to 0dp!
-    const shiftedMat = harness!.mock.core.engine.getSlot(shiftSlot);
-    expect(shiftedMat[5]).toBeLessThanOrEqual(-100);
+    expect(snapshotStyles()).toBe(beforeStyles);
     expect(harness!.mock.core.engine.getSlot(cornerRadiusSlot!)).toBe(0);
+    expect(harness!.mock.core.engine.getSlot(stickySlot)[5]).toBe(140);
 
     app.unmount();
     app = null;
@@ -1549,7 +1657,7 @@ describe('VideoDetail & Player mounted view integration', () => {
       flushAll();
       expect(bindCount).toBe(1);
       expect(unbindCount).toBe(0);
-      expect(lastStageRect).toEqual([0, 0, 390, Math.floor((390 * 9) / 16)]);
+      expect(lastStageRect).toEqual([0, 0, 390, (390 * 9) / 16]);
 
       const medAddr = makeAddress(base, 1138, 711);
       addr(medAddr);
@@ -1770,6 +1878,236 @@ describe('VideoDetail & Player mounted view integration', () => {
     flushAll();
     expect(scrollCalls.length).toBe(1);
     expect(scrollCalls[0]!.y).toBeGreaterThan(700);
+
+    app.unmount();
+    app = null;
+    harness.assertZeroLeaks();
+  });
+
+  test('W7-A: WatchStore fold state machine, external composer outside ScrollView, thread branch 160ms slide+fade, wide topFade ramp, and readingAlphaSlot', () => {
+    // 1. Pure WatchStore fold state machine `{ folded, foldY, bodyOffsetByTab }`
+    const watchStore = createWatchStore();
+    watchStore.sync(sampleWatch());
+    expect(watchStore.getFoldState()).toEqual({
+      folded: false,
+      foldY: 0,
+      bodyOffsetByTab: {},
+    });
+
+    // Unfolded scroll (< H=180)
+    watchStore.recordReadingScroll('comments', 72, 180);
+    expect(watchStore.getFoldState()).toEqual({
+      folded: false,
+      foldY: 72,
+      bodyOffsetByTab: { comments: 0 },
+    });
+    expect(watchStore.computeRestoreScrollY('related', 180)).toBe(72);
+    // Header shrinks below foldY -> clamps to min(foldY, H_new)
+    expect(watchStore.computeRestoreScrollY('related', 60)).toBe(60);
+
+    // Folded past H=180 -> records per-tab body offset
+    watchStore.recordReadingScroll('comments', 480, 180);
+    expect(watchStore.getFoldState()).toEqual({
+      folded: true,
+      foldY: 180,
+      bodyOffsetByTab: { comments: 300 },
+    });
+    // Switching to related starts at H (bodyOffset 0), scrolling related preserves comments' 300
+    expect(watchStore.computeRestoreScrollY('related', 180)).toBe(180);
+    watchStore.recordReadingScroll('related', 310, 180);
+    expect(watchStore.computeRestoreScrollY('comments', 180)).toBe(480);
+    // Header re-measures to H_new=210 while folded -> exact H_new + savedBodyY
+    expect(watchStore.computeRestoreScrollY('comments', 210)).toBe(510);
+    expect(watchStore.computeRestoreScrollY('related', 210)).toBe(340);
+
+    // 2. Mounted VideoDetail: wide topFade ramp, readingAlphaSlot, external composer outside ScrollView,
+    //    and independent Thread branch with 160ms +20->0 / 0->-16 slide + 0.15->1 fade
+    harness = setupHarness(1280, 800);
+    // Use mock tweens (remove legacy __lim_motion stub without tween methods)
+    delete g.__lim_motion;
+
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((i) => intents.push(i));
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const watch = createWatchStore({ emitIntent: (i) => intents.push(i), overlay });
+    const discussion = createDiscussionStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+    const playerControls = createPlayerControlsStore();
+
+    const scrollNodes = new Map<number, NodeHandle>();
+    const stickyUpdates: number[] = [];
+    const rampUpdates: Array<{ from: number; to: number; start: number; end: number }> = [];
+    const ramps: Array<{
+      id: number;
+      slot: SlotHandle<'scalar'>;
+      from: number;
+      to: number;
+      start: number;
+      end: number;
+    }> = [];
+    const scrollToLog: number[] = [];
+    let nextBid = 1;
+    let measuredH = 140;
+    const origLayout = harness.mock.core.engine.layout.bind(harness.mock.core.engine);
+    (harness.mock.core.engine as { layout: typeof origLayout }).layout = (node) => ({
+      ...origLayout(node),
+      height: measuredH,
+    });
+    const origScroll = g.__lim_scroll!;
+    g.__lim_scroll = {
+      ...origScroll,
+      create(slot, cfg) {
+        const id = origScroll.create(slot, cfg);
+        if (cfg?.node) scrollNodes.set(id, cfg.node);
+        return id;
+      },
+      scrollTo(_id, off) {
+        scrollToLog.push(off[1]);
+      },
+      bindStickyTransform() {
+        return nextBid++;
+      },
+      updateStickyTransform(_id, _bid, threshold) {
+        stickyUpdates.push(threshold);
+      },
+      bindScrollRamp(id, slot, _source, from, to, start, end) {
+        const bid = nextBid++;
+        ramps.push({ id, slot, from, to, start, end });
+        harness!.mock.core.engine.setSlot(slot, from);
+        return bid;
+      },
+      updateScrollRamp(_id, _bid, from, to, start, end) {
+        rampUpdates.push({ from, to, start, end });
+      },
+      unbindDerived() {},
+    };
+
+    const base = sampleWatch();
+    const wideSafeAddr: WatchPageAddress = {
+      ...makeAddress(base, 1280, 800),
+      reduced: false,
+      safeInsets: { top: 24, right: 0, bottom: 16, left: 0 },
+    };
+    const addr = signal<WatchPageAddress>(wideSafeAddr);
+    let mountedRef: ReturnType<typeof mountVideoDetailPage> | null = null;
+    let readingAlphaHandle: SlotHandle<'scalar'> | null = null;
+
+    app = mountLimApp(
+      (scope) => {
+        const alphaSlot = createSlot(scope, SlotKind.Scalar, 1);
+        readingAlphaHandle = alphaSlot.handle;
+        mountedRef = mountVideoDetailPage(scope, {
+          address: addr,
+          dark: () => false,
+          reduced: () => false,
+          interactions: harness!.interactions,
+          readingAlphaSlot: alphaSlot.handle,
+          stores: { watch, discussion, playerControls, overlay },
+        });
+        return mountedRef.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    const walk = (n: NodeHandle): NodeHandle[] => {
+      const out: NodeHandle[] = [n];
+      for (const c of harness!.mock.core.engine.children(n)) out.push(...walk(c));
+      return out;
+    };
+    const isDescendant = (parent: NodeHandle, target: NodeHandle): boolean => {
+      for (const ch of harness!.mock.core.engine.children(parent)) {
+        if (ch === target || isDescendant(ch, target)) return true;
+      }
+      return false;
+    };
+
+    // readingAlphaSlot attached to reading wrapper outer layer
+    const alphaNode = walk(harness.root).find(
+      (n) => harness!.mock.getNodeVisual(n)?.layer?.opacity === readingAlphaHandle,
+    );
+    expect(alphaNode).toBeDefined();
+
+    // Wide topFade ramp registered (0 -> 1 over y: 0..16)
+    expect(ramps.some((r) => r.from === 0 && r.to === 1 && r.start === 0 && r.end === 16)).toBe(
+      true,
+    );
+
+    // CommentComposerTriggerBar ('发表评论') MUST live OUTSIDE the main ScrollView!
+    const mainScrollId = getPrimaryScrollId()!;
+    const mainScrollNode = scrollNodes.get(mainScrollId)!;
+    expect(mainScrollNode).toBeDefined();
+    let composerBtn: NodeHandle | undefined;
+    for (const [node, spec] of harness.a11yNodes.entries()) {
+      if (spec.label === '发表评论') {
+        composerBtn = node;
+        break;
+      }
+    }
+    expect(composerBtn).toBeDefined();
+    expect(isDescendant(mainScrollNode, composerBtn!)).toBe(false);
+
+    // Re-measuring WatchInfoHeader (140 -> 200) updates sticky & ramp thresholds dynamically
+    measuredH = 200;
+    syncObservedLayouts(1, true);
+    flushAll();
+    expect(stickyUpdates).toContain(200);
+    expect(rampUpdates).toContainEqual({ from: 16, to: 0, start: 180, end: 200 });
+
+    // Open Reply Thread Detail while unfolded -> independent thread branch slides in +20->0 over 160ms
+    const threadProj = sampleWatch({
+      discussion: sampleDiscussion({
+        thread: {
+          rootRpid: '9001',
+          root: sampleDiscussion().items[0]!,
+          items: [],
+          total: 1,
+          loading: false,
+          hasMore: false,
+          error: null,
+          highlightRpid: '',
+        },
+      }),
+    });
+    const threadAddr: WatchPageAddress = {
+      ...makeAddress(threadProj, 1280, 800),
+      reduced: false,
+      safeInsets: { top: 24, right: 0, bottom: 16, left: 0 },
+    };
+    addr(threadAddr);
+    mountedRef!.sync(threadAddr);
+    flushAll();
+
+    // Thread overlay mounted at zIndex: 4 with reply composer bar visible even when header was unfolded
+    const threadOverlayNode = walk(harness.root).find(
+      (n) => harness!.mock.getNodeVisual(n)?.zIndex === 4,
+    );
+    expect(threadOverlayNode).toBeDefined();
+    expect(harness.hasLabel('返回评论列表')).toBe(true);
+    expect(harness.hasLabel('回复楼主')).toBe(true);
+
+    // Complete 160ms enter tween -> thread settles to 'open', main reading WatchInfoHeader unmounts cleanly
+    stepMockTweens(0.17);
+    flushAll();
+    expect(harness.hasLabel('投币')).toBe(false);
+    expect(harness.hasLabel('回复楼主')).toBe(true);
+
+    // Close thread -> starts 160ms exit slide (0 -> -16dp), remounts main reading behind it, then unmounts thread
+    addr(wideSafeAddr);
+    mountedRef!.sync(wideSafeAddr);
+    flushAll();
+    expect(harness.hasLabel('投币')).toBe(true);
+    expect(walk(harness.root).some((n) => harness!.mock.getNodeVisual(n)?.zIndex === 4)).toBe(true);
+    stepMockTweens(0.17);
+    flushAll();
+    expect(walk(harness.root).some((n) => harness!.mock.getNodeVisual(n)?.zIndex === 4)).toBe(
+      false,
+    );
 
     app.unmount();
     app = null;

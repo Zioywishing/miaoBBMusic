@@ -14,13 +14,14 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use lim_rquickjs::lim_ui_core::NodeId;
-use lim_rquickjs::rquickjs::function::{Opt, This};
+use lim_rquickjs::rquickjs::function::{Opt, Rest, This};
 use lim_rquickjs::rquickjs::{Array, Ctx, Exception, Function, Object, Value};
 use lim_rquickjs::{BindingError, EngineHandle};
 use lim_scroll::{OverscrollBehavior, ScrollAxes, ScrollConfig, ScrollPhysics};
 pub use lim_scroll_store::{
-    ScrollBinding, ScrollChangeReason, ScrollStateEvent, ScrollStateSnapshot, ScrollStore,
-    ScrollStoreError,
+    DEFAULT_PULL_PROGRESS_DISTANCE, PullOverscrollConfig, ScrollAxis, ScrollBinding,
+    ScrollChangeReason, ScrollDerivedSource, ScrollStateEvent, ScrollStateSnapshot, ScrollStore,
+    ScrollStoreError, ScrollTransformSpec,
 };
 
 /// Backwards-compatible alias for [`ScrollStore`].
@@ -193,6 +194,193 @@ struct ParsedCreateConfig {
     node: Option<NodeId>,
     auto_bounds: bool,
     initial_offset: Option<[f32; 2]>,
+    pull: Option<(PullOverscrollConfig, bool)>,
+}
+
+fn parse_axis(val: &Value<'_>, field: &str) -> Result<ScrollAxis, String> {
+    let Some(s) = val.as_string() else {
+        return Err(format!(
+            "TypeMismatch: expected 'x' or 'y' for '{field}', got {:?}",
+            val.type_of()
+        ));
+    };
+    let name = s.to_string().map_err(|e| format!("JsError: {e}"))?;
+    match name.as_str() {
+        "x" | "horizontal" => Ok(ScrollAxis::X),
+        "y" | "vertical" => Ok(ScrollAxis::Y),
+        other => Err(format!(
+            "InvalidSpec: unsupported axis '{other}' for '{field}'; expected 'x' or 'y'"
+        )),
+    }
+}
+
+fn parse_derived_source(val: &Value<'_>, field: &str) -> Result<ScrollDerivedSource, String> {
+    let Some(s) = val.as_string() else {
+        return Err(format!(
+            "TypeMismatch: expected source string for '{field}', got {:?}",
+            val.type_of()
+        ));
+    };
+    let name = s.to_string().map_err(|e| format!("JsError: {e}"))?;
+    match name.as_str() {
+        "x" | "offsetX" => Ok(ScrollDerivedSource::OffsetX),
+        "y" | "offsetY" => Ok(ScrollDerivedSource::OffsetY),
+        "pullOffset" => Ok(ScrollDerivedSource::PullOffset),
+        "pullProgress" => Ok(ScrollDerivedSource::PullProgress),
+        other => Err(format!(
+            "InvalidSpec: unsupported derived source '{other}' for '{field}'"
+        )),
+    }
+}
+
+fn parse_transform_spec(val: &Value<'_>) -> Result<ScrollTransformSpec, String> {
+    let Some(obj) = val.as_object() else {
+        return Err(format!(
+            "TypeMismatch: expected transform spec object, got {:?}",
+            val.type_of()
+        ));
+    };
+    let kind_val: Value<'_> = obj.get("kind").map_err(|e| format!("JsError: {e}"))?;
+    let Some(kind_s) = kind_val.as_string() else {
+        return Err("TypeMismatch: transform spec requires string 'kind'".to_string());
+    };
+    let kind = kind_s.to_string().map_err(|e| format!("JsError: {e}"))?;
+    match kind.as_str() {
+        "sticky" => {
+            let axis_val: Value<'_> = obj.get("axis").map_err(|e| format!("JsError: {e}"))?;
+            let axis = parse_axis(&axis_val, "sticky.axis")?;
+            let threshold = get_req_f32(obj, "threshold")?;
+            Ok(ScrollTransformSpec::Sticky { axis, threshold })
+        }
+        "translate" => {
+            let src_val: Value<'_> = obj.get("source").map_err(|e| format!("JsError: {e}"))?;
+            let source = parse_derived_source(&src_val, "translate.source")?;
+            let axis_val: Value<'_> = obj.get("axis").map_err(|e| format!("JsError: {e}"))?;
+            let axis = parse_axis(&axis_val, "translate.axis")?;
+            let factor_val: Value<'_> = obj.get("factor").map_err(|e| format!("JsError: {e}"))?;
+            let factor = if factor_val.is_undefined() || factor_val.is_null() {
+                1.0
+            } else {
+                require_f32(&factor_val, "translate.factor")?
+            };
+            let offset_val: Value<'_> = obj.get("offset").map_err(|e| format!("JsError: {e}"))?;
+            let offset = if offset_val.is_undefined() || offset_val.is_null() {
+                0.0
+            } else {
+                require_f32(&offset_val, "translate.offset")?
+            };
+            Ok(ScrollTransformSpec::Translate {
+                source,
+                axis,
+                factor,
+                offset,
+            })
+        }
+        "scale" => {
+            let src_val: Value<'_> = obj.get("source").map_err(|e| format!("JsError: {e}"))?;
+            let source = parse_derived_source(&src_val, "scale.source")?;
+            let from = get_req_f32(obj, "from")?;
+            let to = get_req_f32(obj, "to")?;
+            let start = get_req_f32(obj, "start")?;
+            let end = get_req_f32(obj, "end")?;
+            let pivot_val: Value<'_> = obj.get("pivot").map_err(|e| format!("JsError: {e}"))?;
+            let pivot = if pivot_val.is_undefined() || pivot_val.is_null() {
+                [0.0, 0.0]
+            } else {
+                parse_vec2(&pivot_val, "scale.pivot")?
+            };
+            Ok(ScrollTransformSpec::Scale {
+                source,
+                from,
+                to,
+                start,
+                end,
+                pivot,
+            })
+        }
+        "rotate" => {
+            let src_val: Value<'_> = obj.get("source").map_err(|e| format!("JsError: {e}"))?;
+            let source = parse_derived_source(&src_val, "rotate.source")?;
+            let from_deg = get_req_f32(obj, "fromDeg")?;
+            let to_deg = get_req_f32(obj, "toDeg")?;
+            let start = get_req_f32(obj, "start")?;
+            let end = get_req_f32(obj, "end")?;
+            let pivot_val: Value<'_> = obj.get("pivot").map_err(|e| format!("JsError: {e}"))?;
+            let pivot = if pivot_val.is_undefined() || pivot_val.is_null() {
+                [0.0, 0.0]
+            } else {
+                parse_vec2(&pivot_val, "rotate.pivot")?
+            };
+            Ok(ScrollTransformSpec::Rotate {
+                source,
+                from_deg,
+                to_deg,
+                start,
+                end,
+                pivot,
+            })
+        }
+        other => Err(format!(
+            "InvalidSpec: unsupported scroll transform kind '{other}'"
+        )),
+    }
+}
+
+fn parse_pull_config(
+    engine: &EngineHandle,
+    val: &Value<'_>,
+) -> Result<Option<(PullOverscrollConfig, bool)>, String> {
+    if val.is_undefined() || val.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = val.as_object() else {
+        return Err(format!(
+            "TypeMismatch: expected pull config object, got {:?}",
+            val.type_of()
+        ));
+    };
+    let deadzone = get_req_f32(obj, "deadzone")?;
+    let trigger_distance = get_req_f32(obj, "triggerDistance")?;
+    let cancel_distance = get_req_f32(obj, "cancelDistance")?;
+    let resistance = get_req_f32(obj, "resistance")?;
+    let max_offset = get_req_f32(obj, "maxOffset")?;
+    let pd_val: Value<'_> = obj
+        .get("progressDistance")
+        .map_err(|e| format!("JsError: {e}"))?;
+    let progress_distance = if pd_val.is_undefined() || pd_val.is_null() {
+        DEFAULT_PULL_PROGRESS_DISTANCE
+    } else {
+        require_f32(&pd_val, "pull.progressDistance")?
+    };
+    let offset_val: Value<'_> = obj.get("offsetSlot").map_err(|e| format!("JsError: {e}"))?;
+    let progress_val: Value<'_> = obj
+        .get("progressSlot")
+        .map_err(|e| format!("JsError: {e}"))?;
+    let armed_val: Value<'_> = obj.get("armedSlot").map_err(|e| format!("JsError: {e}"))?;
+    let offset_slot = engine
+        .extract_slot_scalar(&offset_val)
+        .map_err(|e| e.to_string())?;
+    let progress_slot = engine
+        .extract_slot_scalar(&progress_val)
+        .map_err(|e| e.to_string())?;
+    let armed_slot = engine
+        .extract_slot_scalar(&armed_val)
+        .map_err(|e| e.to_string())?;
+    let enabled_val: Value<'_> = obj.get("enabled").map_err(|e| format!("JsError: {e}"))?;
+    let enabled = enabled_val.as_bool().unwrap_or(true);
+    let cfg = PullOverscrollConfig {
+        deadzone,
+        trigger_distance,
+        cancel_distance,
+        resistance,
+        max_offset,
+        progress_distance,
+        offset_slot,
+        progress_slot,
+        armed_slot,
+    };
+    cfg.validate().map_err(|e| e.to_string())?;
+    Ok(Some((cfg, enabled)))
 }
 
 fn parse_create_config(
@@ -205,6 +393,7 @@ fn parse_create_config(
             node: None,
             auto_bounds: false,
             initial_offset: None,
+            pull: None,
         });
     };
     if v.is_undefined() || v.is_null() {
@@ -213,6 +402,7 @@ fn parse_create_config(
             node: None,
             auto_bounds: false,
             initial_offset: None,
+            pull: None,
         });
     }
     let Some(obj) = v.as_object() else {
@@ -269,6 +459,9 @@ fn parse_create_config(
         Some(parse_vec2(&init_val, "initialOffset")?)
     };
 
+    let pull_val: Value<'_> = obj.get("pull").map_err(|e| format!("JsError: {e}"))?;
+    let pull = parse_pull_config(engine, &pull_val)?;
+
     Ok(ParsedCreateConfig {
         config: ScrollConfig {
             axes,
@@ -278,6 +471,7 @@ fn parse_create_config(
         node,
         auto_bounds,
         initial_offset,
+        pull,
     })
 }
 
@@ -305,6 +499,10 @@ pub fn scroll_event_to_js<'js>(
     obj.set("reason", event.reason.as_str())?;
     obj.set("active", event.active)?;
     obj.set("settled", event.settled)?;
+    obj.set("pullActive", event.pull_active)?;
+    obj.set("pullArmed", event.pull_armed)?;
+    obj.set("pullTriggered", event.pull_triggered)?;
+    obj.set("pullOffset", f64::from(event.pull_offset))?;
     Ok(obj)
 }
 
@@ -321,6 +519,10 @@ fn scroll_snapshot_to_js<'js>(
     obj.set("active", snap.active)?;
     obj.set("dragging", snap.dragging)?;
     obj.set("animating", snap.animating)?;
+    obj.set("pullActive", snap.pull_active)?;
+    obj.set("pullArmed", snap.pull_armed)?;
+    obj.set("pullOffset", f64::from(snap.pull_offset))?;
+    obj.set("pullEnabled", snap.pull_enabled)?;
     Ok(obj)
 }
 
@@ -374,6 +576,7 @@ pub fn install<'js>(
                         node,
                         auto_bounds,
                         initial_offset,
+                        pull,
                     } = parse_create_config(&eng, config_val.0).map_err(|m| throw_js(&ctx, m))?;
                     let res = to_js_binding(
                         &ctx,
@@ -384,9 +587,30 @@ pub fn install<'js>(
                                     return Ok(Err("ReentrantBorrow: ScrollStore".to_string()));
                                 }
                             };
-                            Ok(guard
-                                .create(e, slot, config, node, auto_bounds, initial_offset)
-                                .map_err(|err| err.to_string()))
+                            let id = match guard.create(
+                                e,
+                                slot,
+                                config,
+                                node,
+                                auto_bounds,
+                                initial_offset,
+                            ) {
+                                Ok(id) => id,
+                                Err(err) => return Ok(Err(err.to_string())),
+                            };
+                            if let Some((pull_cfg, pull_enabled)) = pull {
+                                if let Err(err) = guard.set_pull_config(id, e, Some(pull_cfg)) {
+                                    let _ = guard.destroy(id);
+                                    return Ok(Err(err.to_string()));
+                                }
+                                if !pull_enabled
+                                    && let Err(err) = guard.set_pull_enabled(id, e, false)
+                                {
+                                    let _ = guard.destroy(id);
+                                    return Ok(Err(err.to_string()));
+                                }
+                            }
+                            Ok(Ok(id))
                         }),
                     )?;
                     res.map_err(|m| throw_js(&ctx, m))
@@ -501,7 +725,7 @@ pub fn install<'js>(
 
     // animateTo(id, target, stiffness, damping)
     {
-        let eng = engine;
+        let eng = engine.clone();
         let st = Rc::clone(&store);
         ns.set(
             "animateTo",
@@ -680,6 +904,303 @@ pub fn install<'js>(
         )?;
     }
 
+    // setPullEnabled(id, enabled) -> void
+    {
+        let eng = engine.clone();
+        let st = Rc::clone(&store);
+        ns.set(
+            "setPullEnabled",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id_val: Value<'js>,
+                      enabled_val: Value<'js>|
+                      -> lim_rquickjs::rquickjs::Result<()> {
+                    let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
+                    let Some(enabled) = enabled_val.as_bool() else {
+                        return Err(throw_js(
+                            &ctx,
+                            format!(
+                                "TypeMismatch: expected boolean for 'enabled', got {:?}",
+                                enabled_val.type_of()
+                            ),
+                        ));
+                    };
+                    let res = to_js_binding(
+                        &ctx,
+                        eng.with_engine(|e| {
+                            let mut guard = match st.try_borrow_mut() {
+                                Ok(g) => g,
+                                Err(_) => {
+                                    return Ok(Err("ReentrantBorrow: ScrollStore".to_string()));
+                                }
+                            };
+                            Ok(guard
+                                .set_pull_enabled(id, e, enabled)
+                                .map_err(|err| err.to_string()))
+                        }),
+                    )?;
+                    res.map_err(|m| throw_js(&ctx, m))
+                },
+            )?,
+        )?;
+    }
+
+    // resetPull(id) -> void
+    {
+        let eng = engine.clone();
+        let st = Rc::clone(&store);
+        ns.set(
+            "resetPull",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id_val: Value<'js>| -> lim_rquickjs::rquickjs::Result<()> {
+                    let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
+                    let res = to_js_binding(
+                        &ctx,
+                        eng.with_engine(|e| {
+                            let mut guard = match st.try_borrow_mut() {
+                                Ok(g) => g,
+                                Err(_) => {
+                                    return Ok(Err("ReentrantBorrow: ScrollStore".to_string()));
+                                }
+                            };
+                            Ok(guard.reset_pull(id, e).map_err(|err| err.to_string()))
+                        }),
+                    )?;
+                    res.map_err(|m| throw_js(&ctx, m))
+                },
+            )?,
+        )?;
+    }
+
+    // bindStickyTransform(id, matrixSlot, axis, threshold) -> number
+    {
+        let eng = engine.clone();
+        let st = Rc::clone(&store);
+        ns.set(
+            "bindStickyTransform",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id_val: Value<'js>,
+                      slot_val: Value<'js>,
+                      axis_val: Value<'js>,
+                      threshold_val: Value<'js>|
+                      -> lim_rquickjs::rquickjs::Result<u32> {
+                    let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
+                    let slot = to_js_binding(&ctx, eng.extract_slot_matrix(&slot_val))?;
+                    let axis = parse_axis(&axis_val, "axis").map_err(|m| throw_js(&ctx, m))?;
+                    let threshold =
+                        require_f32(&threshold_val, "threshold").map_err(|m| throw_js(&ctx, m))?;
+                    let res = to_js_binding(
+                        &ctx,
+                        eng.with_engine(|e| {
+                            let mut guard = match st.try_borrow_mut() {
+                                Ok(g) => g,
+                                Err(_) => {
+                                    return Ok(Err("ReentrantBorrow: ScrollStore".to_string()));
+                                }
+                            };
+                            Ok(guard
+                                .bind_sticky_transform(id, e, slot, axis, threshold)
+                                .map_err(|err| err.to_string()))
+                        }),
+                    )?;
+                    res.map_err(|m| throw_js(&ctx, m))
+                },
+            )?,
+        )?;
+    }
+
+    // updateStickyTransform(id, bindingId, threshold) -> void
+    {
+        let eng = engine.clone();
+        let st = Rc::clone(&store);
+        ns.set(
+            "updateStickyTransform",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id_val: Value<'js>,
+                      bid_val: Value<'js>,
+                      threshold_val: Value<'js>|
+                      -> lim_rquickjs::rquickjs::Result<()> {
+                    let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
+                    let bid = parse_u32(&bid_val, "bindingId").map_err(|m| throw_js(&ctx, m))?;
+                    let threshold =
+                        require_f32(&threshold_val, "threshold").map_err(|m| throw_js(&ctx, m))?;
+                    let res = to_js_binding(
+                        &ctx,
+                        eng.with_engine(|e| {
+                            let mut guard = match st.try_borrow_mut() {
+                                Ok(g) => g,
+                                Err(_) => {
+                                    return Ok(Err("ReentrantBorrow: ScrollStore".to_string()));
+                                }
+                            };
+                            Ok(guard
+                                .update_sticky_transform(id, bid, e, threshold)
+                                .map_err(|err| err.to_string()))
+                        }),
+                    )?;
+                    res.map_err(|m| throw_js(&ctx, m))
+                },
+            )?,
+        )?;
+    }
+
+    // bindScrollRamp(id, scalarSlot, source, from, to, start, end) -> number
+    {
+        let eng = engine.clone();
+        let st = Rc::clone(&store);
+        ns.set(
+            "bindScrollRamp",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id_val: Value<'js>,
+                      slot_val: Value<'js>,
+                      source_val: Value<'js>,
+                      rest: Rest<Value<'js>>|
+                      -> lim_rquickjs::rquickjs::Result<u32> {
+                    if rest.0.len() < 4 {
+                        return Err(throw_js(
+                            &ctx,
+                            "InvalidSpec: bindScrollRamp requires (id, scalarSlot, source, from, to, start, end)",
+                        ));
+                    }
+                    let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
+                    let slot = to_js_binding(&ctx, eng.extract_slot_scalar(&slot_val))?;
+                    let source =
+                        parse_derived_source(&source_val, "source").map_err(|m| throw_js(&ctx, m))?;
+                    let from = require_f32(&rest.0[0], "from").map_err(|m| throw_js(&ctx, m))?;
+                    let to = require_f32(&rest.0[1], "to").map_err(|m| throw_js(&ctx, m))?;
+                    let start = require_f32(&rest.0[2], "start").map_err(|m| throw_js(&ctx, m))?;
+                    let end = require_f32(&rest.0[3], "end").map_err(|m| throw_js(&ctx, m))?;
+                    let res = to_js_binding(
+                        &ctx,
+                        eng.with_engine(|e| {
+                            let mut guard = match st.try_borrow_mut() {
+                                Ok(g) => g,
+                                Err(_) => {
+                                    return Ok(Err("ReentrantBorrow: ScrollStore".to_string()));
+                                }
+                            };
+                            Ok(guard
+                                .bind_scroll_ramp(id, e, slot, source, from, to, start, end)
+                                .map_err(|err| err.to_string()))
+                        }),
+                    )?;
+                    res.map_err(|m| throw_js(&ctx, m))
+                },
+            )?,
+        )?;
+    }
+
+    // updateScrollRamp(id, bindingId, from, to, start, end) -> void
+    {
+        let eng = engine.clone();
+        let st = Rc::clone(&store);
+        ns.set(
+            "updateScrollRamp",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id_val: Value<'js>,
+                      bid_val: Value<'js>,
+                      from_val: Value<'js>,
+                      to_val: Value<'js>,
+                      start_val: Value<'js>,
+                      end_val: Value<'js>|
+                      -> lim_rquickjs::rquickjs::Result<()> {
+                    let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
+                    let bid = parse_u32(&bid_val, "bindingId").map_err(|m| throw_js(&ctx, m))?;
+                    let from = require_f32(&from_val, "from").map_err(|m| throw_js(&ctx, m))?;
+                    let to = require_f32(&to_val, "to").map_err(|m| throw_js(&ctx, m))?;
+                    let start = require_f32(&start_val, "start").map_err(|m| throw_js(&ctx, m))?;
+                    let end = require_f32(&end_val, "end").map_err(|m| throw_js(&ctx, m))?;
+                    let res = to_js_binding(
+                        &ctx,
+                        eng.with_engine(|e| {
+                            let mut guard = match st.try_borrow_mut() {
+                                Ok(g) => g,
+                                Err(_) => {
+                                    return Ok(Err("ReentrantBorrow: ScrollStore".to_string()));
+                                }
+                            };
+                            Ok(guard
+                                .update_scroll_ramp(id, bid, e, from, to, start, end)
+                                .map_err(|err| err.to_string()))
+                        }),
+                    )?;
+                    res.map_err(|m| throw_js(&ctx, m))
+                },
+            )?,
+        )?;
+    }
+
+    // bindScrollTransform(id, matrixSlot, spec) -> number
+    {
+        let eng = engine;
+        let st = Rc::clone(&store);
+        ns.set(
+            "bindScrollTransform",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id_val: Value<'js>,
+                      slot_val: Value<'js>,
+                      spec_val: Value<'js>|
+                      -> lim_rquickjs::rquickjs::Result<u32> {
+                    let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
+                    let slot = to_js_binding(&ctx, eng.extract_slot_matrix(&slot_val))?;
+                    let spec = parse_transform_spec(&spec_val).map_err(|m| throw_js(&ctx, m))?;
+                    let res = to_js_binding(
+                        &ctx,
+                        eng.with_engine(|e| {
+                            let mut guard = match st.try_borrow_mut() {
+                                Ok(g) => g,
+                                Err(_) => {
+                                    return Ok(Err("ReentrantBorrow: ScrollStore".to_string()));
+                                }
+                            };
+                            Ok(guard
+                                .bind_scroll_transform(id, e, slot, spec)
+                                .map_err(|err| err.to_string()))
+                        }),
+                    )?;
+                    res.map_err(|m| throw_js(&ctx, m))
+                },
+            )?,
+        )?;
+    }
+
+    // unbindDerived(id, bindingId) -> void
+    {
+        let st = Rc::clone(&store);
+        ns.set(
+            "unbindDerived",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id_val: Value<'js>,
+                      bid_val: Value<'js>|
+                      -> lim_rquickjs::rquickjs::Result<()> {
+                    let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
+                    let bid = parse_u32(&bid_val, "bindingId").map_err(|m| throw_js(&ctx, m))?;
+                    let mut guard = st
+                        .try_borrow_mut()
+                        .map_err(|_| throw_js(&ctx, "ReentrantBorrow: ScrollStore"))?;
+                    guard
+                        .unbind_derived(id, bid)
+                        .map_err(|e| throw_js(&ctx, e.to_string()))?;
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+
     // destroy(id)
     {
         let st = store;
@@ -799,6 +1320,10 @@ mod tests {
             reason: ScrollChangeReason::Wheel,
             active: false,
             settled: true,
+            pull_active: false,
+            pull_armed: false,
+            pull_triggered: false,
+            pull_offset: 0.0,
         };
 
         {

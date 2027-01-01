@@ -1808,10 +1808,6 @@ impl App {
         } else if self.scene.ui_motions_active() {
             self.dirty = true;
         }
-        if let Some(message) = self.scene.glass_notice.take() {
-            self.scene.glass_warned = true;
-            self.notify(message);
-        }
         let motion_step = self
             .scene
             .script

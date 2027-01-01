@@ -47,6 +47,11 @@ import {
   type TabItem,
   type VirtualListController,
 } from '../../components';
+import {
+  CoverOverlayDecor,
+  resolveCoverHairlineBorder,
+  type CoverOverlayDecorSpec,
+} from '../../components/CoverOverlayDecor';
 import { FilterPills } from '../../components/Tabs';
 import type { CollectionProjection } from '../../contracts/collection';
 import type { FeedCardProjection } from '../../contracts/feed';
@@ -56,7 +61,7 @@ import type { PageInput } from '../../contracts/sections';
 import { resolveWindowSafeInsets, type WindowSafeInsets } from '../../contracts/window';
 import { ProfileHeaderCard } from '../../features/community/ProfileHeaderCard';
 import { measureAnchorBox } from '../../native/measureAnchor';
-import type { MediaCoverDecorSpec } from '../../native/mediaImage';
+import { bindCoverDecorSpec } from '../../native/mediaImage';
 import type { CollectionStore } from '../../stores/collection';
 import type { DomainStores } from '../../stores/domains';
 import {
@@ -426,12 +431,20 @@ function EpisodeRow(
   const numW = computed(() => (props.tiny() ? 22 : 28));
   const slotHeight = EPISODE_ROW_HEIGHT + 1;
 
-  const coverBorderColor = computed(() =>
-    props.palette().dark ? color4f('#ffffff', 20 / 255) : color4f('#0f172a', 20 / 255),
-  );
-  const coverDecor = computed<MediaCoverDecorSpec>(() => ({
+  const coverBorderColor = computed(() => resolveCoverHairlineBorder(props.palette()));
+  const coverDecorSpec = computed<CoverOverlayDecorSpec>(() => ({
     borderColor: coverBorderColor(),
   }));
+
+  bindCoverDecorSpec(
+    scope,
+    () => {
+      const ep = props.episode();
+      return [`collection:${ep.index}:${ep.mediaKey}`, ep.mediaKey, ep.coverAsset];
+    },
+    coverDecorSpec,
+    () => ({ width: coverW(), height: coverH(), radius: 10 }),
+  );
 
   const wrapperVisual = (): VisualSpec =>
     buildGroupedCardSliceVisual(
@@ -534,40 +547,37 @@ function EpisodeRow(
         {
           style: computed<TaffyStyle>(() => ({
             display: t.Display.Flex,
+            position: t.Position.Relative,
             flexShrink: 0,
             size: {
               width: t.Dimension.length(coverW()),
               height: t.Dimension.length(coverH()),
             },
           })),
-          visual: computed<VisualSpec>(() => ({
+          visual: fixed<VisualSpec>({
             shape: { kind: 'SelfRRect', radius: 10 },
+            clip: ClipScope.Children,
             hit: HitMode.IgnoreSubtree,
-            overlay: [
-              {
-                op: 'shape',
-                geometry: { kind: 'SelfRRect', radius: 10, inset: 0.5 },
-                paint: {
-                  style: 'Stroke',
-                  strokeWidth: 1,
-                  color: coverBorderColor(),
-                  antiAlias: true,
-                },
-              },
-            ],
-          })),
+          }),
         },
         Image(scope, {
           assetKey: () => props.episode().coverAsset,
           mediaKey: () => props.episode().mediaKey,
           mediaTitle: () => props.episode().title,
+          mediaInstanceKey: () => `collection:${props.episode().index}:${props.episode().mediaKey}`,
           role: fixed('cover'),
           width: coverW,
           height: coverH,
           radius: fixed(10),
           fit: fixed('cover'),
           backdrop: () => color4f(props.palette().soft),
-          coverDecor,
+        }),
+        CoverOverlayDecor(scope, {
+          width: coverW,
+          height: coverH,
+          radius: fixed(10),
+          spec: coverDecorSpec,
+          palette: props.palette,
         }),
       ),
       Column(

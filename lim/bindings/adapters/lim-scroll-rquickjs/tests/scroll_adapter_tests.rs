@@ -272,3 +272,183 @@ fn idle_auto_bounds_shrink_and_cancel_always_sync_slot_and_deferred_initial_offs
         })
         .expect("verify cancel slot sync");
 }
+
+#[test]
+fn scroll_adapter_derived_bindings_and_pull_overscroll_120hz_zero_js() {
+    let engine = EngineHandle::new(UiEngine::new());
+    let rt = LimJsRuntime::new(engine.clone()).expect("init LimJsRuntime");
+    let store = Rc::new(RefCell::new(ScrollAdapterStore::new()));
+
+    rt.with_ctx(|ctx| lim_scroll_rquickjs::install(&ctx, engine.clone(), Rc::clone(&store)))
+        .expect("install __lim_scroll");
+
+    let scroll_id: u32 = rt
+        .eval(
+            r#"
+            const { engine, taffy } = __lim_core;
+
+            const rootStyle = taffy.Style.default();
+            rootStyle.size.width = taffy.Dimension.length(400);
+            rootStyle.size.height = taffy.Dimension.length(600);
+            const root = engine.createViewport(1, { width: 400, height: 600 }, 1.0, rootStyle);
+
+            const scrollSlot = engine.createSlot('vec2', [0, 0]);
+            const stickySlot = engine.createSlot('matrix', [1, 0, 0, 0, 1, 0, 0, 0, 1]);
+            const radiusSlot = engine.createSlot('scalar', 16);
+            const pullOffsetSlot = engine.createSlot('scalar', 0);
+            const pullProgressSlot = engine.createSlot('scalar', 0);
+            const pullArmedSlot = engine.createSlot('scalar', 0);
+            const pullTranslateSlot = engine.createSlot('matrix', [1, 0, 0, 0, 1, 0, 0, 0, 1]);
+
+            const scroller = engine.createNode(1, rootStyle, {
+                clip: 'Children',
+                scroll: scrollSlot,
+            });
+            engine.appendChild(root, scroller);
+
+            const stickyBar = engine.createNode(1, {
+                size: { width: taffy.Dimension.length(400), height: taffy.Dimension.length(44) },
+            }, {
+                transform: stickySlot,
+                shape: { kind: 'SelfRRect', radii: [radiusSlot, radiusSlot, radiusSlot, radiusSlot, 0, 0, 0, 0] },
+                content: [{ op: 'shape', paint: { color: [1, 1, 1, 1] } }],
+            });
+            engine.appendChild(scroller, stickyBar);
+
+            const pullNode = engine.createNode(1, {
+                size: { width: taffy.Dimension.length(40), height: taffy.Dimension.length(40) },
+            }, {
+                transform: pullTranslateSlot,
+                content: [{ op: 'shape', paint: { color: [1, 1, 1, 1] } }],
+            });
+            engine.appendChild(root, pullNode);
+
+            const id = __lim_scroll.create(scrollSlot, {
+                axes: 'vertical',
+                node: scroller,
+                pull: {
+                    deadzone: 12,
+                    triggerDistance: 120,
+                    cancelDistance: 90,
+                    resistance: 0.45,
+                    maxOffset: 84,
+                    offsetSlot: pullOffsetSlot,
+                    progressSlot: pullProgressSlot,
+                    armedSlot: pullArmedSlot,
+                },
+            });
+            __lim_scroll.setBounds(id, [400, 600], [400, 2400]);
+            __lim_scroll.subscribe(id, 16);
+            __lim_scroll.drainEvents();
+
+            const stickyBid = __lim_scroll.bindStickyTransform(id, stickySlot, 'y', 160);
+            const rampBid = __lim_scroll.bindScrollRamp(id, radiusSlot, 'y', 16, 0, 140, 160);
+            const pullTxBid = __lim_scroll.bindScrollTransform(id, pullTranslateSlot, {
+                kind: 'translate',
+                source: 'pullOffset',
+                axis: 'y',
+            });
+
+            globalThis.__slots = {
+                stickySlot,
+                radiusSlot,
+                pullOffsetSlot,
+                pullProgressSlot,
+                pullArmedSlot,
+                pullTranslateSlot,
+                stickyBid,
+                rampBid,
+                pullTxBid,
+            };
+
+            id;
+            "#,
+        )
+        .expect("setup derived & pull");
+
+    let baseline = engine
+        .with_engine(|e| {
+            let prepared = e.prepare_frame(ViewportId(1))?;
+            prepared.commit_frame();
+            e.viewport_stats(ViewportId(1))
+        })
+        .expect("baseline frame");
+
+    // 1. Pull down in pure Rust across deadzone & trigger, verifying zero layout/recompile and edge-only events.
+    engine
+        .with_engine(|e| {
+            let mut st = store.borrow_mut();
+            st.begin_drag_with_edge(scroll_id, false).unwrap();
+            st.drag_by(scroll_id, e, [0.0, -32.0], 1.0 / 60.0).unwrap();
+            let ev1 = st.drain_events();
+            assert_eq!(ev1.len(), 1);
+            assert!(ev1[0].pull_active && !ev1[0].pull_armed);
+
+            // Mid-drag increments stay zero-event while updating slots & rendering with 0 recompile.
+            for _ in 0..4 {
+                st.drag_by(scroll_id, e, [0.0, -20.0], 1.0 / 60.0).unwrap();
+                let prepared = e.prepare_frame(ViewportId(1))?;
+                prepared.commit_frame();
+            }
+            assert!(st.drain_events().is_empty());
+
+            st.drag_by(scroll_id, e, [0.0, -20.0], 1.0 / 60.0).unwrap();
+            let ev2 = st.drain_events();
+            assert_eq!(ev2.len(), 1);
+            assert!(ev2[0].pull_armed);
+
+            st.end_drag(scroll_id).unwrap();
+            let ev3 = st.drain_events();
+            assert_eq!(ev3.len(), 1);
+            assert!(ev3[0].pull_triggered);
+
+            // Scroll to y = 260 via pure-Rust animate_to and verify derived sticky + ramp slots.
+            st.animate_to(scroll_id, e, [0.0, 260.0], 300.0, 28.0)
+                .unwrap();
+            for _ in 0..180 {
+                let active = st.step_all(e, 1.0 / 120.0).unwrap();
+                let prepared = e.prepare_frame(ViewportId(1))?;
+                prepared.commit_frame();
+                if !active {
+                    break;
+                }
+            }
+            Ok(())
+        })
+        .expect("run 120hz pull + derived scroll");
+
+    let after = engine
+        .with_engine(|e| e.viewport_stats(ViewportId(1)))
+        .expect("stats");
+    assert_eq!(after.total_layout_passes, baseline.total_layout_passes);
+    assert_eq!(after.total_plan_compiles, baseline.total_plan_compiles);
+
+    let check_json: String = rt
+        .eval(&format!(
+            r#"
+            (() => {{
+                const {{ engine }} = __lim_core;
+                const s = globalThis.__slots;
+                const sticky = engine.getSlot(s.stickySlot);
+                const radius = engine.getSlot(s.radiusSlot);
+                const pullOff = engine.getSlot(s.pullOffsetSlot);
+                __lim_scroll.setPullEnabled({scroll_id}, false);
+                __lim_scroll.resetPull({scroll_id});
+                __lim_scroll.unbindDerived({scroll_id}, s.stickyBid);
+                __lim_scroll.unbindDerived({scroll_id}, s.rampBid);
+                __lim_scroll.unbindDerived({scroll_id}, s.pullTxBid);
+                return JSON.stringify({{
+                    stickyTy: Math.round(sticky[5]),
+                    radius: Math.round(radius * 10) / 10,
+                    pullOffAfterReset: engine.getSlot(s.pullOffsetSlot),
+                    pullOffWasZeroAfterAnimate: pullOff === 0,
+                }});
+            }})();
+            "#
+        ))
+        .expect("check JS slots");
+    assert_eq!(
+        check_json,
+        r#"{"stickyTy":100,"radius":0,"pullOffAfterReset":0,"pullOffWasZeroAfterAnimate":true}"#
+    );
+}

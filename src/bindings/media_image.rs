@@ -27,7 +27,7 @@ use lim_ui_core::{
 use crate::{
     image_view::{ImageFade, ImageRole, ImageStage, ImageTier},
     images::Images,
-    scene::{CoverDecor, CoverDecorSpec, crop},
+    scene::crop,
 };
 
 const MAX_ASSETS: usize = 4096;
@@ -53,7 +53,6 @@ struct MediaImageBinding {
     media_key: String,
     media_title: String,
     media_instance_key: String,
-    cover_decor: Option<CoverDecorSpec>,
     radius: f32,
     role: ImageRole,
     fit_contain: bool,
@@ -105,14 +104,12 @@ struct BindOptions {
     media_key: String,
     media_title: String,
     media_instance_key: String,
-    cover_decor: Option<CoverDecorSpec>,
 }
 
 /// Owner-thread store of opaque media asset keys and Scope-managed reactive
 /// image slot bindings.
 #[derive(Default)]
 pub(crate) struct MediaImageStore {
-    fonts: RefCell<Option<sk::textlayout::FontCollection>>,
     url_to_key: HashMap<String, String>,
     key_to_url: HashMap<String, String>,
     asset_order: VecDeque<(String, u64)>,
@@ -135,17 +132,6 @@ impl MediaImageStore {
     #[must_use]
     pub(crate) fn new() -> Self {
         Self::default()
-    }
-
-    fn font_collection(&self) -> sk::textlayout::FontCollection {
-        if let Some(fonts) = self.fonts.borrow().as_ref() {
-            return fonts.clone();
-        }
-        let mut fonts = sk::textlayout::FontCollection::new();
-        fonts.set_default_font_manager(sk::FontMgr::new(), None);
-        crate::script::install_linux_sans_serif_alias_on(&mut fonts);
-        *self.fonts.borrow_mut() = Some(fonts.clone());
-        fonts
     }
 
     /// Begins a named projection lease scope (e.g. `"page"`, `"chrome"`, `"drawer"`).
@@ -406,7 +392,6 @@ impl MediaImageStore {
                 media_key: String::new(),
                 media_title: String::new(),
                 media_instance_key: String::new(),
-                cover_decor: None,
                 radius: 0.0,
                 role,
                 fit_contain: false,
@@ -984,10 +969,6 @@ impl MediaImageStore {
             .resolve_asset(&binding.asset_key)
             .unwrap_or_default()
             .to_owned();
-        let decor = binding.cover_decor.as_ref().map(|spec| {
-            let fonts = self.font_collection();
-            Rc::new(CoverDecor::from_spec(&fonts, spec))
-        });
         let instance_key = (!binding.media_instance_key.is_empty())
             .then(|| binding.media_instance_key.clone());
         let card = crate::model::Card {
@@ -1002,7 +983,6 @@ impl MediaImageStore {
         };
         Some((
             crate::scene::MediaHit {
-                decor,
                 anchor: crate::scene::CoverAnchor {
                     rect,
                     radius: binding.radius,
@@ -1011,6 +991,7 @@ impl MediaImageStore {
                 image,
                 card,
                 instance_key,
+                asset_key: binding.asset_key.clone(),
             },
             clipped,
         ))
@@ -1434,196 +1415,6 @@ fn parse_role(val: &Value<'_>) -> Result<ImageRole, String> {
     }
 }
 
-fn parse_hex_color(raw: &str) -> Option<sk::Color> {
-    let hex = raw.trim().strip_prefix('#')?;
-    match hex.len() {
-        6 => {
-            let v = u32::from_str_radix(hex, 16).ok()?;
-            Some(sk::Color::from_rgb(
-                ((v >> 16) & 0xff) as u8,
-                ((v >> 8) & 0xff) as u8,
-                (v & 0xff) as u8,
-            ))
-        }
-        8 => {
-            let v = u32::from_str_radix(hex, 16).ok()?;
-            Some(sk::Color::from_argb(
-                (v & 0xff) as u8,
-                ((v >> 24) & 0xff) as u8,
-                ((v >> 16) & 0xff) as u8,
-                ((v >> 8) & 0xff) as u8,
-            ))
-        }
-        _ => None,
-    }
-}
-
-fn parse_js_color(val: &Value<'_>) -> Option<sk::Color> {
-    if val.is_undefined() || val.is_null() {
-        return None;
-    }
-    if let Some(s) = val.as_string().and_then(|s| s.to_string().ok()) {
-        return parse_hex_color(&s);
-    }
-    if let Some(arr) = val.as_array()
-        && arr.len() == 4
-    {
-        let r: f64 = arr.get(0).ok()?;
-        let g: f64 = arr.get(1).ok()?;
-        let b: f64 = arr.get(2).ok()?;
-        let a: f64 = arr.get(3).ok()?;
-        if [r, g, b, a].iter().all(|v| v.is_finite()) {
-            return Some(sk::Color::from_argb(
-                (a.clamp(0.0, 1.0) * 255.0).round() as u8,
-                (r.clamp(0.0, 1.0) * 255.0).round() as u8,
-                (g.clamp(0.0, 1.0) * 255.0).round() as u8,
-                (b.clamp(0.0, 1.0) * 255.0).round() as u8,
-            ));
-        }
-    }
-    if let Some(obj) = val.as_object() {
-        let r: f64 = obj.get("r").ok()?;
-        let g: f64 = obj.get("g").ok()?;
-        let b: f64 = obj.get("b").ok()?;
-        let a: f64 = obj.get("a").unwrap_or(1.0);
-        if [r, g, b, a].iter().all(|v| v.is_finite()) {
-            return Some(sk::Color::from_argb(
-                (a.clamp(0.0, 1.0) * 255.0).round() as u8,
-                (r.clamp(0.0, 1.0) * 255.0).round() as u8,
-                (g.clamp(0.0, 1.0) * 255.0).round() as u8,
-                (b.clamp(0.0, 1.0) * 255.0).round() as u8,
-            ));
-        }
-    }
-    if let Some(n) = val
-        .as_int()
-        .map(|i| i as u32)
-        .or_else(|| val.as_float().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u32))
-    {
-        return Some(sk::Color::new(n));
-    }
-    None
-}
-
-fn parse_opt_decor_text(obj: &Object<'_>, keys: &[&str]) -> Option<String> {
-    for &key in keys {
-        if let Ok(val) = obj.get::<_, Value<'_>>(key)
-            && let Some(s) = val.as_string().and_then(|s| s.to_string().ok())
-        {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.chars().take(64).collect());
-            }
-        }
-    }
-    None
-}
-
-fn parse_opt_decor_f32(obj: &Object<'_>, keys: &[&str]) -> Option<f32> {
-    for &key in keys {
-        if let Ok(val) = obj.get::<_, Value<'_>>(key)
-            && let Some(n) = val.as_float().or_else(|| val.as_int().map(f64::from))
-            && n.is_finite()
-        {
-            return Some(n as f32);
-        }
-    }
-    None
-}
-
-fn parse_cover_decor(val: &Value<'_>) -> Result<Option<CoverDecorSpec>, String> {
-    if val.is_undefined() || val.is_null() {
-        return Ok(None);
-    }
-    if val.is_array() || val.is_function() {
-        return Err(format!(
-            "TypeMismatch: expected object for 'opts.coverDecor', got {:?}",
-            val.type_of()
-        ));
-    }
-    let Some(obj) = val.as_object() else {
-        return Err(format!(
-            "TypeMismatch: expected object for 'opts.coverDecor', got {:?}",
-            val.type_of()
-        ));
-    };
-    let mut spec = CoverDecorSpec::default();
-    spec.left_text = parse_opt_decor_text(&obj, &["leftText", "playCountText", "left"]);
-    if let Ok(v) = obj.get::<_, Value<'_>>("leftIcon") {
-        if let Some(b) = v.as_bool() {
-            spec.left_icon = b;
-        } else if let Some(icon_name) = v.as_string().and_then(|s| s.to_string().ok()) {
-            spec.left_icon = icon_name.trim() == "play";
-        }
-    }
-    spec.right_text = parse_opt_decor_text(&obj, &["rightText", "durationText", "right"]);
-    spec.top_left_text = parse_opt_decor_text(&obj, &["topLeftText", "badgeText", "topLeft"]);
-    if let Some(v) = parse_opt_decor_f32(&obj, &["badgeInset"]) {
-        spec.badge_inset = v.clamp(0.0, 32.0);
-    }
-    if let Some(v) = parse_opt_decor_f32(&obj, &["badgeRadius"]) {
-        spec.badge_radius = v.clamp(0.0, 32.0);
-    }
-    if let Some(v) = parse_opt_decor_f32(&obj, &["badgeFontSize"]) {
-        spec.badge_font_size = v.clamp(8.0, 24.0);
-    }
-    if let Ok(v) = obj.get::<_, Value<'_>>("badgeShade")
-        && let Some(c) = parse_js_color(&v)
-    {
-        spec.badge_shade = c;
-    }
-    if let Some(p) = parse_opt_decor_f32(&obj, &["progress"])
-        && p > 0.0
-    {
-        spec.progress = Some(p.clamp(0.0, 1.0));
-    }
-    for key in ["progressColor", "accentColor"] {
-        if let Ok(v) = obj.get::<_, Value<'_>>(key)
-            && let Some(c) = parse_js_color(&v)
-        {
-            spec.progress_color = c;
-            break;
-        }
-    }
-    for key in ["progressTrackColor", "progressTrack"] {
-        if let Ok(v) = obj.get::<_, Value<'_>>(key)
-            && let Some(c) = parse_js_color(&v)
-        {
-            spec.progress_track = Some(c);
-            break;
-        }
-    }
-    if let Some(v) = parse_opt_decor_f32(&obj, &["progressHeight"]) {
-        spec.progress_height = v.clamp(1.0, 16.0);
-    }
-    if let Some(v) = parse_opt_decor_f32(&obj, &["progressInsetX"]) {
-        spec.progress_inset_x = v.clamp(0.0, 32.0);
-    }
-    if let Some(v) = parse_opt_decor_f32(&obj, &["progressBottom"]) {
-        spec.progress_bottom = v.clamp(0.0, 32.0);
-    }
-    if let Some(v) = parse_opt_decor_f32(&obj, &["progressRadius"]) {
-        spec.progress_radius = v.clamp(0.0, 16.0);
-    }
-    for key in ["borderColor", "border"] {
-        if let Ok(v) = obj.get::<_, Value<'_>>(key)
-            && let Some(c) = parse_js_color(&v)
-        {
-            spec.border = c;
-            break;
-        }
-    }
-    for key in ["tintColor", "tint", "watchedTint"] {
-        if let Ok(v) = obj.get::<_, Value<'_>>(key)
-            && let Some(c) = parse_js_color(&v)
-        {
-            spec.tint = Some(c);
-            break;
-        }
-    }
-    Ok(Some(spec))
-}
-
 fn parse_bind_options(
     opts_val: Option<&Value<'_>>,
     default_contain: bool,
@@ -1634,7 +1425,6 @@ fn parse_bind_options(
         media_key: String::new(),
         media_title: String::new(),
         media_instance_key: String::new(),
-        cover_decor: None,
     };
     let Some(val) = opts_val else {
         return Ok(out);
@@ -1739,8 +1529,6 @@ fn parse_bind_options(
         }
         out.media_instance_key = trimmed.to_owned();
     }
-    let cd_val: Value<'_> = obj.get("coverDecor").map_err(|e| format!("JsError: {e}"))?;
-    out.cover_decor = parse_cover_decor(&cd_val)?;
     Ok(out)
 }
 
@@ -1836,7 +1624,6 @@ pub(crate) fn install<'js>(
                             media_key: opts.media_key,
                             media_title: opts.media_title,
                             media_instance_key: opts.media_instance_key,
-                            cover_decor: opts.cover_decor,
                             radius: opts.radius,
                             role,
                             fit_contain,
@@ -1890,7 +1677,6 @@ pub(crate) fn install<'js>(
                     binding.media_key = opts.media_key;
                     binding.media_title = opts.media_title;
                     binding.media_instance_key = opts.media_instance_key;
-                    binding.cover_decor = opts.cover_decor;
                     binding.radius = opts.radius;
 
                     let asset_changed = binding.asset_key != asset_key;
@@ -2077,7 +1863,6 @@ mod tests {
                 media_key: String::new(),
                 media_title: String::new(),
                 media_instance_key: String::new(),
-                cover_decor: None,
                 radius: 16.0,
                 role: ImageRole::Cover,
                 fit_contain: false,

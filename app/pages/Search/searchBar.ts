@@ -48,18 +48,49 @@ import {
   type TextInputInstance,
 } from '../../components';
 import type { GlassSurfaceDynamicInfo } from '../../components/GlassSurface';
+import {
+  SEARCH_MAGNIFIER_BAR_SIZE,
+  SEARCH_MAGNIFIER_DARK_INK,
+  SEARCH_MAGNIFIER_LIGHT_INK,
+  SearchMagnifier,
+} from '../../components/SearchMagnifier';
+import type { WindowChromeConfig } from '../../contracts/window';
 import { computeGlassSpaceMatrix, type GlassBackdropSlots } from '../../native/glass';
 import type { SearchDirectJumpView, SearchStore } from '../../stores/search';
+import {
+  SEARCH_BAR_BACK_OFFSET_X,
+  SEARCH_BAR_BACK_WIDTH,
+  SEARCH_BAR_FONT_SIZE,
+  SEARCH_BAR_IDLE_GAP,
+  SEARCH_BAR_IDLE_HEIGHT,
+  SEARCH_BAR_MAX_WIDTH,
+  SEARCH_BAR_RESULTS_HEIGHT,
+  SEARCH_PLACEHOLDER,
+} from '../../features/search/leavingSnapshot';
 import { HIT_TARGET_MIN, color4f, type ThemePalette } from '../../theme/tokens';
 
-export const SEARCH_BAR_MAX_WIDTH = 672;
-export const SEARCH_BAR_IDLE_HEIGHT = 52;
-export const SEARCH_BAR_RESULTS_HEIGHT = 48;
-export const SEARCH_BAR_IDLE_GAP = 12;
-export const SEARCH_BAR_BACK_WIDTH = 44;
-export const SEARCH_PLACEHOLDER = '搜索视频、UP 主或粘贴链接';
+export {
+  SEARCH_BAR_BACK_OFFSET_X,
+  SEARCH_BAR_BACK_WIDTH,
+  SEARCH_BAR_FONT_SIZE,
+  SEARCH_BAR_IDLE_GAP,
+  SEARCH_BAR_IDLE_HEIGHT,
+  SEARCH_BAR_MAX_WIDTH,
+  SEARCH_BAR_RESULTS_HEIGHT,
+  SEARCH_PLACEHOLDER,
+};
 export const SEARCH_SUGGESTIONS_MAX_HEIGHT = 234;
 export const SEARCH_SUGGESTIONS_MIN_HEIGHT = 58;
+
+/**
+ * Computes the resting glass pill input width aligned 1:1 with `src/projections/search.rs::search_bar_rect`
+ * across desktop, mobile, and ultra-narrow split-screen viewports.
+ */
+export function computeSearchBarPillWidth(barWidth: number, idle: boolean): number {
+  const bw = Number.isFinite(barWidth) && barWidth > 0 ? barWidth : 0;
+  const reserved = idle ? SEARCH_BAR_IDLE_HEIGHT + SEARCH_BAR_IDLE_GAP : SEARCH_BAR_BACK_WIDTH;
+  return Math.max(1, bw - reserved);
+}
 
 export interface SearchBarFlightSlots {
   readonly searchShift: SlotHandle<'matrix'>;
@@ -69,6 +100,8 @@ export interface SearchBarFlightSlots {
   readonly searchChromeAlpha: SlotHandle<'scalar'>;
   readonly pillTranslation: SlotHandle<'matrix'>;
   readonly pillShapeRect: SlotHandle<'vec4'>;
+  readonly iconScale?: SlotHandle<'matrix'> | undefined;
+  readonly toneAlpha?: SlotHandle<'scalar'> | undefined;
 }
 
 export interface SearchBarSectionProps {
@@ -76,7 +109,9 @@ export interface SearchBarSectionProps {
   readonly barWidth: Accessor<number>;
   readonly dark: Accessor<boolean>;
   readonly dpr: Accessor<number>;
-  readonly glassMode: Accessor<GlassSurfaceMode>;
+  readonly glassMode?: Accessor<GlassSurfaceMode> | undefined;
+  readonly chrome?: Accessor<WindowChromeConfig | null | undefined> | undefined;
+  readonly navLight?: Accessor<boolean> | undefined;
   readonly palette: Accessor<ThemePalette>;
   readonly interactions: InteractionRegistry;
   readonly reduced: Accessor<boolean>;
@@ -98,7 +133,8 @@ export interface SearchBarChromeLayerProps {
   readonly pillWidth: Accessor<number>;
   readonly dark: Accessor<boolean>;
   readonly dpr: Accessor<number>;
-  readonly glassMode: Accessor<GlassSurfaceMode>;
+  readonly glassMode?: Accessor<GlassSurfaceMode> | undefined;
+  readonly chrome?: Accessor<WindowChromeConfig | null | undefined> | undefined;
   readonly palette: Accessor<ThemePalette>;
   readonly interactions: InteractionRegistry;
   readonly reduced: Accessor<boolean>;
@@ -164,20 +200,15 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
   const t = taffy();
   const flightSlots = props.flightSlots;
   const externalChrome = props.renderChromeExternally === true;
+  const navLight: Accessor<boolean> = props.navLight ?? (() => !props.dark());
 
   const barHeight = computed(() =>
     props.store.idle() ? SEARCH_BAR_IDLE_HEIGHT : SEARCH_BAR_RESULTS_HEIGHT,
   );
-  const pillWidth = computed(() => {
-    const bw = props.barWidth();
-    if (props.store.idle()) {
-      return Math.max(80, bw - SEARCH_BAR_IDLE_HEIGHT - SEARCH_BAR_IDLE_GAP);
-    }
-    return Math.max(80, bw - SEARCH_BAR_BACK_WIDTH);
-  });
+  const pillWidth = computed(() => computeSearchBarPillWidth(props.barWidth(), props.store.idle()));
   const pillRadius = computed(() => barHeight() * 0.5);
   const pillEnvelopeWidth = computed(() =>
-    Math.max(pillWidth(), Math.max(80, props.barWidth() - SEARCH_BAR_BACK_WIDTH)),
+    Math.max(pillWidth(), computeSearchBarPillWidth(props.barWidth(), false)),
   );
   const pillEnvelopeHeight = computed(() => Math.max(barHeight(), 60));
 
@@ -208,6 +239,10 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
         interactions: props.interactions,
         pressInScroll: false,
         style: fixed({
+          position: t.Position.Relative,
+          inset: {
+            left: t.LengthPercentageAuto.length(SEARCH_BAR_BACK_OFFSET_X),
+          },
           size: {
             width: t.Dimension.length(SEARCH_BAR_BACK_WIDTH),
             height: t.Dimension.length(SEARCH_BAR_RESULTS_HEIGHT),
@@ -261,8 +296,9 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
     attach: pillFocusInteractive.attach,
   });
 
-  // Magnifying glass centered at `x + 26` (`16 + 20/2`), driven by `searchIconShift` so it
-  // translates smoothly without aspect stretching during morphs (`6d8dfca:src/ui.rs:1106-1114`).
+  // Unified vector `<SearchMagnifier>` centered at `x + 26` (`16 + 20/2`), driven by
+  // `searchIconShift`, `iconScale` (`25dp -> 20dp`), and `toneAlpha` (`0 -> 1`) so opening from
+  // NavigationBar has zero color jump and zero icon swap.
   const searchIconNode = LimNode(
     {
       style: fixed<TaffyStyle>({
@@ -271,8 +307,8 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
         justifyContent: t.JustifyContent.Center,
         flexShrink: 0,
         size: {
-          width: t.Dimension.length(20),
-          height: t.Dimension.length(20),
+          width: t.Dimension.length(SEARCH_MAGNIFIER_BAR_SIZE),
+          height: t.Dimension.length(SEARCH_MAGNIFIER_BAR_SIZE),
         },
       }),
       visual: fixed<VisualSpec>({
@@ -280,11 +316,21 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
         ...(flightSlots !== undefined ? { transform: flightSlots.searchIconShift } : {}),
       }),
     },
-    Icon(scope, {
-      name: fixed('search'),
-      size: fixed(20),
-      color: () => color4f(props.palette().ink),
-    }),
+    flightSlots?.toneAlpha !== undefined
+      ? SearchMagnifier(scope, {
+          size: fixed(SEARCH_MAGNIFIER_BAR_SIZE),
+          fromColor: () => (navLight() ? SEARCH_MAGNIFIER_LIGHT_INK : SEARCH_MAGNIFIER_DARK_INK),
+          toColor: () => color4f(props.palette().ink),
+          fromShadow: () => !navLight(),
+          toShadow: fixed(false),
+          toneAlphaSlot: flightSlots.toneAlpha,
+          ...(flightSlots.iconScale !== undefined ? { scaleSlot: flightSlots.iconScale } : {}),
+        })
+      : SearchMagnifier(scope, {
+          size: fixed(SEARCH_MAGNIFIER_BAR_SIZE),
+          color: () => color4f(props.palette().ink),
+          ...(flightSlots?.iconScale !== undefined ? { scaleSlot: flightSlots.iconScale } : {}),
+        }),
   );
 
   // Input + clear + submit group driven by `searchTextShift` + `searchChromeAlpha`
@@ -322,7 +368,7 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
       placeholder: fixed(SEARCH_PLACEHOLDER),
       variant: 'ghost',
       height: barHeight,
-      fontSize: fixed(15),
+      fontSize: fixed(SEARCH_BAR_FONT_SIZE),
       palette: props.palette,
       interactions: props.interactions,
       reduced: props.reduced,
@@ -340,11 +386,14 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
   const inputGlassPill = GlassSurface(
     scope,
     {
-      mode: props.glassMode,
+      ...(props.glassMode !== undefined ? { mode: props.glassMode } : {}),
+      ...(props.chrome !== undefined ? { chrome: props.chrome } : {}),
       width: pillWidth,
       height: barHeight,
       radius: pillRadius,
       light: () => !props.dark(),
+      dark: props.dark,
+      shadow: fixed('small'),
       dpr: props.dpr,
       ...(props.pillOrigin !== undefined ? { viewportOrigin: props.pillOrigin } : {}),
       ...(flightSlots !== undefined
@@ -352,6 +401,13 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
             dynamic: {
               translationSlot: flightSlots.pillTranslation,
               shapeRectSlot: flightSlots.pillShapeRect,
+              ...(flightSlots.toneAlpha !== undefined
+                ? {
+                    toneAlphaSlot: flightSlots.toneAlpha,
+                    fromLight: navLight,
+                    toLight: () => !props.dark(),
+                  }
+                : {}),
               envelopeWidth: pillEnvelopeWidth,
               envelopeHeight: pillEnvelopeHeight,
               onSlotsChange: props.onPillSlotsChange,
@@ -403,11 +459,14 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
       return GlassSurface(
         closeScope,
         {
-          mode: props.glassMode,
+          ...(props.glassMode !== undefined ? { mode: props.glassMode } : {}),
+          ...(props.chrome !== undefined ? { chrome: props.chrome } : {}),
           width: fixed(SEARCH_BAR_IDLE_HEIGHT),
           height: fixed(SEARCH_BAR_IDLE_HEIGHT),
           radius: fixed(SEARCH_BAR_IDLE_HEIGHT * 0.5),
           light: () => !props.dark(),
+          dark: props.dark,
+          shadow: fixed('small'),
           dpr: props.dpr,
           style: fixed({ flexShrink: 0 }),
         },
@@ -474,7 +533,7 @@ export function SearchBarChromeLayer(scope: Scope, props: SearchBarChromeLayerPr
           style: computed<TaffyStyle>(() => ({
             position: t.Position.Absolute,
             inset: {
-              left: t.LengthPercentageAuto.length(props.fieldX()),
+              left: t.LengthPercentageAuto.length(props.fieldX() + SEARCH_BAR_BACK_OFFSET_X),
               top: t.LengthPercentageAuto.length(props.barY()),
             },
             size: {
@@ -542,11 +601,14 @@ export function SearchBarChromeLayer(scope: Scope, props: SearchBarChromeLayerPr
       return GlassSurface(
         closeScope,
         {
-          mode: props.glassMode,
+          ...(props.glassMode !== undefined ? { mode: props.glassMode } : {}),
+          ...(props.chrome !== undefined ? { chrome: props.chrome } : {}),
           width: fixed(SEARCH_BAR_IDLE_HEIGHT),
           height: fixed(SEARCH_BAR_IDLE_HEIGHT),
           radius: fixed(SEARCH_BAR_IDLE_HEIGHT * 0.5),
           light: () => !props.dark(),
+          dark: props.dark,
+          shadow: fixed('small'),
           dpr: props.dpr,
           viewportOrigin: () => [btnX(), btnY()] as const,
           dynamic: {

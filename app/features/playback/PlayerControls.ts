@@ -95,7 +95,9 @@ export interface PlayerControlsProps {
   readonly windowWidth?: Accessor<number> | undefined;
   readonly localSafeArea?: Accessor<WindowSafeInsets> | undefined;
   readonly flightSlots?: PlayerControlsFlightSlots | undefined;
-  readonly onScrimHeightsChange?: ((top: number, bottom: number) => void) | undefined;
+  readonly onScrimHeightsChange?:
+    | ((top: number, bottom: number, baseBottom: number) => void)
+    | undefined;
   readonly onHeaderMetricsChange?: ((leftReserve: number, rightTools: number) => void) | undefined;
   readonly barsAlphaSlot: SlotHandle<SlotKind.Scalar>;
   readonly interactive: Accessor<boolean>;
@@ -933,9 +935,9 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
 
   watch(
     scope,
-    () => [topScrimHeight(), bottomScrimHeight()] as const,
-    ([topH, botH]) => {
-      props.onScrimHeightsChange?.(topH, botH);
+    () => [topScrimHeight(), bottomScrimHeight(), vodMetrics().baseBottom] as const,
+    ([topH, botH, baseBottom]) => {
+      props.onScrimHeightsChange?.(topH, botH, baseBottom);
     },
     { immediate: true, equals: shallowArrayEqual },
   );

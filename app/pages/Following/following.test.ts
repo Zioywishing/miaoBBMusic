@@ -34,8 +34,10 @@ import { resetMockTweens, type LimMotionGlobal } from '../../native/motion';
 import {
   clearPrimaryScrolls,
   clearScrollOffsetObservers,
+  dispatchScrollStateEvents,
   getPrimaryScrollId,
   type LimScrollGlobal,
+  type PullOverscrollConfig,
 } from '../../native/scroll';
 import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
 import { createFollowingStore } from '../../stores/following';
@@ -887,5 +889,166 @@ describe('FollowingView & mountFollowingPage', () => {
     expect(h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '刷新')).toHaveLength(
       0,
     );
+  });
+
+  test('W7-A: FollowingUpStrip renders left/right 20dp/24dp LinearGradient edge fade masks and Following wires native pull-to-refresh on Video & Dynamics feeds', () => {
+    const h = setupHarness(1280, 800);
+    activeHarness = h;
+    const intents: UiIntent[] = [];
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const store = createFollowingStore({
+      emitIntent: (i) => intents.push(i),
+      overlay,
+      queueVisible: () => true,
+    });
+
+    const pullConfigs: Array<{ id: number; pull?: PullOverscrollConfig | undefined }> = [];
+    const pullEnabledCalls: Array<{ id: number; enabled: boolean }> = [];
+    const rampBindings: Array<{ id: number; source: string; end: number }> = [];
+    const origScroll = g.__lim_scroll!;
+    g.__lim_scroll = {
+      ...origScroll,
+      create(slot, cfg) {
+        const id = origScroll.create(slot, cfg);
+        if (cfg?.pull !== undefined) {
+          pullConfigs.push({ id, pull: cfg.pull });
+        }
+        return id;
+      },
+      setPullEnabled(id, enabled) {
+        pullEnabledCalls.push({ id, enabled });
+      },
+      resetPull() {},
+      bindScrollRamp(id, _slot, source, _from, _to, _start, end) {
+        rampBindings.push({ id, source, end });
+        return rampBindings.length;
+      },
+      updateScrollRamp() {},
+      bindScrollTransform() {
+        return 1;
+      },
+      unbindDerived() {},
+    };
+
+    const widthSig = signal(1280);
+    store.sync(makeProjection({ feedType: 'video', loading: false }));
+
+    activeApp = mountLimApp(
+      (scope) =>
+        FollowingView(scope, {
+          width: widthSig,
+          height: () => 800,
+          viewportHeight: () => 800,
+          frame: () => makeFrame(widthSig(), 800),
+          dark: () => false,
+          reduced: () => true,
+          store,
+          interactions: h.interactions,
+        }),
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    const walk = (n: NodeHandle): NodeHandle[] => {
+      const out: NodeHandle[] = [n];
+      for (const c of h.mock.core.engine.children(n)) out.push(...walk(c));
+      return out;
+    };
+
+    // 1. Desktop UP strip has left (1 -> 0) and right (0 -> 1) 24dp LinearGradient edge fade masks
+    const findFadeMasks = () =>
+      walk(h.root).filter((n) => {
+        const op = h.mock.getNodeVisual(n)?.underlay?.[0];
+        return (
+          op?.op === 'shape' &&
+          typeof op.paint === 'object' &&
+          op.paint !== null &&
+          'gradient' in op.paint &&
+          op.paint.gradient?.kind === 'linear'
+        );
+      });
+    const desktopMasks = findFadeMasks();
+    expect(desktopMasks).toHaveLength(2);
+    for (const maskNode of desktopMasks) {
+      expect(
+        (h.mock.getNodeStyle(maskNode)?.size?.width as { readonly value?: number } | undefined)
+          ?.value,
+      ).toBe(24);
+    }
+    expect(rampBindings.some((r) => r.source === 'x' && r.end === 24)).toBe(true);
+
+    // Narrow (<= 600dp) shrinks UP strip edge fade masks to 20dp
+    widthSig(390);
+    flushAll();
+    for (const maskNode of findFadeMasks()) {
+      expect(
+        (h.mock.getNodeStyle(maskNode)?.size?.width as { readonly value?: number } | undefined)
+          ?.value,
+      ).toBe(20);
+    }
+
+    // 2. Video feed VirtualGrid registers native pull config, toggles pullEnabled with loading, and triggers refresh
+    expect(pullConfigs.length).toBeGreaterThanOrEqual(1);
+    const videoScrollId = getPrimaryScrollId()!;
+    expect(pullConfigs.some((c) => c.id === videoScrollId)).toBe(true);
+
+    store.sync(makeProjection({ feedType: 'video', loading: true }));
+    flushAll();
+    expect(pullEnabledCalls).toContainEqual({ id: videoScrollId, enabled: false });
+
+    store.sync(makeProjection({ feedType: 'video', loading: false }));
+    flushAll();
+    expect(pullEnabledCalls).toContainEqual({ id: videoScrollId, enabled: true });
+
+    intents.length = 0;
+    dispatchScrollStateEvents([
+      {
+        id: videoScrollId,
+        offset: [0, 0],
+        targetOffset: [0, 0],
+        viewport: [390, 600],
+        content: [390, 1200],
+        maxOffset: [0, 600],
+        reason: 'drag',
+        active: false,
+        settled: true,
+        pullActive: false,
+        pullArmed: false,
+        pullTriggered: true,
+        pullOffset: 54,
+      },
+    ]);
+    flushAll();
+    expect(intents).toEqual([{ kind: 'followingAction', op: 'refresh' }]);
+
+    // 3. Dynamics feed VirtualList also registers native pull and triggers refresh
+    store.sync(
+      makeProjection({ feedType: 'all', videos: [], dynamics: [makeDynamic()], loading: false }),
+    );
+    flushAll();
+    const dynScrollId = getPrimaryScrollId()!;
+    expect(dynScrollId).not.toBe(videoScrollId);
+    expect(pullConfigs.some((c) => c.id === dynScrollId)).toBe(true);
+
+    intents.length = 0;
+    dispatchScrollStateEvents([
+      {
+        id: dynScrollId,
+        offset: [0, 0],
+        targetOffset: [0, 0],
+        viewport: [390, 600],
+        content: [390, 1200],
+        maxOffset: [0, 600],
+        reason: 'drag',
+        active: false,
+        settled: true,
+        pullActive: false,
+        pullArmed: false,
+        pullTriggered: true,
+        pullOffset: 54,
+      },
+    ]);
+    flushAll();
+    expect(intents).toEqual([{ kind: 'followingAction', op: 'refresh' }]);
   });
 });

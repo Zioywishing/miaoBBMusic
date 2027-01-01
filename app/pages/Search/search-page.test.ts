@@ -105,7 +105,10 @@ import {
   estimateSearchPgcRowHeight,
   estimateSearchUserRowHeight,
 } from './resultCards';
+import { SEARCH_MAGNIFIER_SVG } from '../../components/SearchMagnifier';
 import {
+  SEARCH_BAR_BACK_OFFSET_X,
+  SEARCH_BAR_FONT_SIZE,
   SEARCH_BAR_IDLE_HEIGHT,
   SEARCH_BAR_MAX_WIDTH,
   SEARCH_BAR_RESULTS_HEIGHT,
@@ -115,6 +118,7 @@ import {
   SEARCH_HOT_HEADING,
   SEARCH_PLACEHOLDER,
   SearchView,
+  computeSearchBarPillWidth,
   mountSearchPage,
   type SearchPageAddress,
 } from './view';
@@ -344,6 +348,7 @@ interface TestHarness {
   findA11yNodes(predicate: (spec: LimA11yNodeSpec) => boolean): NodeHandle[];
   walkSubtree(node: NodeHandle): NodeHandle[];
   collectTexts(node?: NodeHandle): string[];
+  findDrawTextFontSize(text: string, node?: NodeHandle): number | undefined;
   assertZeroLeaks(): void;
   cleanup(): void;
 }
@@ -621,6 +626,24 @@ function setupHarness(width = 390, height = 844): TestHarness {
     return matches;
   }
 
+  function findDrawTextFontSize(targetText: string, node: NodeHandle = root): number | undefined {
+    for (const h of walkSubtree(node)) {
+      const visual = mock.getNodeVisual(h);
+      if (!visual?.content) continue;
+      for (const op of visual.content) {
+        if (op.op !== 'picture') continue;
+        const cmds = pictureCommands.get(op.handle as PictureHandle);
+        if (!cmds) continue;
+        for (const cmd of cmds) {
+          if (cmd.op === 'drawText' && cmd.text === targetText) {
+            return cmd.fontSize;
+          }
+        }
+      }
+    }
+    return undefined;
+  }
+
   function collectTexts(node: NodeHandle = root): string[] {
     const texts: string[] = [];
     for (const h of walkSubtree(node)) {
@@ -714,6 +737,7 @@ function setupHarness(width = 390, height = 844): TestHarness {
     findA11yNodes,
     walkSubtree,
     collectTexts,
+    findDrawTextFontSize,
     assertZeroLeaks,
     cleanup,
   };
@@ -1340,7 +1364,13 @@ describe('SearchView idle state, TextInput & IME avoidance', () => {
     // Liquid glass effects compiled for search pill + circular close button
     expect(h.activeLiquidEffects.size).toBeGreaterThanOrEqual(2);
 
-    // Search bar idle height = 52dp, centered max width <= 672dp
+    // Search bar idle height = 52dp, centered max width <= 640dp (0.4.0 baseline)
+    expect(SEARCH_BAR_MAX_WIDTH).toBe(640);
+    expect(SEARCH_BAR_FONT_SIZE).toBe(16);
+    expect(SEARCH_BAR_BACK_OFFSET_X).toBe(-6);
+    expect(computeSearchBarPillWidth(120, true)).toBe(56);
+    expect(computeSearchBarPillWidth(120, false)).toBe(76);
+    expect(computeSearchBarPillWidth(40, true)).toBe(1);
     const barWrapper = h.mock.core.engine.children(pageRoot)[0]!;
     const barWrapperStyle = h.mock.getNodeStyle(barWrapper) as TaffyStyle;
     const expectedIdlePad = 24 + computeSearchIdlePadding(768, 24);
@@ -1905,9 +1935,12 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
     );
     flushAll();
 
-    // Results root paints opaque light theme canvas bg
+    // Results canvas backdrop paints light theme canvas bg on opacity-animated backdrop child
+    // (root itself stays transparent so Idle -> Results leaving_search_bg fades smoothly behind pill).
     const pageRoot = h.mock.core.engine.children(h.root)[0]!;
-    const lightUnderlay = h.mock.getNodeVisual(pageRoot)?.underlay;
+    expect(h.mock.getNodeVisual(pageRoot)?.underlay).toBeUndefined();
+    const bgChild = h.mock.core.engine.children(pageRoot)[0]!;
+    const lightUnderlay = h.mock.getNodeVisual(bgChild)?.underlay;
     expect(lightUnderlay).toBeDefined();
     expect(lightUnderlay?.[0]?.op === 'shape' && lightUnderlay[0].paint).toMatchObject({
       color: color4f(LIGHT_PALETTE.bg),
@@ -1916,13 +1949,13 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
     // Dark theme switch updates canvas bg to DARK_PALETTE.bg
     dark(true);
     flushAll();
-    const darkUnderlay = h.mock.getNodeVisual(pageRoot)?.underlay;
+    const darkUnderlay = h.mock.getNodeVisual(bgChild)?.underlay;
     expect(darkUnderlay?.[0]?.op === 'shape' && darkUnderlay[0].paint).toMatchObject({
       color: color4f(DARK_PALETTE.bg),
     });
 
-    // Results search bar has height 48dp and back button -> cancel
-    const barWrapper = h.mock.core.engine.children(pageRoot)[0]!;
+    // Results search bar has height 48dp and back button -> cancel (child 0 is the backdrop node)
+    const barWrapper = h.mock.core.engine.children(pageRoot)[1]!;
     const barRow = h.mock.core.engine.children(barWrapper)[0]!;
     expect(dimLength((h.mock.getNodeStyle(barRow) as TaffyStyle).size?.height)).toBe(
       SEARCH_BAR_RESULTS_HEIGHT,
@@ -3331,6 +3364,311 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     expect(h.mock.core.engine.getSlot(resultsVisual!.transform as SlotHandle<'matrix'>)).toEqual(
       midFlight,
     );
+
+    activeApp.unmount();
+    activeApp = null;
+    h.assertZeroLeaks();
+  });
+
+  test('P0-09 & P1-02: SearchView uses 640dp/16dp/-6dp back offset, unified SearchMagnifier, iconScale/toneAlpha slots, and SearchTransitionOverlay separates Idle vs Results exit cleanly', () => {
+    const h = setupHarness(1024, 768);
+    activeHarness = h;
+
+    const boundFlights = new Map<
+      number,
+      { slots: SearchGlassFlightSlots; spec: SearchGlassFlightSpec }
+    >();
+    let nextId = 1;
+    g.__lim_glass_motion = {
+      bindLens: () => ({ id: 999 }),
+      updateLens: () => true,
+      unbindLens: () => true,
+      bindSearchFlight(slots, spec) {
+        const id = nextId++;
+        boundFlights.set(id, { slots, spec });
+        return { id };
+      },
+      updateSearchFlight(id, spec) {
+        const rec = boundFlights.get(id);
+        if (!rec) return false;
+        rec.spec = spec;
+        return true;
+      },
+      unbindSearchFlight(id) {
+        return boundFlights.delete(id);
+      },
+    };
+
+    // 1) Active SearchView in Results mode verifies 640dp width, 16dp input font, -6dp back offset,
+    //    unified SearchMagnifier path, and iconScale/toneAlpha/navLight flight slot wiring.
+    const store = createSearchStore(
+      makeProjection({
+        query: '鬼畜',
+        draft: '鬼畜',
+        activeTab: 'video',
+        videos: makeVideos(2),
+        total: 2,
+      }),
+      (intent) => h.intents.push(intent),
+    );
+    const frame = makeFrame(1024, 768, 24);
+    const chromeStore = createChromeStore({
+      width: 390,
+      height: 844,
+      dpr: 2,
+      safeTop: 44,
+      safeRight: 0,
+      safeBottom: 16,
+      safeLeft: 0,
+      dark: false,
+      reduced: false,
+      gpu: true,
+      glassMode: 'liquid',
+      route: 'home',
+      fromRoute: null,
+      fullscreen: false,
+      unread: 0,
+      pageScrollable: true,
+      mini: null,
+      nowMs: 0,
+    });
+    // Phone scrollable home has dark glass navLight=false; opening search passes navLight=false, searchLight=true!
+    expect(chromeStore.navLight()).toBe(false);
+
+    const addrSig = signal<SearchPageAddress>({
+      route: 'search',
+      w: 1024,
+      h: 768,
+      viewportHeight: 768,
+      dpr: 2,
+      top: 24,
+      bottom: 24,
+      mini: 0,
+      safeLeft: 0,
+      safeRight: 0,
+      safeInsets: { top: 24, right: 0, bottom: 0, left: 0 },
+      chrome: { glassMode: 'liquid', gpu: true },
+      params: { query: '鬼畜' },
+      settings: null,
+      systemDark: false,
+      fullscreen: false,
+      reduced: false,
+      loading: false,
+      coarse: false,
+      failed: false,
+      generation: 'g-p09',
+      snapshot: {
+        frame,
+        searchData: makeProjection({
+          query: '鬼畜',
+          draft: '鬼畜',
+          activeTab: 'video',
+          videos: makeVideos(2),
+          total: 2,
+        }),
+        empty: false,
+        hasGrid: true,
+        next: false,
+        pending: false,
+        authenticated: true,
+        userId: '1',
+      },
+    });
+
+    activeApp = mountLimApp(
+      (scope) =>
+        mountSearchPage(scope, {
+          address: addrSig,
+          dark: signal(false),
+          reduced: signal(false),
+          interactions: h.interactions,
+          stores: { search: store, chrome: chromeStore },
+        }).node,
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    const activeFlight = boundFlights.get(1)!;
+    expect(activeFlight.spec.role).toBe('active');
+    expect(activeFlight.spec.navLight).toBe(false);
+    expect(activeFlight.spec.searchLight).toBe(true);
+    expect(activeFlight.spec.iconBaseSize).toBe(20);
+    expect(activeFlight.slots.iconScale).toBeDefined();
+    expect(activeFlight.slots.toneAlpha).toBeDefined();
+
+    // Expected 640dp centered bar on 976dp content frame -> fieldX = 24 + (976 - 640) / 2 = 192.
+    const expectedFieldX = frame.x + (frame.width - 640) * 0.5;
+    expect(activeFlight.spec.destRect[0]).toBeCloseTo(expectedFieldX + 44, 2);
+    expect(activeFlight.spec.destRect[2]).toBeCloseTo(640 - 44, 2);
+
+    // Results back button wrapper sits at `fieldX - 6` (`SEARCH_BAR_BACK_OFFSET_X`).
+    const backBtn = h.findA11yNodes((s) => s.label === '返回')[0]!;
+    const backWrapper = h.mock.core.engine.parent(backBtn)!;
+    expect(lpLength(h.mock.getNodeStyle(backWrapper)?.inset?.left)).toBeCloseTo(
+      expectedFieldX - 6,
+      2,
+    );
+
+    // Input text uses 16dp font size.
+    expect(h.findDrawTextFontSize('鬼畜')).toBe(16);
+
+    // Unified SearchMagnifier SVG path is mounted inside SearchBarSection.
+    const allSearchNodes = h.walkSubtree(h.root);
+    expect(
+      allSearchNodes.some((n) =>
+        (h.mock.getNodeVisual(n)?.content ?? []).some(
+          (op) =>
+            op.op === 'shape' &&
+            op.geometry !== undefined &&
+            op.geometry !== null &&
+            op.geometry.kind === 'Path' &&
+            'svg' in op.geometry &&
+            op.geometry.svg === SEARCH_MAGNIFIER_SVG,
+        ),
+      ),
+    ).toBe(true);
+
+    activeApp.unmount();
+    activeApp = null;
+    h.assertZeroLeaks();
+
+    // 2) SearchTransitionOverlay: Idle close retains 16dp placeholder, right × glass button + shadow,
+    //    leavingDiscovery snapshot, and zero left back button; Results close retains left ← back at -6dp
+    //    and NEVER renders right × glass button!
+    boundFlights.clear();
+    nextId = 1;
+    chromeStore.sync({
+      width: 390,
+      height: 844,
+      dpr: 2,
+      safeTop: 44,
+      safeRight: 0,
+      safeBottom: 16,
+      safeLeft: 0,
+      dark: false,
+      reduced: false,
+      gpu: true,
+      glassMode: 'liquid',
+      route: 'home',
+      fromRoute: 'search',
+      fullscreen: false,
+      unread: 0,
+      pageScrollable: true,
+      mini: null,
+      returningSearch: {
+        active: true,
+        mode: 'idle',
+        rect: [314, 748, 60, 60],
+        leavingRect: [16, 200, 294, 52],
+        light: false,
+        query: '',
+        draft: '',
+        placeholder: SEARCH_PLACEHOLDER,
+        leavingDiscovery: {
+          history: ['离场历史项'],
+          hot: [{ rank: 1, keyword: '离场热搜一', showName: '离场热搜一' }],
+        },
+      },
+      nowMs: 16,
+    });
+
+    let navHandle!: ReturnType<typeof NavigationBar>;
+    activeApp = mountLimApp(
+      (scope) => {
+        navHandle = NavigationBar(scope, {
+          store: chromeStore,
+          interactions: h.interactions,
+        });
+        const overlay = SearchTransitionOverlay(scope, {
+          store: chromeStore,
+          navSearchHideSlot: navHandle.searchShiftSlot,
+          interactions: h.interactions,
+        });
+        return [navHandle.node, overlay.node];
+      },
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    const retFlight = boundFlights.get(1)!;
+    expect(retFlight.spec.role).toBe('returning');
+    expect(retFlight.spec.navLight).toBe(false);
+    expect(retFlight.spec.searchLight).toBe(true);
+    expect(retFlight.spec.iconBaseSize).toBe(25);
+    expect(retFlight.slots.iconScale).toBeDefined();
+    expect(retFlight.slots.toneAlpha).toBeDefined();
+
+    // Idle exit displays 16dp placeholder + leaving history & hot discovery snapshot!
+    const idleTexts = h.collectTexts();
+    expect(idleTexts).toContain(SEARCH_PLACEHOLDER);
+    expect(idleTexts).toContain('离场历史项');
+    expect(idleTexts).toContain('离场热搜一');
+    expect(h.findDrawTextFontSize(SEARCH_PLACEHOLDER)).toBe(16);
+
+    // Idle exit has right × glass button at x = 16 + 294 + 12 = 322, NO left ← back button at x = 16 - 50!
+    const overlayRoot = h.mock.core.engine.children(h.root)[1]!;
+    const idleNodes = h.walkSubtree(overlayRoot);
+    expect(
+      idleNodes.some((n) => lpLength(h.mock.getNodeStyle(n)?.inset?.left) === 16 + 294 + 12),
+    ).toBe(true);
+    expect(idleNodes.some((n) => lpLength(h.mock.getNodeStyle(n)?.inset?.left) === 16 - 50)).toBe(
+      false,
+    );
+
+    // Switch returningSearch to Results mode: renders left ← back at lr.x - 50 (-6dp offset),
+    // real 16dp query, leavingResultsSummary, and NEVER renders right × button at lr.x + lr.w + 12!
+    chromeStore.sync({
+      width: 390,
+      height: 844,
+      dpr: 2,
+      safeTop: 44,
+      safeRight: 0,
+      safeBottom: 16,
+      safeLeft: 0,
+      dark: false,
+      reduced: false,
+      gpu: true,
+      glassMode: 'liquid',
+      route: 'home',
+      fromRoute: 'search',
+      fullscreen: false,
+      unread: 0,
+      pageScrollable: true,
+      mini: null,
+      returningSearch: {
+        active: true,
+        mode: 'results',
+        rect: [314, 748, 60, 60],
+        leavingRect: [60, 60, 314, 48],
+        light: false,
+        query: '结果离场词',
+        leavingResultsSummary: {
+          activeTab: 'video',
+          tabs: [
+            { id: 'video', label: '视频', active: true },
+            { id: 'user', label: 'UP 主', active: false },
+          ],
+          statusText: '42 个结果',
+        },
+      },
+      nowMs: 32,
+    });
+    flushAll();
+
+    const resultsTexts = h.collectTexts();
+    expect(resultsTexts).toContain('结果离场词');
+    expect(resultsTexts).toContain('42 个结果');
+    expect(resultsTexts).not.toContain('离场历史项');
+
+    const resultsNodes = h.walkSubtree(overlayRoot);
+    // Left ← back button at leavingRect.x - 44 - 6 = 10dp!
+    expect(resultsNodes.some((n) => lpLength(h.mock.getNodeStyle(n)?.inset?.left) === 10)).toBe(
+      true,
+    );
+    // Right × close button MUST NOT exist in Results exit!
+    expect(
+      resultsNodes.some((n) => lpLength(h.mock.getNodeStyle(n)?.inset?.left) === 60 + 314 + 12),
+    ).toBe(false);
 
     activeApp.unmount();
     activeApp = null;

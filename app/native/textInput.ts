@@ -17,6 +17,8 @@ export interface TextInputHostFocusOptions {
   readonly multiline: boolean;
   readonly search: boolean;
   readonly suppressSoftKeyboard?: boolean | undefined;
+  readonly richEmotes?: boolean | undefined;
+  readonly sending?: boolean | undefined;
   readonly placeholder: string;
   readonly fontSize: number;
   readonly inkArgb: number;

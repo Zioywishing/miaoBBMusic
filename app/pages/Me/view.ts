@@ -373,7 +373,7 @@ export function MeView(scope: Scope, props: MeViewProps): LimChild {
                           ? Math.min(Math.max(0, cur.positionMs), cur.durationMs) / cur.durationMs
                           : null;
                       },
-                      progressTrackColor: fixed(color4f('#ffffff', 0.34)),
+                      progressTrackColor: fixed(color4f('#ffffff', 110 / 255)),
                       palette,
                       interactions: props.interactions,
                       reduced: props.reduced,

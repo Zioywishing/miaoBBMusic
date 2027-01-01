@@ -145,6 +145,17 @@ export interface LayoutRect {
 export type RectInput = Rect | LayoutRect | RectTuple;
 
 export type RRectRadii = readonly [number, number, number, number, number, number, number, number];
+export type ScalarOrSlot = number | SlotHandle<'scalar'>;
+export type SelfRRectRadii = readonly [
+  ScalarOrSlot,
+  ScalarOrSlot,
+  ScalarOrSlot,
+  ScalarOrSlot,
+  ScalarOrSlot,
+  ScalarOrSlot,
+  ScalarOrSlot,
+  ScalarOrSlot,
+];
 
 export interface UniformRRect {
   rect: RectInput;
@@ -162,15 +173,15 @@ export interface ComplexRRect {
 export type RRect = UniformRRect | ComplexRRect;
 
 export interface UniformSelfRRect {
-  rx?: number | undefined;
-  ry?: number | undefined;
-  radius?: number | undefined;
+  rx?: ScalarOrSlot | undefined;
+  ry?: ScalarOrSlot | undefined;
+  radius?: ScalarOrSlot | undefined;
   inset?: number | undefined;
 }
 
 export interface ComplexSelfRRect {
   /** Corner radii in Skia order: `[tlx, tly, trx, try, brx, bry, blx, bly]`. */
-  radii: RRectRadii;
+  radii: SelfRRectRadii;
   inset?: number | undefined;
 }
 

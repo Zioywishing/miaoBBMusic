@@ -4,13 +4,14 @@
  * atomic `[emote]` deletion.
  */
 
-import { HitMode, taffy, type TaffyStyle, type VisualSpec } from '@lim/ui-core';
+import { HitMode, SlotKind, skia, taffy, type TaffyStyle, type VisualSpec } from '@lim/ui-core';
 import {
   For,
   LimNode,
   Show,
   batch,
   computed,
+  createSlot,
   fixed,
   signal,
   untrack,
@@ -31,12 +32,16 @@ import {
   Spinner,
   Text,
   TextInput,
+  createDisclosureMotion,
   type TextInputInstance,
 } from '../../components';
 import type { EmoteItemProjection } from '../../contracts/community';
+import { createMatrixTweenController, createScalarTweenController } from '../../native/motion';
+import type { ScrollControllerHandle } from '../../native/scroll';
 import { UI_INTENT_LIMITS, countUnicodeChars } from '../../native/uiIntents';
 import type { ComposerTarget, DiscussionStore } from '../../stores/discussion';
 import type { TsOverlayStore } from '../../stores/overlay';
+import { DURATION } from '../../theme/motion';
 import {
   HIT_TARGET_MIN,
   RADIUS,
@@ -333,10 +338,25 @@ export function openCommentComposer(opts: OpenCommentComposerOptions): number {
         return pkgs[idx] ?? null;
       });
 
-      watch(scope, gridOpen, (open) => {
+      let gridScrollCtrl: ScrollControllerHandle | null = null;
+      let packStripScrollCtrl: ScrollControllerHandle | null = null;
+
+      const emotePanelMotion = createDisclosureMotion(scope, {
+        open: gridOpen,
+        reduced: opts.reduced,
+        slideY: 14,
+        durationMs: DURATION.standard,
+      });
+
+      watch(scope, gridOpen, (open, prevOpen) => {
         opts.store.setComposerGridOpen(open);
         if (open) {
           opts.store.loadEmotes();
+          if (prevOpen === false) {
+            selectedPackIdx(0);
+            gridScrollCtrl?.scrollTo([0, 0]);
+            packStripScrollCtrl?.scrollTo([0, 0]);
+          }
         }
       });
 
@@ -592,6 +612,8 @@ export function openCommentComposer(opts: OpenCommentComposerOptions): number {
           value: draftText,
           focused: inputFocused,
           multiline: true,
+          richEmotes: fixed(true),
+          sending: isSending,
           suppressSoftKeyboard: () => gridOpen(),
           onSoftKeyboardRequest: () => {
             gridOpen(false);
@@ -695,16 +717,23 @@ export function openCommentComposer(opts: OpenCommentComposerOptions): number {
             }),
           ),
         ),
-        // Emote picker panel (replaces soft keyboard without losing focus/caret)
+        // Emote picker panel (14dp slide-up fade-in over 160ms; replaces soft keyboard without losing focus/caret)
         Show({
-          when: gridOpen,
+          when: emotePanelMotion.mounted,
           children: (gridScope) =>
-            Column(
-              gridScope,
+            LimNode(
               {
-                width: '100%',
-                gap: SPACING.sm,
-                visual: fixed({ hit: HitMode.PassThroughSelf }),
+                style: fixed<TaffyStyle>({
+                  display: t.Display.Flex,
+                  flexDirection: t.FlexDirection.Column,
+                  gap: { height: t.LengthPercentage.length(SPACING.sm) },
+                  size: { width: t.Dimension.percent(1), height: t.Dimension.auto() },
+                }),
+                visual: fixed<VisualSpec>({
+                  hit: HitMode.PassThroughSelf,
+                  transform: emotePanelMotion.transformSlot,
+                  layer: { opacity: emotePanelMotion.opacitySlot },
+                }),
               },
               Divider(gridScope, { palette: opts.palette }),
               Show({
@@ -712,8 +741,66 @@ export function openCommentComposer(opts: OpenCommentComposerOptions): number {
                 fallback: (_bodyScope) =>
                   Show({
                     when: () => emoteCatalog()?.error === true && emotePackages().length === 0,
-                    fallback: (pickerScope) =>
-                      Column(
+                    fallback: (pickerScope) => {
+                      const switchDurationSecs = DURATION.standard / 1000;
+                      const gridSwitchAlphaSlot = createSlot(pickerScope, SlotKind.Scalar, 1);
+                      const gridSwitchMatrixSlot = createSlot(
+                        pickerScope,
+                        SlotKind.Matrix,
+                        skia().Matrix.identity(),
+                      );
+                      const gridSwitchAlphaTween = createScalarTweenController(
+                        pickerScope,
+                        gridSwitchAlphaSlot.handle,
+                        { initial: 1, durationSecs: switchDurationSecs, curve: 'ease' },
+                      );
+                      const gridSwitchMatrixTween = createMatrixTweenController(
+                        pickerScope,
+                        gridSwitchMatrixSlot.handle,
+                        {
+                          pivot: [0, 0],
+                          initial: [1, 1, 0, 0],
+                          durationSecs: switchDurationSecs,
+                          curve: 'ease',
+                        },
+                      );
+                      const gridSwitchActive = signal(false);
+
+                      pickerScope.onCleanup(() => {
+                        gridScrollCtrl = null;
+                        packStripScrollCtrl = null;
+                      });
+
+                      watch(pickerScope, selectedPackIdx, (nextIdx, prevIdx) => {
+                        if (prevIdx === undefined || nextIdx === prevIdx) return;
+                        gridScrollCtrl?.scrollTo([0, 0]);
+                        if (untrack(opts.reduced)) {
+                          gridSwitchActive(false);
+                          gridSwitchMatrixTween.snap([1, 1, 0, 0]);
+                          gridSwitchAlphaTween.snap(1);
+                          return;
+                        }
+                        const fromX = nextIdx > prevIdx ? 6 : -6;
+                        gridSwitchActive(true);
+                        gridSwitchMatrixTween.start([1, 1, 0, 0], {
+                          from: [1, 1, fromX, 0],
+                          durationSecs: switchDurationSecs,
+                          curve: 'ease',
+                        });
+                        gridSwitchAlphaTween.start(
+                          1,
+                          {
+                            from: 0,
+                            durationSecs: switchDurationSecs,
+                            curve: 'ease',
+                          },
+                          () => {
+                            gridSwitchActive(false);
+                          },
+                        );
+                      });
+
+                      return Column(
                         pickerScope,
                         {
                           width: '100%',
@@ -725,14 +812,29 @@ export function openCommentComposer(opts: OpenCommentComposerOptions): number {
                           {
                             axes: 'vertical',
                             height: emoteGridHeight,
+                            onScrollController: (ctrl) => {
+                              gridScrollCtrl = ctrl;
+                            },
                           },
-                          Column(
-                            pickerScope,
+                          LimNode(
                             {
-                              width: '100%',
-                              gap: SPACING.sm,
-                              padding: { top: 4, bottom: 8 },
-                              visual: fixed({ hit: HitMode.PassThroughSelf }),
+                              style: fixed<TaffyStyle>({
+                                display: t.Display.Flex,
+                                flexDirection: t.FlexDirection.Column,
+                                gap: { height: t.LengthPercentage.length(SPACING.sm) },
+                                padding: {
+                                  top: t.LengthPercentage.length(4),
+                                  bottom: t.LengthPercentage.length(8),
+                                },
+                                size: { width: t.Dimension.percent(1), height: t.Dimension.auto() },
+                              }),
+                              visual: () => ({
+                                hit: HitMode.PassThroughSelf,
+                                transform: gridSwitchMatrixSlot.handle,
+                                ...(gridSwitchActive()
+                                  ? { layer: { opacity: gridSwitchAlphaSlot.handle } }
+                                  : {}),
+                              }),
                             },
                             // Recent emotes section on default package
                             Show({
@@ -831,6 +933,9 @@ export function openCommentComposer(opts: OpenCommentComposerOptions): number {
                                 {
                                   axes: 'horizontal',
                                   height: fixed(HIT_TARGET_MIN),
+                                  onScrollController: (ctrl) => {
+                                    packStripScrollCtrl = ctrl;
+                                  },
                                 },
                                 Row(
                                   stripScope,
@@ -938,7 +1043,8 @@ export function openCommentComposer(opts: OpenCommentComposerOptions): number {
                               ),
                             ),
                         }),
-                      ),
+                      );
+                    },
                     children: (errScope) =>
                       Column(
                         errScope,

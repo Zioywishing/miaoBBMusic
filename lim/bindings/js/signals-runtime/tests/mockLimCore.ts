@@ -153,12 +153,32 @@ function collectFromFilterSpec(
   }
 }
 
+function collectShapeSlots(shape: unknown, outSlots: Set<SlotHandle>): void {
+  if (!isObjectRecord(shape)) return;
+  const kind = shape['kind'];
+  if (kind === 'SlotRRect') {
+    if (isSlotHandle(shape['rect'])) outSlots.add(shape['rect']);
+    if (isSlotHandle(shape['radius'])) outSlots.add(shape['radius']);
+  } else if (kind === 'SelfRRect') {
+    if (isSlotHandle(shape['radius'])) outSlots.add(shape['radius']);
+    if (isSlotHandle(shape['rx'])) outSlots.add(shape['rx']);
+    if (isSlotHandle(shape['ry'])) outSlots.add(shape['ry']);
+    const radii = shape['radii'];
+    if (Array.isArray(radii)) {
+      for (const item of radii) {
+        if (isSlotHandle(item)) outSlots.add(item);
+      }
+    }
+  }
+}
+
 function collectVisualRefs(
   visual: VisualSpec,
   outSlots: Set<SlotHandle>,
   outReactives: Set<ReactivePaintHandle | ReactiveImageFilterHandle>,
   outPictures: Set<PictureHandle>,
 ): void {
+  collectShapeSlots(visual.shape, outSlots);
   if (isSlotHandle(visual.transform)) outSlots.add(visual.transform);
   if (isSlotHandle(visual.scroll)) outSlots.add(visual.scroll);
   if (visual.layer) {
@@ -171,6 +191,7 @@ function collectVisualRefs(
     if (!ops) return;
     for (const op of ops) {
       if (op.op === 'shape') {
+        collectShapeSlots(op.geometry, outSlots);
         if (isReactiveHandle(op.paint)) outReactives.add(op.paint);
       } else if (op.op === 'image') {
         if (isSlotHandle(op.source)) outSlots.add(op.source);

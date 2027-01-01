@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 
 const DURATION_MS: f64 = 160.0;
 const MICRO_MS: f64 = 120.0;
+const COVER_FADE_IN_MS: f64 = 80.0;
 const MEDIA_DURATION_MS: f64 = DURATION_MS * 2.0;
 const DISTANCE: f64 = 18.0;
 const EXIT_DISTANCE: f64 = 12.0;
@@ -32,6 +33,56 @@ pub(crate) struct SheetSlots {
     pub leave_opacity: Slot<f32>,
 }
 
+/// Native 120 Hz slot handles owned by pure-TS `<CoverTransitionOverlay>` and
+/// written directly by Rust during `cover-in` / `cover-out` / `fullscreen-in` / `fullscreen-out`.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CoverOverlaySlots {
+    pub clip_rect: Slot<[f32; 4]>,
+    pub frame_rect: Slot<[f32; 4]>,
+    pub frame_radius: Slot<f32>,
+    pub frame_alpha: Slot<f32>,
+    pub start_image: Slot<Option<sk::Image>>,
+    pub start_matrix: Slot<sk::Matrix>,
+    pub start_alpha: Slot<f32>,
+    pub cover_image: Slot<Option<sk::Image>>,
+    pub cover_matrix: Slot<sk::Matrix>,
+    pub cover_alpha: Slot<f32>,
+    pub decor_matrix: Slot<sk::Matrix>,
+    pub decor_alpha: Slot<f32>,
+    pub reading_alpha: Slot<f32>,
+}
+
+/// Frame inputs provided by `App` for `apply_cover_overlay_slots`.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CoverOverlayFrameInput<'a> {
+    /// Departing frozen stage snapshot on `cover-out` (or static card cover on `cover-in` when `cover_image` is absent).
+    pub start_image: Option<&'a sk::Image>,
+    /// Real target card cover image on `cover-out` (or source card cover image on `cover-in`).
+    pub cover_image: Option<&'a sk::Image>,
+    /// Resting card cover layout size `[width, height]` used to drive uniform `decor_matrix` without relayout.
+    pub card_size: Option<[f32; 2]>,
+}
+
+/// Deterministic sampled values written to `CoverOverlaySlots` on a single 120 Hz frame.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CoverOverlaySample {
+    pub active: bool,
+    pub clip_rect: [f32; 4],
+    pub frame_rect: [f32; 4],
+    pub frame_radius: f32,
+    pub frame_alpha: f32,
+    pub start_matrix: sk::Matrix,
+    pub start_alpha: f32,
+    pub cover_matrix: sk::Matrix,
+    pub cover_alpha: f32,
+    pub decor_matrix: sk::Matrix,
+    pub decor_alpha: f32,
+    pub reading_alpha: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SheetTransitionState {
     pub has_enter: bool,
@@ -49,6 +100,8 @@ pub(crate) struct CoverResume {
     pub image: [f32; 4],
     pub radius: f32,
     pub alpha: f32,
+    pub start_alpha: f32,
+    pub cover_alpha: f32,
     pub decor_alpha: f32,
     pub decor_scale: f32,
     pub back: bool,
@@ -68,6 +121,35 @@ impl CoverResume {
             image: m.image?,
             radius: m.radius,
             alpha: m.alpha,
+            start_alpha: 0.0,
+            cover_alpha: 1.0,
+            decor_alpha: m.decor_alpha,
+            decor_scale: m.decor_scale,
+            back: m.back,
+            incoming_alpha: m.incoming_alpha,
+            outgoing_alpha: m.outgoing_alpha,
+            incoming_frame_alpha: m.incoming_frame_alpha,
+            outgoing_frame_alpha: m.outgoing_frame_alpha,
+        })
+    }
+
+    /// Captures full mid-flight interruption state (geometry, crop, `start_alpha`, `cover_alpha`,
+    /// `decor_alpha`, `decor_scale`) for both `cover-in` and `cover-out` reversals.
+    #[allow(dead_code)]
+    pub(crate) fn from_motion_with_overlay(
+        m: &Motion,
+        overlay: &CoverOverlaySample,
+    ) -> Option<Self> {
+        if !matches!(m.kind.as_str(), "cover-in" | "cover-out") {
+            return None;
+        }
+        Some(Self {
+            rect: m.rect?,
+            image: m.image?,
+            radius: m.radius,
+            alpha: m.alpha,
+            start_alpha: overlay.start_alpha.clamp(0.0, 1.0),
+            cover_alpha: overlay.cover_alpha.clamp(0.0, 1.0),
             decor_alpha: m.decor_alpha,
             decor_scale: m.decor_scale,
             back: m.back,
@@ -84,6 +166,8 @@ impl CoverResume {
             "image": self.image,
             "radius": self.radius,
             "alpha": self.alpha,
+            "startAlpha": self.start_alpha,
+            "coverAlpha": self.cover_alpha,
             "decorAlpha": self.decor_alpha,
             "decorScale": self.decor_scale,
             "back": self.back,
@@ -122,9 +206,42 @@ pub(crate) enum TransitionKindSpec {
         back: bool,
         from: [f32; 4],
         to: [f32; 4],
+        from_radius: f32,
+        to_radius: f32,
         w: f32,
         h: f32,
     },
+}
+
+impl TransitionKindSpec {
+    /// Convenience constructor for zero-radius flush fullscreen flights (`from_radius = 0.0`, `to_radius = 0.0`).
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) fn fullscreen(back: bool, from: [f32; 4], to: [f32; 4], w: f32, h: f32) -> Self {
+        Self::Fullscreen {
+            back,
+            from,
+            to,
+            from_radius: 0.0,
+            to_radius: 0.0,
+            w,
+            h,
+        }
+    }
+}
+
+/// Computes `VideoDetail` reading-area opacity for fullscreen transitions:
+/// - `fullscreen-in`: `1 -> 0`
+/// - `fullscreen-out`: `0 -> 1`
+/// - still / other transitions: `1.0`
+#[allow(dead_code)]
+#[must_use]
+pub(crate) fn reading_alpha_for_motion(motion: &Motion) -> f32 {
+    match (motion.kind.as_str(), motion.fullscreen_progress) {
+        ("fullscreen-in", Some(p)) if p.is_finite() => (1.0 - p).clamp(0.0, 1.0),
+        ("fullscreen-out", Some(p)) if p.is_finite() => p.clamp(0.0, 1.0),
+        _ => 1.0,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -158,6 +275,8 @@ impl TransitionPlayback {
                 back,
                 from,
                 to,
+                from_radius,
+                to_radius,
                 w,
                 h,
             } => {
@@ -167,6 +286,16 @@ impl TransitionPlayback {
                 let p = ease(elapsed / MEDIA_DURATION_MS, false, 22);
                 let rect = interpolate(rect_f64(*from), rect_f64(*to), p);
                 let unit = |v: f64| ((v * 64.0).trunc() / 64.0) as f32;
+                let from_r = if from_radius.is_finite() {
+                    from_radius.max(0.0)
+                } else {
+                    0.0
+                };
+                let to_r = if to_radius.is_finite() {
+                    to_radius.max(0.0)
+                } else {
+                    0.0
+                };
                 Motion {
                     kind: if *back {
                         "fullscreen-out"
@@ -185,7 +314,7 @@ impl TransitionPlayback {
                     fullscreen_progress: Some(p as f32),
                     image: None,
                     clip: Some([0.0, 0.0, *w, *h]),
-                    radius: (4.0 * if *back { p } else { 1.0 - p }) as f32,
+                    radius: mix(f64::from(from_r), f64::from(to_r), p) as f32,
                     alpha: 1.0,
                     decor_alpha: 0.0,
                     decor_scale: 1.0,
@@ -343,6 +472,277 @@ impl TransitionPlayback {
         }
     }
 
+    /// Computes exact 120 Hz slot values for `<CoverTransitionOverlay>` (and `reading_alpha`).
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) fn sample_cover_overlay(
+        &self,
+        motion: &Motion,
+        elapsed_ms: f64,
+        input: CoverOverlayFrameInput<'_>,
+    ) -> CoverOverlaySample {
+        let reading_alpha = reading_alpha_for_motion(motion);
+        let zero_mat = sk::Matrix::scale((0.0, 0.0));
+        let inactive = CoverOverlaySample {
+            active: false,
+            clip_rect: [0.0; 4],
+            frame_rect: [0.0; 4],
+            frame_radius: 0.0,
+            frame_alpha: 0.0,
+            start_matrix: zero_mat,
+            start_alpha: 0.0,
+            cover_matrix: zero_mat,
+            cover_alpha: 0.0,
+            decor_matrix: sk::Matrix::new_identity(),
+            decor_alpha: 0.0,
+            reading_alpha,
+        };
+
+        let is_cover_out = motion.kind == "cover-out";
+        let is_cover_in = motion.kind == "cover-in";
+        if !is_cover_in && !is_cover_out {
+            return inactive;
+        }
+        let (Some(frame_rect), Some(image_rect)) = (motion.rect, motion.image) else {
+            return inactive;
+        };
+        if frame_rect[2] <= 0.0 || frame_rect[3] <= 0.0 {
+            return inactive;
+        }
+
+        let elapsed = if elapsed_ms.is_finite() {
+            elapsed_ms.max(0.0)
+        } else {
+            0.0
+        };
+        let release = smooth(elapsed / MICRO_MS);
+        let cover_in_t = smooth(elapsed / COVER_FADE_IN_MS);
+        let resume = match &self.spec {
+            TransitionKindSpec::Cover { resume, .. } => resume.as_ref(),
+            _ => None,
+        };
+
+        let clip_rect = motion.clip.unwrap_or([
+            0.0,
+            0.0,
+            (frame_rect[0] + frame_rect[2]).max(0.0),
+            (frame_rect[1] + frame_rect[3]).max(0.0),
+        ]);
+        let frame_radius = motion.radius.max(0.0);
+
+        let start_fit_matrix = |img: &sk::Image| -> sk::Matrix {
+            let iw = f64::from(img.width().max(1));
+            let ih = f64::from(img.height().max(1));
+            let fitted = fit(rect_f64(frame_rect), [iw, ih], true);
+            unit_rect_matrix(rect_f32(fitted))
+        };
+
+        let (frame_alpha, start_matrix, start_alpha, cover_matrix, cover_alpha) = if is_cover_out {
+            let (sm, sa, ca) = if let Some(start_img) = input.start_image {
+                let start_from = resume.map_or(1.0_f64, |r| f64::from(r.start_alpha));
+                let sa = (mix(start_from, 0.0, release) as f32).clamp(0.0, 1.0);
+                let cover_from = resume.map_or(0.0_f64, |r| f64::from(r.cover_alpha));
+                let ca = (mix(cover_from, 1.0, cover_in_t) as f32).clamp(0.0, 1.0);
+                (start_fit_matrix(start_img), sa, ca)
+            } else {
+                let cover_from = resume.map_or(1.0_f64, |r| f64::from(r.cover_alpha));
+                let ca = (mix(cover_from, 1.0, release) as f32).clamp(0.0, 1.0);
+                (zero_mat, 0.0, ca)
+            };
+            let cm = if input.cover_image.is_some() {
+                unit_rect_matrix(image_rect)
+            } else {
+                zero_mat
+            };
+            (1.0_f32, sm, sa, cm, if input.cover_image.is_some() { ca } else { 0.0 })
+        } else if motion.alpha < 1.0
+            && let Some(live_img) = input.start_image
+            && input.cover_image.is_some()
+        {
+            // `cover-in` handing off to live video: render live video in the lower
+            // `coverImageSlot` (1.0) and fade the source card cover out on top via
+            // `startImageSlot` (`motion.alpha: 1 -> 0`) inside the moving rounded clip.
+            (
+                1.0_f32,
+                unit_rect_matrix(image_rect),
+                motion.alpha.clamp(0.0, 1.0),
+                start_fit_matrix(live_img),
+                1.0_f32,
+            )
+        } else {
+            // `cover-in`: source card cover morphs into target stage; fades out cleanly when handing off to live video.
+            let frame_alpha = motion.alpha.clamp(0.0, 1.0);
+            if input.cover_image.is_some() {
+                let cover_from = resume.map_or(1.0_f64, |r| f64::from(r.cover_alpha));
+                let ca = (mix(cover_from, 1.0, release) as f32).clamp(0.0, 1.0);
+                let cm = unit_rect_matrix(image_rect);
+                let (sm, sa) = if let Some(start_img) = input.start_image
+                    && let Some(r) = resume
+                    && r.start_alpha > 1e-4
+                {
+                    let sa = (mix(f64::from(r.start_alpha), 0.0, release) as f32).clamp(0.0, 1.0);
+                    (start_fit_matrix(start_img), sa)
+                } else {
+                    (zero_mat, 0.0)
+                };
+                (frame_alpha, sm, sa, cm, ca)
+            } else if input.start_image.is_some() {
+                (frame_alpha, unit_rect_matrix(image_rect), 1.0, zero_mat, 0.0)
+            } else {
+                (frame_alpha, zero_mat, 0.0, zero_mat, 0.0)
+            }
+        };
+
+        let decor_alpha = motion.decor_alpha.clamp(0.0, 1.0);
+        let decor_matrix = match input.card_size {
+            Some([card_w, card_h])
+                if card_w.is_finite() && card_h.is_finite() && card_w > 0.5 && card_h > 0.5 =>
+            {
+                let [fx, fy, cw, ch] = frame_rect;
+                let s = (cw / card_w).min(ch / card_h).max(0.0001);
+                let tx = fx + (cw - card_w * s) * 0.5;
+                let ty = fy + (ch - card_h * s) * 0.5;
+                sk::Matrix::new_all(s, 0.0, tx, 0.0, s, ty, 0.0, 0.0, 1.0)
+            }
+            _ => {
+                let [fx, fy, _, _] = frame_rect;
+                let s = motion.decor_scale.max(0.0001);
+                sk::Matrix::new_all(s, 0.0, fx, 0.0, s, fy, 0.0, 0.0, 1.0)
+            }
+        };
+
+        CoverOverlaySample {
+            active: true,
+            clip_rect,
+            frame_rect,
+            frame_radius,
+            frame_alpha,
+            start_matrix,
+            start_alpha,
+            cover_matrix,
+            cover_alpha,
+            decor_matrix,
+            decor_alpha,
+            reading_alpha,
+        }
+    }
+
+    /// Writes `<CoverTransitionOverlay>` + `reading_alpha` slots directly inside `UiEngine`
+    /// at 120 Hz with zero JS re-entry and zero `PictureRecorder` allocations.
+    #[allow(dead_code)]
+    pub(crate) fn apply_cover_overlay_slots(
+        &self,
+        engine: &mut UiEngine,
+        motion: &Motion,
+        slots: &CoverOverlaySlots,
+        elapsed_ms: f64,
+        input: CoverOverlayFrameInput<'_>,
+    ) -> Result<CoverOverlaySample> {
+        let sample = self.sample_cover_overlay(motion, elapsed_ms, input);
+
+        engine.set_slot(slots.reading_alpha, sample.reading_alpha)?;
+        engine.set_slot(slots.clip_rect, sample.clip_rect)?;
+        engine.set_slot(slots.frame_rect, sample.frame_rect)?;
+        engine.set_slot(slots.frame_radius, sample.frame_radius)?;
+        engine.set_slot(slots.frame_alpha, sample.frame_alpha)?;
+
+        let cover_in_live_swap = motion.kind == "cover-in"
+            && motion.alpha < 1.0
+            && input.start_image.is_some()
+            && input.cover_image.is_some();
+        let next_start_img = if sample.active && sample.start_alpha > 1e-4 {
+            if cover_in_live_swap {
+                input.cover_image
+            } else {
+                input.start_image
+            }
+        } else {
+            None
+        };
+        let cur_start_id = engine
+            .get_slot(slots.start_image)
+            .ok()
+            .and_then(|opt| opt.as_ref())
+            .map(sk::Image::unique_id);
+        if cur_start_id != next_start_img.map(sk::Image::unique_id) {
+            engine.set_slot(slots.start_image, next_start_img.cloned())?;
+        }
+        engine.set_slot(slots.start_matrix, sample.start_matrix)?;
+        engine.set_slot(slots.start_alpha, sample.start_alpha)?;
+
+        let next_cover_img = if sample.active && sample.cover_alpha > 1e-4 {
+            if cover_in_live_swap {
+                input.start_image
+            } else {
+                input.cover_image
+            }
+        } else {
+            None
+        };
+        let cur_cover_id = engine
+            .get_slot(slots.cover_image)
+            .ok()
+            .and_then(|opt| opt.as_ref())
+            .map(sk::Image::unique_id);
+        if cur_cover_id != next_cover_img.map(sk::Image::unique_id) {
+            engine.set_slot(slots.cover_image, next_cover_img.cloned())?;
+        }
+        engine.set_slot(slots.cover_matrix, sample.cover_matrix)?;
+        engine.set_slot(slots.cover_alpha, sample.cover_alpha)?;
+
+        engine.set_slot(slots.decor_matrix, sample.decor_matrix)?;
+        engine.set_slot(slots.decor_alpha, sample.decor_alpha)?;
+
+        Ok(sample)
+    }
+
+    /// Writes `reading_alpha` (`1 -> 0` fullscreen-in, `0 -> 1` fullscreen-out, `1` still) to `reading_alpha_slot`.
+    #[allow(dead_code)]
+    pub(crate) fn apply_reading_alpha_slot(
+        engine: &mut UiEngine,
+        motion: &Motion,
+        reading_alpha_slot: Slot<f32>,
+    ) -> Result<f32> {
+        let alpha = reading_alpha_for_motion(motion);
+        engine.set_slot(reading_alpha_slot, alpha)?;
+        Ok(alpha)
+    }
+
+    /// Resets `<CoverTransitionOverlay>` slots cleanly to their idle state and restores `reading_alpha = 1.0`.
+    #[allow(dead_code)]
+    pub(crate) fn clear_cover_overlay_slots(
+        engine: &mut UiEngine,
+        slots: &CoverOverlaySlots,
+    ) -> Result<()> {
+        let id = sk::Matrix::new_identity();
+        engine.set_slot(slots.clip_rect, [0.0; 4])?;
+        engine.set_slot(slots.frame_rect, [0.0; 4])?;
+        engine.set_slot(slots.frame_radius, 0.0)?;
+        engine.set_slot(slots.frame_alpha, 0.0)?;
+        if engine
+            .get_slot(slots.start_image)
+            .ok()
+            .is_some_and(Option::is_some)
+        {
+            engine.set_slot(slots.start_image, None)?;
+        }
+        engine.set_slot(slots.start_matrix, id)?;
+        engine.set_slot(slots.start_alpha, 0.0)?;
+        if engine
+            .get_slot(slots.cover_image)
+            .ok()
+            .is_some_and(Option::is_some)
+        {
+            engine.set_slot(slots.cover_image, None)?;
+        }
+        engine.set_slot(slots.cover_matrix, id)?;
+        engine.set_slot(slots.cover_alpha, 0.0)?;
+        engine.set_slot(slots.decor_matrix, id)?;
+        engine.set_slot(slots.decor_alpha, 0.0)?;
+        engine.set_slot(slots.reading_alpha, 1.0)?;
+        Ok(())
+    }
+
     /// Writes page transition and route-sheet `Slot`s directly inside `UiEngine`
     /// with zero JS re-entry.
     pub(crate) fn apply_slots(
@@ -416,6 +816,14 @@ impl TransitionPlayback {
 
         Ok(())
     }
+}
+
+fn unit_rect_matrix([x, y, w, h]: [f32; 4]) -> sk::Matrix {
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0
+    {
+        return sk::Matrix::scale((0.0, 0.0));
+    }
+    sk::Matrix::new_all(w, 0.0, x, 0.0, h, y, 0.0, 0.0, 1.0)
 }
 
 fn still_motion() -> Motion {
@@ -617,6 +1025,32 @@ mod tests {
     use super::*;
 
     const EPS: f32 = 1e-5;
+
+    fn solid_raster(width: u32, height: u32, rgba: [u8; 4]) -> sk::Image {
+        let mut bytes = Vec::with_capacity((width * height * 4) as usize);
+        for _ in 0..(width * height) {
+            bytes.extend_from_slice(&rgba);
+        }
+        lim_image::image_from_rgba8888(width, height, true, &bytes).unwrap()
+    }
+
+    fn make_cover_overlay_slots(engine: &mut UiEngine) -> CoverOverlaySlots {
+        CoverOverlaySlots {
+            clip_rect: engine.create_slot([0.0_f32; 4]),
+            frame_rect: engine.create_slot([0.0_f32; 4]),
+            frame_radius: engine.create_slot(0.0_f32),
+            frame_alpha: engine.create_slot(0.0_f32),
+            start_image: engine.create_slot(None::<sk::Image>),
+            start_matrix: engine.create_slot(sk::Matrix::new_identity()),
+            start_alpha: engine.create_slot(0.0_f32),
+            cover_image: engine.create_slot(None::<sk::Image>),
+            cover_matrix: engine.create_slot(sk::Matrix::new_identity()),
+            cover_alpha: engine.create_slot(0.0_f32),
+            decor_matrix: engine.create_slot(sk::Matrix::new_identity()),
+            decor_alpha: engine.create_slot(0.0_f32),
+            reading_alpha: engine.create_slot(1.0_f32),
+        }
+    }
 
     fn assert_near(actual: f32, expected: f32, label: &str) {
         let diff = (actual - expected).abs();
@@ -843,57 +1277,75 @@ mod tests {
     }
 
     #[test]
-    fn fullscreen_in_and_out_match_1_64px_quantization_within_1e5() {
+    fn fullscreen_in_and_out_interpolate_radius_and_reading_alpha_zero_jump() {
         let stage = [0.0, 106.1875, 390.0, 218.375];
         let screen = [0.0, 0.0, 390.0, 844.0];
 
-        let fs_in = TransitionPlayback {
+        // Default flush fullscreen (from_radius = 0, to_radius = 0) stays strictly 0.0 throughout!
+        let flush_in = TransitionPlayback {
+            spec: TransitionKindSpec::fullscreen(false, stage, screen, 390.0, 844.0),
+            composite_cover: false,
+            sheets: None,
+        };
+        for &(ms, y, h) in &[
+            (40.0, 54.828125, 520.90625),
+            (160.0, 5.71875, 810.265625),
+            (319.0, 0.0, 843.984375),
+        ] {
+            let m = flush_in.sample(ms);
+            assert_eq!(m.kind, "fullscreen-in");
+            assert_rect_near(m.rect, [0.0, y, 390.0, h], "flush fullscreen-in rect");
+            assert_near(m.radius, 0.0, "flush fullscreen-in stays 0 radius");
+            let frame = m.fullscreen_frame().expect("fullscreen-in frame");
+            assert_eq!(Some(frame.progress), m.fullscreen_progress);
+            assert_near(
+                reading_alpha_for_motion(&m),
+                1.0 - frame.progress,
+                "fullscreen-in reading_alpha = 1 - p",
+            );
+        }
+
+        let flush_out = TransitionPlayback {
+            spec: TransitionKindSpec::fullscreen(true, screen, stage, 390.0, 844.0),
+            composite_cover: false,
+            sheets: None,
+        };
+        for &(ms, y, h) in &[
+            (40.0, 51.34375, 541.453125),
+            (160.0, 100.453125, 252.09375),
+            (319.0, 106.171875, 218.375),
+        ] {
+            let m = flush_out.sample(ms);
+            assert_eq!(m.kind, "fullscreen-out");
+            assert_rect_near(m.rect, [0.0, y, 390.0, h], "flush fullscreen-out rect");
+            assert_near(m.radius, 0.0, "flush fullscreen-out stays 0 radius");
+            let frame = m.fullscreen_frame().expect("fullscreen-out frame");
+            assert_near(
+                reading_alpha_for_motion(&m),
+                frame.progress,
+                "fullscreen-out reading_alpha = p",
+            );
+        }
+
+        // Explicit non-zero endpoint radii interpolate smoothly via mix(from_radius, to_radius, p).
+        let rounded_in = TransitionPlayback {
             spec: TransitionKindSpec::Fullscreen {
                 back: false,
                 from: stage,
                 to: screen,
+                from_radius: 4.0,
+                to_radius: 0.0,
                 w: 390.0,
                 h: 844.0,
             },
             composite_cover: false,
             sheets: None,
         };
-        for &(ms, y, h, radius) in &[
-            (40.0, 54.828125, 520.90625, 2.065_709),
-            (160.0, 5.71875, 810.265625, 0.215_682_08),
-            (319.0, 0.0, 843.984375, 0.000_004_083_243),
-        ] {
-            let m = fs_in.sample(ms);
-            assert_eq!(m.kind, "fullscreen-in");
-            assert_rect_near(m.rect, [0.0, y, 390.0, h], "fullscreen-in rect");
-            assert_near(m.radius, radius, "fullscreen-in radius");
-            let frame = m.fullscreen_frame().expect("fullscreen-in frame");
-            assert_eq!(Some(frame.progress), m.fullscreen_progress);
-        }
-
-        let fs_out = TransitionPlayback {
-            spec: TransitionKindSpec::Fullscreen {
-                back: true,
-                from: screen,
-                to: stage,
-                w: 390.0,
-                h: 844.0,
-            },
-            composite_cover: false,
-            sheets: None,
-        };
-        for &(ms, y, h, radius) in &[
-            (40.0, 51.34375, 541.453125, 1.934_291),
-            (160.0, 100.453125, 252.09375, 3.784_318),
-            (319.0, 106.171875, 218.375, 3.999_996),
-        ] {
-            let m = fs_out.sample(ms);
-            assert_eq!(m.kind, "fullscreen-out");
-            assert_rect_near(m.rect, [0.0, y, 390.0, h], "fullscreen-out rect");
-            assert_near(m.radius, radius, "fullscreen-out radius");
-        }
-        assert_eq!(fs_in.sample(320.0).kind, "none");
-        assert_eq!(fs_out.sample(320.0).kind, "none");
+        assert_near(rounded_in.sample(40.0).radius, 2.065_709, "rounded fullscreen-in 40ms");
+        assert_near(rounded_in.sample(319.0).radius, 0.000_004_083_243, "rounded fullscreen-in 319ms");
+        assert_near(reading_alpha_for_motion(&flush_in.sample(320.0)), 1.0, "still reading_alpha = 1.0");
+        assert_eq!(flush_in.sample(320.0).kind, "none");
+        assert_eq!(flush_out.sample(320.0).kind, "none");
     }
 
     #[test]
@@ -980,6 +1432,111 @@ mod tests {
             [48.297_756, 386.483_3, 337.480_7, 189.832_9],
             "resume t=80 image",
         );
+    }
+
+    #[test]
+    fn apply_cover_overlay_slots_drives_cover_out_crossfade_and_resume_continuity() -> Result<()> {
+        let mut engine = UiEngine::new();
+        let slots = make_cover_overlay_slots(&mut engine);
+        let stage_slice = solid_raster(674, 379, [20, 40, 80, 255]);
+        let card_cover = solid_raster(640, 360, [220, 120, 40, 255]);
+        let card = [32.0, 419.3125, 255.0, 143.4375];
+        let stage = [32.0, 118.59375, 674.0, 379.125];
+
+        let cover_out = TransitionPlayback {
+            spec: TransitionKindSpec::Cover {
+                reverse: true,
+                back: true,
+                from: stage,
+                to: card,
+                image: [640.0, 360.0],
+                from_scale: 1.0,
+                from_radius: 0.0,
+                to_radius: 16.0,
+                from_live: true,
+                to_live: false,
+                clip_top: 57.0,
+                w: 1138.0,
+                h: 711.0,
+                resume: None,
+            },
+            composite_cover: false,
+            sheets: None,
+        };
+        let input = CoverOverlayFrameInput {
+            start_image: Some(&stage_slice),
+            cover_image: Some(&card_cover),
+            card_size: Some([card[2], card[3]]),
+        };
+
+        // t=0ms: departing stage slice is fully opaque (1.0), target cover starts at 0.0.
+        let m0 = cover_out.sample(0.0);
+        let s0 = cover_out.apply_cover_overlay_slots(&mut engine, &m0, &slots, 0.0, input)?;
+        assert!(s0.active);
+        assert_near(*engine.get_slot(slots.start_alpha)?, 1.0, "cover-out t=0 start_alpha");
+        assert_near(*engine.get_slot(slots.cover_alpha)?, 0.0, "cover-out t=0 cover_alpha");
+        assert!(engine.get_slot(slots.start_image)?.is_some());
+
+        // t=60ms: start_alpha smoothly halfway (0.5), target cover already fading in (>0.8).
+        let m60 = cover_out.sample(60.0);
+        let s60 = cover_out.apply_cover_overlay_slots(&mut engine, &m60, &slots, 60.0, input)?;
+        assert_near(*engine.get_slot(slots.start_alpha)?, 0.5, "cover-out t=60 start_alpha");
+        assert!(*engine.get_slot(slots.cover_alpha)? > 0.8);
+        assert!(engine.get_slot(slots.cover_image)?.is_some());
+
+        // t=120ms: start_alpha reaches 0.0 (releases start_image), target cover is 1.0.
+        let m120 = cover_out.sample(120.0);
+        let _ = cover_out.apply_cover_overlay_slots(&mut engine, &m120, &slots, 120.0, input)?;
+        assert_near(*engine.get_slot(slots.start_alpha)?, 0.0, "cover-out t=120 start_alpha");
+        assert_near(*engine.get_slot(slots.cover_alpha)?, 1.0, "cover-out t=120 cover_alpha");
+        assert!(engine.get_slot(slots.start_image)?.is_none());
+
+        // t=319.9ms: lands pixel-exact onto card cover with decor_alpha ~ 1.0 and uniform decor scale ~ 1.0.
+        let m_end = cover_out.sample(319.9);
+        let _ = cover_out.apply_cover_overlay_slots(&mut engine, &m_end, &slots, 319.9, input)?;
+        assert_near(*engine.get_slot(slots.cover_alpha)?, 1.0, "cover-out end cover_alpha");
+        assert!(*engine.get_slot(slots.decor_alpha)? > 0.99);
+        let decor_mat = *engine.get_slot(slots.decor_matrix)?;
+        assert!((decor_mat.scale_x() - 1.0).abs() < 1e-3);
+        assert!((decor_mat.scale_y() - 1.0).abs() < 1e-3);
+        assert!((decor_mat.translate_x() - card[0]).abs() < 0.05);
+        assert!((decor_mat.translate_y() - card[1]).abs() < 0.05);
+
+        // Mid-flight interruption at t=60ms preserves exact start_alpha & cover_alpha into reverse cover-in.
+        let resume = CoverResume::from_motion_with_overlay(&m60, &s60)
+            .expect("cover-out mid-flight produces CoverResume");
+        let reversed = TransitionPlayback {
+            spec: TransitionKindSpec::Cover {
+                reverse: false,
+                back: false,
+                from: card,
+                to: stage,
+                image: [640.0, 360.0],
+                from_scale: 1.0,
+                from_radius: 16.0,
+                to_radius: 0.0,
+                from_live: false,
+                to_live: false,
+                clip_top: 57.0,
+                w: 1138.0,
+                h: 711.0,
+                resume: Some(resume),
+            },
+            composite_cover: false,
+            sheets: None,
+        };
+        let rev0 = reversed.sample(0.0);
+        let s_rev0 = reversed.apply_cover_overlay_slots(&mut engine, &rev0, &slots, 0.0, input)?;
+        assert_near(s_rev0.start_alpha, s60.start_alpha, "reversed t=0 preserves start_alpha");
+        assert_near(s_rev0.cover_alpha, s60.cover_alpha, "reversed t=0 preserves cover_alpha");
+
+        // Clearing overlay resets all slots cleanly and restores reading_alpha = 1.0.
+        TransitionPlayback::clear_cover_overlay_slots(&mut engine, &slots)?;
+        assert_eq!(*engine.get_slot(slots.frame_rect)?, [0.0; 4]);
+        assert_near(*engine.get_slot(slots.reading_alpha)?, 1.0, "clear restores reading_alpha");
+        assert!(engine.get_slot(slots.start_image)?.is_none());
+        assert!(engine.get_slot(slots.cover_image)?.is_none());
+        Ok(())
     }
 
     #[test]

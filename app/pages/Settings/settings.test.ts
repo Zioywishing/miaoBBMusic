@@ -155,9 +155,11 @@ interface TestHarness {
   readonly activeScrolls: Set<number>;
   readonly activeSprings: Set<number>;
   readonly activeElastics: Set<number>;
+  readonly activeTweens: Set<number>;
   readonly activeMediaBindings: Set<number>;
   readonly activeCapabilities: Map<NodeHandle, number>;
   readonly springCalls: SpringCallRecord[];
+  readonly tweenCalls: SpringCallRecord[];
   findA11yNodes(predicate: (spec: LimA11yNodeSpec) => boolean): NodeHandle[];
   walkSubtree(node: NodeHandle): NodeHandle[];
   allTexts(): string[];
@@ -174,12 +176,15 @@ function setupHarness(width = 800, height = 900): TestHarness {
   const activeScrolls = new Set<number>();
   const activeSprings = new Set<number>();
   const activeElastics = new Set<number>();
+  const activeTweens = new Set<number>();
   const activeMediaBindings = new Set<number>();
   const springCalls: SpringCallRecord[] = [];
+  const tweenCalls: SpringCallRecord[] = [];
 
   let nextScrollId = 1;
   let nextSpringId = 1;
   let nextElasticId = 1;
+  let nextTweenId = 1;
   let nextMediaId = 1;
 
   g.__lim_host_io = {
@@ -299,6 +304,50 @@ function setupHarness(width = 800, height = 900): TestHarness {
       activeElastics.delete(id);
       elasticSlots.delete(id);
     },
+    createScalarTween(slot, params) {
+      const id = nextTweenId++;
+      activeTweens.add(id);
+      springSlots.set(id, slot);
+      if (params?.initial !== undefined) {
+        mock.core.engine.setSlot(slot, params.initial);
+      }
+      return id;
+    },
+    startScalarTween(id, target) {
+      tweenCalls.push({ id, target, snapped: false });
+      const slot = springSlots.get(id);
+      if (slot) mock.core.engine.setSlot(slot, target);
+      return 1;
+    },
+    snapScalarTween(id, value) {
+      tweenCalls.push({ id, target: value, snapped: true });
+      const slot = springSlots.get(id);
+      if (slot) mock.core.engine.setSlot(slot, value);
+    },
+    createMatrixTween(slot, params) {
+      const id = nextTweenId++;
+      activeTweens.add(id);
+      elasticSlots.set(id, { slot, px: params?.pivot?.[0] ?? 0, py: params?.pivot?.[1] ?? 0 });
+      const [sx, sy, tx, ty] = params?.initial ?? [1, 1, 0, 0];
+      writeElasticMatrix(id, sx, sy, tx, ty);
+      return id;
+    },
+    startMatrixTween(id, target) {
+      const [sx, sy, tx, ty] = target;
+      writeElasticMatrix(id, sx, sy, tx, ty);
+      return 1;
+    },
+    snapMatrixTween(id, value) {
+      const [sx, sy, tx, ty] = value;
+      writeElasticMatrix(id, sx, sy, tx, ty);
+    },
+    setMatrixTweenPivot() {},
+    cancelTween() {},
+    destroyTween(id) {
+      activeTweens.delete(id);
+      springSlots.delete(id);
+      elasticSlots.delete(id);
+    },
     createClock: () => 0,
     setClockRunning() {},
     destroyClock() {},
@@ -375,9 +424,11 @@ function setupHarness(width = 800, height = 900): TestHarness {
     activeScrolls,
     activeSprings,
     activeElastics,
+    activeTweens,
     activeMediaBindings,
     activeCapabilities,
     springCalls,
+    tweenCalls,
     findA11yNodes,
     walkSubtree,
     allTexts,
@@ -1067,19 +1118,19 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
     });
     intents.length = 0;
 
-    // Verify reducedMotion snaps Switch springs instead of animating setSpringTarget
-    harness.springCalls.length = 0;
+    // Verify reducedMotion snaps Switch tweens instead of animating startScalarTween
+    harness.tweenCalls.length = 0;
     owner.invalidate({ showHomeCategories: true });
     flushAll();
-    expect(harness.springCalls.some((c) => !c.snapped && c.target === 1)).toBeTrue();
+    expect(harness.tweenCalls.some((c) => !c.snapped && c.target === 1)).toBeTrue();
 
     reduced(true);
     flushAll();
-    harness.springCalls.length = 0;
+    harness.tweenCalls.length = 0;
     owner.invalidate({ showHomeCategories: false });
     flushAll();
-    expect(harness.springCalls.length).toBeGreaterThan(0);
-    expect(harness.springCalls.every((c) => c.snapped)).toBeTrue();
+    expect(harness.tweenCalls.length).toBeGreaterThan(0);
+    expect(harness.tweenCalls.every((c) => c.snapped)).toBeTrue();
 
     // Switch to playback section: 4 select menus + 11 switches
     owner.invalidate({
@@ -1646,7 +1697,7 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
 
     // Verify mounted active controllers exist before unmount
     expect(harness.activeScrolls.size).toBe(1);
-    expect(harness.activeSprings.size).toBeGreaterThan(0);
+    expect(harness.activeTweens.size).toBeGreaterThan(0);
 
     // Unmount entire page -> ZERO leaks across all native/JS registries
     activeApp.unmount();
@@ -1661,6 +1712,7 @@ describe('SettingsView pure TS Signals rendering across all 9 sections', () => {
     expect(harness.activeScrolls.size).toBe(0);
     expect(harness.activeSprings.size).toBe(0);
     expect(harness.activeElastics.size).toBe(0);
+    expect(harness.activeTweens.size).toBe(0);
     expect(harness.activeMediaBindings.size).toBe(0);
     expect(harness.activeCapabilities.size).toBe(0);
     expect(

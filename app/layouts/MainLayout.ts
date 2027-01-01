@@ -8,7 +8,7 @@ import {
   signal,
   type Scope,
 } from '@lim/signals-runtime';
-import { HitMode, type NodeHandle } from '@lim/ui-core';
+import { HitMode, type NodeHandle, type SlotHandle } from '@lim/ui-core';
 import { TopBar } from './TopBar';
 import { screen } from '../theme/layout';
 import {
@@ -41,6 +41,7 @@ export function MainLayout(
   reduced: () => boolean,
   interactions: InteractionRegistry,
   stores: DomainStores,
+  readingAlphaSlot?: SlotHandle<'scalar'> | undefined,
 ) {
   let activeNativeRoute: string | null = null;
   let activeNativeSync: ((input: Address) => void) | undefined;
@@ -92,6 +93,7 @@ export function MainLayout(
         reduced,
         interactions,
         stores,
+        readingAlphaSlot,
       });
       if (!mountedPage) return null;
       const sync = mountedPage.sync;

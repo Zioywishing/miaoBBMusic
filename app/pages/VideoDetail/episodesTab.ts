@@ -6,7 +6,7 @@
  * with >= 44 dp touch targets and active playback highlight.
  */
 
-import { HitMode, taffy, type TaffyStyle, type VisualSpec } from '@lim/ui-core';
+import { HitMode, taffy, type NodeHandle, type TaffyStyle, type VisualSpec } from '@lim/ui-core';
 import {
   For,
   LimNode,
@@ -14,6 +14,7 @@ import {
   computed,
   fixed,
   shallowArrayEqual,
+  signal,
   untrack,
   watch,
   type Accessor,
@@ -39,6 +40,8 @@ import {
   type TabItem,
   type VirtualListController,
 } from '../../components';
+import type { VirtualListExternalScroll } from '../../components/VirtualList';
+import { observeNodeLayout } from '../../native/layoutMeasure';
 import type {
   EpisodeListTabId,
   WatchChapterItem,
@@ -67,6 +70,9 @@ export interface EpisodesTabProps {
   readonly height: Accessor<number>;
   readonly paddingX: Accessor<number>;
   readonly primary: boolean;
+  readonly externalScroll?: VirtualListExternalScroll | undefined;
+  readonly stickyBarHeight?: number | undefined;
+  readonly headerHeight?: Accessor<number> | undefined;
   readonly palette: Accessor<ThemePalette>;
   readonly reduced: Accessor<boolean>;
   readonly interactions: InteractionRegistry;
@@ -93,6 +99,9 @@ interface EpisodesAutoRevealOptions {
   readonly itemHeight: number;
   readonly gap: number;
   readonly paddingTop: number;
+  readonly contentTopOffset?: Accessor<number> | undefined;
+  readonly stickyBarHeight?: number | undefined;
+  readonly headerHeight?: Accessor<number> | undefined;
   readonly suppressed: Accessor<boolean>;
   readonly reduced: Accessor<boolean>;
 }
@@ -100,6 +109,8 @@ interface EpisodesAutoRevealOptions {
 /**
  * Waits for real laid-out scroll bounds (`viewport[1] > 0 && content[1] > 0`) before revealing
  * the active episode/part/chapter/queue row, and never hijacks user scroll/drag or filtering.
+ * When embedded inside VideoDetail's single ScrollView, deducts `stickyBarHeight` (44 dp) so the
+ * revealed row is never occluded by the pinned sticky tab bar.
  */
 function createEpisodesAutoReveal(
   listScope: Scope,
@@ -128,22 +139,35 @@ function createEpisodesAutoReveal(
     const key = `${untrack(opts.listKey)}|${count}|${idx}`;
     if (key === lastRevealedKey) return;
 
+    const contentTop =
+      opts.contentTopOffset !== undefined ? Math.max(0, untrack(opts.contentTopOffset)) : 0;
+    const stickyH = Math.max(0, opts.stickyBarHeight ?? 0);
+    const headerH = opts.headerHeight !== undefined ? Math.max(0, untrack(opts.headerHeight)) : 0;
     const stride = opts.itemHeight + opts.gap;
-    const rowTop = opts.paddingTop + idx * stride;
+    const rowTop = contentTop + opts.paddingTop + idx * stride;
     const rowBottom = rowTop + opts.itemHeight;
-    const totalHeight = Math.max(
-      contentH,
-      opts.paddingTop + count * opts.itemHeight + Math.max(0, count - 1) * opts.gap,
-    );
-    const maxScroll =
-      snap && snap.maxOffset[1] > 0 ? snap.maxOffset[1] : Math.max(0, totalHeight - vpH);
+    const expectedListBottom =
+      contentTop + opts.paddingTop + count * opts.itemHeight + Math.max(0, count - 1) * opts.gap;
+    if (contentH < rowBottom) return;
+    const maxScroll = snap ? snap.maxOffset[1] : 0;
+    if (maxScroll <= 0) {
+      if (expectedListBottom <= vpH) {
+        lastRevealedKey = key;
+      }
+      return;
+    }
     lastRevealedKey = key;
-    if (maxScroll <= 0) return;
 
     const scrollY = snap ? snap.offset[1] : untrack(ctrl.offsetY);
-    if (rowTop >= scrollY && rowBottom <= scrollY + vpH) return;
+    const visibleTop = stickyH > 0 ? Math.max(headerH, scrollY) + stickyH : scrollY;
+    const visibleBottom = scrollY + vpH;
+    if (rowTop >= visibleTop && rowBottom <= visibleBottom) return;
 
-    const targetY = Math.max(0, Math.min(maxScroll, rowTop - (vpH - opts.itemHeight) * 0.38));
+    const usableVpH = Math.max(opts.itemHeight, vpH - stickyH);
+    const targetY = Math.max(
+      0,
+      Math.min(maxScroll, rowTop - stickyH - (usableVpH - opts.itemHeight) * 0.38),
+    );
     ctrl.scrollToOffset(targetY, !untrack(opts.reduced));
   };
 
@@ -516,7 +540,44 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
     return h;
   });
 
-  const listViewportHeight = computed(() => Math.max(120, props.height() - controlsHeight()));
+  const measuredControlsHeight = signal<number | null>(null);
+  let unobserveControls: (() => void) | null = null;
+  const cleanupControlsObserver = (): void => {
+    unobserveControls?.();
+    unobserveControls = null;
+  };
+  scope.onCleanup(cleanupControlsObserver);
+
+  const effectiveControlsHeight = computed(() => {
+    const m = measuredControlsHeight();
+    return m !== null && m > 0 ? m : controlsHeight();
+  });
+
+  const isSingleScroll = props.externalScroll !== undefined;
+  const stickyBarHeight = props.stickyBarHeight ?? (isSingleScroll ? 44 : 0);
+  const listContentTopOffset = computed(() =>
+    props.externalScroll !== undefined
+      ? Math.max(0, props.externalScroll.contentTopOffset()) + effectiveControlsHeight()
+      : 0,
+  );
+  const listExternalScroll: VirtualListExternalScroll | undefined =
+    props.externalScroll !== undefined
+      ? {
+          controller: props.externalScroll.controller,
+          scrollSlot: props.externalScroll.scrollSlot,
+          contentTopOffset: listContentTopOffset,
+          viewportHeight: props.externalScroll.viewportHeight,
+          ...(props.externalScroll.onScrollOffsetChange !== undefined
+            ? { onScrollOffsetChange: props.externalScroll.onScrollOffsetChange }
+            : {}),
+        }
+      : undefined;
+
+  const listViewportHeight = computed(() =>
+    isSingleScroll
+      ? props.externalScroll!.viewportHeight()
+      : Math.max(120, props.height() - controlsHeight()),
+  );
   const currentPosMs = computed(() => proj()?.currentPositionMs ?? 0);
   const autoRevealSuppressed = computed(
     () => props.store.queueReordering() || props.store.episodeFilterQuery().trim().length > 0,
@@ -528,202 +589,231 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
     bottom: SPACING.lg,
   });
 
+  const t = taffy();
+
   return Column(
     scope,
-    { width: '100%', height: props.height, visual: fixed({ hit: HitMode.PassThroughSelf }) },
-    Column(
-      scope,
+    {
+      width: '100%',
+      ...(isSingleScroll ? { shrink: 0 } : { height: props.height }),
+      visual: fixed({ hit: HitMode.PassThroughSelf }),
+    },
+    LimNode(
       {
-        width: '100%',
-        gap: SPACING.xs,
-        padding: () => ({
-          left: props.paddingX(),
-          right: props.paddingX(),
-          top: SPACING.sm,
-          bottom: SPACING.xs,
+        style: fixed<TaffyStyle>({
+          display: t.Display.Flex,
+          flexDirection: t.FlexDirection.Column,
+          flexShrink: 0,
+          size: { width: t.Dimension.percent(1), height: t.Dimension.auto() },
         }),
-        shrink: 0,
+        visual: fixed({ hit: HitMode.PassThroughSelf }),
+        onMountNode: (h: NodeHandle) => {
+          cleanupControlsObserver();
+          unobserveControls = observeNodeLayout(h, (box) => {
+            if (box.height > 0) {
+              const prev = untrack(measuredControlsHeight);
+              if (prev === null || Math.abs(prev - box.height) > 0.5) {
+                measuredControlsHeight(box.height);
+              }
+            }
+          });
+        },
+        onUnmountNode: cleanupControlsObserver,
       },
-      Show({
-        when: () => segmentItems().length > 1,
-        children: (segScope) =>
-          SegmentedControl<EpisodeListTabId>(segScope, {
-            items: segmentItems,
-            activeId: activeList,
-            width: '100%',
-            height: HIT_TARGET_MIN,
-            pill: true,
-            palette: props.palette,
-            reduced: props.reduced,
-            interactions: props.interactions,
-            onSelect: (tab) => props.store.selectEpisodeListTab(tab),
-          }),
-      }),
-      Show({
-        when: () => activeList() === 'season' && (episodesState()?.seasons.length ?? 0) > 1,
-        children: (seasonScope) =>
-          ScrollView(
-            seasonScope,
-            { axes: 'horizontal', height: fixed(HIT_TARGET_MIN) },
-            Row(
-              seasonScope,
-              { align: 'center', gap: SPACING.xs },
-              For({
-                each: () => episodesState()?.seasons ?? [],
-                key: (s: WatchSeasonOption) => `season:${s.seasonId}`,
-                children: (sScope, sAcc) =>
-                  Chip(sScope, {
-                    label: () => sAcc().title,
-                    selected: () => sAcc().active,
-                    minHitHeight: HIT_TARGET_MIN,
-                    palette: props.palette,
-                    interactions: props.interactions,
-                    reduced: props.reduced,
-                    onClick: () => props.store.selectSeason(sAcc().seasonId),
-                  }),
-              }),
-            ),
-          ),
-      }),
-      Row(
+      Column(
         scope,
-        { width: '100%', align: 'center', justify: 'between', gap: SPACING.xs },
+        {
+          width: '100%',
+          gap: SPACING.xs,
+          padding: () => ({
+            left: props.paddingX(),
+            right: props.paddingX(),
+            top: SPACING.sm,
+            bottom: SPACING.xs,
+          }),
+          shrink: 0,
+        },
         Show({
-          when: () => activeList() === 'queue',
-          fallback: () =>
-            Row(
-              scope,
-              { align: 'center', gap: SPACING.xs },
-              Show({
-                when: () =>
-                  activeList() === 'season' && (episodesState()?.sections.length ?? 0) > 1,
-                fallback: (cntScope) =>
-                  Text(cntScope, {
-                    text: () => {
-                      const eps = episodesState();
-                      if (eps === null) return '';
-                      if (activeList() === 'parts') return `共 ${eps.parts.length} P`;
-                      if (activeList() === 'chapters') return `共 ${eps.chapters.length} 章`;
-                      return `共 ${eps.episodes.length} 集`;
-                    },
-                    fontSize: fixed(TYPOGRAPHY.caption),
-                    color: () => color4f(props.palette().muted),
-                  }),
-                children: (secScope) =>
-                  PillButton(secScope, {
-                    label: () => {
-                      const eps = episodesState();
-                      const cur = eps?.sections[eps.selectedSectionIndex] ?? eps?.sections[0];
-                      return cur !== undefined ? `${cur.title}（${cur.count}）` : '分栏';
-                    },
-                    trailingIcon: fixed('down'),
-                    variant: fixed('soft'),
-                    height: fixed(34),
-                    hitHeight: fixed(HIT_TARGET_MIN),
-                    palette: props.palette,
-                    reduced: props.reduced,
-                    interactions: props.interactions,
-                    onTrigger: openSectionPicker,
-                  }),
-              }),
-              Show({
-                when: () =>
-                  activeList() === 'season' &&
-                  episodesState()?.queueEnabled === true &&
-                  (episodesState()?.episodes.length ?? 0) > 0,
-                children: (enqScope) =>
-                  PillButton(enqScope, {
-                    label: fixed('加入队列'),
-                    leadingIcon: fixed('list-plus'),
-                    variant: fixed('ghost'),
-                    height: fixed(34),
-                    hitHeight: fixed(HIT_TARGET_MIN),
-                    palette: props.palette,
-                    reduced: props.reduced,
-                    interactions: props.interactions,
-                    onClick: () => props.store.enqueueAllEpisodes(),
-                  }),
-              }),
-            ),
-          children: (qBarScope) =>
-            Row(
-              qBarScope,
-              { align: 'center', gap: SPACING.xs },
-              PillButton(qBarScope, {
-                label: () => PLAY_MODE_LABELS[episodesState()?.playMode ?? 'order'],
-                leadingIcon: () => {
-                  const m = episodesState()?.playMode ?? 'order';
-                  return m === 'single' ? 'repeat-1' : m === 'shuffle' ? 'shuffle' : 'repeat';
-                },
-                variant: fixed('soft'),
-                height: fixed(34),
-                hitHeight: fixed(HIT_TARGET_MIN),
-                paddingX: fixed(10),
-                palette: props.palette,
-                reduced: props.reduced,
-                interactions: props.interactions,
-                onClick: () => props.store.queueCycleMode(),
-              }),
-              Show({
-                when: () => (episodesState()?.queueItems.length ?? 0) > 1,
-                children: (ordScope) =>
-                  PillButton(ordScope, {
-                    label: () => (props.store.queueReordering() ? '完成' : '排序'),
-                    variant: () => (props.store.queueReordering() ? 'filled' : 'ghost'),
-                    height: fixed(34),
-                    hitHeight: fixed(HIT_TARGET_MIN),
-                    paddingX: fixed(10),
-                    palette: props.palette,
-                    reduced: props.reduced,
-                    interactions: props.interactions,
-                    onClick: () => props.store.toggleQueueReordering(),
-                  }),
-              }),
-              Show({
-                when: () =>
-                  (episodesState()?.queueItems.length ?? 0) > 0 && !props.store.queueReordering(),
-                children: (clrScope) =>
-                  PillButton(clrScope, {
-                    label: fixed('清空'),
-                    variant: fixed('ghost'),
-                    height: fixed(34),
-                    hitHeight: fixed(HIT_TARGET_MIN),
-                    paddingX: fixed(10),
-                    palette: props.palette,
-                    reduced: props.reduced,
-                    interactions: props.interactions,
-                    onClick: () =>
-                      props.overlay.openConfirm({
-                        title: '清空播放队列',
-                        message: '确定清空当前播放队列中的所有项目？',
-                        confirmLabel: '清空',
-                        danger: true,
-                        onConfirm: () => props.store.queueClear(),
-                      }),
-                  }),
-              }),
+          when: () => segmentItems().length > 1,
+          children: (segScope) =>
+            SegmentedControl<EpisodeListTabId>(segScope, {
+              items: segmentItems,
+              activeId: activeList,
+              width: '100%',
+              height: HIT_TARGET_MIN,
+              pill: true,
+              palette: props.palette,
+              reduced: props.reduced,
+              interactions: props.interactions,
+              onSelect: (tab) => props.store.selectEpisodeListTab(tab),
+            }),
+        }),
+        Show({
+          when: () => activeList() === 'season' && (episodesState()?.seasons.length ?? 0) > 1,
+          children: (seasonScope) =>
+            ScrollView(
+              seasonScope,
+              { axes: 'horizontal', height: fixed(HIT_TARGET_MIN) },
+              Row(
+                seasonScope,
+                { align: 'center', gap: SPACING.xs },
+                For({
+                  each: () => episodesState()?.seasons ?? [],
+                  key: (s: WatchSeasonOption) => `season:${s.seasonId}`,
+                  children: (sScope, sAcc) =>
+                    Chip(sScope, {
+                      label: () => sAcc().title,
+                      selected: () => sAcc().active,
+                      minHitHeight: HIT_TARGET_MIN,
+                      palette: props.palette,
+                      interactions: props.interactions,
+                      reduced: props.reduced,
+                      onClick: () => props.store.selectSeason(sAcc().seasonId),
+                    }),
+                }),
+              ),
             ),
         }),
         Row(
           scope,
-          { align: 'center', gap: SPACING.xs },
-          Text(scope, {
-            text: fixed('连播'),
-            fontSize: fixed(TYPOGRAPHY.micro),
-            color: () => color4f(props.palette().muted),
+          { width: '100%', align: 'center', justify: 'between', gap: SPACING.xs },
+          Show({
+            when: () => activeList() === 'queue',
+            fallback: () =>
+              Row(
+                scope,
+                { align: 'center', gap: SPACING.xs },
+                Show({
+                  when: () =>
+                    activeList() === 'season' && (episodesState()?.sections.length ?? 0) > 1,
+                  fallback: (cntScope) =>
+                    Text(cntScope, {
+                      text: () => {
+                        const eps = episodesState();
+                        if (eps === null) return '';
+                        if (activeList() === 'parts') return `共 ${eps.parts.length} P`;
+                        if (activeList() === 'chapters') return `共 ${eps.chapters.length} 章`;
+                        return `共 ${eps.episodes.length} 集`;
+                      },
+                      fontSize: fixed(TYPOGRAPHY.caption),
+                      color: () => color4f(props.palette().muted),
+                    }),
+                  children: (secScope) =>
+                    PillButton(secScope, {
+                      label: () => {
+                        const eps = episodesState();
+                        const cur = eps?.sections[eps.selectedSectionIndex] ?? eps?.sections[0];
+                        return cur !== undefined ? `${cur.title}（${cur.count}）` : '分栏';
+                      },
+                      trailingIcon: fixed('down'),
+                      variant: fixed('soft'),
+                      height: fixed(34),
+                      hitHeight: fixed(HIT_TARGET_MIN),
+                      palette: props.palette,
+                      reduced: props.reduced,
+                      interactions: props.interactions,
+                      onTrigger: openSectionPicker,
+                    }),
+                }),
+                Show({
+                  when: () =>
+                    activeList() === 'season' &&
+                    episodesState()?.queueEnabled === true &&
+                    (episodesState()?.episodes.length ?? 0) > 0,
+                  children: (enqScope) =>
+                    PillButton(enqScope, {
+                      label: fixed('加入队列'),
+                      leadingIcon: fixed('list-plus'),
+                      variant: fixed('ghost'),
+                      height: fixed(34),
+                      hitHeight: fixed(HIT_TARGET_MIN),
+                      palette: props.palette,
+                      reduced: props.reduced,
+                      interactions: props.interactions,
+                      onClick: () => props.store.enqueueAllEpisodes(),
+                    }),
+                }),
+              ),
+            children: (qBarScope) =>
+              Row(
+                qBarScope,
+                { align: 'center', gap: SPACING.xs },
+                PillButton(qBarScope, {
+                  label: () => PLAY_MODE_LABELS[episodesState()?.playMode ?? 'order'],
+                  leadingIcon: () => {
+                    const m = episodesState()?.playMode ?? 'order';
+                    return m === 'single' ? 'repeat-1' : m === 'shuffle' ? 'shuffle' : 'repeat';
+                  },
+                  variant: fixed('soft'),
+                  height: fixed(34),
+                  hitHeight: fixed(HIT_TARGET_MIN),
+                  paddingX: fixed(10),
+                  palette: props.palette,
+                  reduced: props.reduced,
+                  interactions: props.interactions,
+                  onClick: () => props.store.queueCycleMode(),
+                }),
+                Show({
+                  when: () => (episodesState()?.queueItems.length ?? 0) > 1,
+                  children: (ordScope) =>
+                    PillButton(ordScope, {
+                      label: () => (props.store.queueReordering() ? '完成' : '排序'),
+                      variant: () => (props.store.queueReordering() ? 'filled' : 'ghost'),
+                      height: fixed(34),
+                      hitHeight: fixed(HIT_TARGET_MIN),
+                      paddingX: fixed(10),
+                      palette: props.palette,
+                      reduced: props.reduced,
+                      interactions: props.interactions,
+                      onClick: () => props.store.toggleQueueReordering(),
+                    }),
+                }),
+                Show({
+                  when: () =>
+                    (episodesState()?.queueItems.length ?? 0) > 0 && !props.store.queueReordering(),
+                  children: (clrScope) =>
+                    PillButton(clrScope, {
+                      label: fixed('清空'),
+                      variant: fixed('ghost'),
+                      height: fixed(34),
+                      hitHeight: fixed(HIT_TARGET_MIN),
+                      paddingX: fixed(10),
+                      palette: props.palette,
+                      reduced: props.reduced,
+                      interactions: props.interactions,
+                      onClick: () =>
+                        props.overlay.openConfirm({
+                          title: '清空播放队列',
+                          message: '确定清空当前播放队列中的所有项目？',
+                          confirmLabel: '清空',
+                          danger: true,
+                          onConfirm: () => props.store.queueClear(),
+                        }),
+                    }),
+                }),
+              ),
           }),
-          Switch(scope, {
-            checked: () => episodesState()?.autoNext === true,
-            palette: props.palette,
-            interactions: props.interactions,
-            reduced: props.reduced,
-            a11yLabel: fixed('自动连播'),
-            onChange: (next) => props.store.toggleAutoNext(next),
-          }),
+          Row(
+            scope,
+            { align: 'center', gap: SPACING.xs },
+            Text(scope, {
+              text: fixed('连播'),
+              fontSize: fixed(TYPOGRAPHY.micro),
+              color: () => color4f(props.palette().muted),
+            }),
+            Switch(scope, {
+              checked: () => episodesState()?.autoNext === true,
+              palette: props.palette,
+              interactions: props.interactions,
+              reduced: props.reduced,
+              a11yLabel: fixed('自动连播'),
+              onChange: (next) => props.store.toggleAutoNext(next),
+            }),
+          ),
         ),
       ),
+      Divider(scope, { palette: props.palette }),
     ),
-    Divider(scope, { palette: props.palette }),
     Show({
       when: () => activeList() === 'parts',
       children: (pScope) => {
@@ -734,21 +824,34 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
           itemHeight: 48,
           gap: 4,
           paddingTop: SPACING.sm,
+          ...(isSingleScroll
+            ? {
+                contentTopOffset: listContentTopOffset,
+                stickyBarHeight,
+                ...(props.headerHeight !== undefined ? { headerHeight: props.headerHeight } : {}),
+              }
+            : {}),
           suppressed: autoRevealSuppressed,
           reduced: props.reduced,
         });
         return VirtualList<WatchPartItem>(pScope, {
-          primary: props.primary,
+          ...(listExternalScroll !== undefined
+            ? { externalScroll: listExternalScroll }
+            : { primary: props.primary }),
           items: () => episodesState()?.parts ?? [],
           keyOf: (item) => `part:${item.id}`,
           fixedItemHeight: 48,
           gap: 4,
           viewportHeight: listViewportHeight,
           padding: listPadding,
-          initialOffset: props.store.getTabScrollOffset('queue:parts'),
+          ...(isSingleScroll
+            ? {}
+            : { initialOffset: props.store.getTabScrollOffset('queue:parts') }),
           onController: onPartsController,
           onScrollOffsetChange: (y) => {
-            props.store.setTabScrollOffset('queue:parts', y);
+            if (!isSingleScroll) {
+              props.store.setTabScrollOffset('queue:parts', y);
+            }
             props.onScrollOffsetChange?.(y);
           },
           renderItem: (rowScope, itemAcc) =>
@@ -790,21 +893,36 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
               itemHeight: 52,
               gap: 4,
               paddingTop: SPACING.sm,
+              ...(isSingleScroll
+                ? {
+                    contentTopOffset: listContentTopOffset,
+                    stickyBarHeight,
+                    ...(props.headerHeight !== undefined
+                      ? { headerHeight: props.headerHeight }
+                      : {}),
+                  }
+                : {}),
               suppressed: autoRevealSuppressed,
               reduced: props.reduced,
             });
             return VirtualList<WatchEpisodeItem>(listScope, {
-              primary: props.primary,
+              ...(listExternalScroll !== undefined
+                ? { externalScroll: listExternalScroll }
+                : { primary: props.primary }),
               items: () => episodesState()?.episodes ?? [],
               keyOf: (item, idx) => `ep:${item.id}:${idx}`,
               fixedItemHeight: 52,
               gap: 4,
               viewportHeight: listViewportHeight,
               padding: listPadding,
-              initialOffset: props.store.getTabScrollOffset('queue:season'),
+              ...(isSingleScroll
+                ? {}
+                : { initialOffset: props.store.getTabScrollOffset('queue:season') }),
               onController: onSeasonController,
               onScrollOffsetChange: (y) => {
-                props.store.setTabScrollOffset('queue:season', y);
+                if (!isSingleScroll) {
+                  props.store.setTabScrollOffset('queue:season', y);
+                }
                 props.onScrollOffsetChange?.(y);
               },
               renderItem: (rowScope, itemAcc, idxAcc) =>
@@ -846,21 +964,34 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
           itemHeight: 48,
           gap: 4,
           paddingTop: SPACING.sm,
+          ...(isSingleScroll
+            ? {
+                contentTopOffset: listContentTopOffset,
+                stickyBarHeight,
+                ...(props.headerHeight !== undefined ? { headerHeight: props.headerHeight } : {}),
+              }
+            : {}),
           suppressed: autoRevealSuppressed,
           reduced: props.reduced,
         });
         return VirtualList<WatchChapterItem>(chScope, {
-          primary: props.primary,
+          ...(listExternalScroll !== undefined
+            ? { externalScroll: listExternalScroll }
+            : { primary: props.primary }),
           items: () => episodesState()?.chapters ?? [],
           keyOf: (item) => `ch:${item.id}:${item.fromMs}`,
           fixedItemHeight: 48,
           gap: 4,
           viewportHeight: listViewportHeight,
           padding: listPadding,
-          initialOffset: props.store.getTabScrollOffset('queue:chapters'),
+          ...(isSingleScroll
+            ? {}
+            : { initialOffset: props.store.getTabScrollOffset('queue:chapters') }),
           onController: onChaptersController,
           onScrollOffsetChange: (y) => {
-            props.store.setTabScrollOffset('queue:chapters', y);
+            if (!isSingleScroll) {
+              props.store.setTabScrollOffset('queue:chapters', y);
+            }
             props.onScrollOffsetChange?.(y);
           },
           renderItem: (rowScope, itemAcc) =>
@@ -911,21 +1042,36 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
               itemHeight: 56,
               gap: 4,
               paddingTop: SPACING.sm,
+              ...(isSingleScroll
+                ? {
+                    contentTopOffset: listContentTopOffset,
+                    stickyBarHeight,
+                    ...(props.headerHeight !== undefined
+                      ? { headerHeight: props.headerHeight }
+                      : {}),
+                  }
+                : {}),
               suppressed: autoRevealSuppressed,
               reduced: props.reduced,
             });
             return VirtualList<WatchQueueItem>(listScope, {
-              primary: props.primary,
+              ...(listExternalScroll !== undefined
+                ? { externalScroll: listExternalScroll }
+                : { primary: props.primary }),
               items: () => episodesState()?.queueItems ?? [],
               keyOf: (item) => `q:${item.index}:${item.videoId}:${item.partId}`,
               fixedItemHeight: 56,
               gap: 4,
               viewportHeight: listViewportHeight,
               padding: listPadding,
-              initialOffset: props.store.getTabScrollOffset('queue:queue'),
+              ...(isSingleScroll
+                ? {}
+                : { initialOffset: props.store.getTabScrollOffset('queue:queue') }),
               onController: onQueueController,
               onScrollOffsetChange: (y) => {
-                props.store.setTabScrollOffset('queue:queue', y);
+                if (!isSingleScroll) {
+                  props.store.setTabScrollOffset('queue:queue', y);
+                }
                 props.onScrollOffsetChange?.(y);
               },
               renderItem: (rowScope, itemAcc) =>

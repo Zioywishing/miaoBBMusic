@@ -40,7 +40,7 @@ import type {
   EmoteItemProjection,
 } from '../../contracts/community';
 import { observeNodeLayout } from '../../native/layoutMeasure';
-import type { MediaCoverDecorSpec } from '../../native/mediaImage';
+import { bindCoverDecorSpec, type MediaCoverDecorSpec } from '../../native/mediaImage';
 import type { AnchorBoxTuple } from '../../native/uiIntents';
 import { HIT_TARGET_MIN, RADIUS, SPACING, color4f, type ThemePalette } from '../../theme/tokens';
 import {
@@ -275,6 +275,17 @@ export function DynamicAttachmentCard(scope: Scope, props: DynamicAttachmentCard
     };
   });
 
+  bindCoverDecorSpec(
+    scope,
+    () => [mediaKey(), props.attachment().coverAsset.trim()],
+    coverDecor,
+    () => ({
+      width: coverMetrics().width,
+      height: coverMetrics().height,
+      radius: coverMetrics().radius,
+    }),
+  );
+
   const cardVisual = (): VisualSpec => {
     const p = props.palette();
     const bg = nested ? p.surface : p.soft;
@@ -408,7 +419,6 @@ export function DynamicAttachmentCard(scope: Scope, props: DynamicAttachmentCard
             backdrop: () => color4f(props.palette().surfaceElevated),
             mediaKey,
             mediaTitle,
-            coverDecor,
           }),
       }),
       Show({

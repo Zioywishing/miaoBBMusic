@@ -17,8 +17,12 @@ import {
   type LimHostIoGlobal,
 } from '@lim/signals-widgets';
 import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
-import type { LimMediaImageGlobal, MediaCoverDecorSpec } from '../../native/mediaImage';
-import type { LimMotionGlobal } from '../../native/motion';
+import {
+  lookupCoverDecorEntry,
+  type LimMediaImageGlobal,
+  type MediaCoverDecorSpec,
+} from '../../native/mediaImage';
+import { resetMockTweens, stepMockTweens, type LimMotionGlobal } from '../../native/motion';
 import {
   clearPrimaryScrolls,
   getPrimaryScrollId,
@@ -348,6 +352,7 @@ function setupHarness(width = 390, height = 844): TestHarness {
   }
 
   function cleanup(): void {
+    resetMockTweens();
     setTestUiIntentSink(null);
     clearPrimaryScrolls();
     interactions.clearAll();
@@ -682,16 +687,22 @@ describe('MeView pure TS Signals rendering, layout, interaction & lifecycle', ()
     expect(isMatrixSlot(coverTransform)).toBeTrue();
 
     if (isMatrixSlot(coverTransform)) {
-      // Hover -> 1.009
+      // Hover -> 120ms ease tween towards 1.009
       harness.interactions.dispatchHover(firstCardNode);
       flushAll();
+      stepMockTweens(0.06);
+      const midHoverMat = harness.mock.core.engine.getSlot(coverTransform);
+      expect(midHoverMat[0]).toBeGreaterThan(1.0);
+      expect(midHoverMat[0]).toBeLessThan(1.009);
+      stepMockTweens(0.08);
       const hoverMat = harness.mock.core.engine.getSlot(coverTransform);
       expect(hoverMat[0]).toBeCloseTo(1.009, 4);
       expect(hoverMat[4]).toBeCloseTo(1.009, 4);
 
-      // Press -> 0.984
+      // Press -> 120ms ease tween towards 0.984
       harness.interactions.dispatchPress(firstCardNode, true, 1);
       flushAll();
+      stepMockTweens(0.14);
       const pressMat = harness.mock.core.engine.getSlot(coverTransform);
       expect(pressMat[0]).toBeCloseTo(0.984, 4);
       expect(pressMat[4]).toBeCloseTo(0.984, 4);
@@ -863,7 +874,7 @@ describe('MeView pure TS Signals rendering, layout, interaction & lifecycle', ()
     flushAll();
 
     expect(harness.activeScrolls.size).toBe(2); // outer vertical + recent horizontal
-    expect(harness.activeElastics.size).toBe(3); // 3 recent CoverCards
+    expect(harness.activeElastics.size).toBe(0); // CoverCards use 120ms ease Matrix tweens (P1-07)
     expect(harness.activeMediaBindings.size).toBe(4); // 1 profile avatar + 3 recent covers
     const recentBindings = Array.from(harness.mediaBindingRecords.values()).filter(
       (rec) => rec.role === 'cover',
@@ -873,28 +884,32 @@ describe('MeView pure TS Signals rendering, layout, interaction & lifecycle', ()
       mediaKey: 'BV1FIXTURE001',
       mediaTitle: '测试视频一 · 带分P进度',
       mediaInstanceKey: 'me:recent:0',
-      hasCoverDecor: true,
-      coverDecor: {
-        progress: 0.25,
-        progressColor: color4f('#ffffff'),
-        progressTrackColor: color4f('#ffffff', 0.34),
-      },
+      hasCoverDecor: false,
     });
     expect(recentBindings[1]).toMatchObject({
       mediaKey: undefined,
       mediaTitle: '测试直播间二',
       mediaInstanceKey: 'me:recent:1',
-      hasCoverDecor: true,
+      hasCoverDecor: false,
     });
-    expect(recentBindings[1]?.coverDecor?.progressTrackColor).toBeUndefined();
 
-    // C2-06: Verify static progress bar node inside first recent CoverCard also uses unified
-    // translucent white track color4f('#ffffff', 0.34) matching 6d8dfca:src/me.rs.
+    // P0-08: Pure-TS CoverOverlayDecorSpec registry holds Me recent specs with 110/255 white track.
+    const recentDecor0 = lookupCoverDecorEntry(['me:recent:0', 'BV1FIXTURE001']);
+    expect(recentDecor0?.spec).toMatchObject({
+      progress: 0.25,
+      progressColor: color4f('#ffffff'),
+      progressTrackColor: color4f('#ffffff', 110 / 255),
+    });
+    const recentDecor1 = lookupCoverDecorEntry(['me:recent:1']);
+    expect(recentDecor1?.spec.progressTrackColor).toBeUndefined();
+
+    // P0-08: Verify <CoverOverlayDecor> progress bar node inside first recent CoverCard uses
+    // 110/255 white track matching Me specification.
     const firstRecentCard = harness.findA11yNodes(
       (spec) => spec.role === A11yRole.Button && spec.label === '测试视频一 · 带分P进度',
     )[0]!;
     const firstRecentCoverBox = harness.mock.core.engine.children(firstRecentCard)[0]!;
-    const progressBarNode = harness.mock.core.engine.children(firstRecentCoverBox).find((child) => {
+    const progressBarNode = harness.walkSubtree(firstRecentCoverBox).find((child) => {
       const vis = harness.mock.getNodeVisual(child);
       return (vis?.content?.length ?? 0) === 2;
     });
@@ -902,7 +917,7 @@ describe('MeView pure TS Signals rendering, layout, interaction & lifecycle', ()
     const progressOps = harness.mock.getNodeVisual(progressBarNode!)?.content;
     expect(progressOps?.[0]).toMatchObject({
       op: 'shape',
-      paint: { color: color4f('#ffffff', 0.34) },
+      paint: { color: color4f('#ffffff', 110 / 255) },
     });
     expect(progressOps?.[1]).toMatchObject({
       op: 'shape',

@@ -150,6 +150,9 @@ export function bindGallerySurface(
   const img0 = createSlot(scope, SlotKind.Image, null);
   const img1 = createSlot(scope, SlotKind.Image, null);
   const img2 = createSlot(scope, SlotKind.Image, null);
+  const underlay0 = createSlot(scope, SlotKind.Image, null);
+  const underlay1 = createSlot(scope, SlotKind.Image, null);
+  const underlay2 = createSlot(scope, SlotKind.Image, null);
   const fade0 = createSlot(scope, SlotKind.Scalar, 1);
   const fade1 = createSlot(scope, SlotKind.Scalar, 1);
   const fade2 = createSlot(scope, SlotKind.Scalar, 1);
@@ -164,6 +167,7 @@ export function bindGallerySurface(
     loadedSlot: loadedSlot.handle,
     cfgSlot: cfgSlot.handle,
     imageSlots: [img0.handle, img1.handle, img2.handle],
+    underlaySlots: [underlay0.handle, underlay1.handle, underlay2.handle],
     fadeSlots: [fade0.handle, fade1.handle, fade2.handle],
     transformSlots: [xform0.handle, xform1.handle, xform2.handle],
   };

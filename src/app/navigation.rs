@@ -94,6 +94,28 @@ async fn fetch(
         catalog::load(host, route, plan, send).await
     }
 }
+fn crop_stage_snapshot(pic: &sk::Picture, rect: Rect, dpr: f32) -> Option<sk::Image> {
+    let scale = if dpr.is_finite() && dpr > 0.0 {
+        dpr
+    } else {
+        1.0
+    };
+    let pw = (rect.width() * scale).round() as i32;
+    let ph = (rect.height() * scale).round() as i32;
+    if pw <= 0 || ph <= 0 || i64::from(pw) * i64::from(ph) > super::cover::MAX_PIXELS {
+        return None;
+    }
+    let info = sk::ImageInfo::new_n32_premul((pw, ph), None);
+    let props = crate::surface_props();
+    let mut surface = sk::surfaces::raster(&info, None, Some(&props))?;
+    let c = surface.canvas();
+    c.clear(sk::Color::BLACK);
+    c.scale((scale, scale));
+    c.translate((-rect.left, -rect.top));
+    c.draw_picture(pic, None, None);
+    Some(surface.image_snapshot())
+}
+
 fn append_page(page: &mut Page, mut more: Page) {
     let previous = page.next.take();
     if previous != more.next {
@@ -906,7 +928,10 @@ impl App {
             && (next.name == "search" || chrome::primary(next))
             && active_search_rect.is_some();
         self.tile_menu_facts = None;
-        let interrupted = self.previous.is_some()
+        let search_flight_already_finished = prev_search_flight
+            .as_ref()
+            .is_some_and(|f| f.finished());
+        let interrupted = (self.previous.is_some() && !search_flight_already_finished)
             || self.media.transition.is_some()
             || self
                 .last_leave
@@ -928,7 +953,113 @@ impl App {
         }
         let start_search_rect = active_search_rect.or(self.scene.search_rect);
         self.leaving_search_overlay = if animate && leaving_search_to_primary {
-            start_search_rect.map(|rect| render::LeavingSearchOverlay { rect })
+            start_search_rect.map(|rect| {
+                let query = s(&self.screen.route.params["query"]).trim().to_owned();
+                let idle = query.is_empty()
+                    || (self.screen.route.params["literal"] != true
+                        && self.screen.page.extra["link"] == true);
+                let mode = if idle { "idle" } else { "results" };
+                let draft = self
+                    .active_input_text()
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| query.clone());
+                let leaving_discovery = if idle && self.settings["showSearchDiscovery"] == true {
+                    let history: Vec<String> = self.screen.page.extra["history"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .map(s)
+                                .filter(|v| !v.is_empty())
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let hot: Vec<Value> = self.screen.page.extra["hot"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .enumerate()
+                                .map(|(index, item)| {
+                                    let pos = num(&item["position"]);
+                                    let rank = if pos == 0 { index + 1 } else { pos as usize };
+                                    let kw = s(&item["keyword"]);
+                                    let show_name = s(&item["showName"]);
+                                    json!({
+                                        "rank": rank,
+                                        "keyword": kw,
+                                        "showName": if show_name.is_empty() { kw } else { show_name },
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let suggestions: Vec<String> = self.suggestions["items"]
+                        .as_array()
+                        .or_else(|| self.suggestions.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|v| {
+                                    let term = s(&v["term"]);
+                                    if !term.is_empty() {
+                                        term
+                                    } else {
+                                        s(v)
+                                    }
+                                })
+                                .filter(|v| !v.is_empty())
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (!history.is_empty() || !hot.is_empty() || !suggestions.is_empty()).then(|| {
+                        json!({
+                            "history": history,
+                            "hot": hot,
+                            "suggestions": suggestions,
+                        })
+                    })
+                } else {
+                    None
+                };
+                let leaving_results_summary = (!idle).then(|| {
+                    let active_tab = s(&self.screen.route.params["tab"]);
+                    let active_tab = if active_tab.is_empty() {
+                        "video"
+                    } else {
+                        active_tab
+                    };
+                    let tab_defs = [
+                        ("video", "视频"),
+                        ("bangumi", "番剧"),
+                        ("ft", "影视"),
+                        ("live", "直播"),
+                        ("user", "用户"),
+                    ];
+                    let tabs: Vec<Value> = tab_defs
+                        .into_iter()
+                        .map(|(id, label)| {
+                            json!({
+                                "id": id,
+                                "label": label,
+                                "active": id == active_tab,
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "activeTab": active_tab,
+                        "tabs": tabs,
+                        "total": num(&self.screen.page.extra["total"]),
+                    })
+                });
+                render::LeavingSearchOverlay {
+                    rect,
+                    mode,
+                    draft,
+                    placeholder: None,
+                    leaving_discovery,
+                    leaving_results_summary,
+                }
+            })
         } else {
             None
         };
@@ -1094,14 +1225,34 @@ impl App {
                             background: bg,
                         });
                     }
+                    let mut overlay_keys: Vec<&str> = Vec::with_capacity(3);
+                    if let Some(inst) = hit.instance_key.as_deref()
+                        && !inst.is_empty()
+                    {
+                        overlay_keys.push(inst);
+                    }
+                    if !id.is_empty() {
+                        overlay_keys.push(id);
+                    }
+                    if !hit.asset_key.is_empty() {
+                        overlay_keys.push(hit.asset_key.as_str());
+                    }
+                    let _ = self.scene.script.set_cover_overlay_payload(
+                        engine,
+                        Some(&overlay_keys),
+                        Some([anchor.rect.width(), anchor.rect.height(), anchor.radius]),
+                    );
                     self.media.expand(
                         id.to_owned(),
                         anchor,
                         img,
                         media::CoverSource::Card {
-                            decor: hit.decor,
                             scale: hit.scale,
                             snapshot,
+                            instance_key: hit.instance_key,
+                            asset_key: hit.asset_key,
+                            card_size: [anchor.rect.width(), anchor.rect.height()],
+                            card_radius: anchor.radius,
                         },
                     )
                 }
@@ -1298,10 +1449,15 @@ impl App {
             let poster = if resume.is_some() {
                 fallback_img()
             } else {
-                live_frame
-                    .or_else(|| hero.as_ref().and_then(|hit| hit.image.clone()))
-                    .or_else(|| on_stage.then(fallback_img).flatten())
-                    .or_else(fallback_img)
+                hero.as_ref()
+                    .and_then(|hit| hit.image.clone())
+                    .or_else(|| self.media.poster.clone())
+                    .or_else(|| {
+                        (!self.media.cover.is_empty())
+                            .then(|| self.images.request(&self.media.cover, false))
+                            .flatten()
+                    })
+                    .or(live_frame)
             };
             let anchor = if video_visible_on_stage {
                 self.media
@@ -1324,12 +1480,28 @@ impl App {
             }
             self.previous = Some((self.screen.route.clone(), crate::motion::now()));
         }
+        let stage_snapshot = if resume.is_none()
+            && let Some((anchor, _)) = &cover
+            && let Some(pic) = self.outgoing.as_ref()
+        {
+            crop_stage_snapshot(pic, anchor.rect, self.dpr)
+        } else {
+            None
+        };
         if stop {
             self.stop_media()
         }
         if let Some((anchor, img)) = cover {
-            self.media
-                .expand(id, anchor, img, media::CoverSource::Stage { live, resume });
+            self.media.expand(
+                id,
+                anchor,
+                img,
+                media::CoverSource::Stage {
+                    live,
+                    resume,
+                    stage_snapshot,
+                },
+            );
         } else {
             self.return_page = None;
         }

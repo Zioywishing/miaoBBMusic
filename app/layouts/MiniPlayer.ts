@@ -61,6 +61,7 @@ import {
   type DragEvent,
   type InteractionRegistry,
 } from '@lim/signals-widgets';
+import { ElevationShadow } from '../components/ElevationShadow';
 import { Icon } from '../components/Icon';
 import { Image } from '../components/Image';
 import { Text } from '../components/Text';
@@ -103,7 +104,6 @@ const PROGRESS_GLIDE_SECS = 0.26;
 const PROGRESS_REBASE_MS = 245;
 const PULSE_PERIOD_SECS = 1.92;
 const BUTTON_ICON_SIZE_DP = 17.6;
-const IMMEDIATE_CLOSE_MIN_ALPHA = 0.01;
 const META_TITLE_H = 18.9;
 const META_SUB_H = 18;
 
@@ -589,10 +589,14 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
         return;
       }
 
-      if (reduced) {
-        fadePhase = 'hidden';
-        displaySnapshotSig(null);
-        exitingSig(false);
+      const curAlpha = miniAlphaTween.current();
+
+      if (reduced || curAlpha <= 1e-4) {
+        batch(() => {
+          fadePhase = 'hidden';
+          displaySnapshotSig(null);
+          exitingSig(false);
+        });
         dragTween.snap(IDENTITY_VEC4);
         progressTween.cancel();
         miniMatrixTween.snap(HIDDEN_MATRIX);
@@ -603,13 +607,10 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
 
       if (fadePhase !== 'exiting') {
         // Freeze the last displayed snapshot during the 160ms exit slide/fade.
-        // Guard t=0 same-frame immediate close so exit freeze is never bypassed.
         fadePhase = 'exiting';
         exitingSig(true);
         releaseDrag(false);
         progressTween.cancel();
-        const curAlpha = miniAlphaTween.current();
-        const fromAlpha = curAlpha <= 1e-4 ? IMMEDIATE_CLOSE_MIN_ALPHA : undefined;
         miniMatrixTween.start(HIDDEN_MATRIX, {
           durationSecs: FADE_DURATION_SECS,
           curve: 'ease',
@@ -620,7 +621,6 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
           {
             durationSecs: FADE_DURATION_SECS,
             curve: 'ease',
-            ...(fromAlpha !== undefined ? { from: fromAlpha } : {}),
             reducedMotion: false,
           },
           handleExitSettled,
@@ -1036,223 +1036,243 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
         };
       });
 
-      return LimNode(
-        {
-          style: cardStyle,
-          visual: cardVisual,
-        },
-        LimNode({
-          style: railStyle,
-          visual: railBaseVisual,
-        }),
-        LimNode({
-          style: railStyle,
-          visual: railFillVisual,
+      const shadowStyle = computed<TaffyStyle>(() => {
+        const r = snap().rect;
+        return {
+          inset: {
+            left: t.LengthPercentageAuto.length(r.x),
+            top: t.LengthPercentageAuto.length(r.y),
+          },
+        };
+      });
+
+      return [
+        ElevationShadow(barScope, {
+          level: fixed('small'),
+          dark: store.dark,
+          width: () => snap().rect.width,
+          height: () => snap().rect.height,
+          radius: () => layout().radius,
+          style: shadowStyle,
         }),
         LimNode(
           {
-            style: mainAreaStyle,
-            visual: mainAreaVisual,
-            attach: mainInteractive.attach,
+            style: cardStyle,
+            visual: cardVisual,
           },
+          LimNode({
+            style: railStyle,
+            visual: railBaseVisual,
+          }),
+          LimNode({
+            style: railStyle,
+            visual: railFillVisual,
+          }),
           LimNode(
             {
-              style: mainSlideStyle,
-              visual: mainSlideVisual,
+              style: mainAreaStyle,
+              visual: mainAreaVisual,
+              attach: mainInteractive.attach,
             },
             LimNode(
               {
-                style: coverBoxStyle,
-                visual: coverBoxVisual,
+                style: mainSlideStyle,
+                visual: mainSlideVisual,
               },
-              Show({
-                when: () => snap().mini.coverAsset.length > 0,
-                fallback: (fallbackScope) =>
-                  Icon(fallbackScope, {
-                    name: fixed('play'),
-                    size: fixed(16),
-                    color: () => color4f(palette().muted),
-                  }),
-                children: (imgScope) =>
-                  Image(imgScope, {
-                    assetKey: () => snap().mini.coverAsset,
-                    role: fixed('cover'),
-                    width: () => layout().coverW,
-                    height: () => layout().coverH,
-                    radius: () => layout().coverRadius,
-                    fit: fixed('cover'),
-                    backdrop: () => color4f(palette().soft),
-                  }),
-              }),
-            ),
-            LimNode(
-              {
-                style: metaContainerStyle,
-                visual: fixed({ hit: HitMode.IgnoreSubtree }),
-              },
-              Text(barScope, {
-                text: () => snap().mini.title,
-                fontSize: fixed(14),
-                fontWeight: fixed(550),
-                lineHeight: fixed(META_TITLE_H),
-                color: () => color4f(palette().ink),
-                maxLines: fixed(1),
-                style: fixed({
-                  flexShrink: 1,
-                  minSize: { width: t.Dimension.length(0) },
-                  size: { width: t.Dimension.percent(1) },
-                }),
-              }),
               LimNode(
                 {
-                  style: subRowStyle,
-                  visual: fixed({ hit: HitMode.IgnoreSubtree }),
+                  style: coverBoxStyle,
+                  visual: coverBoxVisual,
                 },
                 Show({
-                  when: () => snap().mini.author.length > 0,
-                  children: (authorScope) =>
-                    Text(authorScope, {
-                      text: () => snap().mini.author,
-                      fontSize: fixed(12),
-                      fontWeight: fixed(400),
-                      lineHeight: fixed(META_SUB_H),
+                  when: () => snap().mini.coverAsset.length > 0,
+                  fallback: (fallbackScope) =>
+                    Icon(fallbackScope, {
+                      name: fixed('play'),
+                      size: fixed(16),
                       color: () => color4f(palette().muted),
-                      maxLines: fixed(1),
-                      style: fixed({ flexShrink: 1, minSize: { width: t.Dimension.length(0) } }),
                     }),
-                }),
-                Show({
-                  when: () => snap().extra.length > 0,
-                  children: (extraScope) =>
-                    Text(extraScope, {
-                      text: () => snap().extra,
-                      fontSize: fixed(12),
-                      fontWeight: fixed(400),
-                      lineHeight: fixed(META_SUB_H),
-                      color: () =>
-                        color4f(snap().mini.dormant ? palette().muted : palette().secondary),
-                      maxLines: fixed(1),
-                      style: fixed({ flexShrink: 0 }),
-                    }),
-                }),
-                Show({
-                  when: () => snap().error,
-                  children: () =>
-                    LimNode({
-                      style: fixed({
-                        flexShrink: 0,
-                        size: {
-                          width: t.Dimension.length(6.4),
-                          height: t.Dimension.length(6.4),
-                        },
-                      }),
-                      visual: () =>
-                        makeVisual({
-                          hit: HitMode.IgnoreSubtree,
-                          shape: { kind: NodeShapeKind.SelfRRect, radius: 3.2 },
-                          content: [
-                            shapeOp(
-                              { color: color4f(palette().danger), antiAlias: true },
-                              { bounds: autoBounds() },
-                            ),
-                          ],
-                        }),
+                  children: (imgScope) =>
+                    Image(imgScope, {
+                      assetKey: () => snap().mini.coverAsset,
+                      role: fixed('cover'),
+                      width: () => layout().coverW,
+                      height: () => layout().coverH,
+                      radius: () => layout().coverRadius,
+                      fit: fixed('cover'),
+                      backdrop: () => color4f(palette().soft),
                     }),
                 }),
               ),
+              LimNode(
+                {
+                  style: metaContainerStyle,
+                  visual: fixed({ hit: HitMode.IgnoreSubtree }),
+                },
+                Text(barScope, {
+                  text: () => snap().mini.title,
+                  fontSize: fixed(14),
+                  fontWeight: fixed(550),
+                  lineHeight: fixed(META_TITLE_H),
+                  color: () => color4f(palette().ink),
+                  maxLines: fixed(1),
+                  style: fixed({
+                    flexShrink: 1,
+                    minSize: { width: t.Dimension.length(0) },
+                    size: { width: t.Dimension.percent(1) },
+                  }),
+                }),
+                LimNode(
+                  {
+                    style: subRowStyle,
+                    visual: fixed({ hit: HitMode.IgnoreSubtree }),
+                  },
+                  Show({
+                    when: () => snap().mini.author.length > 0,
+                    children: (authorScope) =>
+                      Text(authorScope, {
+                        text: () => snap().mini.author,
+                        fontSize: fixed(12),
+                        fontWeight: fixed(400),
+                        lineHeight: fixed(META_SUB_H),
+                        color: () => color4f(palette().muted),
+                        maxLines: fixed(1),
+                        style: fixed({ flexShrink: 1, minSize: { width: t.Dimension.length(0) } }),
+                      }),
+                  }),
+                  Show({
+                    when: () => snap().extra.length > 0,
+                    children: (extraScope) =>
+                      Text(extraScope, {
+                        text: () => snap().extra,
+                        fontSize: fixed(12),
+                        fontWeight: fixed(400),
+                        lineHeight: fixed(META_SUB_H),
+                        color: () =>
+                          color4f(snap().mini.dormant ? palette().muted : palette().secondary),
+                        maxLines: fixed(1),
+                        style: fixed({ flexShrink: 0 }),
+                      }),
+                  }),
+                  Show({
+                    when: () => snap().error,
+                    children: () =>
+                      LimNode({
+                        style: fixed({
+                          flexShrink: 0,
+                          size: {
+                            width: t.Dimension.length(6.4),
+                            height: t.Dimension.length(6.4),
+                          },
+                        }),
+                        visual: () =>
+                          makeVisual({
+                            hit: HitMode.IgnoreSubtree,
+                            shape: { kind: NodeShapeKind.SelfRRect, radius: 3.2 },
+                            content: [
+                              shapeOp(
+                                { color: color4f(palette().danger), antiAlias: true },
+                                { bounds: autoBounds() },
+                              ),
+                            ],
+                          }),
+                      }),
+                  }),
+                ),
+              ),
             ),
           ),
-        ),
-        LimNode(
-          {
-            style: controlsRowStyle,
-            visual: fixed({ hit: HitMode.PassThroughSelf }),
-          },
-          For({
-            each: () => snap().buttons,
-            key: (item) => item.key,
-            children: (btnScope, item) => {
-              const btnInteractive = useInteractive(btnScope, interactions, {
-                onClick: () => {
-                  if (untrack(exitingSig)) return;
-                  const cmd = mapMiniIntentCommand(untrack(item).intent);
-                  if (cmd !== null) {
-                    emitUiIntent({ kind: 'run', command: cmd });
-                  }
-                },
-                trackPress: true,
-                trackHover: false,
-                a11y: () => {
-                  const cur = item();
-                  return {
-                    role: A11yRole.Button,
-                    label: cur.a11yLabel,
-                    disabled: cur.intent === null,
-                  };
-                },
-              });
-
-              const btnStyle = computed<TaffyStyle>(() => {
-                const sz = layout().buttonSize;
-                return {
-                  display: t.Display.Flex,
-                  alignItems: t.AlignItems.Center,
-                  justifyContent: t.JustifyContent.Center,
-                  flexShrink: 0,
-                  size: {
-                    width: t.Dimension.length(sz),
-                    height: t.Dimension.length(sz),
-                  },
-                };
-              });
-
-              const btnVisual = computed<VisualSpec>(() => {
-                const cur = item();
-                const sz = layout().buttonSize;
-                const p = palette();
-                const pressed = cur.intent !== null && btnInteractive.pressed();
-                const filled = cur.tone === 'filled';
-                return makeVisual({
-                  hit: exitingSig() ? HitMode.IgnoreSubtree : HitMode.Auto,
-                  ...(filled
-                    ? {
-                        shape: { kind: NodeShapeKind.SelfRRect, radius: sz * 0.5 },
-                        underlay: [
-                          shapeOp(
-                            { color: color4f(p.soft), antiAlias: true },
-                            { bounds: autoBounds() },
-                          ),
-                        ],
-                      }
-                    : {}),
-                  ...(pressed ? { layer: { opacity: 0.72 } } : {}),
-                });
-              });
-
-              const iconColor = computed<Color4f>(() => {
-                const cur = item();
-                const p = palette();
-                if (cur.intent === null) return color4f(p.ink, 0.42);
-                if (cur.tone === 'muted') return color4f(p.muted);
-                return color4f(p.ink);
-              });
-
-              return LimNode(
-                {
-                  style: btnStyle,
-                  visual: btnVisual,
-                  attach: btnInteractive.attach,
-                },
-                Icon(btnScope, {
-                  name: () => item().icon,
-                  size: fixed(BUTTON_ICON_SIZE_DP),
-                  color: iconColor,
-                }),
-              );
+          LimNode(
+            {
+              style: controlsRowStyle,
+              visual: fixed({ hit: HitMode.PassThroughSelf }),
             },
-          }),
+            For({
+              each: () => snap().buttons,
+              key: (item) => item.key,
+              children: (btnScope, item) => {
+                const btnInteractive = useInteractive(btnScope, interactions, {
+                  onClick: () => {
+                    if (untrack(exitingSig)) return;
+                    const cmd = mapMiniIntentCommand(untrack(item).intent);
+                    if (cmd !== null) {
+                      emitUiIntent({ kind: 'run', command: cmd });
+                    }
+                  },
+                  trackPress: true,
+                  trackHover: false,
+                  a11y: () => {
+                    const cur = item();
+                    return {
+                      role: A11yRole.Button,
+                      label: cur.a11yLabel,
+                      disabled: cur.intent === null,
+                    };
+                  },
+                });
+
+                const btnStyle = computed<TaffyStyle>(() => {
+                  const sz = layout().buttonSize;
+                  return {
+                    display: t.Display.Flex,
+                    alignItems: t.AlignItems.Center,
+                    justifyContent: t.JustifyContent.Center,
+                    flexShrink: 0,
+                    size: {
+                      width: t.Dimension.length(sz),
+                      height: t.Dimension.length(sz),
+                    },
+                  };
+                });
+
+                const btnVisual = computed<VisualSpec>(() => {
+                  const cur = item();
+                  const sz = layout().buttonSize;
+                  const p = palette();
+                  const pressed = cur.intent !== null && btnInteractive.pressed();
+                  const filled = cur.tone === 'filled';
+                  return makeVisual({
+                    hit: exitingSig() ? HitMode.IgnoreSubtree : HitMode.Auto,
+                    ...(filled
+                      ? {
+                          shape: { kind: NodeShapeKind.SelfRRect, radius: sz * 0.5 },
+                          underlay: [
+                            shapeOp(
+                              { color: color4f(p.soft), antiAlias: true },
+                              { bounds: autoBounds() },
+                            ),
+                          ],
+                        }
+                      : {}),
+                    ...(pressed ? { layer: { opacity: 0.72 } } : {}),
+                  });
+                });
+
+                const iconColor = computed<Color4f>(() => {
+                  const cur = item();
+                  const p = palette();
+                  if (cur.intent === null) return color4f(p.ink, 0.42);
+                  if (cur.tone === 'muted') return color4f(p.muted);
+                  return color4f(p.ink);
+                });
+
+                return LimNode(
+                  {
+                    style: btnStyle,
+                    visual: btnVisual,
+                    attach: btnInteractive.attach,
+                  },
+                  Icon(btnScope, {
+                    name: () => item().icon,
+                    size: fixed(BUTTON_ICON_SIZE_DP),
+                    color: iconColor,
+                  }),
+                );
+              },
+            }),
+          ),
         ),
-      );
+      ];
     },
   });
 

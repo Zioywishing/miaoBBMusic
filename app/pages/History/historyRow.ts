@@ -22,17 +22,21 @@ import { A11yRole, useInteractive, type InteractionRegistry } from '@lim/signals
 import {
   Badge,
   Column,
-  CoverOverlayBadge,
   Grid,
   IconActionButton,
   Image,
-  ProgressBar,
   Row,
   Skeleton,
   Text,
 } from '../../components';
+import {
+  COVER_DECOR_DEFAULT_PROGRESS_TRACK,
+  CoverOverlayDecor,
+  resolveCoverHairlineBorder,
+  type CoverOverlayDecorSpec,
+} from '../../components/CoverOverlayDecor';
 import { measureAnchorBox } from '../../native/measureAnchor';
-import type { MediaCoverDecorSpec } from '../../native/mediaImage';
+import { bindCoverDecorSpec } from '../../native/mediaImage';
 import { createTactileScale } from '../../native/motion';
 import type {
   HistoryGroupHeaderRow,
@@ -155,15 +159,14 @@ export function HistoryVideoRowView(
       if (cur.unavailable || cur.isArticle || cur.isLive) return '';
       return cur.durationText.trim();
     });
-    const badgeBottomInset = computed(() => (progressRatio() !== null ? 9 : 6));
-    const coverDecor = computed<MediaCoverDecorSpec>(() => {
+    const coverDecorSpec = computed<CoverOverlayDecorSpec>(() => {
       const cur = item();
       const p = ctx.palette();
       const dur = durationText();
       const prog = progressRatio();
-      const borderColor = p.dark ? color4f('#ffffff', 20 / 255) : color4f('#0f172a', 20 / 255);
+      const borderColor = resolveCoverHairlineBorder(p);
       return {
-        ...(dur.length > 0 ? { rightText: dur } : {}),
+        ...(dur.length > 0 ? { durationText: dur, rightText: dur } : {}),
         badgeInset: 6,
         badgeRadius: 6,
         badgeFontSize: 11,
@@ -171,6 +174,7 @@ export function HistoryVideoRowView(
           ? {
               progress: prog,
               progressColor: color4f(p.accent),
+              progressTrackColor: COVER_DECOR_DEFAULT_PROGRESS_TRACK,
               progressHeight: PROGRESS_BAR_HEIGHT,
               progressInsetX: 0,
               progressBottom: 0,
@@ -181,6 +185,17 @@ export function HistoryVideoRowView(
         ...(cur.watched ? { tintColor: color4f(p.bg, 71 / 255) } : {}),
       };
     });
+
+    bindCoverDecorSpec(
+      cardScope,
+      () => {
+        const cur = item();
+        if (cur.unavailable) return [];
+        return [`history:${cur.index}:${cur.mediaKey}`, cur.mediaKey, cur.coverAsset];
+      },
+      coverDecorSpec,
+      () => ({ width: coverWidth(), height: coverHeight(), radius }),
+    );
 
     return LimNode(
       {
@@ -200,13 +215,12 @@ export function HistoryVideoRowView(
           const h = coverHeight();
           const r = Math.min(radius, w * 0.5, h * 0.5);
           const p = ctx.palette();
-          const borderColor = p.dark ? color4f('#ffffff', 20 / 255) : color4f('#0f172a', 20 / 255);
           const shape: NodeShape =
             r > 0
               ? { kind: 'RRect', rect: { x: 0, y: 0, width: w, height: h }, radius: r }
               : { kind: 'SelfBox' };
-          const overlay: DrawOp[] =
-            w > 1 && h > 1
+          const unavailableOverlay: DrawOp[] =
+            item().unavailable && w > 1 && h > 1
               ? [
                   {
                     op: 'shape',
@@ -224,7 +238,7 @@ export function HistoryVideoRowView(
                     paint: {
                       style: 'Stroke',
                       strokeWidth: 1,
-                      color: borderColor,
+                      color: resolveCoverHairlineBorder(p),
                       antiAlias: true,
                     },
                   },
@@ -242,7 +256,7 @@ export function HistoryVideoRowView(
                 paint: { color: color4f(p.soft), antiAlias: true },
               },
             ],
-            ...(overlay.length > 0 ? { overlay } : {}),
+            ...(unavailableOverlay.length > 0 ? { overlay: unavailableOverlay } : {}),
           };
         }),
       },
@@ -275,45 +289,13 @@ export function HistoryVideoRowView(
                 const cur = item();
                 return `history:${cur.index}:${cur.mediaKey}`;
               },
-              coverDecor,
             }),
-            Show({
-              when: progressRatio,
-              children: (progressScope, ratio) =>
-                ProgressBar(progressScope, {
-                  progress: ratio,
-                  height: fixed(PROGRESS_BAR_HEIGHT),
-                  radius: fixed(0),
-                  tone: fixed('overlay'),
-                  palette: ctx.palette,
-                  style: fixed<TaffyStyle>({
-                    position: t.Position.Absolute,
-                    inset: {
-                      left: t.LengthPercentageAuto.length(0),
-                      right: t.LengthPercentageAuto.length(0),
-                      bottom: t.LengthPercentageAuto.length(0),
-                    },
-                  }),
-                }),
-            }),
-            Show({
-              when: () => {
-                const text = durationText();
-                return text.length > 0 ? text : null;
-              },
-              children: (badgeScope, text) =>
-                CoverOverlayBadge(badgeScope, {
-                  text,
-                  tone: fixed('dark'),
-                  palette: ctx.palette,
-                  style: () => ({
-                    position: t.Position.Absolute,
-                    inset: {
-                      right: t.LengthPercentageAuto.length(6),
-                      bottom: t.LengthPercentageAuto.length(badgeBottomInset()),
-                    },
-                  }),
-                }),
+            CoverOverlayDecor(validScope, {
+              width: coverWidth,
+              height: coverHeight,
+              radius: fixed(radius),
+              spec: coverDecorSpec,
+              palette: ctx.palette,
             }),
           ),
         children: (invalidScope) =>

@@ -43,6 +43,12 @@ export interface WatchStoreDeps {
   readonly overlay?: TsOverlayStore | undefined;
 }
 
+export interface WatchFoldState {
+  readonly folded: boolean;
+  readonly foldY: number;
+  readonly bodyOffsetByTab: Readonly<Record<string, number>>;
+}
+
 export interface WatchStore {
   readonly projection: Accessor<WatchProjection | null>;
   readonly loadFailure: Accessor<LoadFailure | null>;
@@ -66,6 +72,10 @@ export interface WatchStore {
   reset(): void;
   getTabScrollOffset(key: string): number;
   setTabScrollOffset(key: string, offsetY: number): void;
+  getFoldState(): WatchFoldState;
+  recordReadingScroll(tabKey: string, scrollY: number, headerHeight: number): WatchFoldState;
+  computeRestoreScrollY(tabKey: string, headerHeight: number): number;
+  resetFoldState(): void;
   toggleInfoExpanded(): void;
   toggleDescriptionExpanded(): void;
   toggleAiSummaryExpanded(): void;
@@ -354,7 +364,9 @@ export function createWatchStore(deps: WatchStoreDeps = {}): WatchStore {
   const episodeFilterQuerySig = signal('');
   const queueReorderingSig = signal(false);
   const resumeDismissedLocalSig = signal(false);
-  const tabScrollOffsets = new Map<string, number>();
+  let folded = false;
+  let foldY = 0;
+  const bodyOffsetByTab = new Map<string, number>();
   let lastVideoKey = '';
 
   const errorState = computed<WatchErrorState | null>(() => {
@@ -412,7 +424,56 @@ export function createWatchStore(deps: WatchStoreDeps = {}): WatchStore {
     episodeFilterQuerySig('');
     queueReorderingSig(false);
     resumeDismissedLocalSig(false);
-    tabScrollOffsets.clear();
+    folded = false;
+    foldY = 0;
+    bodyOffsetByTab.clear();
+  };
+
+  const getFoldState = (): WatchFoldState => {
+    const offsets: Record<string, number> = {};
+    for (const [k, v] of bodyOffsetByTab.entries()) {
+      offsets[k] = v;
+    }
+    return {
+      folded,
+      foldY,
+      bodyOffsetByTab: offsets,
+    };
+  };
+
+  const recordReadingScroll = (
+    tabKey: string,
+    rawScrollY: number,
+    rawHeaderHeight: number,
+  ): WatchFoldState => {
+    const scrollY = Number.isFinite(rawScrollY) ? Math.max(0, rawScrollY) : 0;
+    const headerH = Number.isFinite(rawHeaderHeight) ? Math.max(0, rawHeaderHeight) : 0;
+    if (headerH > 0 ? scrollY >= headerH : scrollY > 0) {
+      folded = true;
+      foldY = headerH;
+      if (tabKey.length > 0) {
+        bodyOffsetByTab.set(tabKey, Math.max(0, scrollY - headerH));
+      }
+    } else {
+      folded = false;
+      foldY = scrollY;
+      if (tabKey.length > 0) {
+        bodyOffsetByTab.set(tabKey, 0);
+      }
+    }
+    return getFoldState();
+  };
+
+  const computeRestoreScrollY = (tabKey: string, rawHeaderHeight: number): number => {
+    const headerH = Number.isFinite(rawHeaderHeight) ? Math.max(0, rawHeaderHeight) : 0;
+    const savedBodyY = tabKey.length > 0 ? (bodyOffsetByTab.get(tabKey) ?? 0) : 0;
+    return folded ? headerH + savedBodyY : Math.min(foldY, headerH);
+  };
+
+  const resetFoldState = (): void => {
+    folded = false;
+    foldY = 0;
+    bodyOffsetByTab.clear();
   };
 
   const requireAuthDetail = (): WatchProjection | null => {
@@ -455,12 +516,16 @@ export function createWatchStore(deps: WatchStoreDeps = {}): WatchStore {
     resumeDismissedLocal: () => resumeDismissedLocalSig(),
 
     getTabScrollOffset(key: string): number {
-      return tabScrollOffsets.get(key) ?? 0;
+      return bodyOffsetByTab.get(key) ?? 0;
     },
     setTabScrollOffset(key: string, offsetY: number): void {
       if (key.length === 0 || !Number.isFinite(offsetY)) return;
-      tabScrollOffsets.set(key, Math.max(0, offsetY));
+      bodyOffsetByTab.set(key, Math.max(0, offsetY));
     },
+    getFoldState,
+    recordReadingScroll,
+    computeRestoreScrollY,
+    resetFoldState,
 
     sync(next, externalFailure) {
       const resolved = next ?? null;

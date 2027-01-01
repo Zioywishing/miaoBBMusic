@@ -11,14 +11,17 @@ import {
   LimNode,
   Show,
   computed,
+  createSlot,
   fixed,
   untrack,
+  watch,
   type Accessor,
   type LimChild,
   type Scope,
 } from '@lim/signals-runtime';
 import {
   HitMode,
+  SlotKind,
   taffy,
   type DrawOp,
   type NodeShape,
@@ -28,7 +31,7 @@ import {
 import { A11yRole, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
 import { Avatar, Column, Row, ScrollView, Skeleton, Text } from '../../components';
 import type { PortalCreatorProjection } from '../../contracts/following';
-import type { ScrollControllerHandle } from '../../native/scroll';
+import type { DerivedRampBindingHandle, ScrollControllerHandle } from '../../native/scroll';
 import { HIT_TARGET_MIN, color4f, type ThemePalette } from '../../theme/tokens';
 
 export const UP_STRIP_MOBILE_HEIGHT = 84;
@@ -441,7 +444,11 @@ function CreatorStripItem(scope: Scope, props: CreatorItemProps): LimChild {
   );
 }
 
+export const UP_STRIP_MOBILE_EDGE_FADE_WIDTH = 20;
+export const UP_STRIP_DESKTOP_EDGE_FADE_WIDTH = 24;
+
 export function FollowingUpStrip(scope: Scope, props: FollowingUpStripProps): LimChild {
+  const t = taffy();
   const height = computed(() => upStripHeight(props.narrow()));
   const itemWidth = computed(() =>
     props.narrow() ? UP_STRIP_MOBILE_ITEM_WIDTH : UP_STRIP_DESKTOP_ITEM_WIDTH,
@@ -450,87 +457,195 @@ export function FollowingUpStrip(scope: Scope, props: FollowingUpStripProps): Li
     props.narrow() ? UP_STRIP_MOBILE_AVATAR_SIZE : UP_STRIP_DESKTOP_AVATAR_SIZE,
   );
   const itemGap = computed(() => (props.narrow() ? 10 : 14));
+  const edgeFadeWidth = computed(() =>
+    props.narrow() ? UP_STRIP_MOBILE_EDGE_FADE_WIDTH : UP_STRIP_DESKTOP_EDGE_FADE_WIDTH,
+  );
   const softColor = computed(() => color4f(props.palette().soft));
 
-  return ScrollView(
-    scope,
+  const leftFadeSlot = createSlot(scope, SlotKind.Scalar, 0);
+  let leftFadeBinding: DerivedRampBindingHandle | null = null;
+  scope.onCleanup(() => {
+    leftFadeBinding?.dispose();
+    leftFadeBinding = null;
+  });
+
+  watch(scope, edgeFadeWidth, (nextFadeW) => {
+    leftFadeBinding?.update(0, 1, 0, nextFadeW);
+  });
+
+  return LimNode(
     {
-      axes: 'horizontal',
-      width: props.width,
-      height,
-      ...(props.onScrollController !== undefined
-        ? { onScrollController: props.onScrollController }
-        : {}),
+      style: computed<TaffyStyle>(() => ({
+        display: t.Display.Flex,
+        position: t.Position.Relative,
+        flexShrink: 0,
+        size: {
+          width: t.Dimension.length(props.width()),
+          height: t.Dimension.length(height()),
+        },
+      })),
+      visual: fixed({ hit: HitMode.PassThroughSelf }),
     },
-    Row(
+    ScrollView(
       scope,
       {
-        align: 'center',
-        gap: itemGap,
+        axes: 'horizontal',
+        width: props.width,
         height,
-        shrink: 0,
-        visual: fixed({ hit: HitMode.PassThroughSelf }),
+        onScrollController: (ctrl) => {
+          leftFadeBinding?.dispose();
+          leftFadeBinding = ctrl.bindScrollRamp(
+            leftFadeSlot.handle,
+            'x',
+            0,
+            1,
+            0,
+            untrack(edgeFadeWidth),
+          );
+          props.onScrollController?.(ctrl);
+        },
       },
-      AllCreatorsItem(scope, {
-        active: () => props.activeHostMid().length === 0,
-        itemWidth,
-        avatarSize,
-        height,
-        palette: props.palette,
-        interactions: props.interactions,
-        onPress: () => props.onOpenRelations(),
-      }),
-      For({
-        each: props.creators,
-        key: (creator) => creator.mid,
-        children: (itemScope, creator) =>
-          CreatorStripItem(itemScope, {
-            creator,
-            active: () => props.activeHostMid() === creator().mid,
-            itemWidth,
-            avatarSize,
-            height,
-            palette: props.palette,
-            interactions: props.interactions,
-            onSelect: () => {
-              props.onOpenAuthor(untrack(creator).mid);
-            },
-            onOpenAuthor: () => props.onOpenAuthor(untrack(creator).mid),
-          }),
-      }),
-      Show({
-        when: () => props.portalLoading() && props.creators().length === 0,
-        children: () =>
-          For({
-            each: () => SKELETON_KEYS,
-            key: (idx) => idx,
-            children: (skelScope) =>
-              Column(
-                skelScope,
-                {
-                  width: itemWidth,
-                  height,
-                  align: 'center',
-                  justify: 'center',
-                  gap: 8,
-                  shrink: 0,
-                  visual: fixed({ hit: HitMode.IgnoreSubtree }),
-                },
-                Skeleton(skelScope, {
-                  width: avatarSize,
-                  height: avatarSize,
-                  radius: () => avatarSize() * 0.5,
-                  color: softColor,
-                }),
-                Skeleton(skelScope, {
-                  width: fixed(36),
-                  height: fixed(10),
-                  radius: fixed(5),
-                  color: softColor,
-                }),
-              ),
-          }),
-      }),
+      Row(
+        scope,
+        {
+          align: 'center',
+          gap: itemGap,
+          height,
+          shrink: 0,
+          visual: fixed({ hit: HitMode.PassThroughSelf }),
+        },
+        AllCreatorsItem(scope, {
+          active: () => props.activeHostMid().length === 0,
+          itemWidth,
+          avatarSize,
+          height,
+          palette: props.palette,
+          interactions: props.interactions,
+          onPress: () => props.onOpenRelations(),
+        }),
+        For({
+          each: props.creators,
+          key: (creator) => creator.mid,
+          children: (itemScope, creator) =>
+            CreatorStripItem(itemScope, {
+              creator,
+              active: () => props.activeHostMid() === creator().mid,
+              itemWidth,
+              avatarSize,
+              height,
+              palette: props.palette,
+              interactions: props.interactions,
+              onSelect: () => {
+                props.onOpenAuthor(untrack(creator).mid);
+              },
+              onOpenAuthor: () => props.onOpenAuthor(untrack(creator).mid),
+            }),
+        }),
+        Show({
+          when: () => props.portalLoading() && props.creators().length === 0,
+          children: () =>
+            For({
+              each: () => SKELETON_KEYS,
+              key: (idx) => idx,
+              children: (skelScope) =>
+                Column(
+                  skelScope,
+                  {
+                    width: itemWidth,
+                    height,
+                    align: 'center',
+                    justify: 'center',
+                    gap: 8,
+                    shrink: 0,
+                    visual: fixed({ hit: HitMode.IgnoreSubtree }),
+                  },
+                  Skeleton(skelScope, {
+                    width: avatarSize,
+                    height: avatarSize,
+                    radius: () => avatarSize() * 0.5,
+                    color: softColor,
+                  }),
+                  Skeleton(skelScope, {
+                    width: fixed(36),
+                    height: fixed(10),
+                    radius: fixed(5),
+                    color: softColor,
+                  }),
+                ),
+            }),
+        }),
+      ),
     ),
+    // Left 20dp/24dp edge fade mask (`palette.bg` alpha 1 -> 0, 120Hz ramp on horizontal scroll)
+    LimNode({
+      style: computed<TaffyStyle>(() => ({
+        position: t.Position.Absolute,
+        inset: {
+          left: t.LengthPercentageAuto.length(0),
+          top: t.LengthPercentageAuto.length(0),
+        },
+        size: {
+          width: t.Dimension.length(edgeFadeWidth()),
+          height: t.Dimension.length(height()),
+        },
+      })),
+      visual: (): VisualSpec => {
+        const bgHex = props.palette().bg;
+        const w = edgeFadeWidth();
+        return {
+          hit: HitMode.IgnoreSubtree,
+          layer: { opacity: leftFadeSlot.handle },
+          underlay: [
+            {
+              op: 'shape',
+              paint: {
+                gradient: {
+                  kind: 'linear',
+                  start: [0, 0],
+                  end: [w, 0],
+                  colors: [color4f(bgHex, 1), color4f(bgHex, 0)],
+                  positions: [0, 1],
+                },
+              },
+            },
+          ],
+        };
+      },
+    }),
+    // Right 20dp/24dp edge fade mask (`palette.bg` alpha 0 -> 1)
+    LimNode({
+      style: computed<TaffyStyle>(() => ({
+        position: t.Position.Absolute,
+        inset: {
+          right: t.LengthPercentageAuto.length(0),
+          top: t.LengthPercentageAuto.length(0),
+        },
+        size: {
+          width: t.Dimension.length(edgeFadeWidth()),
+          height: t.Dimension.length(height()),
+        },
+      })),
+      visual: (): VisualSpec => {
+        const bgHex = props.palette().bg;
+        const w = edgeFadeWidth();
+        return {
+          hit: HitMode.IgnoreSubtree,
+          underlay: [
+            {
+              op: 'shape',
+              paint: {
+                gradient: {
+                  kind: 'linear',
+                  start: [0, 0],
+                  end: [w, 0],
+                  colors: [color4f(bgHex, 0), color4f(bgHex, 1)],
+                  positions: [0, 1],
+                },
+              },
+            },
+          ],
+        };
+      },
+    }),
   );
 }

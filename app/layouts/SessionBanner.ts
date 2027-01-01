@@ -31,7 +31,6 @@ const BANNER_TRAVEL_DP = -8;
 const BANNER_DURATION_SECS = DURATION.micro / 1000;
 const CLOSED_MATRIX: Vec4 = [1, 1, 0, BANNER_TRAVEL_DP];
 const OPEN_MATRIX: Vec4 = [1, 1, 0, 0];
-const IMMEDIATE_CLOSE_MIN_ALPHA = 0.01;
 
 // Native lim-motion driven notification banner. Dismissing retires both interactive
 // targets immediately, while the 120 ms exit keeps the frozen paint cleanly fading
@@ -234,30 +233,30 @@ export function SessionBanner(scope: Scope, ui: Shell, interactions: Interaction
     }
 
     if (prior && sameEpoch && !s.reduced && phase !== 'closed') {
-      if (prior.active) {
-        scene({ key: prior.key, active: false });
-      }
-      if (phase !== 'closing') {
-        phase = 'closing';
-        const curAlpha = alphaTween.current();
-        const fromAlpha = curAlpha <= 1e-4 ? IMMEDIATE_CLOSE_MIN_ALPHA : undefined;
-        matrixTween.start(CLOSED_MATRIX, {
-          durationSecs: BANNER_DURATION_SECS,
-          curve: 'ease',
-          reducedMotion: false,
-        });
-        alphaTween.start(
-          0,
-          {
+      const curAlpha = alphaTween.current();
+      if (curAlpha > 1e-4) {
+        if (prior.active) {
+          scene({ key: prior.key, active: false });
+        }
+        if (phase !== 'closing') {
+          phase = 'closing';
+          matrixTween.start(CLOSED_MATRIX, {
             durationSecs: BANNER_DURATION_SECS,
             curve: 'ease',
-            ...(fromAlpha !== undefined ? { from: fromAlpha } : {}),
             reducedMotion: false,
-          },
-          handleCloseSettled,
-        );
+          });
+          alphaTween.start(
+            0,
+            {
+              durationSecs: BANNER_DURATION_SECS,
+              curve: 'ease',
+              reducedMotion: false,
+            },
+            handleCloseSettled,
+          );
+        }
+        return;
       }
-      return;
     }
 
     if (prior) scene(null);

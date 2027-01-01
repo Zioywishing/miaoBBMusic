@@ -456,6 +456,53 @@ function setupHarness(width = 390, height = 844): TestHarness {
       activeElastics.delete(id);
       elasticSlots.delete(id);
     },
+    createScalarTween(slot, params) {
+      const id = nextSpringId++;
+      activeSprings.add(id);
+      springSlots.set(id, slot);
+      if (params?.initial !== undefined) {
+        mock.core.engine.setSlot(slot, params.initial);
+      }
+      return id;
+    },
+    startScalarTween(id, target) {
+      springTargets.push({ id, target, snapped: false });
+      const slot = springSlots.get(id);
+      if (slot) mock.core.engine.setSlot(slot, target);
+      return 1;
+    },
+    snapScalarTween(id, value) {
+      springTargets.push({ id, target: value, snapped: true });
+      const slot = springSlots.get(id);
+      if (slot) mock.core.engine.setSlot(slot, value);
+    },
+    createMatrixTween(slot, params) {
+      const id = nextElasticId++;
+      activeElastics.add(id);
+      elasticSlots.set(id, { slot, px: params?.pivot?.[0] ?? 0, py: params?.pivot?.[1] ?? 0 });
+      const [sx, sy, tx, ty] = params?.initial ?? [1, 1, 0, 0];
+      writeElasticMatrix(id, sx, sy, tx, ty);
+      return id;
+    },
+    startMatrixTween(id, target) {
+      const [sx, sy, tx, ty] = target;
+      elasticTargets.push({ id, sx, sy, tx, snapped: false });
+      writeElasticMatrix(id, sx, sy, tx, ty);
+      return 1;
+    },
+    snapMatrixTween(id, value) {
+      const [sx, sy, tx, ty] = value;
+      elasticTargets.push({ id, sx, sy, tx, snapped: true });
+      writeElasticMatrix(id, sx, sy, tx, ty);
+    },
+    setMatrixTweenPivot() {},
+    cancelTween() {},
+    destroyTween(id) {
+      activeSprings.delete(id);
+      springSlots.delete(id);
+      activeElastics.delete(id);
+      elasticSlots.delete(id);
+    },
     createClock: () => 0,
     setClockRunning() {},
     destroyClock() {},

@@ -5,6 +5,7 @@ import {
   type LimCoreGlobal,
   type NodeHandle,
   type ReactivePictureHandle,
+  type SlotHandle,
   type TaffyStyleFull,
 } from '@lim/ui-core';
 import { batch, flushAll, flushDeferredDisposals, mountLimApp, signal } from '@lim/signals-runtime';
@@ -186,11 +187,15 @@ function setupHarness() {
   };
 
   let nextImgId = 1;
+  const mediaBindAssets: string[] = [];
   g.__lim_media_image = {
-    bind: () => ({
-      id: nextImgId++,
-      picture: mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle,
-    }),
+    bind: (_node, assetKey) => {
+      mediaBindAssets.push(assetKey);
+      return {
+        id: nextImgId++,
+        picture: mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle,
+      };
+    },
     update: () => true,
     unbind: () => true,
   };
@@ -252,6 +257,7 @@ function setupHarness() {
     root,
     interactions,
     textsByNode,
+    mediaBindAssets,
     stageBinds,
     timelineBinds,
     getTimelineUpdates: () => timelineUpdates,
@@ -1278,6 +1284,325 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     const chipEstimate = 56 + 56; // 线路 1 + 原画
     const totalNeeded = 16 + iconCount * 44 + chipEstimate + 5 * 2;
     expect(totalNeeded).toBeLessThanOrEqual(390);
+
+    app.unmount();
+    flushDeferredDisposals();
+    h.assertZeroLeaks();
+  });
+
+  test('P1-06: deletes static TS poster <Image>, keeps audioFocus capsule, and forwards posterAsset + fromSafe/toSafe across fullscreen toggles', () => {
+    const h = setupHarness();
+    const stageSig = signal(
+      baseStage({
+        videoReady: false,
+        audioOnly: false,
+        audioFocus: false,
+        posterAsset: 'm:poster-42',
+        fullscreen: false,
+        safeTop: 44,
+        safeBottom: 24,
+      }),
+    );
+    const localSafeSig = signal({ top: 0, right: 0, bottom: 0, left: 0 });
+    const controls = createPlayerControlsStore();
+    const palette = signal<ThemePalette>(DARK_PALETTE);
+    const reduced = signal(false);
+    const width = signal(390);
+    const height = signal(219);
+
+    const app = mountLimApp(
+      (scope) =>
+        PlayerStageView(scope, {
+          stage: stageSig,
+          controls,
+          palette,
+          interactions: h.interactions.registry,
+          reduced,
+          width,
+          height,
+          windowWidth: width,
+          localSafeArea: localSafeSig,
+        }),
+      { viewport: 0, root: h.root },
+    );
+    flushAll();
+
+    // ZERO TS <Image> node mounted for posterAsset (rendered exclusively by native StageSurfaceStore)
+    expect(h.mediaBindAssets).not.toContain('m:poster-42');
+    const stageEntry = () => Array.from(h.stageBinds.values())[0]!;
+    expect(stageEntry().spec.posterAsset).toBe('m:poster-42');
+    expect(stageEntry().spec.fromSafe).toEqual([0, 0, 0, 0]);
+    expect(stageEntry().spec.toSafe).toEqual([0, 0, 0, 0]);
+    expect(stageEntry().spec.stageTopInset).toBe(44);
+    expect(stageEntry().spec.bottomBaseInset).toBeGreaterThan(0);
+
+    // Pure-audio mode still mounts ZERO TS poster <Image> while showing the audioFocus capsule
+    stageSig(
+      baseStage({
+        videoReady: false,
+        audioOnly: true,
+        audioFocus: true,
+        posterAsset: 'm:poster-42',
+        fullscreen: false,
+        safeTop: 44,
+        safeBottom: 24,
+      }),
+    );
+    flushAll();
+    expect(h.mediaBindAssets).not.toContain('m:poster-42');
+    expect(Array.from(h.textsByNode.values())).toContain('纯听模式');
+
+    // Enter fullscreen: fromSafe captures resting portrait localSafe [0,0,0,0], toSafe becomes [44,0,24,0]
+    batch(() => {
+      localSafeSig({ top: 44, right: 0, bottom: 24, left: 0 });
+      stageSig(
+        baseStage({
+          videoReady: false,
+          posterAsset: 'm:poster-42',
+          fullscreen: true,
+          safeTop: 44,
+          safeBottom: 24,
+        }),
+      );
+      width(390);
+      height(844);
+    });
+    flushAll();
+    expect(stageEntry().spec.fromSafe).toEqual([0, 0, 0, 0]);
+    expect(stageEntry().spec.toSafe).toEqual([44, 0, 24, 0]);
+    expect(stageEntry().spec.stageTopInset).toBe(0);
+
+    // Late inset update while still fullscreen does NOT clobber fromSafe mid-flight
+    localSafeSig({ top: 48, right: 0, bottom: 24, left: 0 });
+    flushAll();
+    expect(stageEntry().spec.fromSafe).toEqual([0, 0, 0, 0]);
+    expect(stageEntry().spec.toSafe).toEqual([48, 0, 24, 0]);
+
+    // Exit fullscreen: fromSafe captures fullscreen [48,0,24,0], toSafe becomes portrait [0,0,0,0]
+    batch(() => {
+      localSafeSig({ top: 0, right: 0, bottom: 0, left: 0 });
+      stageSig(
+        baseStage({
+          videoReady: false,
+          posterAsset: 'm:poster-42',
+          fullscreen: false,
+          safeTop: 48,
+          safeBottom: 24,
+        }),
+      );
+      height(219);
+    });
+    flushAll();
+    expect(stageEntry().spec.fromSafe).toEqual([48, 0, 24, 0]);
+    expect(stageEntry().spec.toSafe).toEqual([0, 0, 0, 0]);
+    expect(stageEntry().spec.stageTopInset).toBe(48);
+
+    // Live offline clears posterAsset so offline placeholder renders cleanly
+    stageSig(
+      baseStage({
+        live: true,
+        liveOnline: false,
+        posterAsset: 'm:poster-42',
+      }),
+    );
+    flushAll();
+    expect(stageEntry().spec.posterAsset).toBe('');
+
+    app.unmount();
+    flushDeferredDisposals();
+    h.assertZeroLeaks();
+  });
+
+  test('P1-07: PlayerTimeline animates 3dp <-> 5dp rail height over 120ms via native Matrix slot without Taffy relayout and honors reducedMotion', () => {
+    const h = setupHarness();
+    const stageSig = signal(baseStage({ durationMs: 120_000, positionMs: 30_000 }));
+    const controls = createPlayerControlsStore();
+    controls.sync(stageSig());
+    const reduced = signal(false);
+    const trackWidth = signal(400);
+
+    const app = mountLimApp(
+      (scope) =>
+        PlayerTimeline(scope, {
+          stage: stageSig,
+          controls,
+          width: trackWidth,
+          interactions: h.interactions.registry,
+          reduced,
+          onAction: () => {},
+        }),
+      { viewport: 0, root: h.root },
+    );
+    flushAll();
+
+    const sliderNode = h.findByLabel('播放进度')!;
+    expect(sliderNode).toBeDefined();
+    // Inside sliderNode -> trackHostNode -> railNode (with transform matrix slot scaling 3/5 <-> 1)
+    const walkNodes = (node: NodeHandle): NodeHandle[] => {
+      const out: NodeHandle[] = [node];
+      for (const c of h.mock.core.engine.children(node)) out.push(...walkNodes(c));
+      return out;
+    };
+    const isMatrixHandle = (v: unknown): v is SlotHandle<'matrix'> =>
+      typeof v === 'object' && v !== null && '__limBrand' in v;
+    const railNode = walkNodes(sliderNode).find((n) => {
+      const tf = h.mock.getNodeVisual(n)?.transform;
+      if (isMatrixHandle(tf)) {
+        const mat = h.mock.core.engine.getSlot(tf);
+        return Array.isArray(mat) && Math.abs(mat[4] - 0.6) < 1e-3;
+      }
+      return false;
+    });
+    expect(railNode).toBeDefined();
+    const railSlot = h.mock.getNodeVisual(railNode!)!.transform as SlotHandle<'matrix'>;
+
+    // Resting rail is 3dp inside 5dp host (sy = 0.6, ty = 1.0)
+    const restMat = h.mock.core.engine.getSlot(railSlot);
+    expect(restMat[4]).toBeCloseTo(0.6, 4);
+    expect(restMat[5]).toBeCloseTo(1.0, 4);
+
+    // Hover -> smooth 120ms tween from sy=0.6 to sy=1.0 (5dp)
+    h.interactions.registry.dispatchHover([sliderNode]);
+    flushAll();
+    stepMockTweens(0.06);
+    const midHover = h.mock.core.engine.getSlot(railSlot);
+    expect(midHover[4]).toBeGreaterThan(0.6);
+    expect(midHover[4]).toBeLessThan(1.0);
+    stepMockTweens(0.08);
+    const endHover = h.mock.core.engine.getSlot(railSlot);
+    expect(endHover[4]).toBeCloseTo(1.0, 4);
+    expect(endHover[5]).toBeCloseTo(0.0, 4);
+
+    // Leave hover -> smooth 120ms tween back to 3dp (sy=0.6)
+    h.interactions.registry.dispatchHover([]);
+    flushAll();
+    stepMockTweens(0.14);
+    expect(h.mock.core.engine.getSlot(railSlot)[4]).toBeCloseTo(0.6, 4);
+
+    // reducedMotion snaps immediately on hover without tween delay
+    reduced(true);
+    flushAll();
+    h.interactions.registry.dispatchHover([sliderNode]);
+    flushAll();
+    expect(h.mock.core.engine.getSlot(railSlot)[4]).toBeCloseTo(1.0, 4);
+
+    app.unmount();
+    flushDeferredDisposals();
+    h.assertZeroLeaks();
+  });
+
+  test('P1-07: PlayerStageView drives 160ms fade on gesture HUD & 2.0x boost pill plus looping ▸▸ pulse, honoring reducedMotion', () => {
+    const h = setupHarness();
+    const stageSig = signal(baseStage({ boostActive: false, gestureHud: null }));
+    const controls = createPlayerControlsStore();
+    const palette = signal<ThemePalette>(DARK_PALETTE);
+    const reduced = signal(false);
+    const width = signal(800);
+    const height = signal(450);
+
+    const app = mountLimApp(
+      (scope) =>
+        PlayerStageView(scope, {
+          stage: stageSig,
+          controls,
+          palette,
+          interactions: h.interactions.registry,
+          reduced,
+          width,
+          height,
+          windowWidth: width,
+        }),
+      { viewport: 0, root: h.root },
+    );
+    flushAll();
+
+    const findNodeByText = (text: string): NodeHandle | undefined => {
+      for (const [node, label] of h.textsByNode.entries()) {
+        if (label === text && h.mock.core.engine.containsNode(node)) return node;
+      }
+      return undefined;
+    };
+    const findNodesByText = (text: string): NodeHandle[] => {
+      const out: NodeHandle[] = [];
+      for (const [node, label] of h.textsByNode.entries()) {
+        if (label === text && h.mock.core.engine.containsNode(node)) out.push(node);
+      }
+      return out;
+    };
+
+    // 1) Activate 2.0x boost -> fades in over 160ms and ▸▸ chevrons pulse staggered
+    stageSig(baseStage({ boostActive: true }));
+    flushAll();
+
+    const boostTextNode = findNodeByText('2.0x 快进中');
+    expect(boostTextNode).toBeDefined();
+    const chevrons = findNodesByText('▸');
+    expect(chevrons).toHaveLength(2);
+
+    // Locate opacity slots on the chevron pulse wrappers
+    const getLayerOpacitySlot = (node: NodeHandle): SlotHandle<'scalar'> | undefined => {
+      const op = h.mock.getNodeVisual(node)?.layer?.opacity;
+      return op && typeof op === 'object' && '__limBrand' in op
+        ? (op as SlotHandle<'scalar'>)
+        : undefined;
+    };
+    const chevronSlot0 = getLayerOpacitySlot(h.mock.core.engine.parent(chevrons[0]!)!);
+    const chevronSlot1 = getLayerOpacitySlot(h.mock.core.engine.parent(chevrons[1]!)!);
+    expect(chevronSlot0).toBeDefined();
+    expect(chevronSlot1).toBeDefined();
+
+    // Mid pulse (240ms > 180ms stagger): chevrons pulse smoothly out of phase within [0.32, 1.0]
+    stepMockTweens(0.24);
+    flushAll();
+    const c0At240 = h.mock.core.engine.getSlot(chevronSlot0!);
+    const c1At240 = h.mock.core.engine.getSlot(chevronSlot1!);
+    expect(c0At240).toBeGreaterThanOrEqual(0.32);
+    expect(c0At240).toBeLessThanOrEqual(1.0);
+    expect(c1At240).toBeGreaterThanOrEqual(0.32);
+    expect(c1At240).toBeLessThanOrEqual(1.0);
+    expect(Math.abs(c0At240 - c1At240)).toBeGreaterThan(0.1);
+
+    // Clear boost -> stays mounted during 160ms fade-out, unmounts cleanly after settle!
+    stageSig(baseStage({ boostActive: false }));
+    flushAll();
+    stepMockTweens(0.08);
+    flushAll();
+    expect(findNodeByText('2.0x 快进中')).toBeDefined();
+
+    stepMockTweens(0.12);
+    flushAll();
+    expect(findNodeByText('2.0x 快进中')).toBeUndefined();
+
+    // 2) Activate gesture HUD -> fades in over 160ms, stays mounted during 160ms fade-out, then unmounts!
+    stageSig(baseStage({ boostActive: false, gestureHud: { mode: 'volume', value: 0.8 } }));
+    flushAll();
+    expect(findNodeByText('音量 80%')).toBeDefined();
+    stepMockTweens(0.18);
+    flushAll();
+
+    stageSig(baseStage({ boostActive: false, gestureHud: null }));
+    flushAll();
+    stepMockTweens(0.08);
+    flushAll();
+    expect(findNodeByText('音量 80%')).toBeDefined();
+    stepMockTweens(0.12);
+    flushAll();
+    expect(findNodeByText('音量 80%')).toBeUndefined();
+
+    // reducedMotion snaps immediately on show/hide and holds chevrons steady at alpha = 1
+    reduced(true);
+    stageSig(baseStage({ boostActive: true }));
+    flushAll();
+    const reducedChevrons = findNodesByText('▸');
+    expect(reducedChevrons).toHaveLength(2);
+    const rc0 = getLayerOpacitySlot(h.mock.core.engine.parent(reducedChevrons[0]!)!)!;
+    const rc1 = getLayerOpacitySlot(h.mock.core.engine.parent(reducedChevrons[1]!)!)!;
+    expect(h.mock.core.engine.getSlot(rc0)).toBe(1);
+    expect(h.mock.core.engine.getSlot(rc1)).toBe(1);
+
+    stageSig(baseStage({ boostActive: false }));
+    flushAll();
+    expect(findNodeByText('2.0x 快进中')).toBeUndefined();
 
     app.unmount();
     flushDeferredDisposals();

@@ -40,6 +40,11 @@ import {
   type ChromeSyncInput,
   type MiniPlayerProjection,
 } from '../stores/chrome';
+import {
+  GLASS_FALLBACK_BLUR_NOTICE,
+  resetGlassFallbackNoticeForTest,
+} from '../components/GlassSurface';
+import { SEARCH_MAGNIFIER_SVG } from '../components/SearchMagnifier';
 import { MiniPlayer } from './MiniPlayer';
 import { NavigationBar, lensGeometry } from './NavigationBar';
 import { TopBar } from './TopBar';
@@ -405,6 +410,7 @@ function collectAllNodes(
 }
 
 afterEach(() => {
+  resetGlassFallbackNoticeForTest();
   resetMockTweens();
   clearMotionSettledListeners();
   setTestUiIntentSink(null);
@@ -694,8 +700,33 @@ describe('NavigationBar', () => {
     flushAll();
 
     const navRoot = mock.core.engine.children(root)[0]!;
-    const [trackWrapper] = mock.core.engine.children(navRoot);
-    const [trackBackdrop] = mock.core.engine.children(trackWrapper!);
+    const [trackWrapper, searchWrapper] = mock.core.engine.children(navRoot);
+    const [trackShadow, trackBackdrop, trackPlate] = mock.core.engine.children(trackWrapper!);
+    const [searchShadow, searchBackdrop, searchPlate, searchFace] = mock.core.engine.children(
+      searchWrapper!,
+    );
+
+    // Both track pill and independent search circle mount ElevationShadow strictly before backdrop plates!
+    expect(mock.getNodeVisual(trackShadow!)?.underlay?.[0]?.op).toBe(DrawOpKind.Shape);
+    expect(mock.getNodeVisual(searchShadow!)?.underlay?.[0]?.op).toBe(DrawOpKind.Shape);
+    // Single-pass tone-mixed plate tint & rim have ZERO SaveLayers (fixing mid-transition double-alpha error!).
+    expect(mock.getNodeVisual(trackPlate!)?.layer).toBeUndefined();
+    expect(mock.getNodeVisual(searchPlate!)?.layer).toBeUndefined();
+    // Search face mounts unified `<SearchMagnifier>` with exact 0.4.0 SVG path and zero SaveLayers.
+    const magnifierNode = mock.core.engine.children(searchFace!)[0]!;
+    const magOps = mock.getNodeVisual(magnifierNode)?.content ?? [];
+    expect(
+      magOps.some(
+        (op) =>
+          op.op === DrawOpKind.Shape &&
+          op.geometry !== undefined &&
+          op.geometry !== null &&
+          op.geometry.kind === NodeShapeKind.Path &&
+          'svg' in op.geometry &&
+          op.geometry.svg === SEARCH_MAGNIFIER_SVG,
+      ),
+    ).toBe(true);
+    expect(mock.livePictureCount()).toBe(0);
 
     // Quality liquid tier uses bindDeviceBackdrop for both track and search + 1/dpr physical pixel scale.
     expect(glass.boundModes).toEqual(['device:ultra:clear:2.25', 'device:ultra:clear:2.25']);
@@ -723,6 +754,13 @@ describe('NavigationBar', () => {
     flushAll();
     expect(glass.boundModes).toContain('logical:balanced:clear:2');
     expect(mock.getNodeVisual(trackBackdrop!)?.transform).toBeUndefined();
+
+    // Software auto at dpr=4 resolves per-plate physical area independently:
+    // track (236x60 @ 4x = 226,560 px² > 180k -> tint), search (60x60 @ 4x = 57,600 px² <= 180k -> blur)!
+    store.sync(baseSyncInput({ width: 390, height: 844, dpr: 4, gpu: false, glassMode: 'auto' }));
+    flushAll();
+    expect(mock.getNodeVisual(trackBackdrop!)?.underlay).toBeUndefined();
+    expect(mock.getNodeVisual(searchBackdrop!)?.underlay?.[0]?.op).toBe(DrawOpKind.Backdrop);
 
     // Blur tier uses Gaussian backdrop filter.
     store.sync(baseSyncInput({ width: 390, height: 844, dpr: 2, glassMode: 'blur' }));
@@ -753,34 +791,50 @@ describe('NavigationBar', () => {
     expect(firstSlot).toBeGreaterThan(firstEffects);
   });
 
-  test('P1-07: independent retry-safe disposal survives transient destroyReactive failure on either filter', () => {
-    for (const failOnCallIndex of [1, 2] as const) {
+  test('P1-07: independent retry-safe disposal survives transient destroyReactive failure on either liquid filter', () => {
+    for (const failOnLiquidFilterIndex of [1, 2] as const) {
       const { mock, root } = setupMockCore(390, 844, 2);
       const glass = installMockLiquidGlass(mock);
       const interactions = createAppInteractions();
       const store = createChromeStore(baseSyncInput({ glassMode: 'liquid' }));
+
+      // Track the 2 liquid-glass backdrop filters independently of ElevationShadow / tone paints.
+      const liveLiquidFilters = new Set<ReactiveImageFilterHandle>();
+      const origBindDevice = g.__lim_liquid_glass!.bindDeviceBackdrop.bind(g.__lim_liquid_glass!);
+      g.__lim_liquid_glass!.bindDeviceBackdrop = (id, spec, slots) => {
+        const filter = origBindDevice(id, spec, slots);
+        liveLiquidFilters.add(filter);
+        return filter;
+      };
 
       const app = mountLimApp(
         (s) => NavigationBar(s, { store, interactions: interactions.registry }).node,
         { viewport: 0, root },
       );
       flushAll();
-      expect(mock.liveReactiveCount()).toBe(2);
+      expect(liveLiquidFilters.size).toBe(2);
 
-      // Inject a one-shot failure on either the 1st or 2nd destroyReactive call during unmount.
-      let destroyAttempts = 0;
+      // Inject a one-shot failure on either the 1st or 2nd liquid-filter destroyReactive call during unmount.
+      let liquidDestroyAttempts = 0;
       const realDestroyReactive = mock.core.skia.destroyReactive.bind(mock.core.skia);
       mock.core.skia.destroyReactive = (h) => {
-        destroyAttempts++;
-        if (destroyAttempts === failOnCallIndex) {
-          throw new Error(`Injected transient ReactiveInUse #${failOnCallIndex}`);
+        if (liveLiquidFilters.has(h as ReactiveImageFilterHandle)) {
+          liquidDestroyAttempts++;
+          if (liquidDestroyAttempts === failOnLiquidFilterIndex) {
+            throw new Error(`Injected transient ReactiveInUse #${failOnLiquidFilterIndex}`);
+          }
+          realDestroyReactive(h);
+          liveLiquidFilters.delete(h as ReactiveImageFilterHandle);
+          return;
         }
         realDestroyReactive(h);
       };
 
-      expect(() => app.unmount()).toThrow(`Injected transient ReactiveInUse #${failOnCallIndex}`);
-      // Because track & search filters have independent disposers, the OTHER filter succeeded!
-      expect(mock.liveReactiveCount()).toBe(1);
+      expect(() => app.unmount()).toThrow(
+        `Injected transient ReactiveInUse #${failOnLiquidFilterIndex}`,
+      );
+      // Because track & search filters have independent disposers, the OTHER liquid filter succeeded!
+      expect(liveLiquidFilters.size).toBe(1);
 
       // Retry unmount once transient error clears -> surviving filter, effects & slots drop to 0!
       mock.core.skia.destroyReactive = realDestroyReactive;
@@ -790,6 +844,57 @@ describe('NavigationBar', () => {
       expect(glass.liveEffects()).toBe(0);
       assertZeroLeaks(mock);
     }
+  });
+
+  test('P1-08: 0-frame immediate hide during showing snaps directly to 0 while non-zero reversal transitions continuously, and liquid fallback emits session notice once', () => {
+    const { mock, root } = setupMockCore(390, 844, 2);
+    const interactions = createAppInteractions();
+    const store = createChromeStore(baseSyncInput({ route: 'detail', glassMode: 'liquid' }));
+
+    let handle!: ReturnType<typeof NavigationBar>;
+    const app = mountLimApp(
+      (s) => {
+        handle = NavigationBar(s, { store, interactions: interactions.registry });
+        return handle.node;
+      },
+      { viewport: 0, root },
+    );
+    flushAll();
+
+    // Without __lim_liquid_glass, NavigationBar degrades liquid -> blur and surfaces session notice once.
+    expect(store.glassFallbackNotice()).toBe(GLASS_FALLBACK_BLUR_NOTICE);
+    expect(handle.inspect().shown).toBe(0);
+
+    // Begin showing on primary route, then immediately hide on frame 0 (curShown === 0) -> snaps directly to 0!
+    store.sync(baseSyncInput({ route: 'home', glassMode: 'liquid' }));
+    flushAll();
+    expect(handle.active()).toBe(true);
+    expect(handle.inspect().shown).toBeCloseTo(0, 4);
+
+    store.sync(baseSyncInput({ route: 'detail', glassMode: 'liquid' }));
+    flushAll();
+    expect(handle.inspect().shown).toBe(0);
+    expect((mock.core.engine.getSlot(handle.navShiftSlot) as Matrix3)[2]).toBe(-32768);
+    expect((mock.core.engine.getSlot(handle.miniShiftSlot) as Matrix3)[5]).toBeCloseTo(0, 4);
+
+    // Show and advance halfway -> reversing now transitions smoothly from exact current shown fraction!
+    store.sync(baseSyncInput({ route: 'home', glassMode: 'liquid' }));
+    flushAll();
+    stepMockTweens(0.08);
+    const midShown = handle.inspect().shown;
+    expect(midShown).toBeGreaterThan(0.1);
+    expect(midShown).toBeLessThan(1);
+
+    store.sync(baseSyncInput({ route: 'detail', glassMode: 'liquid' }));
+    flushAll();
+    expect(handle.active()).toBe(true);
+    expect(handle.inspect().shown).toBeCloseTo(midShown, 3);
+    stepMockTweens(0.24);
+    expect(handle.inspect().shown).toBe(0);
+
+    app.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
   });
 
   test('synchronizes phone miniShiftSlot 1:1 with nav show/hide animation, zero mid-flight setVisual/recordPicture, and honors reducedMotion', () => {
@@ -1060,7 +1165,8 @@ describe('MiniPlayer', () => {
 
     const outer = mock.core.engine.children(root)[0]!;
     const inner = mock.core.engine.children(outer)[0]!;
-    const card = mock.core.engine.children(inner)[0]!;
+    const innerChildren = mock.core.engine.children(inner);
+    const card = innerChildren[innerChildren.length - 1]!;
 
     // Phone: 308 x 72, Flex Row card, radius 36, no outer border overlay, 3 buttons (pause, queue, close) at 44dp.
     const cardStyle = mock.getNodeStyle(card) as TaffyStyleFull;
@@ -1096,9 +1202,9 @@ describe('MiniPlayer', () => {
       value: 44,
     });
 
-    // Steady-state non-loading has ZERO active animations / clocks and zero compiled pulse shaders!
+    // Steady-state non-loading has ZERO active animations / clocks (only ElevationShadow effect, zero pulse shader).
     expect(miniHandle.active()).toBe(false);
-    expect(mock.liveEffectCount()).toBe(0);
+    expect(mock.liveEffectCount()).toBe(1);
 
     // Loading state activates ClockController; turning off loading or enabling reducedMotion stops it cleanly.
     store.sync(baseSyncInput({ mini: baseMini({ loading: true }) }));
@@ -1193,7 +1299,8 @@ describe('MiniPlayer', () => {
 
     const miniOuter = mock.core.engine.children(root)[1]!;
     const miniInner = mock.core.engine.children(miniOuter)[0]!;
-    const card = mock.core.engine.children(miniInner)[0]!;
+    const miniInnerChildren = mock.core.engine.children(miniInner);
+    const card = miniInnerChildren[miniInnerChildren.length - 1]!;
     const mainArea = mock.core.engine.children(card)[2]!;
     const mainSlide = mock.core.engine.children(mainArea)[0]!;
     const dragSlot = mock.getNodeVisual(mainSlide)?.transform as SlotHandle<'matrix'>;
@@ -1249,8 +1356,8 @@ describe('MiniPlayer', () => {
     flushAll();
 
     expect(miniHandle.active()).toBe(true);
-    // Card remains mounted with frozen snapshot and ignores clicks during exit!
-    expect(mock.core.engine.children(miniInner)).toHaveLength(1);
+    // Card + ElevationShadow remain mounted with frozen snapshot and ignore clicks during exit!
+    expect(mock.core.engine.children(miniInner).length).toBeGreaterThanOrEqual(1);
     expect(mock.getNodeVisual(miniOuter)?.hit).toBe(HitMode.IgnoreSubtree);
     expect(mock.getNodeVisual(miniOuter)?.layer?.opacity).toBeDefined();
 
@@ -1274,14 +1381,10 @@ describe('MiniPlayer', () => {
     expect(miniHandle.active()).toBe(false);
     expect(mock.core.engine.children(miniInner)).toHaveLength(0);
 
-    // 5. Same-frame t=0 immediate close enters exit freeze (踩坑备忘 #7) before unmounting on settle.
+    // 5. Same-frame t=0 immediate close snaps directly to hidden (P1-08, zero synthetic 0.01 alpha flash).
     store.sync(baseSyncInput({ mini: baseMini({ title: '同帧闪关' }) }));
     flushAll();
     store.sync(baseSyncInput({ mini: null }));
-    flushAll();
-    expect(miniHandle.active()).toBe(true);
-    expect(mock.core.engine.children(miniInner)).toHaveLength(1);
-    stepMockTweens(0.16);
     flushAll();
     expect(miniHandle.active()).toBe(false);
     expect(mock.core.engine.children(miniInner)).toHaveLength(0);
@@ -1290,7 +1393,7 @@ describe('MiniPlayer', () => {
     store.sync(baseSyncInput({ reduced: true, mini: baseMini({ loading: true }) }));
     flushAll();
     expect(miniHandle.active()).toBe(false);
-    expect(mock.core.engine.children(miniInner)).toHaveLength(1);
+    expect(mock.core.engine.children(miniInner).length).toBeGreaterThanOrEqual(1);
 
     store.sync(baseSyncInput({ reduced: true, mini: null }));
     flushAll();

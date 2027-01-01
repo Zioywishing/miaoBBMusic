@@ -73,6 +73,7 @@ export interface NativePageContext {
   readonly reduced: import('@lim/signals-runtime').Accessor<boolean>;
   readonly interactions: import('@lim/signals-widgets').InteractionRegistry;
   readonly stores: DomainStores;
+  readonly readingAlphaSlot?: import('@lim/ui-core').SlotHandle<'scalar'> | undefined;
 }
 
 export interface MountedNativePage {

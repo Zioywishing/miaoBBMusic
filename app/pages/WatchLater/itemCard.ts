@@ -24,19 +24,15 @@ import {
   type InteractionRegistry,
   type PointerDetail,
 } from '@lim/signals-widgets';
+import { Column, Grid, IconActionButton, Image, Row, Skeleton, Text } from '../../components';
 import {
-  Column,
-  CoverOverlayBadge,
-  Grid,
-  IconActionButton,
-  Image,
-  ProgressBar,
-  Row,
-  Skeleton,
-  Text,
-} from '../../components';
+  COVER_DECOR_DEFAULT_PROGRESS_TRACK,
+  CoverOverlayDecor,
+  resolveCoverHairlineBorder,
+  type CoverOverlayDecorSpec,
+} from '../../components/CoverOverlayDecor';
 import { measureAnchorBox } from '../../native/measureAnchor';
-import type { MediaCoverDecorSpec } from '../../native/mediaImage';
+import { bindCoverDecorSpec } from '../../native/mediaImage';
 import { createTactileScale } from '../../native/motion';
 import {
   WATCH_LATER_GRID_COL_GAP,
@@ -178,15 +174,14 @@ export function WatchLaterCard(scope: Scope, props: WatchLaterCardProps): LimChi
   const durationText = computed(() =>
     props.item().unavailable ? '' : props.item().durationText.trim(),
   );
-  const badgeBottomInset = computed(() => (progressRatio() !== null ? 9 : 6));
-  const coverDecor = computed<MediaCoverDecorSpec>(() => {
+  const coverDecorSpec = computed<CoverOverlayDecorSpec>(() => {
     const cur = props.item();
     const p = props.palette();
     const dur = durationText();
     const prog = progressRatio();
-    const borderColor = p.dark ? color4f('#ffffff', 20 / 255) : color4f('#0f172a', 20 / 255);
+    const borderColor = resolveCoverHairlineBorder(p);
     return {
-      ...(dur.length > 0 ? { rightText: dur } : {}),
+      ...(dur.length > 0 ? { durationText: dur, rightText: dur } : {}),
       badgeInset: 6,
       badgeRadius: 6,
       badgeFontSize: 11,
@@ -194,6 +189,7 @@ export function WatchLaterCard(scope: Scope, props: WatchLaterCardProps): LimChi
         ? {
             progress: prog,
             progressColor: color4f(p.accent),
+            progressTrackColor: COVER_DECOR_DEFAULT_PROGRESS_TRACK,
             progressHeight: PROGRESS_HEIGHT,
             progressInsetX: 0,
             progressBottom: 0,
@@ -204,6 +200,17 @@ export function WatchLaterCard(scope: Scope, props: WatchLaterCardProps): LimChi
       ...(cur.effectiveWatched ? { tintColor: color4f(p.bg, 71 / 255) } : {}),
     };
   });
+
+  bindCoverDecorSpec(
+    scope,
+    () => {
+      const cur = props.item();
+      if (cur.unavailable) return [];
+      return [`watchLater:${cur.index}:${cur.mediaKey}`, cur.mediaKey, cur.coverAsset];
+    },
+    coverDecorSpec,
+    () => ({ width: props.coverWidth(), height: props.coverHeight(), radius: coverRadius() }),
+  );
   const titleText = computed(() => {
     const raw = props.item().title.trim();
     if (raw.length > 0) return raw;
@@ -329,7 +336,6 @@ export function WatchLaterCard(scope: Scope, props: WatchLaterCardProps): LimChi
     const h = props.coverHeight();
     const r = Math.min(coverRadius(), w * 0.5, h * 0.5);
     const unavailable = isUnavailable();
-    const borderColor = p.dark ? color4f('#ffffff', 20 / 255) : color4f('#0f172a', 20 / 255);
     const shape: NodeShape =
       r > 0
         ? { kind: 'RRect', rect: { x: 0, y: 0, width: w, height: h }, radius: r }
@@ -351,8 +357,8 @@ export function WatchLaterCard(scope: Scope, props: WatchLaterCardProps): LimChi
       });
     }
 
-    const overlay: DrawOp[] =
-      w > 1 && h > 1
+    const unavailableOverlay: DrawOp[] =
+      unavailable && w > 1 && h > 1
         ? [
             {
               op: 'shape',
@@ -370,7 +376,7 @@ export function WatchLaterCard(scope: Scope, props: WatchLaterCardProps): LimChi
               paint: {
                 style: 'Stroke',
                 strokeWidth: 1,
-                color: borderColor,
+                color: resolveCoverHairlineBorder(p),
                 antiAlias: true,
               },
             },
@@ -383,7 +389,7 @@ export function WatchLaterCard(scope: Scope, props: WatchLaterCardProps): LimChi
       hit: HitMode.IgnoreSubtree,
       ...(unavailable ? {} : { transform: tactileScale.handle }),
       underlay,
-      ...(overlay.length > 0 ? { overlay } : {}),
+      ...(unavailableOverlay.length > 0 ? { overlay: unavailableOverlay } : {}),
     };
   });
 
@@ -409,69 +415,13 @@ export function WatchLaterCard(scope: Scope, props: WatchLaterCardProps): LimChi
             const cur = props.item();
             return `watchLater:${cur.index}:${cur.mediaKey}`;
           },
-          coverDecor,
         }),
-        Show({
-          when: () => props.item().effectiveWatched,
-          children: () =>
-            LimNode({
-              style: fixed<TaffyStyle>({
-                position: t.Position.Absolute,
-                inset: {
-                  left: t.LengthPercentageAuto.length(0),
-                  right: t.LengthPercentageAuto.length(0),
-                  top: t.LengthPercentageAuto.length(0),
-                  bottom: t.LengthPercentageAuto.length(0),
-                },
-              }),
-              visual: () => ({
-                hit: HitMode.IgnoreSubtree,
-                content: [
-                  {
-                    op: 'shape',
-                    paint: { color: color4f(props.palette().bg, 71 / 255) },
-                  },
-                ],
-              }),
-            }),
-        }),
-        Show({
-          when: progressRatio,
-          children: (progScope, ratio) =>
-            ProgressBar(progScope, {
-              progress: ratio,
-              height: fixed(PROGRESS_HEIGHT),
-              radius: fixed(0),
-              tone: fixed('overlay'),
-              palette: props.palette,
-              style: fixed<TaffyStyle>({
-                position: t.Position.Absolute,
-                inset: {
-                  left: t.LengthPercentageAuto.length(0),
-                  right: t.LengthPercentageAuto.length(0),
-                  bottom: t.LengthPercentageAuto.length(0),
-                },
-              }),
-            }),
-        }),
-        Show({
-          when: () => {
-            const dur = durationText();
-            return dur.length > 0 ? dur : null;
-          },
-          children: (durScope, dur) =>
-            CoverOverlayBadge(durScope, {
-              text: dur,
-              tone: fixed('dark'),
-              palette: props.palette,
-              style: () => ({
-                position: t.Position.Absolute,
-                inset: {
-                  right: t.LengthPercentageAuto.length(6),
-                  bottom: t.LengthPercentageAuto.length(badgeBottomInset()),
-                },
-              }),
-            }),
+        CoverOverlayDecor(normalScope, {
+          width: props.coverWidth,
+          height: props.coverHeight,
+          radius: coverRadius,
+          spec: coverDecorSpec,
+          palette: props.palette,
         }),
       ],
       children: (unavailScope) => UnavailableCoverBadge(unavailScope, props.palette),
