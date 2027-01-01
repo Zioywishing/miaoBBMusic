@@ -175,8 +175,6 @@ export function DownloadsView(scope: Scope, props: DownloadsViewProps): LimChild
         }),
       },
       EmptyState(footerScope, {
-        icon: fixed('downloads'),
-        iconTone: 'subtle',
         compact: true,
         minHeight: () => Math.max(280, Math.round(props.viewportHeight() * 0.45)),
         title: props.store.emptyTitle,

@@ -426,10 +426,7 @@ export function PlayerTimeline(scope: Scope, props: PlayerTimelineProps): LimChi
   return LimNode(
     {
       style: containerStyle,
-      visual: () => ({
-        hit: interactiveEnabled() ? HitMode.SelfOnly : HitMode.IgnoreSubtree,
-      }),
-      attach: interactive.attach,
+      visual: fixed<VisualSpec>({ hit: HitMode.PassThroughSelf }),
       onMountNode: (handle) => {
         if (typeof props.width === 'function') return;
         cleanupTrackObserver();
@@ -447,13 +444,15 @@ export function PlayerTimeline(scope: Scope, props: PlayerTimelineProps): LimChi
         measuredTrackWidth(null);
       },
     },
+    // Interactive hit/scrub container shares `trackMatrixSlot` with rendered rail/thumb so hit target matches 1:1 during fullscreen flight
     LimNode(
       {
         style: trackStretchStyle,
-        visual: fixed<VisualSpec>({
-          hit: HitMode.IgnoreSubtree,
+        visual: (): VisualSpec => ({
+          hit: interactiveEnabled() ? HitMode.SelfOnly : HitMode.IgnoreSubtree,
           transform: trackMatrixSlot.handle,
         }),
+        attach: interactive.attach,
       },
       // 1. Background rail
       LimNode({ style: fullRailStyle, visual: trackBgVisual }),

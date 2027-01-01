@@ -28,6 +28,7 @@ import { resolvePalette } from './theme/tokens';
 import { createAppInteractions } from './native/interactions';
 import { getDrawerScrollId } from './native/scroll';
 import { markObservedLayoutsDirty, syncObservedLayouts } from './native/layoutMeasure';
+import { bumpMediaImageStatusRevision, hostMediaImage } from './native/mediaImage';
 import { nativeLayers } from './native/attachments';
 import { takePort } from './native/tasks';
 import { emitUiIntent } from './native/uiIntents';
@@ -145,6 +146,27 @@ function mount(
   const actionBannerState = signal<ActionBannerProjection | null>(initial.actionBanner ?? null);
   let lastRetryConfirmSeq = 0;
   let lastPendingInputSeq = 0;
+  let lastMediaImageStatusRev: number | null = null;
+
+  function syncMediaImageStatusRevision(): void {
+    const media = hostMediaImage() as
+      | (NonNullable<ReturnType<typeof hostMediaImage>> & {
+          readonly statusRevision?: (() => number) | undefined;
+        })
+      | null;
+    if (media === null) return;
+    if (typeof media.statusRevision === 'function') {
+      const nextRev = media.statusRevision();
+      if (nextRev !== lastMediaImageStatusRev) {
+        lastMediaImageStatusRev = nextRev;
+        bumpMediaImageStatusRevision();
+      }
+      return;
+    }
+    if (typeof media.status === 'function') {
+      bumpMediaImageStatusRevision();
+    }
+  }
 
   let banner!: ReturnType<typeof SessionBanner>;
   let activityBar!: ReturnType<typeof ActivityBar>;
@@ -571,6 +593,7 @@ function mount(
       state.reduced,
     );
     banner.present(state, selectors.expiration(), now);
+    syncMediaImageStatusRevision();
     ui.update(state, now);
     flushAll();
     syncPageTransitionSlots();
@@ -639,6 +662,7 @@ function mount(
     update,
     present(input: Parameters<ReturnType<typeof MainLayout>['present']>[0]) {
       selectors.syncUiStores();
+      syncMediaImageStatusRevision();
       const result = page.present(input);
       syncObservedLayouts(viewport, true);
       return result;

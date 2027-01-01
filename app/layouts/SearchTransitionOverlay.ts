@@ -301,22 +301,19 @@ export function SearchTransitionOverlay(
               style: computed<TaffyStyle>(() => {
                 const lr = leavingRect();
                 const d = destRect();
-                const baseX = lr !== null ? lr[0] : d[0];
-                const baseY = lr !== null ? lr[1] : d[1];
                 const baseW = lr !== null ? lr[2] : Math.min(store.width(), SEARCH_BAR_MAX_WIDTH);
-                const baseH = lr !== null ? lr[3] : Math.max(48, d[3]);
                 return {
                   display: t.Display.Flex,
                   flexDirection: t.FlexDirection.Row,
                   alignItems: t.AlignItems.Center,
                   position: t.Position.Absolute,
                   inset: {
-                    left: t.LengthPercentageAuto.length(baseX + 44),
-                    top: t.LengthPercentageAuto.length(baseY),
+                    left: t.LengthPercentageAuto.length(d[0] + 44),
+                    top: t.LengthPercentageAuto.length(d[1]),
                   },
                   size: {
                     width: t.Dimension.length(Math.max(1, baseW - 56)),
-                    height: t.Dimension.length(baseH),
+                    height: t.Dimension.length(d[3]),
                   },
                 };
               }),

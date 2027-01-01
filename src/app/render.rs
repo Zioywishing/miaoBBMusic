@@ -633,16 +633,14 @@ impl App {
         };
 
         let primary_scroll_id = self.primary_ts_scroll_id(engine);
-        let ts_scrollable = primary_scroll_id.is_some_and(|id| {
+        let page_scrollable = primary_scroll_id.is_some_and(|id| {
             self.scene
                 .script
                 .scroll_store()
                 .borrow()
                 .get(id)
-                .is_some_and(|c| c.state.max_offset()[1] > 0.)
+                .is_some_and(|c| c.state.max_offset()[1] > 0.5)
         });
-        let page_scrollable = ts_scrollable
-            || (route.name == "home" && !current.page.cards().is_empty());
         let mini_payload = if mini {
             let player_ui = &route.params["playerUi"];
             let (title, cover_raw, paused, ended, loading_m, error_m, pos_ms, dur_ms) =
@@ -2125,6 +2123,10 @@ impl App {
                     flight.current.left - dest.left + (26. - dest.width() * 0.5) * (1. - p),
                     flight.current.center_y() - dest.center_y(),
                 ));
+                text_motion = sk::Matrix::translate((
+                    flight.current.left - dest.left,
+                    flight.current.center_y() - dest.center_y(),
+                ));
                 search_bg_alpha = if self.leaving_search_bg.is_some() {
                     crate::motion::smooth(1. - tp)
                 } else {
@@ -2260,6 +2262,23 @@ impl App {
             }
             self.flush_ts_scroll_events(engine);
         }
+        if chrome::primary(&self.screen.route) && !self.fullscreen() {
+            let actual_scrollable = self.primary_ts_scroll_id(engine).is_some_and(|id| {
+                self.scene
+                    .script
+                    .scroll_store()
+                    .borrow()
+                    .get(id)
+                    .is_some_and(|c| c.state.max_offset()[1] > 0.5)
+            });
+            if self
+                .scene
+                .script
+                .dispatch_page_scrollable(engine, actual_scrollable)?
+            {
+                self.dirty = true;
+            }
+        }
         if !self.scene.script.extension_panel_host().borrow().is_empty() {
             self.scene
                 .script
@@ -2362,6 +2381,15 @@ impl App {
         };
         self.scene.update_overlays(engine, poster, focus)?;
         self.dirty = false;
+        if self
+            .scene
+            .script
+            .media_images()
+            .borrow_mut()
+            .take_status_invalidation()
+        {
+            self.invalidate();
+        }
         self.acknowledge_visible_messages();
         Ok(())
     }

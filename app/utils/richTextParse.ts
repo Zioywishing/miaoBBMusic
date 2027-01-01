@@ -53,6 +53,8 @@ export interface ParseRichTextOptions {
   readonly videoWeight?: number | undefined;
   readonly emotes?: readonly RichEmoteDef[] | undefined;
   readonly mentions?: Readonly<Record<string, string>> | undefined;
+  /** Optional readiness predicate; unready/failed emotes fall back to raw token text (e.g. `[doge]`). */
+  readonly isEmoteReady?: ((emote: RichEmoteDef) => boolean) | undefined;
 }
 
 const TOKEN_RE =
@@ -151,7 +153,7 @@ export function parseRichText(options: ParseRichTextOptions): ParsedRichText {
   if (options.emotes !== undefined) {
     for (let i = 0; i < options.emotes.length; i++) {
       const e = options.emotes[i]!;
-      if (e.text.length > 0 && e.assetKey.length > 0) {
+      if (e.text.length > 0 && e.assetKey.trim().length > 0) {
         emoteMap.set(e.text, e);
       }
     }
@@ -190,6 +192,9 @@ export function parseRichText(options: ParseRichTextOptions): ParsedRichText {
     if (raw.startsWith('[')) {
       const emote = emoteMap.get(raw);
       if (emote === undefined) continue;
+      if (options.isEmoteReady !== undefined && !options.isEmoteReady(emote)) {
+        continue;
+      }
       if (hitStart > cursor) {
         const prefix = text.slice(cursor, hitStart);
         runs.push({ kind: 'text', text: prefix });

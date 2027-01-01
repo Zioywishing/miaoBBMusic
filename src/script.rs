@@ -306,6 +306,7 @@ pub struct Script {
     sheet_motion_meta: Option<SheetTransitionState>,
     transition_direction: f32,
     transition_clip_top: f32,
+    last_page_scrollable: Option<bool>,
 }
 
 impl Script {
@@ -527,6 +528,7 @@ impl Script {
             sheet_motion_meta: None,
             transition_direction: 1.0,
             transition_clip_top: 0.0,
+            last_page_scrollable: None,
         })
     }
 
@@ -1046,6 +1048,34 @@ impl Script {
         self.ui_intents.borrow_mut().push_for_test(intent);
     }
 
+    /// Synchronously pushes post-layout `pageScrollable` into `ChromeStore` only
+    /// when the laid-out scroll bounds disagree with the last dispatched value.
+    pub(crate) fn dispatch_page_scrollable(
+        &mut self,
+        engine: &mut UiEngine,
+        scrollable: bool,
+    ) -> Result<bool> {
+        if self.last_page_scrollable == Some(scrollable) {
+            return Ok(false);
+        }
+        let handle = self.vm.engine();
+        let shell = self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok(None);
+            };
+            let Ok(handler) = bridge.get::<_, Function<'_>>("syncPageScrollable") else {
+                return Ok(None);
+            };
+            let _: rquickjs::Value<'_> = handler.call((scrollable,))?;
+            Ok(ShellMotionSnapshot::read_from_bridge(&bridge, &handle))
+        })?;
+        self.last_page_scrollable = Some(scrollable);
+        if let Some(snap) = shell {
+            self.apply_shell_motion_snapshot(snap);
+        }
+        Ok(true)
+    }
+
     pub(crate) fn dispatch_scroll_events(
         &self,
         engine: &mut UiEngine,
@@ -1436,6 +1466,9 @@ impl Script {
         self.sheet_motion_meta = sync.sheet_motion_meta;
         self.transition_direction = sync.transition_direction;
         self.transition_clip_top = sync.transition_clip_top;
+        if let Some(scrollable) = state["chrome"]["pageScrollable"].as_bool() {
+            self.last_page_scrollable = Some(scrollable);
+        }
         Ok(sync.layout)
     }
 
@@ -1484,6 +1517,7 @@ impl Script {
         self.sheet_motion_meta = None;
         self.transition_direction = 1.0;
         self.transition_clip_top = 0.0;
+        self.last_page_scrollable = None;
         Ok(())
     }
 }

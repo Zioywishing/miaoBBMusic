@@ -814,13 +814,13 @@ export function createSearchStore(
   const hasFilters = computed<boolean>(() => filterRows().length > 0);
   const hasActiveFilters = computed<boolean>(() => rawHasActiveFilters());
 
-  // Pure TS disclosure state: expands automatically when route activated non-default filters
-  // or `routeFilterOpen === true` unless user manually collapsed; resets on tab/query/reset.
+  // Pure TS disclosure state: expands strictly from `routeFilterOpen` (`view.open`) unless user
+  // manually toggled; active filters alone keep the panel collapsed (matching 0.4.0 `src/search_ui.rs`).
   const filtersOpen = computed<boolean>(() => {
     if (!hasFilters()) return false;
     const manual = userFiltersOpen();
     if (manual !== null) return manual;
-    return rawRouteFilterOpen() || rawHasActiveFilters();
+    return rawRouteFilterOpen();
   });
 
   const filterDisclosure = computed<SearchFilterDisclosureState>(() => {

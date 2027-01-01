@@ -19,12 +19,11 @@ import {
   type LimChild,
   type Scope,
 } from '@lim/signals-runtime';
-import { HitMode, taffy, type TaffyStyle } from '@lim/ui-core';
+import { ClipScope, HitMode, taffy, type TaffyStyle, type VisualSpec } from '@lim/ui-core';
 import type { InteractionRegistry } from '@lim/signals-widgets';
 import {
   Button,
   Column,
-  Divider,
   RetryState,
   Row,
   Skeleton,
@@ -434,89 +433,175 @@ export function LiveRoomView(scope: Scope, props: LiveRoomViewProps): LimChild {
         ],
       }),
     },
-    Show({
-      when: () => layout().safeTopFill > 0,
-      children: () =>
-        LimNode({
-          style: computed<TaffyStyle>(() => ({
-            flexShrink: 0,
-            size: {
-              width: t.Dimension.length(props.width()),
-              height: t.Dimension.length(layout().safeTopFill),
-            },
-          })),
-          visual: () => ({
-            hit: HitMode.IgnoreSubtree,
-            underlay: [
-              {
-                op: 'shape',
-                paint: {
-                  color: color4f(layout().wide ? props.palette().bg : '#000000'),
-                  antiAlias: true,
-                },
-              },
-            ],
-          }),
-        }),
-    }),
-    // Main layout container: Row in wide non-fullscreen (`w > 750`), Column in narrow/fullscreen
+    // Main layout container: Taffy Grid in wide non-fullscreen (`w > 750`), Flex Column in narrow/fullscreen.
+    // DOM order places Chat rail FIRST and Stage SECOND (`ClipScope.None`) so the flying stage always paints
+    // ABOVE the chat area during fullscreen enter/exit with ZERO reparenting.
     LimNode(
       {
-        style: computed<TaffyStyle>(() => ({
-          display: t.Display.Flex,
-          flexDirection:
-            layout().wide && !isFullscreen() ? t.FlexDirection.Row : t.FlexDirection.Column,
-          flexShrink: 0,
-          size: {
-            width: t.Dimension.length(props.width()),
-            height: t.Dimension.length(Math.max(1, props.height() - layout().safeTopFill)),
-          },
-        })),
-        visual: fixed({ hit: HitMode.PassThroughSelf }),
+        style: computed<TaffyStyle>(() => {
+          const cur = layout();
+          if (cur.wide && !isFullscreen()) {
+            return {
+              position: t.Position.Relative,
+              display: t.Display.Grid,
+              gridTemplateColumns: [t.TrackSizing.fr(1), t.TrackSizing.length(cur.chatWidth)],
+              gridTemplateRows: [t.TrackSizing.fr(1)],
+              gap: { width: t.LengthPercentage.length(1) },
+              padding: { top: t.LengthPercentage.length(cur.safeTopFill) },
+              size: {
+                width: t.Dimension.length(props.width()),
+                height: t.Dimension.length(props.height()),
+              },
+            };
+          }
+          return {
+            position: t.Position.Relative,
+            display: t.Display.Flex,
+            flexDirection: t.FlexDirection.Column,
+            size: {
+              width: t.Dimension.length(props.width()),
+              height: t.Dimension.length(props.height()),
+            },
+          };
+        }),
+        visual: fixed({ hit: HitMode.PassThroughSelf, clip: ClipScope.None }),
       },
-      // Single stable PlayerStageView instance
+      // Narrow black top safe-area filler (ONLY when `safeTop > 0` in narrow non-fullscreen)
+      Show({
+        when: () => !isFullscreen() && !layout().wide && layout().safeTopFill > 0,
+        children: () =>
+          LimNode({
+            style: computed<TaffyStyle>(() => ({
+              flexShrink: 0,
+              size: {
+                width: t.Dimension.percent(1),
+                height: t.Dimension.length(layout().safeTopFill),
+              },
+            })),
+            visual: fixed({
+              hit: HitMode.IgnoreSubtree,
+              underlay: [{ op: 'shape', paint: { color: color4f('#000000'), antiAlias: false } }],
+            }),
+          }),
+      }),
+      // Chat rail FIRST in DOM order (Grid col 2 in wide; offset by stageHeight in narrow)
+      Show({
+        when: () => !isFullscreen(),
+        children: () =>
+          LimNode(
+            {
+              style: computed<TaffyStyle>(() => {
+                const cur = layout();
+                return {
+                  position: t.Position.Relative,
+                  display: t.Display.Flex,
+                  flexDirection: t.FlexDirection.Column,
+                  flexShrink: 0,
+                  ...(cur.wide
+                    ? {
+                        gridColumn: {
+                          start: t.GridPlacement.line(2),
+                          end: t.GridPlacement.auto(),
+                        },
+                        gridRow: {
+                          start: t.GridPlacement.line(1),
+                          end: t.GridPlacement.auto(),
+                        },
+                      }
+                    : {
+                        margin: { top: t.LengthPercentageAuto.length(cur.stageHeight) },
+                      }),
+                  size: {
+                    width: t.Dimension.length(cur.chatWidth),
+                    height: t.Dimension.length(cur.chatHeight),
+                  },
+                };
+              }),
+              visual: (): VisualSpec => {
+                const showLeftLine = layout().wide && room() !== null;
+                return {
+                  hit: HitMode.PassThroughSelf,
+                  ...(showLeftLine
+                    ? {
+                        underlay: [
+                          {
+                            op: 'shape',
+                            geometry: {
+                              kind: 'Rect',
+                              rect: { x: -1, y: 0, width: 1, height: chatHeight() },
+                            },
+                            paint: { color: color4f(props.palette().line) },
+                          },
+                        ],
+                      }
+                    : {}),
+                };
+              },
+            },
+            Show({
+              when: room,
+              children: (chatScope, roomAcc) => renderChat(chatScope, roomAcc),
+              fallback: () =>
+                Show({
+                  when: () => initialFailure() === null,
+                  children: (skelScope) => renderChatSkeleton(skelScope, layout, props.palette),
+                }),
+            }),
+          ),
+      }),
+      // Single stable PlayerStageView instance SECOND in DOM order (`ClipScope.None`) so fullscreen
+      // flight paints cleanly ABOVE the chat area with ZERO reparenting!
       LimNode(
         {
-          style: computed<TaffyStyle>(() => ({
-            flexShrink: 0,
-            size: {
-              width: t.Dimension.length(stageWidth()),
-              height: t.Dimension.length(stageHeight()),
-            },
-          })),
+          style: computed<TaffyStyle>(() => {
+            const cur = layout();
+            if (isFullscreen()) {
+              return {
+                position: t.Position.Relative,
+                flexShrink: 0,
+                size: {
+                  width: t.Dimension.length(cur.stageWidth),
+                  height: t.Dimension.length(cur.stageHeight),
+                },
+              };
+            }
+            if (cur.wide) {
+              return {
+                position: t.Position.Relative,
+                gridColumn: {
+                  start: t.GridPlacement.line(1),
+                  end: t.GridPlacement.auto(),
+                },
+                gridRow: {
+                  start: t.GridPlacement.line(1),
+                  end: t.GridPlacement.auto(),
+                },
+                size: {
+                  width: t.Dimension.length(cur.stageWidth),
+                  height: t.Dimension.length(cur.stageHeight),
+                },
+              };
+            }
+            return {
+              position: t.Position.Absolute,
+              inset: {
+                left: t.LengthPercentageAuto.length(0),
+                top: t.LengthPercentageAuto.length(cur.safeTopFill),
+              },
+              size: {
+                width: t.Dimension.length(cur.stageWidth),
+                height: t.Dimension.length(cur.stageHeight),
+              },
+            };
+          }),
           visual: fixed({
             hit: HitMode.PassThroughSelf,
+            clip: ClipScope.None,
             underlay: [{ op: 'shape', paint: { color: color4f('#000000'), antiAlias: false } }],
           }),
         },
         stageNode,
       ),
-      Show({
-        when: () => !isFullscreen() && layout().wide && room() !== null,
-        children: (divScope) =>
-          Divider(divScope, {
-            palette: props.palette,
-            style: () => ({
-              size: {
-                width: t.Dimension.length(1),
-                height: t.Dimension.length(stageHeight()),
-              },
-            }),
-          }),
-      }),
-      Show({
-        when: () => !isFullscreen(),
-        children: () =>
-          Show({
-            when: room,
-            children: (chatScope, roomAcc) => renderChat(chatScope, roomAcc),
-            fallback: () =>
-              Show({
-                when: () => initialFailure() === null,
-                children: (skelScope) => renderChatSkeleton(skelScope, layout, props.palette),
-              }),
-          }),
-      }),
     ),
     // Blocking initial-load error overlay when room has not loaded yet
     Show({

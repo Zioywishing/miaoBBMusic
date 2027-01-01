@@ -13,7 +13,14 @@
  *   - `SubtitlesSection` for `subtitles`
  */
 
-import { HitMode, taffy, type NodeHandle, type TaffyStyle } from '@lim/ui-core';
+import {
+  HitMode,
+  SlotKind,
+  taffy,
+  type NodeHandle,
+  type SlotHandle,
+  type TaffyStyle,
+} from '@lim/ui-core';
 import {
   LimNode,
   Show,
@@ -70,6 +77,7 @@ export interface WatchReadingTabsProps {
   readonly palette: Accessor<ThemePalette>;
   readonly reduced: Accessor<boolean>;
   readonly interactions: InteractionRegistry;
+  readonly composerShiftSlot?: SlotHandle<SlotKind.Matrix> | undefined;
   readonly onScrollOffsetChange?: ((offsetY: number) => void) | undefined;
 }
 
@@ -322,6 +330,9 @@ export function WatchReadingTabs(scope: Scope, props: WatchReadingTabsProps): Li
                 primary: props.primary,
                 hideHeader: true,
                 showComposerBar: true,
+                ...(props.composerShiftSlot !== undefined
+                  ? { composerShiftSlot: props.composerShiftSlot }
+                  : {}),
                 onScrollOffsetChange: (y) => {
                   props.store.setTabScrollOffset('comments', y);
                   props.onScrollOffsetChange?.(y);

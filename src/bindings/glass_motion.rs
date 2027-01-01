@@ -48,7 +48,7 @@ fn glass_space_transform(space_scale: f32, anchor: (f32, f32), field: (f32, f32)
 }
 
 fn lens_scale(a: f32) -> f32 {
-    (0.26 + 0.74 * crate::motion::back(a)).max(0.01)
+    crate::motion::back(a).max(0.01)
 }
 
 fn lens_alpha(a: f32) -> f32 {
@@ -81,6 +81,7 @@ struct LensSpec {
     stage_width: f32,
     stage_height: f32,
     diameter: f32,
+    mounted_diameter: Option<f32>,
     dpr: f32,
     space_scale: f32,
     performance: bool,
@@ -134,6 +135,9 @@ impl GlassLensBinding {
     fn new(slots: LensSlots, spec: LensSpec, now: Instant) -> Self {
         let mut size_interp = LensSizeInterp::default();
         size_interp.mount(spec.diameter, false);
+        if let Some(md) = spec.mounted_diameter {
+            size_interp.mounted = md.max(spec.diameter);
+        }
         let start = if !spec.reduced && spec.shown {
             Some(now)
         } else {
@@ -149,11 +153,25 @@ impl GlassLensBinding {
     }
 
     fn update(&mut self, spec: LensSpec, now: Instant, flying: bool) {
+        let flying = flying && !spec.reduced;
         if (self.spec.diameter - spec.diameter).abs() > 1e-3 {
             self.size_interp.mount(spec.diameter, flying);
             if flying {
                 self.size_interp.progress = 0.0;
             }
+        } else if spec.mounted_diameter.is_none()
+            && self.size_interp.progress >= 1.0
+            && (self.size_interp.mounted - spec.diameter).abs() > 1e-3
+            && self.shown == spec.shown
+            && (self.spec.stage_width - spec.stage_width).abs() <= 1e-3
+            && (self.spec.stage_height - spec.stage_height).abs() <= 1e-3
+            && (self.spec.dpr - spec.dpr).abs() <= 1e-4
+            && self.spec.reduced == spec.reduced
+        {
+            self.size_interp.mount(spec.diameter, false);
+        }
+        if let Some(md) = spec.mounted_diameter {
+            self.size_interp.mounted = md.max(spec.diameter).max(self.size_interp.current);
         }
         if spec.reduced {
             self.shown = spec.shown;
@@ -184,8 +202,8 @@ impl GlassLensBinding {
         } else {
             1.0
         };
-        let diameter = self.spec.diameter.max(1.0);
-        let edge = (diameter * 1.08 * dpr).ceil() + 8.0;
+        let mounted_d = self.size_interp.mounted.max(1.0);
+        let edge = (mounted_d * 1.08 * dpr).ceil() + 8.0;
         let side = edge / dpr;
         let half = side * 0.5;
 
@@ -206,8 +224,8 @@ impl GlassLensBinding {
             let ratio = self.size_interp.sample(frame.progress);
             (local_cx, local_cy, ratio)
         } else {
-            self.size_interp.sample(1.0);
-            (rest_cx, rest_cy, 1.0)
+            let ratio = self.size_interp.sample(1.0);
+            (rest_cx, rest_cy, ratio)
         };
 
         let spring_scale = lens_scale(a);
@@ -235,7 +253,7 @@ impl GlassLensBinding {
             m
         };
 
-        let rad = diameter * 0.5 * total_scale;
+        let rad = mounted_d * 0.5 * total_scale;
         let shape_rect = [
             (half - rad) * s,
             (half - rad) * s,
@@ -245,7 +263,7 @@ impl GlassLensBinding {
 
         let dx = cx - rest_cx;
         let dy = cy - rest_cy;
-        let d_half = diameter * 0.5;
+        let d_half = mounted_d * 0.5;
         let mut icon_matrix = Matrix::new_identity();
         icon_matrix.set_scale_translate(
             (total_scale, total_scale),
@@ -654,10 +672,19 @@ fn parse_lens_spec(val: &JsValue<'_>) -> std::result::Result<LensSpec, String> {
     let Some(obj) = val.as_object() else {
         return Err("TypeMismatch: expected lens spec object".to_owned());
     };
+    let md_val: JsValue<'_> = obj
+        .get("mountedDiameter")
+        .map_err(|e| format!("JsError: {e}"))?;
+    let mounted_diameter = if md_val.is_undefined() || md_val.is_null() {
+        None
+    } else {
+        Some(parse_f32(&md_val, "mountedDiameter")?.max(1.0))
+    };
     Ok(LensSpec {
         stage_width: parse_opt_f32(&obj, "stageWidth", 0.0)?.max(0.0),
         stage_height: parse_opt_f32(&obj, "stageHeight", 0.0)?.max(0.0),
         diameter: parse_opt_f32(&obj, "diameter", 64.0)?.max(1.0),
+        mounted_diameter,
         dpr: clamp_glass_dpr(parse_opt_f32(&obj, "dpr", 1.0)?),
         space_scale: parse_opt_f32(&obj, "spaceScale", 1.0)?.max(0.01),
         performance: parse_opt_bool(&obj, "performance", false)?,
@@ -980,6 +1007,7 @@ mod tests {
             stage_width: 640.0,
             stage_height: 360.0,
             diameter: 64.0,
+            mounted_diameter: None,
             dpr: 2.0,
             space_scale: 2.0,
             performance: false,

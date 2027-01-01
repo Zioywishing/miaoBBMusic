@@ -34,6 +34,8 @@ export interface StageSurfaceSlots {
   readonly bottomStartShiftSlot?: SlotHandle<SlotKind.Matrix> | undefined;
   readonly bottomEndShiftSlot?: SlotHandle<SlotKind.Matrix> | undefined;
   readonly leftCenterShiftSlot?: SlotHandle<SlotKind.Matrix> | undefined;
+  readonly spinnerShiftSlot?: SlotHandle<SlotKind.Matrix> | undefined;
+  readonly titleClipRectSlot?: SlotHandle<SlotKind.Vec4> | undefined;
 }
 
 export interface StageSurfaceSpec {
@@ -45,6 +47,8 @@ export interface StageSurfaceSpec {
   readonly audioOnly: boolean;
   readonly topScrimHeight?: number | undefined;
   readonly bottomScrimHeight?: number | undefined;
+  readonly topRightToolsWidth?: number | undefined;
+  readonly topLeftReserveWidth?: number | undefined;
 }
 
 export interface StageTimelineNodes {

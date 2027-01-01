@@ -1607,8 +1607,16 @@ describe('FavoritesView — Local mode', () => {
       replace: false,
     });
 
-    // Folder menu button opens TS menu overlay -> export m3u8 emits exportFolderM3u8
-    h.clickA11y('收藏夹操作 默认收藏夹');
+    // C1-09: No duplicate permanent `...` button on stacked folder cards; right-click opens TS menu overlay.
+    expect(
+      h.findA11yNodes(
+        (s) =>
+          s.role === A11yRole.Button &&
+          typeof s.label === 'string' &&
+          s.label.startsWith('收藏夹操作'),
+      ),
+    ).toHaveLength(0);
+    h.clickA11y('默认收藏夹', { secondary: true });
     expect(h.overlay.activeKind()).toBe('menu');
     expect(h.overlay.selectMenu(2)).toBe(true);
     expect(h.intents).toContainEqual({
@@ -1684,9 +1692,26 @@ describe('FavoritesView — Local mode', () => {
     expect(h.overlay.activeKind()).toBe('menu');
     h.overlay.dismiss();
     h.clickA11y('Rust 异步引擎实战');
+    // C1-09: No permanent `...` button on video cards at rest; right-click and desktop hover both open menu.
+    expect(
+      h.findA11yNodes(
+        (s) =>
+          s.role === A11yRole.Button &&
+          typeof s.label === 'string' &&
+          s.label.startsWith('视频更多操作'),
+      ),
+    ).toHaveLength(0);
+    h.clickA11y('Rust 异步引擎实战', { secondary: true });
+    expect(h.overlay.activeKind()).toBe('menu');
+    h.overlay.dismiss();
+    const videoCardNode = h.findA11yNodes((s) => s.label === 'Rust 异步引擎实战')[0]!;
+    h.interactions.dispatchHover(videoCardNode);
+    flushAll();
     h.clickA11y('视频更多操作 Rust 异步引擎实战');
     expect(h.overlay.activeKind()).toBe('menu');
     h.overlay.dismiss();
+    h.interactions.dispatchHover([]);
+    flushAll();
     h.clickA11y('移除失效视频 已下架旧视频');
     expect(h.overlay.activeKind()).toBe('confirm');
     expect(h.overlay.confirmActive()).toBe(true);
@@ -1941,6 +1966,13 @@ describe('FavoritesView — Cloud mode', () => {
       return dimLength(st?.size?.width) === FAVORITES_CLOUD_RAIL_WIDTH;
     });
     expect(railCard).toBeDefined();
+
+    // C1-07: Cloud order filter chips have >= 44x44dp real interactive hit area.
+    const cloudTabLists = h.findA11yNodes((s) => s.role === A11yRole.TabList);
+    const orderTabList = cloudTabLists[cloudTabLists.length - 1]!;
+    expect(dimLength(h.mock.getNodeStyle(orderTabList)?.size?.height)).toBe(44);
+    const orderChip = h.findA11yNodes((s) => s.role === A11yRole.Tab && s.label === '最多播放')[0]!;
+    expect(dimLength(h.mock.getNodeStyle(orderChip)?.minSize?.width)).toBeGreaterThanOrEqual(44);
 
     // Order pills, refresh, author open, QueueBar
     h.clickA11y('最多播放');
@@ -2530,11 +2562,23 @@ describe('mountFavoritesPage — themes, responsive breakpoints, mode switching 
       computeVirtualSyncThreshold(expectedCloudRowH + 21.6, 3),
     );
 
-    // Right-click on cloud rail folder row opens TS overlay menu; right-click on video more button is a zero-trigger no-op!
+    // Right-click on cloud rail folder row opens TS overlay menu; video cards have no permanent `...` button at rest,
+    // and desktop hover `...` button ignores secondary click cleanly!
     h.clickA11y('私密灵感库', { secondary: true });
     expect(h.overlay.activeKind()).toBe('menu');
     h.overlay.dismiss();
 
+    expect(
+      h.findA11yNodes(
+        (s) =>
+          s.role === A11yRole.Button &&
+          typeof s.label === 'string' &&
+          s.label.startsWith('视频更多操作'),
+      ),
+    ).toHaveLength(0);
+    const firstCloudVideo = h.findA11yNodes((s) => s.label === '收藏视频标题 #1')[0]!;
+    h.interactions.dispatchHover(firstCloudVideo);
+    flushAll();
     const moreBtn = h.findA11yNodes(
       (s) =>
         s.role === A11yRole.Button &&
@@ -2556,6 +2600,8 @@ describe('mountFavoritesPage — themes, responsive breakpoints, mode switching 
       }),
     ).toBe(false);
     expect(h.intents).toEqual([]);
+    h.interactions.dispatchHover([]);
+    flushAll();
 
     // 3. PGC Timeline: horizontal day strip ScrollView MUST NOT steal primary scroll ID from main VirtualList!
     detailCtrl = null;

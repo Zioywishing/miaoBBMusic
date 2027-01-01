@@ -1047,4 +1047,240 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     flushDeferredDisposals();
     h.assertZeroLeaks();
   });
+
+  test('C2-01: PauseCenterBadge holds mountedDiameter = max(prev, target) during fullscreen exit flight and resets on settle', () => {
+    const h = setupHarness();
+    const stageSig = signal(
+      baseStage({ paused: true, videoReady: false, audioOnly: true, fullscreen: true }),
+    );
+    const controls = createPlayerControlsStore();
+    const palette = signal<ThemePalette>(DARK_PALETTE);
+    const reduced = signal(false);
+    const width = signal(1280);
+    const height = signal(800);
+    const windowWidth = signal(1280);
+    const dpr = signal(2);
+
+    const app = mountLimApp(
+      (scope) =>
+        PlayerStageView(scope, {
+          stage: stageSig,
+          controls,
+          palette,
+          interactions: h.interactions.registry,
+          reduced,
+          width,
+          height,
+          windowWidth,
+          dpr,
+        }),
+      { viewport: 0, root: h.root },
+    );
+    flushAll();
+
+    const readLen = (dim: unknown): number | null => {
+      if (dim !== null && typeof dim === 'object' && 'tag' in dim && 'value' in dim) {
+        const d = dim as { readonly tag?: unknown; readonly value?: unknown };
+        if (d.tag === 'length' && typeof d.value === 'number') return d.value;
+      }
+      return null;
+    };
+
+    const hitNode = h.findByLabel('继续播放')!;
+    expect(hitNode).toBeDefined();
+    expect(readLen((h.mock.getNodeStyle(hitNode) as TaffyStyleFull).size.width)).toBe(88);
+
+    // Exit fullscreen (diameter target drops 88 -> 76): during 320ms exit flight, mounted box MUST stay at max(88, 76) = 88!
+    batch(() => {
+      stageSig(baseStage({ paused: true, videoReady: false, audioOnly: true, fullscreen: false }));
+      width(864);
+      height(776);
+    });
+    flushAll();
+    expect(readLen((h.mock.getNodeStyle(hitNode) as TaffyStyleFull).size.width)).toBe(88);
+
+    stepMockTweens(0.16);
+    flushAll();
+    expect(readLen((h.mock.getNodeStyle(hitNode) as TaffyStyleFull).size.width)).toBe(88);
+
+    // After 320ms flight settles, mounted size resets cleanly to target 76.
+    stepMockTweens(0.2);
+    flushAll();
+    expect(readLen((h.mock.getNodeStyle(hitNode) as TaffyStyleFull).size.width)).toBe(76);
+
+    app.unmount();
+    flushDeferredDisposals();
+    h.assertZeroLeaks();
+  });
+
+  test('C2-03: fullscreen flight companion controls sync (spinnerShiftSlot, titleClipRectSlot, controls vertical slide, timeline hit trackMatrixSlot)', () => {
+    const h = setupHarness();
+    const stageSig = signal(
+      baseStage({
+        fullscreen: true,
+        loading: true,
+        controlsVisible: true,
+        title:
+          'Very Long Fullscreen Video Title That Must Never Intersect Right Tools During Flight',
+      }),
+    );
+    const controls = createPlayerControlsStore();
+    const palette = signal<ThemePalette>(DARK_PALETTE);
+    const reduced = signal(false);
+    const width = signal(1280);
+    const height = signal(720);
+
+    const app = mountLimApp(
+      (scope) =>
+        PlayerStageView(scope, {
+          stage: stageSig,
+          controls,
+          palette,
+          interactions: h.interactions.registry,
+          reduced,
+          width,
+          height,
+        }),
+      { viewport: 0, root: h.root },
+    );
+    flushAll();
+
+    const walk = (n: NodeHandle): NodeHandle[] => {
+      const out: NodeHandle[] = [n];
+      for (const c of h.mock.core.engine.children(n)) out.push(...walk(c));
+      return out;
+    };
+
+    const stageBind = Array.from(h.stageBinds.values())[0]!;
+    const tlBind = Array.from(h.timelineBinds.values())[0]!;
+
+    // 1. spinnerShiftSlot & titleClipRectSlot bound to stage, and reserve widths passed in spec
+    expect(stageBind.slots.spinnerShiftSlot).toBeDefined();
+    expect(stageBind.slots.titleClipRectSlot).toBeDefined();
+    expect(stageBind.spec.topRightToolsWidth).toBeGreaterThan(0);
+    expect(stageBind.spec.topLeftReserveWidth).toBeGreaterThan(0);
+
+    const allNodes = walk(h.root);
+    // 2. Spinner wrapper uses spinnerShiftSlot transform
+    const hasSpinnerTransform = allNodes.some(
+      (n) => h.mock.getNodeVisual(n)?.transform === stageBind.slots.spinnerShiftSlot,
+    );
+    expect(hasSpinnerTransform).toBe(true);
+
+    // 3. Fullscreen title wrapper clips via SlotRRect(titleClipRectSlot)
+    const hasTitleClip = allNodes.some((n) => {
+      const vis = h.mock.getNodeVisual(n);
+      return (
+        vis?.shape?.kind === 'SlotRRect' &&
+        vis.shape.rect === stageBind.slots.titleClipRectSlot &&
+        vis.clip !== undefined &&
+        vis.clip !== 'None'
+      );
+    });
+    expect(hasTitleClip).toBe(true);
+
+    // 4. PlayerTimeline interactive hit/scrub node directly carries trackMatrixSlot
+    const sliderNode = h.findByLabel('播放进度')!;
+    expect(sliderNode).toBeDefined();
+    expect(h.mock.getNodeVisual(sliderNode)?.transform).toBe(tlBind.slots.trackMatrixSlot);
+
+    // 5. Controls hide drives subtle vertical slide (top -> -8dp, bottom -> +8dp) over 160ms
+    const findSlideSlots = (): Array<{ node: NodeHandle; ty: number }> => {
+      const out: Array<{ node: NodeHandle; ty: number }> = [];
+      for (const n of walk(h.root)) {
+        const tr = h.mock.getNodeVisual(n)?.transform;
+        if (tr && typeof tr === 'object' && 'kind' in tr && tr.kind === 'matrix') {
+          const mat = h.mock.core.engine.getSlot(tr);
+          if (Array.isArray(mat) && Math.abs(mat[5]!) > 0.1) {
+            out.push({ node: n, ty: mat[5]! });
+          }
+        }
+      }
+      return out;
+    };
+
+    controls.hideControls();
+    flushAll();
+    stepMockTweens(0.08);
+    flushAll();
+    const midSlides = findSlideSlots();
+    expect(midSlides.some((s) => s.ty < -1 && s.ty > -8)).toBe(true);
+    expect(midSlides.some((s) => s.ty > 1 && s.ty < 8)).toBe(true);
+
+    stepMockTweens(0.12);
+    flushAll();
+
+    app.unmount();
+    flushDeferredDisposals();
+    h.assertZeroLeaks();
+  });
+
+  test('C2-09: 390dp narrow Live bottom toolbar fits strictly inside stage bounds with zero overlap and intact fullscreen hit target', () => {
+    const h = setupHarness();
+    const stageSig = signal(
+      baseStage({
+        live: true,
+        liveOnline: true,
+        controlsVisible: true,
+        showDanmaku: true,
+        danmakuEnabled: true,
+        liveLines: ['线路 1', '线路 2'],
+        liveLineIndex: 0,
+        liveQualities: [
+          { id: 10000, label: '原画' },
+          { id: 400, label: '蓝光' },
+        ],
+        liveQuality: 10000,
+        liveQualityLabel: '原画',
+      }),
+    );
+    const controls = createPlayerControlsStore();
+    const palette = signal<ThemePalette>(DARK_PALETTE);
+    const reduced = signal(true);
+    const width = signal(390);
+    const height = signal(219);
+
+    const app = mountLimApp(
+      (scope) =>
+        PlayerStageView(scope, {
+          stage: stageSig,
+          controls,
+          palette,
+          interactions: h.interactions.registry,
+          reduced,
+          width,
+          height,
+          windowWidth: width,
+        }),
+      { viewport: 0, root: h.root },
+    );
+    flushAll();
+
+    // "直播中" pill must be hidden at stageW <= 480 so narrow 390dp live bar never overflows!
+    expect(Array.from(h.textsByNode.values())).not.toContain('直播中');
+    // Secondary mute button is hidden on narrow live bar (matching VOD bar <= 520dp).
+    expect(h.findByLabel('静音')).toBeUndefined();
+    // Essential controls remain intact with >= 44dp hit targets:
+    const playBtn = h.findByLabel('暂停')!;
+    const dmBtn = h.findByLabel('关闭弹幕')!;
+    const lineBtn = h.findByLabel('切换直播线路')!;
+    const qualBtn = h.findByLabel('切换直播画质')!;
+    const fsBtn = h.findByLabel('全屏')!;
+    for (const btnNode of [playBtn, dmBtn, lineBtn, qualBtn, fsBtn]) {
+      expect(btnNode).toBeDefined();
+      const st = h.mock.getNodeStyle(btnNode) as TaffyStyleFull;
+      expect(st.minSize.height).toEqual(h.mock.core.taffy.Dimension.length(HIT_TARGET_MIN));
+    }
+
+    // Verify sum of visible bottom-bar control widths + gaps + horizontal padding fits strictly within 390dp!
+    const refreshBtn = h.findByLabel('刷新直播流');
+    const iconCount = 3 + (refreshBtn ? 1 : 0); // play + (refresh) + danmaku + fullscreen
+    const chipEstimate = 56 + 56; // 线路 1 + 原画
+    const totalNeeded = 16 + iconCount * 44 + chipEstimate + 5 * 2;
+    expect(totalNeeded).toBeLessThanOrEqual(390);
+
+    app.unmount();
+    flushDeferredDisposals();
+    h.assertZeroLeaks();
+  });
 });

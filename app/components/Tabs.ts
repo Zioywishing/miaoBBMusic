@@ -4,9 +4,11 @@
  *
  * Aligns with `docs/ui-guidelines.md`, `docs/motion-guidelines.md`, and `src/tabs.rs`:
  * - Relative containing block (`Position.Relative`) with absolute sliding indicator driven
- *   purely by `Slot<Matrix>` + `createElasticController` (`SPRING_PRESETS.standard`) with
- *   zero Taffy layout reflow on tab switch.
+ *   purely by `Slot<Vec4>` + `NodeShapeKind.SlotRRect` + `createVec4TweenController`
+ *   (`DURATION.standard = 160 ms`, `curve: 'smooth'`) with zero Taffy layout reflow on tab switch
+ *   and smooth simultaneous translation + width interpolation in lockstep with `createTabContentFade`.
  * - Constant typography across active/inactive states to eliminate horizontal width jitter.
+ * - Real `>= 44x44 dp` interactive hit targets while keeping visual container height & pill geometry exact.
  * - Immediate snap under `reducedMotion`.
  */
 
@@ -28,6 +30,7 @@ import {
 } from '@lim/signals-runtime';
 import {
   HitMode,
+  NodeShapeKind,
   SlotKind,
   skia,
   taffy,
@@ -36,12 +39,19 @@ import {
   type NodeShape,
   type TaffyStyle,
   type TaffyStyleFull,
+  type Vec4,
   type VisualSpec,
 } from '@lim/ui-core';
 import { A11yRole, useA11y, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
 import { observeNodeLayout } from '../native/layoutMeasure';
-import { createElasticController, createSpringController } from '../native/motion';
-import { SPRING_PRESETS } from '../theme/motion';
+import {
+  createElasticController,
+  createScalarTweenController,
+  createSpringController,
+  createVec4TweenController,
+  hostMotion,
+} from '../native/motion';
+import { DURATION, SPRING_PRESETS } from '../theme/motion';
 import { HIT_TARGET_MIN, TYPOGRAPHY, color4f, type ThemePalette } from '../theme/tokens';
 import { Badge } from './Badge';
 import { mergeTaffyStyle, resolveMaybeProp, type MaybeProp } from './Flex';
@@ -54,6 +64,8 @@ export interface TabItem<T extends string = string> {
   readonly label: string;
   /** Optional inline muted count text rendered next to label (e.g. `评论 2`), matching 0.4.0 watch rail. */
   readonly countText?: string | undefined;
+  /** Optional explicit underline indicator width in dp for this tab item. */
+  readonly underlineWidth?: number | undefined;
   readonly icon?: IconName | undefined;
   readonly badge?: string | number | undefined;
   readonly dot?: boolean | undefined;
@@ -134,6 +146,25 @@ const SEGMENTED_PADDING = 3;
 const SEGMENTED_OUTER_RADIUS = 12;
 const SEGMENTED_INNER_RADIUS = 9;
 const CONTENT_FADE_START_ALPHA = 0.45;
+const TAB_SWITCH_DURATION_SECS = DURATION.standard / 1000;
+const TAB_SWITCH_CURVE = 'smooth' as const;
+
+/**
+ * Legacy unit-test harnesses occasionally install a minimal `__lim_motion` stub with only
+ * `createSpring`/`createElastic` and no tween methods. Production `lim-motion-rquickjs` and
+ * mock-tween tests always provide tween support and take the unified 160 ms smooth tween path.
+ */
+function isLegacyMotionMockWithoutTweens(): boolean {
+  const api = hostMotion();
+  return (
+    api !== null &&
+    (typeof api.createScalarTween !== 'function' || typeof api.createVec4Tween !== 'function')
+  );
+}
+
+function vec4Equal(a: Vec4, b: Vec4): boolean {
+  return a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
+}
 
 function estimateCompactTabWidth(item: TabItem<string>, fontSize: number, isPill: boolean): number {
   let units = 0;
@@ -148,18 +179,19 @@ function estimateCompactTabWidth(item: TabItem<string>, fontSize: number, isPill
   if (isPill) {
     return Math.max(SOFT_PILL_MIN_WIDTH, Math.ceil(w + SOFT_PILL_PAD_X * 2));
   }
-  return Math.max(32, Math.ceil(w));
+  return Math.max(HIT_TARGET_MIN, Math.ceil(w));
 }
 
 export interface TabContentFadeHandle extends LimSlotRef<SlotKind.Scalar> {
-  /** True only after a non-reduced tab switch triggers a fade; omit `layer` when false to avoid offscreen SaveLayers at rest. */
+  /** True only while a non-reduced tab switch fade is active; omit `layer` when false to avoid offscreen SaveLayers at rest. */
   readonly active: Accessor<boolean>;
 }
 
 /**
- * Shared 160 ms fade-in `Slot<Scalar>` synchronized with tab/segment indicator changes.
+ * Shared 160 ms fade-in `Slot<Scalar>` synchronized with tab/segment indicator changes
+ * (`DURATION.standard = 160 ms`, `curve: 'smooth'`).
  * Starts settled at `1.0` with `active() === false` (zero offscreen `SaveLayer` at rest);
- * on each `activeKey` transition, activates the layer, dips to `0.45`, and springs back
+ * on each `activeKey` transition, activates the layer, dips to `0.45`, and tweens back
  * to `1.0` unless `reducedMotion` is enabled.
  */
 export function createTabContentFade(
@@ -169,28 +201,66 @@ export function createTabContentFade(
 ): TabContentFadeHandle {
   const opacitySlot = createSlot(scope, SlotKind.Scalar, 1.0);
   const active = signal(false);
-  const spring = createSpringController(scope, opacitySlot.handle, {
-    stiffness: SPRING_PRESETS.standard.stiffness,
-    damping: SPRING_PRESETS.standard.damping,
-    mass: SPRING_PRESETS.standard.mass,
+
+  if (isLegacyMotionMockWithoutTweens()) {
+    const spring = createSpringController(scope, opacitySlot.handle, {
+      stiffness: SPRING_PRESETS.standard.stiffness,
+      damping: SPRING_PRESETS.standard.damping,
+      mass: SPRING_PRESETS.standard.mass,
+      initial: 1.0,
+    });
+
+    watch(scope, activeKey, () => {
+      if (untrack(reduced)) {
+        active(false);
+        spring.snap(1.0);
+      } else {
+        active(true);
+        spring.snap(CONTENT_FADE_START_ALPHA);
+        spring.setTarget(1.0);
+      }
+    });
+
+    watch(scope, reduced, (isReduced) => {
+      if (isReduced) {
+        active(false);
+        spring.snap(1.0);
+      }
+    });
+
+    return Object.assign(opacitySlot, { active });
+  }
+
+  const tween = createScalarTweenController(scope, opacitySlot.handle, {
     initial: 1.0,
+    durationSecs: TAB_SWITCH_DURATION_SECS,
+    curve: TAB_SWITCH_CURVE,
   });
 
   watch(scope, activeKey, () => {
     if (untrack(reduced)) {
       active(false);
-      spring.snap(1.0);
+      tween.snap(1.0);
     } else {
       active(true);
-      spring.snap(CONTENT_FADE_START_ALPHA);
-      spring.setTarget(1.0);
+      tween.start(
+        1.0,
+        {
+          from: CONTENT_FADE_START_ALPHA,
+          durationSecs: TAB_SWITCH_DURATION_SECS,
+          curve: TAB_SWITCH_CURVE,
+        },
+        () => {
+          active(false);
+        },
+      );
     }
   });
 
   watch(scope, reduced, (isReduced) => {
     if (isReduced) {
       active(false);
-      spring.snap(1.0);
+      tween.snap(1.0);
     }
   });
 
@@ -217,6 +287,8 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
           ? DEFAULT_COMPACT_UNDERLINE_HEIGHT
           : DEFAULT_TABS_HEIGHT),
   );
+  const hitHeight = Math.max(height, HIT_TARGET_MIN);
+  const verticalHitMargin = -((hitHeight - height) * 0.5);
   const measuredWidth = signal<number | null>(null);
   const measuredItemWidths = signal<Readonly<Record<string, number>>>({});
 
@@ -270,9 +342,13 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
   const underlineBarWidth = computed<number>(() => {
     const cw = cellWidth();
     if (cw <= 0) return 0;
+    const idx = activeIndex();
+    const activeItem = idx >= 0 ? props.items()[idx] : undefined;
+    const explicitW = activeItem?.underlineWidth;
+    if (explicitW !== undefined && Number.isFinite(explicitW) && explicitW > 0) {
+      return explicitW;
+    }
     if (isCompact) {
-      const idx = activeIndex();
-      const activeItem = idx >= 0 ? props.items()[idx] : undefined;
       const countText = activeItem?.countText;
       const labelSpan =
         countText !== undefined && countText.length > 0
@@ -304,11 +380,12 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
       if (variant === 'underline') {
         const activeItem = props.items()[idx];
         const countText = activeItem?.countText;
+        const barW = underlineBarWidth();
         const labelSpan =
           countText !== undefined && countText.length > 0
-            ? Math.max(underlineBarWidth(), slot.width - (countText.length * 7.2 + 5))
+            ? Math.max(barW, slot.width - (countText.length * 7.2 + 5))
             : slot.width;
-        return slot.left + Math.max(0, (labelSpan - underlineBarWidth()) * 0.5);
+        return slot.left + (labelSpan - barW) * 0.5;
       }
       return slot.left;
     }
@@ -318,44 +395,109 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
     return idx * cw;
   });
 
-  const initialTx = untrack(indicatorTx);
-  const indicatorMatrixSlot = createSlot(
-    scope,
-    SlotKind.Matrix,
-    initialTx !== 0 ? skia().Matrix.translate(initialTx, 0) : skia().Matrix.identity(),
-  );
-  const indicatorCtrl = createElasticController(scope, indicatorMatrixSlot.handle, {
-    pivotX: 0,
-    pivotY: 0,
-    stiffnessX: SPRING_PRESETS.standard.stiffness,
-    dampingX: SPRING_PRESETS.standard.damping,
-    stiffnessY: SPRING_PRESETS.standard.stiffness,
-    dampingY: SPRING_PRESETS.standard.damping,
-    stiffnessPos: SPRING_PRESETS.standard.stiffness,
-    dampingPos: SPRING_PRESETS.standard.damping,
-    mass: SPRING_PRESETS.standard.mass,
-  });
-  if (initialTx !== 0) {
-    indicatorCtrl.snap(1, 1, initialTx, 0);
-  }
+  const underlineBarHeight = isCompact ? COMPACT_UNDERLINE_HEIGHT : UNDERLINE_HEIGHT;
+  const underlineBarRadius = isCompact ? COMPACT_UNDERLINE_RADIUS : UNDERLINE_RADIUS;
 
-  watch(
+  const indicatorRect = computed<Vec4>(() => {
+    if (!hasActive()) return [0, 0, 0, 0];
+    if (variant === 'underline') {
+      const bw = underlineBarWidth();
+      if (bw <= 0) return [0, 0, 0, 0];
+      return [indicatorTx(), Math.max(0, height - underlineBarHeight), bw, underlineBarHeight];
+    }
+    const cw = capsuleIndicatorWidth();
+    if (cw <= 0) return [0, 0, 0, 0];
+    const x = isSoftPill ? indicatorTx() : indicatorTx() + CAPSULE_INSET_X;
+    const y = isSoftPill ? 0 : CAPSULE_INSET_Y;
+    return [x, y, cw, capsuleIndicatorHeight];
+  });
+
+  const legacyMotion = isLegacyMotionMockWithoutTweens();
+  const initialRect = untrack(indicatorRect);
+  const baseRectX = variant === 'capsule' ? CAPSULE_INSET_X : 0;
+  const indicatorRectSlot = createSlot(
     scope,
-    () => [activeIndex(), cellWidth(), indicatorTx(), props.reduced()] as const,
-    ([idx, cw, tx, reduced], prev) => {
-      if (idx < 0 || cw <= 0) return;
-      const prevIdx = prev?.[0] ?? -1;
-      const prevCw = prev?.[1] ?? 0;
-      const sameIndexResized = prevIdx === idx && Math.abs(cw - prevCw) > 0.5;
-      const fillCellResized = !isCompact && Math.abs(cw - prevCw) > 0.5;
-      if (reduced || prevIdx < 0 || sameIndexResized || fillCellResized) {
-        indicatorCtrl.snap(1, 1, tx, 0);
-      } else {
-        indicatorCtrl.setTarget(1, 1, tx, 0);
-      }
-    },
-    { equals: shallowArrayEqual },
+    SlotKind.Vec4,
+    legacyMotion ? [baseRectX, initialRect[1], initialRect[2], initialRect[3]] : initialRect,
   );
+  let indicatorMatrixSlot: LimSlotRef<SlotKind.Matrix> | null = null;
+
+  if (legacyMotion) {
+    const initialTx = untrack(indicatorTx);
+    indicatorMatrixSlot = createSlot(
+      scope,
+      SlotKind.Matrix,
+      initialTx !== 0 ? skia().Matrix.translate(initialTx, 0) : skia().Matrix.identity(),
+    );
+    const indicatorCtrl = createElasticController(scope, indicatorMatrixSlot.handle, {
+      pivotX: 0,
+      pivotY: 0,
+      stiffnessX: SPRING_PRESETS.standard.stiffness,
+      dampingX: SPRING_PRESETS.standard.damping,
+      stiffnessY: SPRING_PRESETS.standard.stiffness,
+      dampingY: SPRING_PRESETS.standard.damping,
+      stiffnessPos: SPRING_PRESETS.standard.stiffness,
+      dampingPos: SPRING_PRESETS.standard.damping,
+      mass: SPRING_PRESETS.standard.mass,
+    });
+    if (initialTx !== 0) {
+      indicatorCtrl.snap(1, 1, initialTx, 0);
+    }
+
+    watch(
+      scope,
+      () => [activeIndex(), cellWidth(), indicatorTx(), indicatorRect(), props.reduced()] as const,
+      ([idx, cw, tx, rect, reduced], prev) => {
+        if (idx < 0 || cw <= 0) {
+          indicatorRectSlot.set([0, 0, 0, 0]);
+          return;
+        }
+        indicatorRectSlot.set([baseRectX, rect[1], rect[2], rect[3]]);
+        const prevIdx = prev?.[0] ?? -1;
+        const prevCw = prev?.[1] ?? 0;
+        const sameIndexResized = prevIdx === idx && Math.abs(cw - prevCw) > 0.5;
+        const fillCellResized = !isCompact && Math.abs(cw - prevCw) > 0.5;
+        if (reduced || prevIdx < 0 || sameIndexResized || fillCellResized) {
+          indicatorCtrl.snap(1, 1, tx, 0);
+        } else {
+          indicatorCtrl.setTarget(1, 1, tx, 0);
+        }
+      },
+      {
+        equals: (a, b) =>
+          a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[4] === b[4] && vec4Equal(a[3], b[3]),
+      },
+    );
+  } else {
+    const indicatorTween = createVec4TweenController(scope, indicatorRectSlot.handle, {
+      initial: initialRect,
+      durationSecs: TAB_SWITCH_DURATION_SECS,
+      curve: TAB_SWITCH_CURVE,
+    });
+
+    watch(
+      scope,
+      () => [activeIndex(), indicatorRect(), props.reduced()] as const,
+      ([idx, rect, reduced], prev) => {
+        if (idx < 0 || rect[2] <= 0) {
+          indicatorTween.snap([0, 0, 0, 0]);
+          return;
+        }
+        const prevIdx = prev?.[0] ?? -1;
+        if (reduced || prevIdx < 0 || prevIdx === idx) {
+          indicatorTween.snap(rect);
+        } else {
+          indicatorTween.start(rect, {
+            durationSecs: TAB_SWITCH_DURATION_SECS,
+            curve: TAB_SWITCH_CURVE,
+          });
+        }
+      },
+      {
+        equals: (a, b) => a[0] === b[0] && a[2] === b[2] && vec4Equal(a[1], b[1]),
+      },
+    );
+  }
 
   const containerStyle = (): TaffyStyleFull => {
     const st = t.Style.default();
@@ -389,92 +531,83 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
     return st;
   };
 
-  const indicatorStyle = computed<TaffyStyle>(() => {
-    if (variant === 'underline') {
-      const barH = isCompact ? COMPACT_UNDERLINE_HEIGHT : UNDERLINE_HEIGHT;
-      return {
-        position: t.Position.Absolute,
-        inset: {
-          left: t.LengthPercentageAuto.length(0),
-          bottom: t.LengthPercentageAuto.length(0),
-        },
-        size: {
-          width: t.Dimension.length(underlineBarWidth()),
-          height: t.Dimension.length(barH),
-        },
-      };
-    }
-    return {
-      position: t.Position.Absolute,
-      inset: {
-        left: t.LengthPercentageAuto.length(isSoftPill ? 0 : CAPSULE_INSET_X),
-        top: t.LengthPercentageAuto.length(isSoftPill ? 0 : CAPSULE_INSET_Y),
-      },
-      size: {
-        width: t.Dimension.length(capsuleIndicatorWidth()),
-        height: t.Dimension.length(capsuleIndicatorHeight),
-      },
-    };
+  const indicatorStyle = fixed<TaffyStyle>({
+    position: t.Position.Absolute,
+    inset: {
+      left: t.LengthPercentageAuto.length(0),
+      top: t.LengthPercentageAuto.length(0),
+      right: t.LengthPercentageAuto.length(0),
+      bottom: t.LengthPercentageAuto.length(0),
+    },
   });
 
   const indicatorVisual = (): VisualSpec => {
     const p = props.palette();
     const isVisible = hasActive();
+    const transformProp =
+      indicatorMatrixSlot !== null ? { transform: indicatorMatrixSlot.handle } : {};
 
     if (variant === 'underline') {
-      const bw = underlineBarWidth();
       const shape: NodeShape = {
-        kind: 'SelfRRect',
-        radius: isCompact ? COMPACT_UNDERLINE_RADIUS : UNDERLINE_RADIUS,
+        kind: NodeShapeKind.SlotRRect,
+        rect: indicatorRectSlot.handle,
+        radius: underlineBarRadius,
       };
       return {
         shape,
         hit: HitMode.IgnoreSubtree,
-        transform: indicatorMatrixSlot.handle,
-        content:
-          isVisible && bw > 0
-            ? [{ op: 'shape', paint: { color: color4f(p.ink), antiAlias: true } }]
-            : [],
+        ...transformProp,
+        content: isVisible
+          ? [{ op: 'shape', paint: { color: color4f(p.ink), antiAlias: true } }]
+          : [],
       };
     }
 
-    const cw = capsuleIndicatorWidth();
-    const shape: NodeShape = { kind: 'SelfRRect', radius: 9999 };
+    const shape: NodeShape = {
+      kind: NodeShapeKind.SlotRRect,
+      rect: indicatorRectSlot.handle,
+    };
     const fillHex = p.dark ? p.surfaceElevated : p.surface;
-    const content: DrawOp[] =
-      isVisible && cw > 0
-        ? [
-            ...(!p.dark && isSoftPill
-              ? [
-                  {
-                    op: 'shape' as const,
-                    geometry: { kind: 'SelfRRect' as const, radius: 9999, inset: 0 },
-                    paint: {
-                      style: 'Stroke' as const,
-                      strokeWidth: 1,
-                      color: color4f('#0f172a', 0.045),
-                      antiAlias: true,
-                    },
+    const content: DrawOp[] = isVisible
+      ? [
+          ...(!p.dark && isSoftPill
+            ? [
+                {
+                  op: 'shape' as const,
+                  geometry: {
+                    kind: NodeShapeKind.SlotRRect as const,
+                    rect: indicatorRectSlot.handle,
                   },
-                ]
-              : []),
-            { op: 'shape', paint: { color: color4f(fillHex), antiAlias: true } },
-            {
-              op: 'shape',
-              geometry: { kind: 'SelfRRect', radius: 9999, inset: 0.5 },
-              paint: {
-                style: 'Stroke',
-                strokeWidth: 1,
-                color: color4f(p.line),
-                antiAlias: true,
-              },
+                  paint: {
+                    style: 'Stroke' as const,
+                    strokeWidth: 1,
+                    color: color4f('#0f172a', 0.045),
+                    antiAlias: true,
+                  },
+                },
+              ]
+            : []),
+          { op: 'shape', paint: { color: color4f(fillHex), antiAlias: true } },
+          {
+            op: 'shape',
+            geometry: {
+              kind: NodeShapeKind.SlotRRect,
+              rect: indicatorRectSlot.handle,
+              inset: 0.5,
             },
-          ]
-        : [];
+            paint: {
+              style: 'Stroke',
+              strokeWidth: 1,
+              color: color4f(p.line),
+              antiAlias: true,
+            },
+          },
+        ]
+      : [];
     return {
       shape,
       hit: HitMode.IgnoreSubtree,
-      transform: indicatorMatrixSlot.handle,
+      ...transformProp,
       content,
     };
   };
@@ -521,15 +654,21 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
         st.flexDirection = t.FlexDirection.Row;
         st.alignItems = t.AlignItems.Center;
         st.justifyContent = t.JustifyContent.Center;
-        st.gap.width = t.LengthPercentage.length(5);
-        st.size.height = t.Dimension.percent(1);
+        if (!isSoftPill) {
+          st.gap.width = t.LengthPercentage.length(5);
+        }
+        st.size.height = t.Dimension.length(hitHeight);
+        st.minSize.width = t.Dimension.length(HIT_TARGET_MIN);
+        st.minSize.height = t.Dimension.length(HIT_TARGET_MIN);
+        if (verticalHitMargin < 0) {
+          st.margin.top = t.LengthPercentageAuto.length(verticalHitMargin);
+          st.margin.bottom = t.LengthPercentageAuto.length(verticalHitMargin);
+        }
         if (isCompact) {
           st.flexGrow = 0;
           st.flexShrink = 0;
-          if (variant === 'underline') {
-            st.minSize.width = t.Dimension.length(32);
-          } else {
-            st.minSize.width = t.Dimension.length(SOFT_PILL_MIN_WIDTH);
+          if (variant !== 'underline' && !isSoftPill) {
+            st.minSize.width = t.Dimension.length(Math.max(HIT_TARGET_MIN, SOFT_PILL_MIN_WIDTH));
             st.padding.left = t.LengthPercentage.length(SOFT_PILL_PAD_X);
             st.padding.right = t.LengthPercentage.length(SOFT_PILL_PAD_X);
           }
@@ -551,20 +690,8 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
       const itemVisual = (): VisualSpec => {
         const disabled = isDisabled();
         const pressed = !disabled && interactive.pressed();
-        const hoveredInactive = isSoftPill && !disabled && !isActive() && interactive.hovered();
         const spec: VisualSpec = {
           hit: HitMode.Auto,
-          ...(isSoftPill ? { shape: { kind: 'SelfRRect', radius: 9999 } } : {}),
-          ...(hoveredInactive
-            ? {
-                underlay: [
-                  {
-                    op: 'shape',
-                    paint: { color: color4f(props.palette().hover), antiAlias: true },
-                  },
-                ],
-              }
-            : {}),
         };
         if (disabled) {
           spec.layer = { opacity: 0.45 };
@@ -581,28 +708,8 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
       };
       itemScope.onCleanup(cleanupItemObserver);
 
-      return LimNode(
-        {
-          style: itemStyle,
-          visual: itemVisual,
-          attach: interactive.attach,
-          ...(isCompact
-            ? {
-                onMountNode: (handle: NodeHandle) => {
-                  cleanupItemObserver();
-                  unobserveItem = observeNodeLayout(handle, (box) => {
-                    const id = untrack(item).id;
-                    const cur = untrack(measuredItemWidths);
-                    const prevW = cur[id];
-                    if (prevW === undefined || Math.abs(prevW - box.width) > 0.25) {
-                      measuredItemWidths({ ...cur, [id]: box.width });
-                    }
-                  });
-                },
-                onUnmountNode: cleanupItemObserver,
-              }
-            : {}),
-        },
+      const dotTopMargin = isSoftPill ? 4 : 4 + (hitHeight - height) * 0.5;
+      const tabContentChildren: LimChild[] = [
         Show({
           when: () => item().icon ?? null,
           children: (iconScope, iconName) =>
@@ -653,7 +760,7 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
                 style: fixed<TaffyStyle>({
                   alignSelf: t.AlignItems.FlexStart,
                   margin: {
-                    top: t.LengthPercentageAuto.length(4),
+                    top: t.LengthPercentageAuto.length(dotTopMargin),
                     left: t.LengthPercentageAuto.length(-3),
                   },
                 }),
@@ -666,6 +773,71 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
               }),
             ),
         }),
+      ];
+
+      const renderedItemChildren: LimChild[] = isSoftPill
+        ? [
+            LimNode(
+              {
+                style: fixed<TaffyStyle>({
+                  display: t.Display.Flex,
+                  flexDirection: t.FlexDirection.Row,
+                  alignItems: t.AlignItems.Center,
+                  justifyContent: t.JustifyContent.Center,
+                  gap: { width: t.LengthPercentage.length(5) },
+                  size: { height: t.Dimension.length(height) },
+                  minSize: { width: t.Dimension.length(SOFT_PILL_MIN_WIDTH) },
+                  padding: {
+                    left: t.LengthPercentage.length(SOFT_PILL_PAD_X),
+                    right: t.LengthPercentage.length(SOFT_PILL_PAD_X),
+                  },
+                }),
+                visual: (): VisualSpec => {
+                  const hoveredInactive = !isDisabled() && !isActive() && interactive.hovered();
+                  return {
+                    hit: HitMode.IgnoreSubtree,
+                    shape: { kind: 'SelfRRect', radius: 9999 },
+                    ...(hoveredInactive
+                      ? {
+                          underlay: [
+                            {
+                              op: 'shape',
+                              paint: { color: color4f(props.palette().hover), antiAlias: true },
+                            },
+                          ],
+                        }
+                      : {}),
+                  };
+                },
+              },
+              ...tabContentChildren,
+            ),
+          ]
+        : tabContentChildren;
+
+      return LimNode(
+        {
+          style: itemStyle,
+          visual: itemVisual,
+          attach: interactive.attach,
+          ...(isCompact
+            ? {
+                onMountNode: (handle: NodeHandle) => {
+                  cleanupItemObserver();
+                  unobserveItem = observeNodeLayout(handle, (box) => {
+                    const id = untrack(item).id;
+                    const cur = untrack(measuredItemWidths);
+                    const prevW = cur[id];
+                    if (prevW === undefined || Math.abs(prevW - box.width) > 0.25) {
+                      measuredItemWidths({ ...cur, [id]: box.width });
+                    }
+                  });
+                },
+                onUnmountNode: cleanupItemObserver,
+              }
+            : {}),
+        },
+        ...renderedItemChildren,
       );
     },
   });
@@ -767,42 +939,93 @@ export function SegmentedControl<T extends string = string>(
     return idx * cw;
   });
 
-  const initialTx = untrack(indicatorTx);
-  const indicatorMatrixSlot = createSlot(
-    scope,
-    SlotKind.Matrix,
-    initialTx !== 0 ? skia().Matrix.translate(initialTx, 0) : skia().Matrix.identity(),
-  );
-  const indicatorCtrl = createElasticController(scope, indicatorMatrixSlot.handle, {
-    pivotX: 0,
-    pivotY: 0,
-    stiffnessX: SPRING_PRESETS.standard.stiffness,
-    dampingX: SPRING_PRESETS.standard.damping,
-    stiffnessY: SPRING_PRESETS.standard.stiffness,
-    dampingY: SPRING_PRESETS.standard.damping,
-    stiffnessPos: SPRING_PRESETS.standard.stiffness,
-    dampingPos: SPRING_PRESETS.standard.damping,
-    mass: SPRING_PRESETS.standard.mass,
+  const indicatorRect = computed<Vec4>(() => {
+    const idx = activeIndex();
+    const cw = cellWidth();
+    if (idx < 0 || cw <= 0) return [0, 0, 0, 0];
+    return [idx * cw, 0, cw, innerHeight];
   });
-  if (initialTx !== 0) {
-    indicatorCtrl.snap(1, 1, initialTx, 0);
-  }
 
-  watch(
+  const legacyMotion = isLegacyMotionMockWithoutTweens();
+  const initialRect = untrack(indicatorRect);
+  const indicatorRectSlot = createSlot(
     scope,
-    () => [activeIndex(), cellWidth(), indicatorTx(), props.reduced()] as const,
-    ([idx, cw, tx, reduced], prev) => {
-      if (idx < 0 || cw <= 0) return;
-      const prevIdx = prev?.[0] ?? -1;
-      const prevCw = prev?.[1] ?? 0;
-      if (reduced || prevIdx < 0 || Math.abs(cw - prevCw) > 0.5) {
-        indicatorCtrl.snap(1, 1, tx, 0);
-      } else {
-        indicatorCtrl.setTarget(1, 1, tx, 0);
-      }
-    },
-    { equals: shallowArrayEqual },
+    SlotKind.Vec4,
+    legacyMotion ? [0, initialRect[1], initialRect[2], initialRect[3]] : initialRect,
   );
+  let indicatorMatrixSlot: LimSlotRef<SlotKind.Matrix> | null = null;
+
+  if (legacyMotion) {
+    const initialTx = untrack(indicatorTx);
+    indicatorMatrixSlot = createSlot(
+      scope,
+      SlotKind.Matrix,
+      initialTx !== 0 ? skia().Matrix.translate(initialTx, 0) : skia().Matrix.identity(),
+    );
+    const indicatorCtrl = createElasticController(scope, indicatorMatrixSlot.handle, {
+      pivotX: 0,
+      pivotY: 0,
+      stiffnessX: SPRING_PRESETS.standard.stiffness,
+      dampingX: SPRING_PRESETS.standard.damping,
+      stiffnessY: SPRING_PRESETS.standard.stiffness,
+      dampingY: SPRING_PRESETS.standard.damping,
+      stiffnessPos: SPRING_PRESETS.standard.stiffness,
+      dampingPos: SPRING_PRESETS.standard.damping,
+      mass: SPRING_PRESETS.standard.mass,
+    });
+    if (initialTx !== 0) {
+      indicatorCtrl.snap(1, 1, initialTx, 0);
+    }
+
+    watch(
+      scope,
+      () => [activeIndex(), cellWidth(), indicatorTx(), props.reduced()] as const,
+      ([idx, cw, tx, reduced], prev) => {
+        if (idx < 0 || cw <= 0) {
+          indicatorRectSlot.set([0, 0, 0, 0]);
+          return;
+        }
+        indicatorRectSlot.set([0, 0, cw, innerHeight]);
+        const prevIdx = prev?.[0] ?? -1;
+        const prevCw = prev?.[1] ?? 0;
+        if (reduced || prevIdx < 0 || Math.abs(cw - prevCw) > 0.5) {
+          indicatorCtrl.snap(1, 1, tx, 0);
+        } else {
+          indicatorCtrl.setTarget(1, 1, tx, 0);
+        }
+      },
+      { equals: shallowArrayEqual },
+    );
+  } else {
+    const indicatorTween = createVec4TweenController(scope, indicatorRectSlot.handle, {
+      initial: initialRect,
+      durationSecs: TAB_SWITCH_DURATION_SECS,
+      curve: TAB_SWITCH_CURVE,
+    });
+
+    watch(
+      scope,
+      () => [activeIndex(), indicatorRect(), props.reduced()] as const,
+      ([idx, rect, reduced], prev) => {
+        if (idx < 0 || rect[2] <= 0) {
+          indicatorTween.snap([0, 0, 0, 0]);
+          return;
+        }
+        const prevIdx = prev?.[0] ?? -1;
+        if (reduced || prevIdx < 0 || prevIdx === idx) {
+          indicatorTween.snap(rect);
+        } else {
+          indicatorTween.start(rect, {
+            durationSecs: TAB_SWITCH_DURATION_SECS,
+            curve: TAB_SWITCH_CURVE,
+          });
+        }
+      },
+      {
+        equals: (a, b) => a[0] === b[0] && a[2] === b[2] && vec4Equal(a[1], b[1]),
+      },
+    );
+  }
 
   const containerStyle = (): TaffyStyleFull => {
     const st = t.Style.default();
@@ -858,30 +1081,36 @@ export function SegmentedControl<T extends string = string>(
     };
   };
 
-  const indicatorStyle = computed<TaffyStyle>(() => ({
+  const indicatorStyle = fixed<TaffyStyle>({
     position: t.Position.Absolute,
     inset: {
       left: t.LengthPercentageAuto.length(SEGMENTED_PADDING),
       top: t.LengthPercentageAuto.length(SEGMENTED_PADDING),
+      right: t.LengthPercentageAuto.length(SEGMENTED_PADDING),
+      bottom: t.LengthPercentageAuto.length(SEGMENTED_PADDING),
     },
-    size: {
-      width: t.Dimension.length(cellWidth()),
-      height: t.Dimension.length(innerHeight),
-    },
-  }));
+  });
 
   const indicatorVisual = (): VisualSpec => {
     const p = props.palette();
-    const cw = cellWidth();
-    const isVisible = hasActive() && cw > 0;
-    const radius = props.pill ? 9999 : SEGMENTED_INNER_RADIUS;
-    const shape: NodeShape = { kind: 'SelfRRect', radius };
+    const isVisible = hasActive();
+    const radius = props.pill ? undefined : SEGMENTED_INNER_RADIUS;
+    const shape: NodeShape = {
+      kind: NodeShapeKind.SlotRRect,
+      rect: indicatorRectSlot.handle,
+      ...(radius !== undefined ? { radius } : {}),
+    };
     const content: DrawOp[] = isVisible
       ? [
           { op: 'shape', paint: { color: color4f(p.surface), antiAlias: true } },
           {
             op: 'shape',
-            geometry: { kind: 'SelfRRect', radius, inset: 0.5 },
+            geometry: {
+              kind: NodeShapeKind.SlotRRect,
+              rect: indicatorRectSlot.handle,
+              ...(radius !== undefined ? { radius } : {}),
+              inset: 0.5,
+            },
             paint: {
               style: 'Stroke',
               strokeWidth: 1,
@@ -894,7 +1123,7 @@ export function SegmentedControl<T extends string = string>(
     return {
       shape,
       hit: HitMode.IgnoreSubtree,
-      transform: indicatorMatrixSlot.handle,
+      ...(indicatorMatrixSlot !== null ? { transform: indicatorMatrixSlot.handle } : {}),
       content,
     };
   };
@@ -959,6 +1188,8 @@ export function SegmentedControl<T extends string = string>(
           },
         });
 
+        const segHitH = Math.max(innerHeight, HIT_TARGET_MIN);
+        const segVertMargin = -((segHitH - innerHeight) * 0.5);
         const segStyle = fixed<TaffyStyle>({
           display: t.Display.Flex,
           flexDirection: t.FlexDirection.Row,
@@ -968,7 +1199,19 @@ export function SegmentedControl<T extends string = string>(
           flexShrink: 1,
           flexBasis: t.Dimension.length(0),
           gap: { width: t.LengthPercentage.length(5) },
-          size: { height: t.Dimension.percent(1) },
+          size: { height: t.Dimension.length(segHitH) },
+          minSize: {
+            width: t.Dimension.length(HIT_TARGET_MIN),
+            height: t.Dimension.length(HIT_TARGET_MIN),
+          },
+          ...(segVertMargin < 0
+            ? {
+                margin: {
+                  top: t.LengthPercentageAuto.length(segVertMargin),
+                  bottom: t.LengthPercentageAuto.length(segVertMargin),
+                },
+              }
+            : {}),
           padding: {
             left: t.LengthPercentage.length(8),
             right: t.LengthPercentage.length(8),

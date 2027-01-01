@@ -902,7 +902,12 @@ export function LibraryVideoTile(scope: Scope, props: LibraryVideoTileProps): Li
           }),
       }),
       Show({
-        when: () => !isUnavailable() && props.item().hasMenu,
+        when: () =>
+          !isUnavailable() &&
+          props.item().hasMenu &&
+          !isMobile() &&
+          !props.coarse() &&
+          interactive.hovered(),
         children: (menuScope) =>
           IconActionButton(menuScope, {
             icon: fixed('more'),
@@ -1092,12 +1097,36 @@ export function StackedFolderCard(scope: Scope, props: StackedFolderCardProps): 
     Math.min(quantizeDp(props.cardWidth() * FAVORITES_VIDEO_ASPECT_RATIO), 182),
   );
 
+  let cardHandle: NodeHandle | null = null;
+  let cancelledByScroll = false;
+
   const interactive = useInteractive(scope, props.interactions, {
     onClick: () => props.onSelect(),
     onContextMenu: (handle, pointer) => {
       if (props.folder().hasMenu) {
         props.onMenu(
-          measureAnchorBox(handle, pointer, {
+          measureAnchorBox(handle ?? cardHandle, pointer, {
+            fallbackWidth: Math.max(1, props.cardWidth()),
+            fallbackHeight: Math.max(1, coverH()),
+          }),
+        );
+      }
+    },
+    onPressChange: (pressed, detail) => {
+      if (pressed) {
+        cancelledByScroll = false;
+      } else if (
+        detail?.reason === 'scroll' ||
+        detail?.reason === 'cancel' ||
+        detail?.reason === 'slop'
+      ) {
+        cancelledByScroll = true;
+      }
+    },
+    onLongPress: (pointer) => {
+      if (!cancelledByScroll && props.folder().hasMenu) {
+        props.onMenu(
+          measureAnchorBox(cardHandle, pointer, {
             fallbackWidth: Math.max(1, props.cardWidth()),
             fallbackHeight: Math.max(1, coverH()),
           }),
@@ -1148,6 +1177,12 @@ export function StackedFolderCard(scope: Scope, props: StackedFolderCardProps): 
         transform: tactileScale.handle,
       }),
       attach: interactive.attach,
+      onMountNode: (h) => {
+        cardHandle = h;
+      },
+      onUnmountNode: () => {
+        cardHandle = null;
+      },
     },
     LimNode(
       {
@@ -1249,64 +1284,38 @@ export function StackedFolderCard(scope: Scope, props: StackedFolderCardProps): 
         }),
       ),
     ),
-    Row(
+    Column(
       scope,
-      {
-        width: props.cardWidth,
-        align: 'start',
-        justify: 'between',
-        gap: 4,
-      },
-      Column(
+      { width: props.cardWidth, gap: 4, padding: { top: 8 } },
+      Row(
         scope,
-        { grow: 1, shrink: 1, minWidth: 0, gap: 4, padding: { top: 8 } },
-        Row(
-          scope,
-          { width: '100%', align: 'center', gap: 4 },
-          Text(scope, {
-            text: () => props.folder().title,
-            fontSize: fixed(15),
-            fontWeight: fixed(600),
-            color: () => color4f(props.palette().ink),
-            maxLines: fixed(1),
-            ellipsis: fixed(true),
-            style: fixed({ flexShrink: 1, minSize: { width: t.Dimension.length(0) } }),
-          }),
-          Show({
-            when: () => props.folder().isPrivate,
-            children: (lockScope) =>
-              Icon(lockScope, {
-                name: fixed('lock'),
-                size: fixed(13),
-                color: () => color4f(props.palette().muted),
-                style: fixed({ flexShrink: 0 }),
-              }),
-          }),
-        ),
+        { width: '100%', align: 'center', gap: 4 },
         Text(scope, {
-          text: () => props.folder().countText || props.folder().meta,
-          fontSize: fixed(13),
-          color: () => color4f(props.palette().muted),
+          text: () => props.folder().title,
+          fontSize: fixed(15),
+          fontWeight: fixed(600),
+          color: () => color4f(props.palette().ink),
           maxLines: fixed(1),
           ellipsis: fixed(true),
+          style: fixed({ flexShrink: 1, minSize: { width: t.Dimension.length(0) } }),
+        }),
+        Show({
+          when: () => props.folder().isPrivate,
+          children: (lockScope) =>
+            Icon(lockScope, {
+              name: fixed('lock'),
+              size: fixed(13),
+              color: () => color4f(props.palette().muted),
+              style: fixed({ flexShrink: 0 }),
+            }),
         }),
       ),
-      Show({
-        when: () => props.folder().hasMenu,
-        children: (menuScope) =>
-          IconActionButton(menuScope, {
-            icon: fixed('more'),
-            iconSize: fixed(18),
-            size: fixed(HIT_TARGET_MIN),
-            tone: fixed('ghost'),
-            label: () => `收藏夹操作 ${props.folder().title}`,
-            palette: props.palette,
-            interactions: props.interactions,
-            reduced: props.reduced,
-            pressInScroll: true,
-            style: fixed({ margin: { right: t.LengthPercentageAuto.length(-4) } }),
-            onTrigger: props.onMenu,
-          }),
+      Text(scope, {
+        text: () => props.folder().countText || props.folder().meta,
+        fontSize: fixed(13),
+        color: () => color4f(props.palette().muted),
+        maxLines: fixed(1),
+        ellipsis: fixed(true),
       }),
     ),
   );

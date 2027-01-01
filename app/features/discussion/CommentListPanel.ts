@@ -2,7 +2,14 @@
  * Shared comment list panel (`CommentListPanel`) used by `Comments`, `Dynamic`, and `Article`.
  */
 
-import { HitMode, taffy, type TaffyStyle, type VisualSpec } from '@lim/ui-core';
+import {
+  HitMode,
+  SlotKind,
+  taffy,
+  type SlotHandle,
+  type TaffyStyle,
+  type VisualSpec,
+} from '@lim/ui-core';
 import {
   For,
   LimNode,
@@ -69,6 +76,7 @@ export interface CommentListPanelProps {
   readonly paddingX?: Accessor<number> | undefined;
   readonly hideHeader?: boolean | undefined;
   readonly showComposerBar?: boolean | undefined;
+  readonly composerShiftSlot?: SlotHandle<SlotKind.Matrix> | undefined;
   readonly pageHeader?: ((scope: Scope) => LimChild) | undefined;
   readonly onListController?: ((ctrl: VirtualListController) => void) | undefined;
   readonly onScrollOffsetChange?: ((offsetY: number) => void) | undefined;
@@ -839,6 +847,9 @@ export function CommentListPanel(scope: Scope, props: CommentListPanelProps): Li
             shrink: 0,
             visual: () => ({
               hit: HitMode.PassThroughSelf,
+              ...(props.composerShiftSlot !== undefined
+                ? { transform: props.composerShiftSlot }
+                : {}),
               underlay: [
                 {
                   op: 'shape',

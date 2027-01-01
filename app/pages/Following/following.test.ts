@@ -42,6 +42,7 @@ import { createFollowingStore } from '../../stores/following';
 import { createTsOverlayStore } from '../../stores/overlay';
 import { edgeMargin } from '../../theme/tokens';
 import {
+  FOLLOWING_TABS,
   FollowingView,
   estimateDynamicCardHeight,
   mountFollowingPage,
@@ -832,6 +833,59 @@ describe('FollowingView & mountFollowingPage', () => {
     });
     expect(estimateDynamicCardHeight(videoPost, true)).toBeGreaterThan(
       estimateDynamicCardHeight(videoPost, false),
+    );
+  });
+
+  test('w6_c1_05_c1_06: FOLLOWING_TABS sets 0.4.0 underlineWidth and empty states use clean muted text without circular icon', () => {
+    // C1-06: Exact 0.4.0 underline widths matching 6d8dfca:src/social_ui.rs:2361-2369
+    expect(FOLLOWING_TABS.map((tab) => [tab.id, tab.label, tab.underlineWidth])).toEqual([
+      ['video', '视频', 24],
+      ['all', '全部动态', 52],
+      ['draw', '图文', 24],
+    ]);
+
+    // C1-05: Video & dynamic empty states render clean centered muted text without heavy circular medallion or refresh button
+    const h = setupHarness(1280, 800);
+    activeHarness = h;
+    const overlay = createTsOverlayStore(() => {});
+    const store = createFollowingStore({
+      emitIntent: () => {},
+      overlay,
+      queueVisible: () => false,
+    });
+
+    store.sync(makeProjection({ feedType: 'video', videos: [], dynamics: [], loading: false }));
+
+    activeApp = mountLimApp(
+      (scope) =>
+        FollowingView(scope, {
+          width: () => 1280,
+          height: () => 800,
+          viewportHeight: () => 800,
+          frame: () => makeFrame(1280, 800),
+          dark: () => false,
+          reduced: () => true,
+          store,
+          interactions: h.interactions,
+        }),
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    const videoEmptyText = h.findA11yNodes((s) => s.label === '关注列表暂时没有新的视频投稿');
+    expect(videoEmptyText).toHaveLength(1);
+    expect(h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '刷新')).toHaveLength(
+      0,
+    );
+
+    // Switch to dynamic empty state
+    store.sync(makeProjection({ feedType: 'all', videos: [], dynamics: [], loading: false }));
+    flushAll();
+
+    const dynEmptyText = h.findA11yNodes((s) => s.label === '关注动态暂时为空');
+    expect(dynEmptyText).toHaveLength(1);
+    expect(h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '刷新')).toHaveLength(
+      0,
     );
   });
 });

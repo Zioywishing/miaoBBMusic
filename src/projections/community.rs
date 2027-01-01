@@ -155,6 +155,14 @@ pub(crate) fn project_attachments(v: &Value, media_images: &mut MediaImageStore)
         let vid = first(video, &["bvid", "id", "videoId"]);
         if !vid.is_empty() {
             let cover = first(video, &["coverResourceId", "coverUrl", "coverId"]);
+            let danmaku_count = [
+                num(&video["danmakuCount"]),
+                num(&video["danmaku"]),
+                num(&video["stat"]["danmaku"]),
+            ]
+            .into_iter()
+            .find(|&n| n > 0)
+            .unwrap_or(0);
             out.push(json!({
                 "kind": "video",
                 "videoId": vid,
@@ -163,6 +171,7 @@ pub(crate) fn project_attachments(v: &Value, media_images: &mut MediaImageStore)
                 "coverAsset": media_images.register_asset(cover),
                 "durationMs": num(&video["durationMs"]),
                 "playCount": num(&video["playCount"]),
+                "danmakuCount": danmaku_count,
                 "authorName": first(video, &["creator", "authorName"]),
                 "authorId": decimal_id(&video["authorId"]),
             }));

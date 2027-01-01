@@ -8,6 +8,8 @@ import {
   type LimA11yGlobal,
   type LimA11yNodeSpec,
   type LimHostIoGlobal,
+  type LimTextGlobal,
+  type ParagraphSpec,
 } from '@lim/signals-widgets';
 import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
 import type {
@@ -22,7 +24,11 @@ import {
 } from '../../features/discussion/CommentComposer';
 import { CommentListPanel } from '../../features/discussion/CommentListPanel';
 import type { TsOverlayHostHandle } from '../../layouts/TsOverlayHost';
-import type { LimMediaImageGlobal } from '../../native/mediaImage';
+import {
+  bumpMediaImageStatusRevision,
+  type LimMediaImageGlobal,
+  type MediaImageStatus,
+} from '../../native/mediaImage';
 import type { LimMotionGlobal } from '../../native/motion';
 import {
   clearPrimaryScrolls,
@@ -50,6 +56,7 @@ interface TestGlobals {
   __lim_scroll?: LimScrollGlobal | undefined;
   __lim_motion?: LimMotionGlobal | undefined;
   __lim_media_image?: LimMediaImageGlobal | undefined;
+  __lim_text?: LimTextGlobal | undefined;
   __lim_text_input?: LimTextInputGlobal | undefined;
 }
 
@@ -305,6 +312,7 @@ function setupHarness(width = 412, height = 860): TestHarness {
     interactions.clearAll();
     resetA11yRegistry();
     g.__lim_text_input = undefined;
+    g.__lim_text = undefined;
     g.__lim_media_image = undefined;
     g.__lim_motion = undefined;
     g.__lim_scroll = undefined;
@@ -1465,5 +1473,201 @@ describe('Comments page, CommentListPanel, CommentThreadPanel & CommentComposer 
     expect(frame.bottom).toBe(20);
     // 900 - 44 - 44 = 812, clamped to COMMENTS_MAX_RAIL_WIDTH (780)
     expect(frame.width).toBe(780);
+  });
+
+  test('c2_10: CommentRow and CommentThreadPanel fall back to raw [doge] text on failed/pending emote status and swap to emote image on ready + bumpMediaImageStatusRevision', () => {
+    const harness = setupHarness(412, 860);
+    activeHarness = harness;
+
+    let emoteStatus: MediaImageStatus = 'failed';
+    const baseMedia = g.__lim_media_image!;
+    g.__lim_media_image = {
+      ...baseMedia,
+      status(assetKey) {
+        return assetKey === 'm:emote-doge' ? emoteStatus : 'ready';
+      },
+    };
+
+    const paragraphSpecs = new Map<number, ParagraphSpec>();
+    let nextParaId = 1;
+    g.__lim_text = {
+      bindParagraph(_node, spec) {
+        const id = nextParaId++;
+        paragraphSpecs.set(id, spec);
+        const picture = harness.mock.core.skia.recordPicture(
+          [],
+        ) as unknown as ReactivePictureHandle;
+        return { id, picture, width: 220, height: 22 };
+      },
+      updateParagraph(id, _node, spec) {
+        paragraphSpecs.set(id, spec);
+        const picture = harness.mock.core.skia.recordPicture(
+          [],
+        ) as unknown as ReactivePictureHandle;
+        return { picture, width: 220, height: 22 };
+      },
+      destroyParagraph(id) {
+        paragraphSpecs.delete(id);
+      },
+      placeholderRects(id) {
+        const spec = paragraphSpecs.get(id);
+        const count = (spec?.runs ?? []).filter((r) => r.kind === 'placeholder').length;
+        return Array.from({ length: count }, (_, i) => [28 + i * 24, 2, 48 + i * 24, 22] as const);
+      },
+    };
+
+    const intents: UiIntent[] = [];
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const store = createDiscussionStore({
+      emitIntent: (i): UiIntentEmitResult => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+
+    const emoteComment = makeComment({
+      rpid: '801',
+      message: '前文[doge]后文 BV1xx411c7mD',
+      emotes: [{ text: '[doge]', assetKey: 'm:emote-doge', size: 1 }],
+      pictures: [],
+      repliesPreview: [],
+      replyCount: 0,
+    });
+    const threadProj = makeProjection({
+      items: [emoteComment],
+      thread: {
+        rootRpid: '801',
+        root: emoteComment,
+        items: [
+          makeComment({
+            rpid: '802',
+            memberName: '楼中楼用户',
+            message: '回复[doge]结束',
+            emotes: [{ text: '[doge]', assetKey: 'm:emote-doge', size: 1 }],
+            pictures: [],
+            repliesPreview: [],
+            replyCount: 0,
+          }),
+        ],
+        total: 1,
+        loading: false,
+        hasMore: false,
+        error: null,
+        highlightRpid: '',
+      },
+    });
+    const addr = signal<CommentsPageAddress>(makeAddress(threadProj));
+
+    activeApp = mountLimApp(
+      (scope) =>
+        mountCommentsPage(scope, {
+          address: addr,
+          dark: signal(false),
+          reduced: signal(true),
+          interactions: harness.interactions,
+          stores: { discussion: store, overlay },
+        }).node,
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    const activeEmoteBindings = () =>
+      Array.from(harness.activeMediaBindings.values()).filter((b) => b.role === 'emote');
+
+    const commentParagraphs = () =>
+      Array.from(paragraphSpecs.values()).filter(
+        (s) => s.text.includes('前文[doge]后文') || s.text.includes('回复[doge]结束'),
+      );
+
+    // 1. status = 'failed': 0 emote images mounted, raw [doge] preserved in both root and thread reply.
+    expect(activeEmoteBindings()).toHaveLength(0);
+    expect(commentParagraphs()).toHaveLength(2);
+    for (const spec of commentParagraphs()) {
+      expect((spec.runs ?? []).filter((r) => r.kind === 'placeholder')).toHaveLength(0);
+    }
+
+    // 2. status = 'pending': still 0 emote images mounted.
+    emoteStatus = 'pending';
+    bumpMediaImageStatusRevision();
+    flushAll();
+    expect(activeEmoteBindings()).toHaveLength(0);
+
+    // 3. status = 'ready' + bumpMediaImageStatusRevision(): both root & reply swap to placeholder + <Image role="emote">.
+    emoteStatus = 'ready';
+    bumpMediaImageStatusRevision();
+    flushAll();
+    expect(activeEmoteBindings().map((b) => b.assetKey)).toEqual(['m:emote-doge', 'm:emote-doge']);
+    for (const spec of commentParagraphs()) {
+      expect((spec.runs ?? []).filter((r) => r.kind === 'placeholder')).toHaveLength(1);
+      const joinedText = (spec.runs ?? [])
+        .filter((r) => r.kind === 'text')
+        .map((r) => r.text)
+        .join('');
+      expect(joinedText.includes('[doge]')).toBe(false);
+    }
+
+    activeApp.unmount();
+    activeApp = null;
+    expect(harness.activeMediaBindings.size).toBe(0);
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+  });
+
+  test('c1_07: CommentRow avatar keeps 32x32 visual size inside a centered 44x44 hit target with -6dp margin', () => {
+    const harness = setupHarness(412, 860);
+    activeHarness = harness;
+    const t = harness.mock.core.taffy;
+
+    const overlay = createTsOverlayStore(() => {});
+    const store = createDiscussionStore({
+      emitIntent: (): UiIntentEmitResult => ({ ok: true }),
+      overlay,
+    });
+    store.sync(makeProjection());
+
+    activeApp = mountLimApp(
+      (scope) =>
+        CommentListPanel(scope, {
+          store,
+          overlay,
+          width: signal(400),
+          narrow: signal(true),
+          coarse: signal(true),
+          palette: signal(resolvePalette(false)),
+          reduced: signal(true),
+          interactions: harness.interactions,
+          embedded: true,
+          showComposerBar: false,
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    const avatarBtns = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && (s.label ?? '').includes('测试用户'),
+    );
+    expect(avatarBtns.length).toBeGreaterThanOrEqual(1);
+    const avatarHitNode = avatarBtns[0]!;
+    const hitStyle = harness.mock.getNodeStyle(avatarHitNode)!;
+    expect(hitStyle.size?.width).toEqual(t.Dimension.length(44));
+    expect(hitStyle.size?.height).toEqual(t.Dimension.length(44));
+    expect(hitStyle.minSize?.width).toEqual(t.Dimension.length(44));
+    expect(hitStyle.minSize?.height).toEqual(t.Dimension.length(44));
+    expect(hitStyle.margin?.top).toEqual(t.LengthPercentageAuto.length(-6));
+    expect(hitStyle.margin?.right).toEqual(t.LengthPercentageAuto.length(-6));
+    expect(hitStyle.margin?.bottom).toEqual(t.LengthPercentageAuto.length(-6));
+    expect(hitStyle.margin?.left).toEqual(t.LengthPercentageAuto.length(-6));
+
+    // Visual Avatar child remains exact 32x32dp
+    const visualAvatar = harness.mock.core.engine.children(avatarHitNode)[0]!;
+    const visualStyle = harness.mock.getNodeStyle(visualAvatar)!;
+    expect(visualStyle.size?.width).toEqual(t.Dimension.length(32));
+    expect(visualStyle.size?.height).toEqual(t.Dimension.length(32));
+
+    activeApp.unmount();
+    activeApp = null;
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
   });
 });

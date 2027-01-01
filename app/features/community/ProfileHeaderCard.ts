@@ -16,20 +16,11 @@ import {
   type LimChild,
   type Scope,
 } from '@lim/signals-runtime';
-import { HitMode, taffy, type TaffyStyle } from '@lim/ui-core';
+import { HitMode, taffy, type NodeHandle, type TaffyStyle } from '@lim/ui-core';
 import { A11yRole, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
-import {
-  Avatar,
-  Button,
-  Card,
-  Column,
-  Divider,
-  IconActionButton,
-  Row,
-  Skeleton,
-  Text,
-} from '../../components';
+import { Avatar, Button, Card, Column, Divider, Row, Skeleton, Text } from '../../components';
 import type { SpaceProfileProjection } from '../../contracts/space';
+import { measureAnchorRect } from '../../native/measureAnchor';
 import {
   HIT_TARGET_MIN,
   RADIUS,
@@ -243,27 +234,6 @@ export function ProfileHeaderCard(scope: Scope, props: ProfileHeaderCardProps): 
           props.onToggleBlock !== undefined,
       );
 
-      const buildOverflowTrigger = (menuScope: Scope): LimChild =>
-        IconActionButton(menuScope, {
-          icon: fixed('more'),
-          label: fixed('更多操作'),
-          size: fixed(HIT_TARGET_MIN),
-          visualSize: fixed(34),
-          tone: fixed('ghost'),
-          palette: props.palette,
-          reduced: props.reduced,
-          interactions: props.interactions,
-          onTrigger: (anchor) => {
-            if (props.onOpenOverflowMenu !== undefined) {
-              props.onOpenOverflowMenu(anchor);
-              return;
-            }
-            const cur = untrack(profileAcc);
-            const blocked = props.profileBlocked?.() === true;
-            props.onToggleBlock?.(cur.mid, blocked, cur.name);
-          },
-        });
-
       const buildActionsRow = (actionScope: Scope, fullWidth: boolean): LimChild =>
         Row(
           actionScope,
@@ -334,10 +304,6 @@ export function ProfileHeaderCard(scope: Scope, props: ProfileHeaderCardProps): 
                 },
               }),
           }),
-          Show({
-            when: () => !fullWidth && canShowOverflow(),
-            children: buildOverflowTrigger,
-          }),
         );
 
       // Re-mount primary/secondary follow button cleanly when `following` toggles so variant color updates.
@@ -350,26 +316,43 @@ export function ProfileHeaderCard(scope: Scope, props: ProfileHeaderCardProps): 
             children: (branchScope) => buildActionsRow(branchScope, fullWidth),
           });
 
+      let avatarHandle: NodeHandle | null = null;
+      const triggerAvatarOverflow = (
+        handle: NodeHandle | null,
+        pointer?: Parameters<typeof measureAnchorRect>[1],
+      ): void => {
+        if (!untrack(canShowOverflow)) return;
+        if (props.onOpenOverflowMenu !== undefined) {
+          const s = untrack(avatarSide);
+          const rect = measureAnchorRect(handle ?? avatarHandle, pointer, {
+            fallbackWidth: s,
+            fallbackHeight: s,
+          });
+          props.onOpenOverflowMenu([rect.x, rect.y, rect.width, rect.height]);
+          return;
+        }
+        const cur = untrack(profileAcc);
+        const blocked = props.profileBlocked?.() === true;
+        props.onToggleBlock?.(cur.mid, blocked, cur.name);
+      };
+
       const avatarOverflowInteractive = !canOpenAuthor
         ? useInteractive(cardScope, props.interactions, {
-            onClick: () => {
-              if (!untrack(canShowOverflow)) return;
-              if (props.onOpenOverflowMenu !== undefined) {
-                const s = untrack(avatarSide);
-                props.onOpenOverflowMenu([24, 24, s, s]);
-                return;
-              }
-              const cur = untrack(profileAcc);
-              const blocked = props.profileBlocked?.() === true;
-              props.onToggleBlock?.(cur.mid, blocked, cur.name);
-            },
+            onClick: (handle, pointer) => triggerAvatarOverflow(handle, pointer),
+            onContextMenu: (handle, pointer) => triggerAvatarOverflow(handle, pointer),
             trackPress: true,
             trackHover: false,
             pressInScroll: true,
-            a11y: () => ({
-              role: A11yRole.Button,
-              label: '更多操作',
-            }),
+            a11y: () =>
+              canShowOverflow()
+                ? {
+                    role: A11yRole.Button,
+                    label: '更多操作',
+                  }
+                : {
+                    role: A11yRole.Image,
+                    label: profileAcc().name || '头像',
+                  },
           })
         : null;
 
@@ -395,6 +378,12 @@ export function ProfileHeaderCard(scope: Scope, props: ProfileHeaderCardProps): 
             ...(avatarTap !== null && avatarTap.pressed() ? { layer: { opacity: 0.78 } } : {}),
           }),
           ...(avatarTap !== null ? { attach: avatarTap.attach } : {}),
+          onMountNode: (h) => {
+            avatarHandle = h;
+          },
+          onUnmountNode: () => {
+            avatarHandle = null;
+          },
         },
         Avatar(cardScope, {
           size: avatarSide,

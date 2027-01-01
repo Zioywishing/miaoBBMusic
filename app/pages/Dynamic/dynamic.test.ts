@@ -534,8 +534,9 @@ function makePostProjection(overrides: Partial<DynamicPostProjection> = {}): Dyn
         aid: 11,
         title: '附属视频卡片',
         coverAsset: 'm:vid-cover',
-        durationMs: 125_000,
-        playCount: 18_500,
+        durationMs: 240_000,
+        playCount: 1_257_000,
+        danmakuCount: 320,
         authorName: '音乐现场',
         authorId: '10001',
       },
@@ -888,14 +889,24 @@ describe('DynamicPostCard shared community component', () => {
       harness.mock.core.taffy.FlexDirection.Row,
     );
 
-    // P0-4: Video attachment passes mediaKey, mediaTitle, and coverDecor (duration + border) to Image
+    // C1-08: Video attachment subtitle uses `04:00 · 125.7万播放 · 320弹幕`, no cover duration badge,
+    // and coverDecor keeps borderColor only (no rightText) so static & flight match 1:1
+    const videoMetaPara = Array.from(harness.paragraphNodes.values()).find(
+      (p) => p.text === '04:00 · 125.7万播放 · 320弹幕',
+    );
+    expect(videoMetaPara).toBeDefined();
+    expect(
+      Array.from(harness.paragraphNodes.values()).filter((p) => p.text === '04:00'),
+    ).toHaveLength(0);
+
     const videoBinding = Array.from(harness.activeMediaBindings.values()).find(
       (b) => b.assetKey === 'm:vid-cover',
     );
     expect(videoBinding).toBeDefined();
     expect(videoBinding!.opts?.mediaKey).toBe('BV1ATT000001');
     expect(videoBinding!.opts?.mediaTitle).toBe('附属视频卡片');
-    expect(videoBinding!.opts?.coverDecor?.rightText).toBe('02:05');
+    expect(videoBinding!.opts?.coverDecor?.rightText).toBeUndefined();
+    expect(videoBinding!.opts?.coverDecor?.badgeInset).toBeUndefined();
     expect(videoBinding!.opts?.coverDecor?.borderColor).toBeDefined();
 
     // Narrow mode renders vertical full-width 16:9 video attachment (NOT tiny 136dp thumb)
@@ -1405,6 +1416,115 @@ describe('Dynamic & Article pages (wide grid, narrow flow, thread switch, RetryS
     );
     expect(replyBtns.length).toBeGreaterThan(0);
     expect(replyBtns.length).toBeLessThan(20);
+
+    activeApp.unmount();
+    activeApp = null;
+    assertZeroLeaks(harness);
+  });
+
+  test('c2_10: DynamicPostCard and ArticleBlocks pass image emotes through RichText and fall back to text for isText/blank-asset emotes', () => {
+    const harness = setupHarness(720, 800);
+    activeHarness = harness;
+    // Return enough placeholder rects for up to 3 emotes per paragraph
+    g.__lim_text = {
+      ...g.__lim_text!,
+      placeholderRects: () => [
+        [4, 4, 24, 24],
+        [32, 4, 52, 24],
+        [60, 4, 80, 24],
+      ],
+    };
+
+    const post = makePostProjection({
+      text: '主正文 [doge] [热词] [空白]',
+      emotes: [
+        { text: '[doge]', assetKey: 'm:emote-doge', size: 1, isText: false },
+        { text: '[热词]', assetKey: 'm:emote-text-only', size: 1, isText: true },
+        { text: '[空白]', assetKey: '   ', size: 1 },
+      ],
+      images: [],
+      attachments: [],
+      orig: {
+        deleted: false,
+        deletedReason: '',
+        id: '777',
+        authorMid: '20002',
+        authorName: '原动态作者',
+        text: '转发 [doge] [原热词]',
+        emotes: [
+          { text: '[doge]', assetKey: 'm:orig-doge', size: 1 },
+          { text: '[原热词]', assetKey: 'm:orig-text-only', size: 1, isText: true },
+        ],
+        mentions: {},
+        images: [],
+        attachments: [],
+      },
+    });
+    const blocks: readonly ArticleBlockProjection[] = [
+      {
+        kind: 'text',
+        text: '专栏正文 [art_ok] [art_text] [art_blank]',
+        emotes: [
+          { text: '[art_ok]', assetKey: 'm:art-emote-ok', size: 1 },
+          { text: '[art_text]', assetKey: 'm:art-emote-text', size: 1, isText: true },
+          { text: '[art_blank]', assetKey: '  ', size: 1 },
+        ],
+        mentions: {},
+      },
+    ];
+    const noopCallbacks: DynamicPostCardCallbacks = {
+      onOpenAuthor() {},
+      onOpenCard() {},
+      onOpenVideo() {},
+      onOpenImage() {},
+      onOpenRichLink() {},
+      onOpenVideoLink() {},
+      onOpenAttachment() {},
+      onOpenComments() {},
+      onToggleLike() {},
+      onOpenMenu() {},
+    };
+
+    activeApp = mountLimApp(
+      (scope) => [
+        DynamicPostCard(scope, {
+          post: () => post,
+          narrow: () => false,
+          coarse: () => false,
+          palette: () => LIGHT_PALETTE,
+          reduced: () => true,
+          interactions: harness.interactions,
+          callbacks: noopCallbacks,
+        }),
+        ArticleBlocks(scope, {
+          blocks: () => blocks,
+          contentWidth: () => 640,
+          palette: () => LIGHT_PALETTE,
+          interactions: harness.interactions,
+          onOpenImage() {},
+          onOpenRichLink() {},
+          onOpenAuthor() {},
+          onOpenVideoLink() {},
+        }),
+      ],
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    const emoteAssets = Array.from(harness.activeMediaBindings.values())
+      .filter((b) => b.role === 'emote')
+      .map((b) => b.assetKey);
+
+    // Valid image emotes pass through RichText
+    expect(emoteAssets).toContain('m:emote-doge');
+    expect(emoteAssets).toContain('m:orig-doge');
+    expect(emoteAssets).toContain('m:art-emote-ok');
+
+    // Text-only (`isText: true`) and blank-assetKey emotes MUST NOT bind broken emote images
+    expect(emoteAssets).not.toContain('m:emote-text-only');
+    expect(emoteAssets).not.toContain('m:orig-text-only');
+    expect(emoteAssets).not.toContain('m:art-emote-text');
+    expect(emoteAssets.some((k) => k.trim().length === 0)).toBeFalse();
 
     activeApp.unmount();
     activeApp = null;

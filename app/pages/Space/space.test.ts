@@ -27,6 +27,7 @@ import type {
   SpaceProjection,
   SpaceRelationUser,
 } from '../../contracts/space';
+import { ProfileHeaderCard } from '../../features/community/ProfileHeaderCard';
 import { SpaceRelationsPanel } from '../../features/community/SpaceRelationsPanel';
 import { resetFeedCardMenuSession } from '../../features/videoCard/feedMenu';
 import { observedLayoutCount } from '../../native/layoutMeasure';
@@ -637,18 +638,29 @@ describe('SpaceView & mountSpacePage UI, tabs, folders, errors, and zero leaks',
     const searchShape = h.mock.getNodeVisual(searchInputNode)?.shape;
     expect(searchShape).toEqual({ kind: 'SelfRRect', radius: 19 });
 
-    // Block action lives inside overflow menu (...) instead of an independent circular ban button
+    // C1-09: Block action lives exclusively on the avatar click/context menu (zero permanent '...' overflow button in actions row)
     expect(
       h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '屏蔽此 UP 主'),
     ).toHaveLength(0);
-    const moreBtn = h.findA11yNodes(
-      (s) => s.role === A11yRole.Button && s.label === '更多操作',
-    )[0]!;
-    expect(moreBtn).toBeDefined();
-    expect(dimLength(h.mock.getNodeStyle(moreBtn)?.minSize?.height)).toBeGreaterThanOrEqual(
-      HIT_TARGET_MIN,
-    );
-    expect(h.interactions.dispatchClick(moreBtn)).toBeTrue();
+    const moreBtns = h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '更多操作');
+    expect(moreBtns).toHaveLength(1);
+    const avatarBtn = moreBtns[0]!;
+    expect(dimLength(h.mock.getNodeStyle(avatarBtn)?.minSize?.width)).toBe(64);
+    expect(dimLength(h.mock.getNodeStyle(avatarBtn)?.minSize?.height)).toBe(64);
+    // Clicking avatar with pointer passes real measured anchor (NOT hardcoded [24, 24, s, s])
+    expect(
+      h.interactions.dispatchClick(avatarBtn, {
+        pointerId: 1,
+        device: 'mouse',
+        phase: 'up',
+        viewportPos: [180, 140],
+        downPos: [180, 140],
+        localPos: [12, 12],
+        timestampSecs: 1,
+        shift: false,
+        secondary: false,
+      }),
+    ).toBeTrue();
     flushAll();
     const blockMenuItem = h.findA11yNodes((s) => s.label === '屏蔽此 UP 主')[0]!;
     expect(blockMenuItem).toBeDefined();
@@ -656,6 +668,26 @@ describe('SpaceView & mountSpacePage UI, tabs, folders, errors, and zero leaks',
     expect(h.interactions.dispatchClick(blockMenuItem)).toBeTrue();
     flushAll();
     expect(overlay.activeKind()).toBe('confirm');
+    overlay.reset();
+
+    // Right-click (context menu) on avatar also opens overflow menu
+    expect(
+      h.interactions.dispatchClick(avatarBtn, {
+        pointerId: 2,
+        device: 'mouse',
+        phase: 'up',
+        viewportPos: [185, 145],
+        downPos: [185, 145],
+        localPos: [14, 14],
+        timestampSecs: 2,
+        shift: false,
+        secondary: true,
+      }),
+    ).toBeTrue();
+    flushAll();
+    expect(
+      h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '屏蔽此 UP 主'),
+    ).toHaveLength(1);
     overlay.reset();
 
     // Switch to collections tab and open folder
@@ -1140,6 +1172,90 @@ describe('SpaceRelationsPanel standalone & asSheet primaryScroll stack restorati
     expect(
       h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '屏蔽此 UP 主'),
     ).toHaveLength(0);
+
+    activeApps.pop()!.unmount();
+    assertZeroLeaks(h);
+  });
+
+  test('w6_c1_09: ProfileHeaderCard removes wide-screen overflow button and measures real avatar anchor on click/contextMenu', () => {
+    const h = setupHarness(1024, 768);
+    activeHarness = h;
+    const anchors: Array<readonly [number, number, number, number]> = [];
+
+    activeApps.push(
+      mountLimApp(
+        (scope) =>
+          ProfileHeaderCard(scope, {
+            profile: () => makeProfile(),
+            loading: () => false,
+            isSelf: () => false,
+            authenticated: () => true,
+            profileBlocked: () => false,
+            narrow: () => false,
+            coarse: () => false,
+            palette: () => LIGHT_PALETTE,
+            reduced: () => true,
+            interactions: h.interactions,
+            onToggleFollow: () => {},
+            onToggleBlock: () => {},
+            onOpenOverflowMenu: (anchor) => anchors.push(anchor),
+          }),
+        { viewport: 1, root: h.root },
+      ),
+    );
+    flushAll();
+
+    // Only 1 '更多操作' trigger exists (the 64x64 avatar itself) — zero permanent '...' button in actions row
+    const moreBtns = h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '更多操作');
+    expect(moreBtns).toHaveLength(1);
+    const avatarBtn = moreBtns[0]!;
+    expect(dimLength(h.mock.getNodeStyle(avatarBtn)?.minSize?.width)).toBe(64);
+    expect(dimLength(h.mock.getNodeStyle(avatarBtn)?.minSize?.height)).toBe(64);
+
+    // Override engine.withSpatial to return avatar's real world rect [72, 96, 64, 64]
+    const origWithSpatial = h.mock.core.engine.withSpatial.bind(h.mock.core.engine);
+    (h.mock.core.engine as { withSpatial: typeof origWithSpatial }).withSpatial = (vp, fn) =>
+      origWithSpatial(vp, (snap) =>
+        fn({
+          ...snap,
+          contains: (node) => (node === avatarBtn ? true : snap.contains(node)),
+          worldRect: (node) =>
+            node === avatarBtn ? { x: 72, y: 96, width: 64, height: 64 } : snap.worldRect(node),
+        }),
+      );
+
+    // Clicking and right-clicking avatar passes measured world rect from measureAnchorRect (NOT hardcoded [24, 24, 64, 64])
+    expect(
+      h.interactions.dispatchClick(avatarBtn, {
+        pointerId: 1,
+        device: 'mouse',
+        phase: 'up',
+        viewportPos: [100, 120],
+        downPos: [100, 120],
+        localPos: [16, 16],
+        timestampSecs: 1,
+        shift: false,
+        secondary: false,
+      }),
+    ).toBeTrue();
+    expect(
+      h.interactions.dispatchClick(avatarBtn, {
+        pointerId: 2,
+        device: 'mouse',
+        phase: 'up',
+        viewportPos: [104, 124],
+        downPos: [104, 124],
+        localPos: [20, 20],
+        timestampSecs: 2,
+        shift: false,
+        secondary: true,
+      }),
+    ).toBeTrue();
+
+    expect(anchors).toEqual([
+      [72, 96, 64, 64],
+      [72, 96, 64, 64],
+    ]);
 
     activeApps.pop()!.unmount();
     assertZeroLeaks(h);

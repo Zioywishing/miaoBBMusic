@@ -199,6 +199,13 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
   const bottomStartShiftSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
   const bottomEndShiftSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
   const leftCenterShiftSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const spinnerShiftSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const titleClipRectSlot = createSlot(scope, SlotKind.Vec4, [
+    0,
+    0,
+    untrack(stageW),
+    HIT_TARGET_MIN,
+  ]);
 
   const flightSlots: PlayerControlsFlightSlots = {
     topScrimMatrixSlot: topScrimMatrixSlot.handle,
@@ -208,17 +215,20 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
     bottomStartShiftSlot: bottomStartShiftSlot.handle,
     bottomEndShiftSlot: bottomEndShiftSlot.handle,
     leftCenterShiftSlot: leftCenterShiftSlot.handle,
+    titleClipRectSlot: titleClipRectSlot.handle,
   };
 
   const topScrimHeightSig = signal<number>(80);
   const bottomScrimHeightSig = signal<number>(112);
+  const topLeftReserveWidthSig = signal<number>(56);
+  const topRightToolsWidthSig = signal<number>(56);
 
   const initialVisible = untrack(props.controls.controlsVisible);
   const barsAlphaSlot = createSlot(scope, SlotKind.Scalar, initialVisible ? 1 : 0);
   const barsAlphaTween = createScalarTweenController(scope, barsAlphaSlot.handle, {
     initial: initialVisible ? 1 : 0,
     curve: 'smooth',
-    durationSecs: DURATION.micro / 1000,
+    durationSecs: DURATION.standard / 1000,
   });
   const controlsMounted = signal<boolean>(initialVisible);
 
@@ -231,7 +241,7 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
         if (isReduced) barsAlphaTween.snap(1);
         else
           barsAlphaTween.start(1, {
-            durationSecs: DURATION.micro / 1000,
+            durationSecs: DURATION.standard / 1000,
             curve: 'smooth',
             reducedMotion: false,
           });
@@ -241,7 +251,7 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
       } else {
         barsAlphaTween.start(
           0,
-          { durationSecs: DURATION.micro / 1000, curve: 'smooth', reducedMotion: false },
+          { durationSecs: DURATION.standard / 1000, curve: 'smooth', reducedMotion: false },
           () => {
             if (!untrack(props.controls.controlsVisible)) controlsMounted(false);
           },
@@ -269,6 +279,8 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
       audioOnly: st.audioOnly,
       topScrimHeight: untrack(topScrimHeightSig),
       bottomScrimHeight: untrack(bottomScrimHeightSig),
+      topRightToolsWidth: untrack(topRightToolsWidthSig),
+      topLeftReserveWidth: untrack(topLeftReserveWidthSig),
     };
   };
 
@@ -323,6 +335,8 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
           bottomStartShiftSlot: bottomStartShiftSlot.handle,
           bottomEndShiftSlot: bottomEndShiftSlot.handle,
           leftCenterShiftSlot: leftCenterShiftSlot.handle,
+          spinnerShiftSlot: spinnerShiftSlot.handle,
+          titleClipRectSlot: titleClipRectSlot.handle,
         },
         buildStageSpec(),
       ).id;
@@ -344,11 +358,14 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
         st.audioOnly,
         topScrimHeightSig(),
         bottomScrimHeightSig(),
+        topLeftReserveWidthSig(),
+        topRightToolsWidthSig(),
       ] as const;
     },
-    ([w, h, r]) => {
+    ([w, h, r, _asp, _mir, _act, _ao, _th, _bh, leftRes, rightTools]) => {
       flightClipRectSlot.set([0, 0, w, h]);
       flightClipRadiusSlot.set(r);
+      titleClipRectSlot.set([0, 0, Math.max(0, w - leftRes - rightTools), HIT_TARGET_MIN]);
       if (stageBindingId !== null)
         hostStageSurface()?.updateStage(stageBindingId, buildStageSpec());
     },
@@ -561,7 +578,7 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
             {
               align: 'center',
               style: topBandStyle(() => Math.max(12, Math.min(40, stageH() * 0.1))),
-              visual: fixed({ hit: HitMode.IgnoreSubtree }),
+              visual: fixed({ hit: HitMode.IgnoreSubtree, transform: spinnerShiftSlot.handle }),
             },
             Spinner(spinScope, {
               size: fixed(24),
@@ -698,6 +715,10 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
             onScrimHeightsChange: (topH, botH) => {
               topScrimHeightSig(topH);
               bottomScrimHeightSig(botH);
+            },
+            onHeaderMetricsChange: (leftRes, rightTools) => {
+              topLeftReserveWidthSig(leftRes);
+              topRightToolsWidthSig(rightTools);
             },
             barsAlphaSlot: barsAlphaSlot.handle,
             interactive: props.controls.controlsVisible,

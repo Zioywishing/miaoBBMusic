@@ -292,8 +292,6 @@ export function HistoryView(scope: Scope, props: HistoryViewProps): LimChild {
         })),
       },
       EmptyState(emptyScope, {
-        icon: fixed('history'),
-        iconTone: 'subtle',
         compact: true,
         minHeight: () => Math.max(220, Math.round(props.viewportHeight() * 0.45)),
         title: props.store.emptyText,

@@ -13,6 +13,7 @@
  */
 
 import {
+  ClipScope,
   HitMode,
   SlotKind,
   skia,
@@ -21,6 +22,7 @@ import {
   type NodeHandle,
   type SlotHandle,
   type TaffyStyle,
+  type Vec4,
   type VisualSpec,
 } from '@lim/ui-core';
 import {
@@ -56,7 +58,7 @@ import { clampGlassDpr, type GlassBackdropSlots } from '../../native/glass';
 import { bindGlassLensMotion, type GlassLensMotionSpec } from '../../native/glassMotion';
 import { observeNodeLayout } from '../../native/layoutMeasure';
 import { measureAnchorBox } from '../../native/measureAnchor';
-import { createScalarTweenController } from '../../native/motion';
+import { createMatrixTweenController, createScalarTweenController } from '../../native/motion';
 import type { PlayerActionIntent } from '../../native/uiIntents';
 import type { PlayerControlsStore } from '../../stores/player/controls';
 import { DURATION } from '../../theme/motion';
@@ -79,6 +81,7 @@ export interface PlayerControlsFlightSlots {
   readonly bottomStartShiftSlot: SlotHandle<SlotKind.Matrix>;
   readonly bottomEndShiftSlot: SlotHandle<SlotKind.Matrix>;
   readonly leftCenterShiftSlot: SlotHandle<SlotKind.Matrix>;
+  readonly titleClipRectSlot?: SlotHandle<SlotKind.Vec4> | undefined;
 }
 
 export interface PlayerControlsProps {
@@ -93,6 +96,7 @@ export interface PlayerControlsProps {
   readonly localSafeArea?: Accessor<WindowSafeInsets> | undefined;
   readonly flightSlots?: PlayerControlsFlightSlots | undefined;
   readonly onScrimHeightsChange?: ((top: number, bottom: number) => void) | undefined;
+  readonly onHeaderMetricsChange?: ((leftReserve: number, rightTools: number) => void) | undefined;
   readonly barsAlphaSlot: SlotHandle<SlotKind.Scalar>;
   readonly interactive: Accessor<boolean>;
   readonly onBack: () => void;
@@ -365,6 +369,8 @@ function StageChipBtn(
     readonly label: Prop<string>;
     readonly a11yLabel?: Prop<string> | undefined;
     readonly icon?: IconName | undefined;
+    readonly compact?: Accessor<boolean> | undefined;
+    readonly maxTextWidth?: Accessor<number | undefined> | undefined;
     readonly interactions: InteractionRegistry;
     readonly reduced: Accessor<boolean>;
     readonly onClick: (anchor: readonly [number, number, number, number]) => void;
@@ -414,7 +420,10 @@ function StageChipBtn(
         justify: 'center',
         gap: 5,
         height: 30,
-        padding: { left: 10, right: 10 },
+        padding: () => {
+          const px = opts.compact?.() ? 8 : 10;
+          return { left: px, right: px };
+        },
         visual: (): VisualSpec => ({
           hit: HitMode.IgnoreSubtree,
           shape: { kind: 'SelfRRect', radius: RADIUS.pill },
@@ -449,6 +458,8 @@ function StageChipBtn(
         fontSize: fixed(12),
         fontWeight: fixed(550),
         maxLines: fixed(1),
+        ellipsis: fixed(true),
+        ...(opts.maxTextWidth !== undefined ? { maxWidth: opts.maxTextWidth } : {}),
       }),
     ),
   );
@@ -474,8 +485,21 @@ export function PauseCenterBadge(scope: Scope, props: PauseCenterBadgeProps): Li
   const diameter = computed(() =>
     computePauseBadgeDiameter(winW(), stageW(), stageH(), props.stage().fullscreen),
   );
+
+  // `6d8dfca:src/app/overlay_motion.rs:105-123`: hold `mounted = max(prev, target)` throughout
+  // fullscreen transition flight so GlassSurface & center box never prematurely shrink then jump.
+  const mountedDiameterSig = signal<number>(untrack(diameter));
+  const flightSettleSlot = createSlot(scope, SlotKind.Scalar, 1);
+  const flightSettleTween = createScalarTweenController(scope, flightSettleSlot.handle, {
+    initial: 1,
+    curve: 'linear',
+    durationSecs: DURATION.spatial / 1000,
+  });
+  let lastFullscreen = untrack(() => props.stage().fullscreen);
+  let flightSizingActive = false;
+
   const envelopeSide = computed(() => {
-    const d = diameter();
+    const d = mountedDiameterSig();
     const scale = dpr();
     const edge = Math.ceil(d * 1.08 * scale) + 8;
     return edge / scale;
@@ -497,6 +521,54 @@ export function PauseCenterBadge(scope: Scope, props: PauseCenterBadgeProps): Li
 
   watch(
     scope,
+    () => [diameter(), props.stage().fullscreen, props.reduced()] as const,
+    ([nextD, isFs, isReduced]) => {
+      const fsChanged = isFs !== lastFullscreen;
+      lastFullscreen = isFs;
+      const prevMounted = untrack(mountedDiameterSig);
+      if (isReduced || !untrack(mounted)) {
+        flightSizingActive = false;
+        flightSettleTween.snap(1);
+        mountedDiameterSig(nextD);
+        return;
+      }
+      if (fsChanged) {
+        const held = Math.max(prevMounted, nextD);
+        mountedDiameterSig(held);
+        if (held > nextD + 1e-3) {
+          flightSizingActive = true;
+          flightSettleTween.start(
+            1,
+            {
+              from: 0,
+              durationSecs: DURATION.spatial / 1000,
+              curve: 'linear',
+              reducedMotion: false,
+            },
+            () => {
+              flightSizingActive = false;
+              mountedDiameterSig(untrack(diameter));
+            },
+          );
+        } else {
+          flightSizingActive = false;
+          flightSettleTween.snap(1);
+        }
+        return;
+      }
+      if (flightSizingActive) {
+        if (nextD > prevMounted) {
+          mountedDiameterSig(nextD);
+        }
+        return;
+      }
+      mountedDiameterSig(nextD);
+    },
+    { equals: shallowArrayEqual },
+  );
+
+  watch(
+    scope,
     () => [shouldShow(), props.reduced()] as const,
     ([visible, isReduced]) => {
       if (visible) {
@@ -506,6 +578,8 @@ export function PauseCenterBadge(scope: Scope, props: PauseCenterBadgeProps): Li
         if (isReduced) {
           exitTimerTween.snap(0);
           mounted(false);
+          flightSizingActive = false;
+          mountedDiameterSig(untrack(diameter));
         } else {
           exitTimerTween.start(
             0,
@@ -518,6 +592,8 @@ export function PauseCenterBadge(scope: Scope, props: PauseCenterBadgeProps): Li
             () => {
               if (!untrack(shouldShow)) {
                 mounted(false);
+                flightSizingActive = false;
+                mountedDiameterSig(untrack(diameter));
               }
             },
           );
@@ -530,7 +606,7 @@ export function PauseCenterBadge(scope: Scope, props: PauseCenterBadgeProps): Li
   return Show({
     when: mounted,
     children: (badgeScope) => {
-      const initialD = untrack(diameter);
+      const initialD = untrack(mountedDiameterSig);
       const initialSide = untrack(envelopeSide);
       const initialHalf = initialSide * 0.5;
       const initialRad = initialD * 0.5;
@@ -595,6 +671,7 @@ export function PauseCenterBadge(scope: Scope, props: PauseCenterBadgeProps): Li
             stageW(),
             stageH(),
             diameter(),
+            mountedDiameterSig(),
             envelopeSide(),
             dpr(),
             hasVideo(),
@@ -604,11 +681,11 @@ export function PauseCenterBadge(scope: Scope, props: PauseCenterBadgeProps): Li
             shouldShow(),
             props.reduced(),
           ] as const,
-        ([_sw, _sh, d, side, _dpr, video, _ss, _perf, gSlots, visible]) => {
+        ([_sw, _sh, _d, mountedD, side, _dpr, video, _ss, _perf, gSlots, visible]) => {
           if (lensHandle.id !== null) {
             lensHandle.update(buildLensSpec(), video ? gSlots : null);
           } else {
-            syncFallbackSlots(d, side, visible);
+            syncFallbackSlots(mountedD, side, visible);
           }
         },
         { immediate: true, equals: shallowArrayEqual },
@@ -634,7 +711,7 @@ export function PauseCenterBadge(scope: Scope, props: PauseCenterBadgeProps): Li
       });
 
       const centerBoxStyle = computed<TaffyStyle>(() => {
-        const sz = diameter();
+        const sz = mountedDiameterSig();
         return {
           position: t.Position.Absolute,
           display: t.Display.Flex,
@@ -659,7 +736,7 @@ export function PauseCenterBadge(scope: Scope, props: PauseCenterBadgeProps): Li
               light: fixed(false),
               width: envelopeSide,
               height: envelopeSide,
-              radius: () => diameter() * 0.5,
+              radius: () => mountedDiameterSig() * 0.5,
               style: envelopeAnchorStyle,
               dynamic: {
                 translationSlot: translationSlot.handle,
@@ -711,7 +788,7 @@ export function PauseCenterBadge(scope: Scope, props: PauseCenterBadgeProps): Li
           },
           Icon(badgeScope, {
             name: fixed('pause'),
-            size: computed(() => Math.round(diameter() * 0.38)),
+            size: computed(() => Math.round(mountedDiameterSig() * 0.38)),
             color: fixed(color4f(INK)),
           }),
         ),
@@ -721,7 +798,7 @@ export function PauseCenterBadge(scope: Scope, props: PauseCenterBadgeProps): Li
           visual: (): VisualSpec => ({
             hit: shouldShow() ? HitMode.SelfOnly : HitMode.IgnoreSubtree,
             transform: hitMatrixSlot.handle,
-            shape: { kind: 'SelfRRect', radius: diameter() * 0.5 },
+            shape: { kind: 'SelfRRect', radius: mountedDiameterSig() * 0.5 },
           }),
           attach: tap.attach,
         }),
@@ -863,6 +940,79 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
     { immediate: true, equals: shallowArrayEqual },
   );
 
+  // Report header left-reserve and right-tools widths for fullscreen flight `titleClipRectSlot`.
+  const headerLeftReserveWidth = computed(() => {
+    const st = props.stage();
+    const safe = localSafe();
+    const padX = headerPadX();
+    return safe.left + padX + (st.pip ? 0 : HIT_TARGET_MIN + 8);
+  });
+  const headerRightToolsWidth = computed(() => {
+    const st = props.stage();
+    const safe = localSafe();
+    const padX = headerPadX();
+    const inlineExtras =
+      !st.pip && hasHeaderExtras() && !wrapHeaderExtras() ? headerExtrasBudget() + 4 : 0;
+    return safe.right + padX + HIT_TARGET_MIN + inlineExtras + 4;
+  });
+
+  watch(
+    scope,
+    () => [headerLeftReserveWidth(), headerRightToolsWidth()] as const,
+    ([leftRes, rightTools]) => {
+      props.onHeaderMetricsChange?.(leftRes, rightTools);
+    },
+    { immediate: true, equals: shallowArrayEqual },
+  );
+
+  // Subtle vertical controls show/hide slide (`top: -8dp <-> 0`, `bottom: +8dp <-> 0`, `160ms` `ease`)
+  const REST_MATRIX: Vec4 = [1, 1, 0, 0];
+  const TOP_HIDDEN_MATRIX: Vec4 = [1, 1, 0, -8];
+  const BOTTOM_HIDDEN_MATRIX: Vec4 = [1, 1, 0, 8];
+  const SLIDE_DURATION_SECS = DURATION.standard / 1000;
+  const initInteractive = untrack(props.interactive);
+  const topSlideSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const bottomSlideSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const topSlideTween = createMatrixTweenController(scope, topSlideSlot.handle, {
+    pivot: [0, 0],
+    initial: initInteractive ? REST_MATRIX : TOP_HIDDEN_MATRIX,
+    curve: 'ease',
+    durationSecs: SLIDE_DURATION_SECS,
+  });
+  const bottomSlideTween = createMatrixTweenController(scope, bottomSlideSlot.handle, {
+    pivot: [0, 0],
+    initial: initInteractive ? REST_MATRIX : BOTTOM_HIDDEN_MATRIX,
+    curve: 'ease',
+    durationSecs: SLIDE_DURATION_SECS,
+  });
+
+  watch(
+    scope,
+    () => [props.interactive(), props.reduced()] as const,
+    ([visible, isReduced]) => {
+      const topTarget = visible ? REST_MATRIX : TOP_HIDDEN_MATRIX;
+      const bottomTarget = visible ? REST_MATRIX : BOTTOM_HIDDEN_MATRIX;
+      if (isReduced) {
+        topSlideTween.snap(topTarget, [0, 0]);
+        bottomSlideTween.snap(bottomTarget, [0, 0]);
+      } else {
+        topSlideTween.start(topTarget, {
+          durationSecs: SLIDE_DURATION_SECS,
+          curve: 'ease',
+          pivot: [0, 0],
+          reducedMotion: false,
+        });
+        bottomSlideTween.start(bottomTarget, {
+          durationSecs: SLIDE_DURATION_SECS,
+          curve: 'ease',
+          pivot: [0, 0],
+          reducedMotion: false,
+        });
+      }
+    },
+    { equals: shallowArrayEqual },
+  );
+
   const fallbackTrackWidth = computed(() => {
     const safe = localSafe();
     const m = vodMetrics();
@@ -889,7 +1039,12 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
     s: Scope,
     label: Prop<string>,
     onClick: (a: readonly [number, number, number, number]) => void,
-    extra?: { a11yLabel?: Prop<string>; icon?: IconName },
+    extra?: {
+      a11yLabel?: Prop<string>;
+      icon?: IconName;
+      compact?: Accessor<boolean>;
+      maxTextWidth?: Accessor<number | undefined>;
+    },
   ) =>
     StageChipBtn(s, {
       label,
@@ -1182,7 +1337,7 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
                   bottom: 8,
                 };
               },
-              visual: PASS_THROUGH,
+              visual: fixed({ hit: HitMode.PassThroughSelf, transform: topSlideSlot.handle }),
             },
             // Header Row 1
             LimNode(
@@ -1238,7 +1393,18 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
                           flexShrink: 1,
                           minSize: { width: t.Dimension.length(0) },
                         }),
-                        visual: IGNORE_SUBTREE,
+                        visual:
+                          props.flightSlots?.titleClipRectSlot !== undefined
+                            ? fixed<VisualSpec>({
+                                hit: HitMode.IgnoreSubtree,
+                                shape: {
+                                  kind: 'SlotRRect',
+                                  rect: props.flightSlots.titleClipRectSlot,
+                                  radius: 0,
+                                },
+                                clip: ClipScope.ContentAndChildren,
+                              })
+                            : IGNORE_SUBTREE,
                       },
                       Text(s, {
                         text: () => props.stage().title,
@@ -1396,7 +1562,7 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
                   bottom: Math.max(m.baseBottom, safe.bottom),
                 };
               },
-              visual: PASS_THROUGH,
+              visual: fixed({ hit: HitMode.PassThroughSelf, transform: bottomSlideSlot.handle }),
             },
             // VOD bar (strictly NO prev/next in inline/fullscreen; only Next in desktop PiP when canNext)
             Show({
@@ -1579,8 +1745,12 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
             // Live bar
             Show({
               when: () => props.stage().live,
-              children: (ls) =>
-                Row(
+              children: (ls) => {
+                const narrowLive = computed(() => stageW() <= 480);
+                const chipMaxTextW = computed<number | undefined>(() =>
+                  narrowLive() ? 72 : undefined,
+                );
+                return Row(
                   ls,
                   { width: '100%', align: 'center', gap: 2, visual: PASS_THROUGH },
                   Row(
@@ -1597,14 +1767,18 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
                       () => (props.stage().paused ? '播放' : '暂停'),
                       act({ kind: 'playerAction', op: 'toggle' }),
                     ),
-                    btn(
-                      ls,
-                      fixed('refresh'),
-                      fixed('刷新直播流'),
-                      act({ kind: 'playerAction', op: 'retry' }),
-                    ),
                     Show({
-                      when: () => stageW() > 380,
+                      when: () => stageW() > 360,
+                      children: (rs) =>
+                        btn(
+                          rs,
+                          fixed('refresh'),
+                          fixed('刷新直播流'),
+                          act({ kind: 'playerAction', op: 'retry' }),
+                        ),
+                    }),
+                    Show({
+                      when: () => stageW() > 480,
                       children: (bs) =>
                         Row(
                           bs,
@@ -1658,12 +1832,16 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
                       shrink: 0,
                       visual: fixed(shiftVisual(props.flightSlots?.bottomEndShiftSlot)),
                     },
-                    btn(
-                      ls,
-                      () => (props.stage().muted ? 'muted' : 'volume'),
-                      () => (props.stage().muted ? '取消静音' : '静音'),
-                      act({ kind: 'playerAction', op: 'toggleMute' }),
-                    ),
+                    Show({
+                      when: () => stageW() > 480,
+                      children: (ms) =>
+                        btn(
+                          ms,
+                          () => (props.stage().muted ? 'muted' : 'volume'),
+                          () => (props.stage().muted ? '取消静音' : '静音'),
+                          act({ kind: 'playerAction', op: 'toggleMute' }),
+                        ),
+                    }),
                     Show({
                       when: () => stageW() > 720,
                       children: (sl) => volSlider(sl, 68),
@@ -1690,7 +1868,11 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
                               props.stage().liveLineIndex,
                             ),
                           (a) => openLiveMenu('line', a),
-                          { a11yLabel: fixed('切换直播线路') },
+                          {
+                            a11yLabel: fixed('切换直播线路'),
+                            compact: narrowLive,
+                            maxTextWidth: chipMaxTextW,
+                          },
                         ),
                     }),
                     Show({
@@ -1705,7 +1887,11 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
                               : formatQualityLabel(st.liveQuality, true);
                           },
                           (a) => openLiveMenu('quality', a),
-                          { a11yLabel: fixed('切换直播画质') },
+                          {
+                            a11yLabel: fixed('切换直播画质'),
+                            compact: narrowLive,
+                            maxTextWidth: chipMaxTextW,
+                          },
                         ),
                     }),
                     btn(
@@ -1715,7 +1901,8 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
                       act({ kind: 'playerAction', op: 'toggleFullscreen' }),
                     ),
                   ),
-                ),
+                );
+              },
             }),
           ),
       }),

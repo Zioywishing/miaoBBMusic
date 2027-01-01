@@ -179,6 +179,14 @@ export function computeDockedDrawerWidth(vw: number, p: PlayerDrawerProjection |
   return Math.min(safeVw, DRAWER_SPLIT_WIDTH);
 }
 
+function drawerSectionDepth(section: DrawerSectionId): number {
+  if (section === 'hub') return 0;
+  if (section === 'extension') return 2;
+  return 1;
+}
+
+const SUBVIEW_SLIDE_DP = 14;
+
 function isMediaSelectSection(section: DrawerSectionId): boolean {
   return (
     section === 'quality' ||
@@ -222,6 +230,38 @@ function DrawerPanelBody(
   const contentWidth = computed(() => Math.max(120, panelWidth() - DRAWER_PAD_X * 2));
   const scrollHeight = computed(() => Math.max(60, panelHeight() - 56));
   const sectionFade = createTabContentFade(scope, () => projection().section, reduced);
+  const sectionSlideSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const sectionSlideTween = createMatrixTweenController(scope, sectionSlideSlot.handle, {
+    pivot: [0, 0],
+    initial: OPEN_MATRIX,
+    curve: 'ease',
+    durationSecs: STANDARD_DURATION_SECS,
+  });
+  let prevSection = untrack(() => projection().section);
+
+  watch(
+    scope,
+    () => [projection().section, reduced()] as const,
+    ([nextSection, isReduced]) => {
+      if (nextSection === prevSection) return;
+      const forward = drawerSectionDepth(nextSection) >= drawerSectionDepth(prevSection);
+      prevSection = nextSection;
+      if (isReduced) {
+        sectionSlideTween.snap(OPEN_MATRIX, [0, 0]);
+        return;
+      }
+      const fromX = forward ? SUBVIEW_SLIDE_DP : -SUBVIEW_SLIDE_DP;
+      sectionSlideTween.start(OPEN_MATRIX, {
+        from: [1, 1, fromX, 0],
+        durationSecs: STANDARD_DURATION_SECS,
+        curve: 'ease',
+        pivot: [0, 0],
+        reducedMotion: false,
+      });
+    },
+    { equals: shallowArrayEqual },
+  );
+
   const showBack = computed(() => {
     const p = projection();
     return p.section !== 'hub' && (p.fromHub || p.section === 'extension');
@@ -342,6 +382,7 @@ function DrawerPanelBody(
           })),
           visual: () => ({
             hit: HitMode.PassThroughSelf,
+            transform: sectionSlideSlot.handle,
             ...(sectionFade.active() ? { layer: { opacity: sectionFade.handle } } : {}),
           }),
         },
@@ -542,6 +583,9 @@ export function PlayerDrawerHost(scope: Scope, props: PlayerDrawerHostProps): Li
     });
   });
 
+  const popoverChildrenMounted = signal(false);
+  const modalChildrenMounted = signal(false);
+
   const livePopover = Popover(scope, {
     open: () => mode() === 'livePopup',
     presentationKey: () => {
@@ -557,8 +601,10 @@ export function PlayerDrawerHost(scope: Scope, props: PlayerDrawerHostProps): Li
     radius: 12,
     zIndex,
     onDismiss: () => drawer.close(),
-    children: () =>
-      Show({
+    children: (popScope) => {
+      popoverChildrenMounted(true);
+      popScope.onCleanup(() => popoverChildrenMounted(false));
+      return Show({
         when: renderedProjection,
         children: (innerScope, proj) =>
           Column(
@@ -574,7 +620,8 @@ export function PlayerDrawerHost(scope: Scope, props: PlayerDrawerHostProps): Li
               compact: () => true,
             }),
           ),
-      }),
+      });
+    },
   });
 
   const dockedWidth = computed<number>(() =>
@@ -608,8 +655,10 @@ export function PlayerDrawerHost(scope: Scope, props: PlayerDrawerHostProps): Li
     showScrim: () => true,
     zIndex,
     onDismiss: () => drawer.close(),
-    children: () =>
-      Show({
+    children: (sheetScope) => {
+      modalChildrenMounted(true);
+      sheetScope.onCleanup(() => modalChildrenMounted(false));
+      return Show({
         when: renderedProjection,
         children: (innerScope, proj) =>
           DrawerPanelBody(innerScope, {
@@ -626,7 +675,8 @@ export function PlayerDrawerHost(scope: Scope, props: PlayerDrawerHostProps): Li
             roundedTop: modalVariant() === 'bottom-sheet',
             leftBorder: modalVariant() === 'side-sheet',
           }),
-      }),
+      });
+    },
   });
 
   // 160ms slide-in/out + fade transition for docked (`embedded` / `split`) drawer containers.
@@ -654,6 +704,24 @@ export function PlayerDrawerHost(scope: Scope, props: PlayerDrawerHostProps): Li
   const dockedClosing = signal(false);
   const frozenDockedGeom = signal<FrozenDockedGeometry>(initialDockedGeom);
 
+  const maybeSettleExit = (): void => {
+    if (scope.disposed || scope.closing) return;
+    if (untrack(mode) !== 'closed') return;
+    if (
+      untrack(dockedMounted) ||
+      untrack(modalChildrenMounted) ||
+      untrack(popoverChildrenMounted)
+    ) {
+      return;
+    }
+    if (untrack(lastRenderedProjection) !== null || untrack(drawer.isExitFrozen)) {
+      batch(() => {
+        lastRenderedProjection(null);
+        drawer.settleExit();
+      });
+    }
+  };
+
   const handleDockedOpenSettled = (): void => {
     if (scope.disposed || scope.closing) return;
     if (dockedPhase === 'opening') dockedPhase = 'open';
@@ -666,6 +734,7 @@ export function PlayerDrawerHost(scope: Scope, props: PlayerDrawerHostProps): Li
       dockedClosing(false);
       dockedMounted(false);
     });
+    maybeSettleExit();
   };
 
   const syncDockedTransition = (curMode: DrawerLayoutMode, isReduced: boolean): void => {
@@ -781,6 +850,16 @@ export function PlayerDrawerHost(scope: Scope, props: PlayerDrawerHostProps): Li
     () => [mode(), reduced()] as const,
     ([curMode, isReduced]) => {
       syncDockedTransition(curMode, isReduced);
+      maybeSettleExit();
+    },
+    { equals: shallowArrayEqual },
+  );
+
+  watch(
+    scope,
+    () => [mode(), dockedMounted(), modalChildrenMounted(), popoverChildrenMounted()] as const,
+    () => {
+      maybeSettleExit();
     },
     { equals: shallowArrayEqual },
   );

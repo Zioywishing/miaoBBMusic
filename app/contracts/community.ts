@@ -33,6 +33,7 @@ export type DynamicAttachmentProjection =
       readonly coverAsset: string;
       readonly durationMs: number;
       readonly playCount: number;
+      readonly danmakuCount?: number | undefined;
       readonly authorName: string;
       readonly authorId: string;
     }

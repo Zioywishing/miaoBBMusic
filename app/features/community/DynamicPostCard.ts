@@ -37,6 +37,7 @@ import type {
   DynamicAttachmentProjection,
   DynamicOrigProjection,
   DynamicPostProjection,
+  EmoteItemProjection,
 } from '../../contracts/community';
 import { observeNodeLayout } from '../../native/layoutMeasure';
 import type { MediaCoverDecorSpec } from '../../native/mediaImage';
@@ -159,17 +160,27 @@ function attachmentTitle(att: DynamicAttachmentProjection): string {
   );
 }
 
+function filterImageEmotes(emotes: readonly EmoteItemProjection[]): readonly EmoteItemProjection[] {
+  return emotes.filter((e) => e.isText !== true && e.assetKey.trim().length > 0);
+}
+
 function attachmentMeta(att: DynamicAttachmentProjection): string {
   switch (att.kind) {
     case 'video': {
       const parts: string[] = [];
-      if (att.authorName.trim().length > 0) parts.push(att.authorName.trim());
+      if (att.durationMs > 0) {
+        parts.push(formatDurationMs(att.durationMs));
+      }
       const plays = formatPlayCount(att.playCount, {
         withUnit: true,
         trimZero: true,
         emptyOnZero: true,
       });
       if (plays.length > 0) parts.push(plays);
+      const danmaku = att.danmakuCount ?? 0;
+      if (Number.isFinite(danmaku) && danmaku > 0) {
+        parts.push(`${formatCount(danmaku, { trimZero: true })}弹幕`);
+      }
       return parts.join(' · ');
     }
     case 'live': {
@@ -259,12 +270,7 @@ export function DynamicAttachmentCard(scope: Scope, props: DynamicAttachmentCard
   const coverDecor = computed<MediaCoverDecorSpec | null>(() => {
     const att = props.attachment();
     if (att.kind !== 'video') return null;
-    const dur = att.durationMs > 0 ? formatDurationMs(att.durationMs) : '';
     return {
-      ...(dur.length > 0 ? { rightText: dur } : {}),
-      badgeInset: 5,
-      badgeRadius: 6,
-      badgeFontSize: 11,
       borderColor: coverBorderColor(),
     };
   });
@@ -403,22 +409,6 @@ export function DynamicAttachmentCard(scope: Scope, props: DynamicAttachmentCard
             mediaKey,
             mediaTitle,
             coverDecor,
-          }),
-      }),
-      Show({
-        when: () => {
-          const att = props.attachment();
-          if (att.kind === 'video' && att.durationMs > 0) {
-            return formatDurationMs(att.durationMs);
-          }
-          return null;
-        },
-        children: (durScope, label) =>
-          CoverOverlayBadge(durScope, {
-            text: label,
-            tone: fixed('dark'),
-            fontSize: fixed(11),
-            position: { right: 5, bottom: 5 },
           }),
       }),
       Show({
@@ -699,7 +689,7 @@ export function DynamicOrigCard(scope: Scope, props: DynamicOrigCardProps): LimC
             children: (txtScope) =>
               RichText(txtScope, {
                 text: () => props.orig().text,
-                emotes: () => props.orig().emotes,
+                emotes: () => filterImageEmotes(props.orig().emotes),
                 mentions: () => props.orig().mentions,
                 fontSize: fixed(13.8),
                 lineHeight: fixed(13.8 * 1.6),
@@ -1151,7 +1141,7 @@ export function DynamicPostCard(scope: Scope, props: DynamicPostCardProps): LimC
             },
             RichText(richScope, {
               text: () => props.post().text,
-              emotes: () => props.post().emotes,
+              emotes: () => filterImageEmotes(props.post().emotes),
               mentions: () => props.post().mentions,
               fontSize: fixed(14.4),
               lineHeight: fixed(14.4 * 1.62),

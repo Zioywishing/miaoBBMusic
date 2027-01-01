@@ -7,13 +7,20 @@ import {
   type LimChild,
   type Scope,
 } from '@lim/signals-runtime';
-import { HitMode, taffy, type DrawOp, type TaffyStyle, type VisualSpec } from '@lim/ui-core';
+import {
+  HitMode,
+  taffy,
+  type Color4f,
+  type DrawOp,
+  type TaffyStyle,
+  type VisualSpec,
+} from '@lim/ui-core';
 import { A11yRole, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
 import type { MediaCoverDecorSpec } from '../native/mediaImage';
 import { createTactileScale } from '../native/motion';
 import { SCALE } from '../theme/motion';
 import { RADIUS, TYPOGRAPHY, color4f, type ThemePalette } from '../theme/tokens';
-import { Column, type MaybeProp } from './Flex';
+import { Column, resolveMaybeProp, type MaybeProp } from './Flex';
 import { Image } from './Image';
 import { Text } from './Text';
 
@@ -27,6 +34,7 @@ export interface CoverCardProps {
   readonly mediaTitle?: Accessor<string | undefined> | undefined;
   readonly mediaInstanceKey?: Accessor<string | undefined> | undefined;
   readonly progress?: Accessor<number | null> | undefined;
+  readonly progressTrackColor?: MaybeProp<Color4f | undefined> | undefined;
   readonly palette: Accessor<ThemePalette>;
   readonly interactions: InteractionRegistry;
   readonly reduced: Accessor<boolean>;
@@ -36,7 +44,7 @@ export interface CoverCardProps {
 
 const DEFAULT_ASPECT_RATIO = 16 / 9;
 const TITLE_BLOCK_HEIGHT = 54;
-const PROGRESS_TRACK_ALPHA = 110 / 255;
+const DEFAULT_PROGRESS_TRACK_COLOR = color4f('#ffffff', 0.34);
 
 export function CoverCard(scope: Scope, props: CoverCardProps): LimChild {
   const t = taffy();
@@ -63,6 +71,9 @@ export function CoverCard(scope: Scope, props: CoverCardProps): LimChild {
     if (ratio === null || ratio === undefined || !Number.isFinite(ratio)) return null;
     return Math.max(0, Math.min(1, ratio));
   });
+  const resolvedProgressTrackColor = computed<Color4f>(
+    () => resolveMaybeProp(props.progressTrackColor) ?? DEFAULT_PROGRESS_TRACK_COLOR,
+  );
   const coverDecor = computed<MediaCoverDecorSpec>(() => {
     const p = props.palette();
     const borderColor = p.dark ? color4f('#ffffff', 20 / 255) : color4f('#0f172a', 20 / 255);
@@ -72,6 +83,7 @@ export function CoverCard(scope: Scope, props: CoverCardProps): LimChild {
         ? {
             progress: prog,
             progressColor: color4f('#ffffff'),
+            progressTrackColor: resolvedProgressTrackColor(),
             progressHeight: 2,
             progressInsetX: 10,
             progressBottom: 4,
@@ -178,7 +190,7 @@ export function CoverCard(scope: Scope, props: CoverCardProps): LimChild {
                     radius: 1,
                   },
                   paint: {
-                    color: color4f('#ffffff', PROGRESS_TRACK_ALPHA),
+                    color: resolvedProgressTrackColor(),
                     antiAlias: true,
                   },
                 });

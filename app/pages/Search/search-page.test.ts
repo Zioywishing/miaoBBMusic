@@ -914,7 +914,8 @@ describe('SearchStore, TS formatting & layout math', () => {
     expect(store.filtersOpen()).toBe(false);
     expect(intents).toEqual([]);
 
-    // Switching tab resets manual filter override -> auto-expands when new tab has routeFilterOpen / active filters
+    // Switching tab resets manual filter override -> stays collapsed when routeFilterOpen is false
+    // even if active filters exist (C1-05: matches 0.4.0 src/search_ui.rs `view.open`)
     store.sync(
       makeProjection({
         query: '初音',
@@ -927,9 +928,24 @@ describe('SearchStore, TS formatting & layout math', () => {
         users: makeUsers(2),
       }),
     );
-    expect(store.filtersOpen()).toBe(true);
+    expect(store.filtersOpen()).toBe(false);
     expect(store.emptyText()).toBe('当前筛选条件下没有找到相关 UP 主');
     expect(store.statusText()).toBe('2 位 UP 主');
+
+    // Explicit routeFilterOpen: true expands filter panel when manual override is unset
+    store.sync(
+      makeProjection({
+        query: '初音',
+        draft: '初音',
+        activeTab: 'video',
+        routeFilterOpen: true,
+        hasActiveFilters: false,
+        filterRows: makeVideoFilters('totalrank', 0),
+        total: 2,
+        videos: makeVideos(2),
+      }),
+    );
+    expect(store.filtersOpen()).toBe(true);
 
     // Single-source draft authority: editing locally is NEVER overwritten by redraws with unchanged query
     store.focus();
@@ -2088,21 +2104,39 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
     flushAll();
     expect(h.collectTexts()).toContain('搜索中…');
 
-    // Empty state with active filters shows "重置筛选条件" button
+    // Empty state with active filters (e.g. `{query: "现场", duration: 2}`) keeps filtersOpen === false,
+    // shows "筛选" toggle (NOT auto-expanded "收起"), renders lightweight 224dp band with
+    // "重置筛选条件" pill button, and has NO heavy 56dp circular magnifying-glass medallion.
     store.sync(
       makeProjection({
-        query: '冷门无结果词',
-        draft: '冷门无结果词',
+        query: '现场',
+        draft: '现场',
         activeTab: 'video',
+        routeFilterOpen: false,
         loading: false,
         hasMore: false,
         hasActiveFilters: true,
-        filterRows: makeVideoFilters('click', 2),
+        filterRows: makeVideoFilters('totalrank', 2),
         videos: [],
       }),
     );
     flushAll();
+    expect(store.filtersOpen()).toBe(false);
+    expect(h.collectTexts()).toContain('筛选');
+    expect(h.collectTexts()).not.toContain('收起');
     expect(h.collectTexts()).toContain('没有找到相关视频');
+    const hasHeavyCircularMedallion = h.walkSubtree(h.root).some((n) => {
+      const st = h.mock.getNodeStyle(n);
+      const vis = h.mock.getNodeVisual(n);
+      return (
+        dimLength(st?.size?.width) === 56 &&
+        dimLength(st?.size?.height) === 56 &&
+        vis?.shape?.kind === 'RRect' &&
+        'radius' in vis.shape &&
+        vis.shape.radius === 28
+      );
+    });
+    expect(hasHeavyCircularMedallion).toBe(false);
     const emptyResetBtn = h.findA11yNodes((s) => s.label === '重置筛选条件')[0]!;
     expect(h.interactions.dispatchClick([emptyResetBtn])).toBe(true);
     expect(h.intents).toContainEqual({ kind: 'searchAction', op: 'resetFilters' });
@@ -3154,6 +3188,149 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     expect(unbindCalls).toBe(1);
     expect(activeFlights.size).toBe(0);
     expect(h.collectTexts()).not.toContain('离开关键词');
+
+    activeApp.unmount();
+    activeApp = null;
+    h.assertZeroLeaks();
+  });
+
+  test('C2-04: SearchTransitionOverlay anchors returning query text to destRect and binds searchTextShift smoothly for both results and idle returns', () => {
+    const h = setupHarness(390, 844);
+    activeHarness = h;
+
+    const activeFlights = new Map<number, SearchGlassFlightSlots>();
+    let nextFlightId = 1;
+
+    g.__lim_glass_motion = {
+      bindLens: () => ({ id: 999 }),
+      updateLens: () => true,
+      unbindLens: () => true,
+      bindSearchFlight(slots) {
+        const id = nextFlightId++;
+        activeFlights.set(id, slots);
+        return { id };
+      },
+      updateSearchFlight: () => true,
+      unbindSearchFlight(id) {
+        return activeFlights.delete(id);
+      },
+    };
+
+    const chromeStore = createChromeStore({
+      width: 390,
+      height: 844,
+      dpr: 2,
+      safeTop: 44,
+      safeRight: 0,
+      safeBottom: 16,
+      safeLeft: 0,
+      dark: false,
+      reduced: false,
+      gpu: true,
+      glassMode: 'liquid',
+      route: 'home',
+      fromRoute: 'search',
+      fullscreen: false,
+      unread: 0,
+      pageScrollable: true,
+      mini: null,
+      returningSearch: {
+        active: true,
+        rect: [314, 748, 60, 60],
+        leavingRect: [16, 200, 294, 52],
+        light: false,
+        query: '离开关键词',
+      },
+      nowMs: 16,
+    });
+
+    let navHandle!: ReturnType<typeof NavigationBar>;
+    activeApp = mountLimApp(
+      (scope) => {
+        navHandle = NavigationBar(scope, {
+          store: chromeStore,
+          interactions: h.interactions,
+        });
+        const overlay = SearchTransitionOverlay(scope, {
+          store: chromeStore,
+          navSearchHideSlot: navHandle.searchShiftSlot,
+          interactions: h.interactions,
+        });
+        return [navHandle.node, overlay.node];
+      },
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    const slots = activeFlights.get(1)!;
+    const findQueryContainer = (query: string): NodeHandle => {
+      const textNode = h.findA11yNodes(
+        (spec) => spec.role === A11yRole.Label && spec.label === query,
+      )[0];
+      expect(textNode).toBeDefined();
+      let cur = h.mock.core.engine.parent(textNode!);
+      while (cur !== null && h.mock.getNodeVisual(cur)?.transform !== slots.searchTextShift) {
+        cur = h.mock.core.engine.parent(cur);
+      }
+      expect(cur).not.toBeNull();
+      return cur!;
+    };
+
+    // 1) Returning with leavingRect present: container MUST still anchor at destRect (not leavingRect)
+    //    so `searchTextShift = translate(flight.current - dest)` never double-offsets off-screen.
+    const idleQueryBox = findQueryContainer('离开关键词');
+    const idleStyle = h.mock.getNodeStyle(idleQueryBox);
+    const idleVisual = h.mock.getNodeVisual(idleQueryBox);
+    expect(lpLength(idleStyle?.inset?.left)).toBe(314 + 44);
+    expect(lpLength(idleStyle?.inset?.top)).toBe(748);
+    expect(dimLength(idleStyle?.size?.height)).toBe(60);
+    expect(idleVisual?.transform).toBe(slots.searchTextShift);
+    expect(idleVisual?.layer?.opacity).toBe(slots.searchBodyAlpha);
+
+    // 2) Returning from Search results (leavingRect === null, compact dest height 44):
+    //    keeps exact destRect vertical center and tracks live searchTextShift updates.
+    chromeStore.sync({
+      width: 390,
+      height: 844,
+      dpr: 2,
+      safeTop: 44,
+      safeRight: 0,
+      safeBottom: 16,
+      safeLeft: 0,
+      dark: false,
+      reduced: false,
+      gpu: true,
+      glassMode: 'liquid',
+      route: 'home',
+      fromRoute: 'search',
+      fullscreen: false,
+      unread: 0,
+      pageScrollable: true,
+      mini: null,
+      returningSearch: {
+        active: true,
+        rect: [24, 160, 44, 44],
+        leavingRect: null,
+        light: true,
+        query: '现场',
+      },
+      nowMs: 32,
+    });
+    flushAll();
+
+    const resultsQueryBox = findQueryContainer('现场');
+    const resultsStyle = h.mock.getNodeStyle(resultsQueryBox);
+    const resultsVisual = h.mock.getNodeVisual(resultsQueryBox);
+    expect(lpLength(resultsStyle?.inset?.left)).toBe(24 + 44);
+    expect(lpLength(resultsStyle?.inset?.top)).toBe(160);
+    expect(dimLength(resultsStyle?.size?.height)).toBe(44);
+    expect(resultsVisual?.transform).toBe(slots.searchTextShift);
+
+    const midFlight: Matrix3 = [1, 0, -180, 0, 1, -420, 0, 0, 1];
+    h.mock.core.engine.setSlot(slots.searchTextShift, midFlight);
+    expect(h.mock.core.engine.getSlot(resultsVisual!.transform as SlotHandle<'matrix'>)).toEqual(
+      midFlight,
+    );
 
     activeApp.unmount();
     activeApp = null;

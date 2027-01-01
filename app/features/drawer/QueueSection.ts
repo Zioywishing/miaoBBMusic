@@ -70,62 +70,100 @@ interface AutoRevealOptions {
 
 /**
  * Reveals the active queue/episode/part/chapter row on mount, list switch, or active index
- * change ONLY when the row is partially or fully outside the visible viewport, while preserving
- * reading position during user drag, search filtering, or reorder mode.
+ * change ONLY after the native scroll controller reports real laid-out bounds (`viewport[1] > 0`
+ * and `content[1] > 0`) and ONLY when the row is partially or fully outside the visible viewport,
+ * while never hijacking user scroll/drag, search filtering, or reorder mode.
  */
 function createAutoRevealController(
   listScope: Scope,
   opts: AutoRevealOptions,
 ): (ctrl: VirtualListController) => void {
   let ctrl: VirtualListController | null = null;
-  let lastKey = '';
+  let unsubscribeScroll: (() => void) | null = null;
+  let lastRevealedKey = '';
+  let userInteracted = false;
 
-  const tryReveal = (forceMount = false): void => {
+  const currentRevealKey = (): string =>
+    `${untrack(opts.listKey)}|${untrack(opts.itemCount)}|${untrack(opts.activeIndex)}`;
+
+  const tryReveal = (): void => {
     if (ctrl === null) return;
     if (untrack(opts.suppressed)) return;
     const native = ctrl.nativeController();
-    if (native?.state().dragging === true) return;
+    const snap = native?.state();
+    if (snap?.dragging === true || userInteracted) return;
+
+    // Wait for real laid-out scroll bounds before firing reveal or marking `lastRevealedKey`.
+    const vpH = snap?.viewport[1] ?? 0;
+    const contentH = snap?.content[1] ?? 0;
+    if (vpH <= 0 || contentH <= 0) return;
 
     const count = untrack(opts.itemCount);
     const idx = untrack(opts.activeIndex);
     if (count <= 0 || idx < 0 || idx >= count) return;
 
-    const key = `${untrack(opts.listKey)}|${count}|${idx}`;
-    if (!forceMount && key === lastKey) return;
+    const key = currentRevealKey();
+    if (key === lastRevealedKey) return;
 
     const stride = opts.itemHeight + opts.gap;
     const rowTop = idx * stride;
     const rowBottom = rowTop + opts.itemHeight;
-    const totalHeight = count * opts.itemHeight + Math.max(0, count - 1) * opts.gap;
-    const nativeVpH = native?.state().viewport[1] ?? 0;
-    const vpH = nativeVpH > 0 ? nativeVpH : untrack(opts.viewportHeight);
-    const maxScroll = Math.max(0, totalHeight - vpH);
-    lastKey = key;
+    const totalHeight = Math.max(
+      contentH,
+      count * opts.itemHeight + Math.max(0, count - 1) * opts.gap,
+    );
+    const maxScroll =
+      snap && snap.maxOffset[1] > 0 ? snap.maxOffset[1] : Math.max(0, totalHeight - vpH);
+    lastRevealedKey = key;
     if (maxScroll <= 0) return;
 
-    const scrollY = untrack(ctrl.offsetY);
+    const scrollY = snap ? snap.offset[1] : untrack(ctrl.offsetY);
     if (rowTop >= scrollY && rowBottom <= scrollY + vpH) return;
 
     const targetY = Math.max(0, Math.min(maxScroll, rowTop - (vpH - opts.itemHeight) * 0.38));
     ctrl.scrollToOffset(targetY, !untrack(opts.reduced));
   };
 
+  const cleanupSub = (): void => {
+    unsubscribeScroll?.();
+    unsubscribeScroll = null;
+  };
+
   listScope.onCleanup(() => {
+    cleanupSub();
     ctrl = null;
-    lastKey = '';
+    lastRevealedKey = '';
+    userInteracted = false;
   });
 
   watch(
     listScope,
     () => [opts.listKey(), opts.itemCount(), opts.activeIndex()] as const,
-    () => tryReveal(false),
+    () => {
+      userInteracted = false;
+      tryReveal();
+    },
     { equals: shallowArrayEqual },
   );
 
   return (nextCtrl) => {
+    cleanupSub();
     ctrl = nextCtrl;
-    lastKey = '';
-    tryReveal(true);
+    lastRevealedKey = '';
+    userInteracted = false;
+    const native = nextCtrl.nativeController();
+    if (native !== null) {
+      unsubscribeScroll = native.subscribe((ev) => {
+        if (ev.reason === 'drag' || ev.reason === 'wheel') {
+          userInteracted = true;
+          return;
+        }
+        if ((ev.reason === 'bounds' || ev.reason === 'restore') && ev.viewport[1] > 0) {
+          tryReveal();
+        }
+      }, 0);
+    }
+    tryReveal();
   };
 }
 

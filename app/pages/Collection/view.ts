@@ -429,16 +429,9 @@ function EpisodeRow(
   const coverBorderColor = computed(() =>
     props.palette().dark ? color4f('#ffffff', 20 / 255) : color4f('#0f172a', 20 / 255),
   );
-  const coverDecor = computed<MediaCoverDecorSpec>(() => {
-    const rightText = formatEpisodeDuration(props.episode().durationMs);
-    return {
-      ...(rightText.length > 0 ? { rightText } : {}),
-      badgeInset: 4,
-      badgeRadius: 4,
-      badgeFontSize: 10,
-      borderColor: coverBorderColor(),
-    };
-  });
+  const coverDecor = computed<MediaCoverDecorSpec>(() => ({
+    borderColor: coverBorderColor(),
+  }));
 
   const wrapperVisual = (): VisualSpec =>
     buildGroupedCardSliceVisual(

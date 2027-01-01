@@ -123,6 +123,12 @@ pub(crate) struct MediaImageStore {
     next_asset_id: u64,
     bindings: HashMap<u32, MediaImageBinding>,
     next_binding_id: u32,
+    ready_assets: HashSet<String>,
+    failed_assets: HashSet<String>,
+    watched_status_keys: HashSet<String>,
+    status_revision: u64,
+    status_invalidation: bool,
+    last_failure_stamp: u64,
 }
 
 impl MediaImageStore {
@@ -278,6 +284,101 @@ impl MediaImageStore {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn clear_bindings(&mut self) {
         self.bindings.clear();
+        self.watched_status_keys.clear();
+    }
+
+    #[must_use]
+    pub(crate) fn status_revision(&self) -> u64 {
+        self.status_revision
+    }
+
+    #[must_use]
+    pub(crate) fn take_status_invalidation(&mut self) -> bool {
+        std::mem::take(&mut self.status_invalidation)
+    }
+
+    pub(crate) fn mark_ready(&mut self, asset_key: &str) {
+        let key = asset_key.trim();
+        if key.is_empty() {
+            return;
+        }
+        let was_watched = self.watched_status_keys.remove(key);
+        let removed_failed = self.failed_assets.remove(key);
+        let inserted_ready = self.ready_assets.insert(key.to_owned());
+        if inserted_ready || removed_failed {
+            self.status_revision = self.status_revision.saturating_add(1);
+            if was_watched {
+                self.status_invalidation = true;
+            }
+        }
+    }
+
+    pub(crate) fn mark_failed(&mut self, asset_key: &str) {
+        let key = asset_key.trim();
+        if key.is_empty() {
+            return;
+        }
+        let was_watched = self.watched_status_keys.remove(key);
+        let removed_ready = self.ready_assets.remove(key);
+        let inserted_failed = self.failed_assets.insert(key.to_owned());
+        if inserted_failed || removed_ready {
+            self.status_revision = self.status_revision.saturating_add(1);
+            if was_watched {
+                self.status_invalidation = true;
+            }
+        }
+    }
+
+    pub(crate) fn asset_status(&mut self, asset_key: &str) -> &'static str {
+        let key = asset_key.trim();
+        if key.is_empty() {
+            return "failed";
+        }
+        if self.ready_assets.contains(key) {
+            return "ready";
+        }
+        if self.failed_assets.contains(key) {
+            return "failed";
+        }
+        if !self.key_to_url.contains_key(key) {
+            return "failed";
+        }
+        self.watched_status_keys.insert(key.to_owned());
+        "pending"
+    }
+
+    fn sync_watched_statuses(&mut self, images: &mut Images) -> bool {
+        if self.watched_status_keys.is_empty() {
+            return false;
+        }
+        let keys: Vec<String> = self.watched_status_keys.iter().cloned().collect();
+        let mut changed = false;
+        for key in keys {
+            if self.ready_assets.contains(&key) {
+                self.watched_status_keys.remove(&key);
+                continue;
+            }
+            if self.failed_assets.contains(&key) {
+                self.watched_status_keys.remove(&key);
+                continue;
+            }
+            let Some(url) = self.key_to_url.get(&key).cloned() else {
+                self.mark_failed(&key);
+                changed = true;
+                continue;
+            };
+            if images
+                .request_for_role(&url, ImageRole::Emote, ImageTier::Small)
+                .is_some()
+            {
+                self.mark_ready(&key);
+                changed = true;
+            } else if is_image_failed(images, &url) {
+                self.mark_failed(&key);
+                changed = true;
+            }
+        }
+        changed
     }
 
     #[cfg(test)]
@@ -292,6 +393,9 @@ impl MediaImageStore {
         stage: ImageStage,
     ) {
         let asset_key = self.register_asset(url);
+        if stage.has_visual() {
+            self.mark_ready(&asset_key);
+        }
         let id = self.next_binding_id;
         self.next_binding_id = self.next_binding_id.wrapping_add(1).max(1);
         self.bindings.insert(
@@ -365,8 +469,15 @@ impl MediaImageStore {
         reduced: bool,
     ) -> Result<bool> {
         let _scope = lim_ui_core::profile::scope("MediaImages");
+        let failure_stamp = images.failure_stamp();
+        if failure_stamp < self.last_failure_stamp {
+            self.failed_assets.clear();
+        }
+        self.last_failure_stamp = failure_stamp;
+        let watched_changed = self.sync_watched_statuses(images);
+
         if w <= 0.0 || h <= 0.0 || !w.is_finite() || !h.is_finite() {
-            return Ok(false);
+            return Ok(watched_changed);
         }
         if self.bindings.values().all(|b| {
             b.asset_key.is_empty()
@@ -374,7 +485,7 @@ impl MediaImageStore {
                     && b.effective_loaded_tier()
                         .is_some_and(|loaded| loaded >= max_tier_for_role(b.role)))
         }) {
-            return Ok(false);
+            return Ok(watched_changed);
         }
 
         // Synchronize Taffy layouts and spatial matrices before reading node sizes.
@@ -401,7 +512,7 @@ impl MediaImageStore {
             candidates.push((id, binding.node, bw, bh));
         }
         if candidates.is_empty() {
-            return Ok(false);
+            return Ok(watched_changed);
         }
         candidates.sort_unstable_by_key(|&(id, _, _, _)| id);
 
@@ -426,6 +537,7 @@ impl MediaImageStore {
 
         let mut ready = Vec::new();
         let mut awaiting_ids = Vec::new();
+        let mut failed_keys: Vec<String> = Vec::new();
         let mut evaluated: Vec<(u32, f32, f32)> = Vec::new();
         for (id, bw, bh) in onscreen.into_iter().chain(preload) {
             evaluated.push((id, bw, bh));
@@ -435,6 +547,9 @@ impl MediaImageStore {
             let Some(url) = self.resolve_asset(&binding.asset_key) else {
                 if !binding.stage.has_visual() {
                     awaiting_ids.push(id);
+                    if !binding.asset_key.is_empty() {
+                        failed_keys.push(binding.asset_key.clone());
+                    }
                 }
                 continue;
             };
@@ -461,6 +576,9 @@ impl MediaImageStore {
                 }
             } else if !binding.stage.has_visual() {
                 awaiting_ids.push(id);
+                if !binding.role.policy().is_qr && is_image_failed(images, url) {
+                    failed_keys.push(binding.asset_key.clone());
+                }
             }
         }
 
@@ -477,7 +595,12 @@ impl MediaImageStore {
             }
         }
 
-        let changed = !ready.is_empty();
+        for key in failed_keys {
+            self.mark_failed(&key);
+        }
+
+        let changed = watched_changed || !ready.is_empty();
+        let mut newly_ready_keys: Vec<String> = Vec::new();
         for (id, required_tier, upgrading_full, resolved) in ready {
             let Some(binding) = self.bindings.get_mut(&id) else {
                 continue;
@@ -496,6 +619,7 @@ impl MediaImageStore {
                 if resolved.tier >= required_tier {
                     binding.awaiting = false;
                 }
+                newly_ready_keys.push(binding.asset_key.clone());
             } else {
                 binding.stage = resolved.stage;
                 if resolved.stage.is_full() {
@@ -503,6 +627,7 @@ impl MediaImageStore {
                     if resolved.tier >= required_tier {
                         binding.awaiting = false;
                     }
+                    newly_ready_keys.push(binding.asset_key.clone());
                 }
                 binding.fade.reveal(
                     engine,
@@ -513,6 +638,9 @@ impl MediaImageStore {
                     reduced,
                 )?;
             }
+        }
+        for key in newly_ready_keys {
+            self.mark_ready(&key);
         }
         Ok(changed)
     }
@@ -1140,8 +1268,21 @@ impl MediaImageStore {
                 self.url_to_key.remove(&url);
             }
             self.asset_touch.remove(&candidate);
+            self.ready_assets.remove(&candidate);
+            self.failed_assets.remove(&candidate);
+            self.watched_status_keys.remove(&candidate);
         }
     }
+}
+
+fn is_image_failed(images: &Images, url: &str) -> bool {
+    #[cfg(test)]
+    {
+        if images.failed(url) {
+            return true;
+        }
+    }
+    !images.pending() || images.original_failed(url)
 }
 
 fn build_reactive_picture(
@@ -1441,6 +1582,14 @@ fn parse_cover_decor(val: &Value<'_>) -> Result<Option<CoverDecorSpec>, String> 
             && let Some(c) = parse_js_color(&v)
         {
             spec.progress_color = c;
+            break;
+        }
+    }
+    for key in ["progressTrackColor", "progressTrack"] {
+        if let Ok(v) = obj.get::<_, Value<'_>>(key)
+            && let Some(c) = parse_js_color(&v)
+        {
+            spec.progress_track = Some(c);
             break;
         }
     }
@@ -1810,7 +1959,7 @@ pub(crate) fn install<'js>(
 
     // unbind(id) -> boolean
     {
-        let st = store;
+        let st = Rc::clone(&store);
         ns.set(
             "unbind",
             Function::new(
@@ -1823,6 +1972,43 @@ pub(crate) fn install<'js>(
                     Ok(guard.bindings.remove(&id).is_some())
                 },
             )?,
+        )?;
+    }
+
+    // status(assetKey) -> "pending" | "ready" | "failed"
+    {
+        let st = Rc::clone(&store);
+        ns.set(
+            "status",
+            Function::new(
+                ctx.clone(),
+                move |asset_key_val: Opt<Value<'js>>| -> rquickjs::Result<&'static str> {
+                    let Some(key) = asset_key_val
+                        .0
+                        .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
+                    else {
+                        return Ok("failed");
+                    };
+                    let Ok(mut guard) = st.try_borrow_mut() else {
+                        return Ok("pending");
+                    };
+                    Ok(guard.asset_status(&key))
+                },
+            )?,
+        )?;
+    }
+
+    // statusRevision() -> number
+    {
+        let st = store;
+        ns.set(
+            "statusRevision",
+            Function::new(ctx.clone(), move || -> rquickjs::Result<f64> {
+                let Ok(guard) = st.try_borrow() else {
+                    return Ok(0.0);
+                };
+                Ok(guard.status_revision() as f64)
+            })?,
         )?;
     }
 

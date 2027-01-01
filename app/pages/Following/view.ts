@@ -85,7 +85,53 @@ export const FOLLOWING_MOBILE_BREAKPOINT = 600;
 const EMPTY_VIDEOS: readonly FeedCardProjection[] = Object.freeze([]);
 const EMPTY_DYNAMICS: readonly DynamicPostProjection[] = Object.freeze([]);
 const DYNAMIC_SKELETON_KEYS: readonly number[] = Object.freeze([0, 1, 2]);
-const FOLLOWING_TAB_ITEMS: readonly TabItem<FollowingFeedType>[] = FOLLOWING_FEED_TABS;
+const FOLLOWING_TAB_UNDERLINE_WIDTH: Readonly<Record<FollowingFeedType, number>> = Object.freeze({
+  video: 24,
+  all: 52,
+  draw: 24,
+});
+
+export type FollowingTabItem = TabItem<FollowingFeedType> & {
+  readonly underlineWidth?: number | undefined;
+};
+
+export const FOLLOWING_TABS: readonly FollowingTabItem[] = Object.freeze(
+  FOLLOWING_FEED_TABS.map((tab) => ({
+    ...tab,
+    underlineWidth: FOLLOWING_TAB_UNDERLINE_WIDTH[tab.id],
+  })),
+);
+
+function FollowingEmptyState(
+  scope: Scope,
+  props: {
+    readonly message: string;
+    readonly width: Accessor<number>;
+    readonly palette: Accessor<ThemePalette>;
+  },
+): LimChild {
+  return Column(
+    scope,
+    {
+      width: props.width,
+      align: 'center',
+      justify: 'center',
+      shrink: 0,
+      style: fixed<TaffyStyle>({
+        minSize: { height: taffy().Dimension.length(224) },
+      }),
+      visual: fixed({ hit: HitMode.IgnoreSubtree }),
+    },
+    Text(scope, {
+      text: fixed(props.message),
+      fontSize: fixed(TYPOGRAPHY.label),
+      fontWeight: fixed(400),
+      color: () => color4f(props.palette().muted),
+      align: fixed('center'),
+      maxLines: fixed(2),
+    }),
+  );
+}
 
 export type FollowingPageAddress = PageInput & {
   readonly viewportHeight: number;
@@ -770,17 +816,10 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
           Show({
             when: () => initialFailure() === null && props.store.mode() === 'empty',
             children: (emptyScope) =>
-              EmptyState(emptyScope, {
-                icon: fixed('following'),
-                title: fixed('关注列表暂时没有新的视频投稿'),
-                actionLabel: fixed('刷新'),
-                onAction: () => props.store.refresh(),
-                secondaryActionLabel: () =>
-                  props.store.hostMid().length > 0 ? '查看全部关注' : undefined,
-                onSecondaryAction: () => props.store.selectCreator(''),
+              FollowingEmptyState(emptyScope, {
+                message: '关注列表暂时没有新的视频投稿',
+                width: contentWidth,
                 palette,
-                interactions: props.interactions,
-                reduced: props.reduced,
               }),
           }),
           Show({
@@ -901,17 +940,10 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
           Show({
             when: () => initialFailure() === null && props.store.mode() === 'empty',
             children: (emptyScope) =>
-              EmptyState(emptyScope, {
-                icon: fixed('following'),
-                title: fixed('关注动态暂时为空'),
-                actionLabel: fixed('刷新'),
-                onAction: () => props.store.refresh(),
-                secondaryActionLabel: () =>
-                  props.store.hostMid().length > 0 ? '查看全部关注' : undefined,
-                onSecondaryAction: () => props.store.selectCreator(''),
+              FollowingEmptyState(emptyScope, {
+                message: '关注动态暂时为空',
+                width: streamWidth,
                 palette,
-                interactions: props.interactions,
-                reduced: props.reduced,
               }),
           }),
           Show({
@@ -1026,7 +1058,7 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
               visual: fixed({ hit: HitMode.PassThroughSelf }),
             },
             Tabs<FollowingFeedType>(headerScope, {
-              items: () => FOLLOWING_TAB_ITEMS,
+              items: () => FOLLOWING_TABS,
               activeId: props.store.feedType,
               onSelect: (nextType) => props.store.selectFeedType(nextType),
               height: FOLLOWING_TABS_HEIGHT,

@@ -37,6 +37,7 @@ pub struct CoverDecorSpec {
     pub badge_shade: Color,
     pub progress: Option<f32>,
     pub progress_color: Color,
+    pub progress_track: Option<Color>,
     pub progress_height: f32,
     pub progress_inset_x: f32,
     pub progress_bottom: f32,
@@ -58,6 +59,7 @@ impl Default for CoverDecorSpec {
             badge_shade: DEFAULT_BADGE_SHADE,
             progress: None,
             progress_color: DEFAULT_PROGRESS_COLOR,
+            progress_track: None,
             progress_height: 3.0,
             progress_inset_x: 0.0,
             progress_bottom: 0.0,
@@ -130,6 +132,7 @@ pub struct CoverDecor {
     pub top_left: Option<CoverBadge>,
     /// `(ratio, color, height, inset_x, bottom, radius)`
     pub progress: Option<(f32, Color, f32, f32, f32, f32)>,
+    pub progress_track: Option<Color>,
     pub border: Color,
     pub tint: Option<Color>,
 }
@@ -298,6 +301,7 @@ impl CoverDecor {
             right,
             top_left,
             progress,
+            progress_track: spec.progress_track,
             border: spec.border,
             tint: spec.tint,
         }
@@ -311,7 +315,9 @@ impl CoverDecor {
         if let Some((progress, accent, ph, inset_x, p_bottom, p_radius)) = self.progress {
             c.save();
             c.clip_rrect(sk::RRect::new_rect_xy(bounds, radius, radius), None, true);
-            let track = Color::from_argb(148, 14, 15, 18);
+            let track = self
+                .progress_track
+                .unwrap_or(Color::from_argb(148, 14, 15, 18));
             let bar_w = (w - inset_x * 2.0).max(0.0);
             let bar_y = h - p_bottom - ph;
             for (portion, color) in [(1., track), (progress.clamp(0., 1.), accent)] {

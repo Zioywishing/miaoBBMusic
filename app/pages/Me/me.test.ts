@@ -17,7 +17,7 @@ import {
   type LimHostIoGlobal,
 } from '@lim/signals-widgets';
 import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
-import type { LimMediaImageGlobal } from '../../native/mediaImage';
+import type { LimMediaImageGlobal, MediaCoverDecorSpec } from '../../native/mediaImage';
 import type { LimMotionGlobal } from '../../native/motion';
 import {
   clearPrimaryScrolls,
@@ -137,6 +137,7 @@ interface TestHarness {
       readonly mediaTitle?: string | undefined;
       readonly mediaInstanceKey?: string | undefined;
       readonly hasCoverDecor: boolean;
+      readonly coverDecor?: MediaCoverDecorSpec | null | undefined;
     }
   >;
   readonly activeCapabilities: Map<NodeHandle, number>;
@@ -171,6 +172,7 @@ function setupHarness(width = 390, height = 844): TestHarness {
       readonly mediaTitle?: string | undefined;
       readonly mediaInstanceKey?: string | undefined;
       readonly hasCoverDecor: boolean;
+      readonly coverDecor?: MediaCoverDecorSpec | null | undefined;
     }
   >();
   const elasticTargets: Array<{
@@ -303,6 +305,7 @@ function setupHarness(width = 390, height = 844): TestHarness {
         mediaTitle: opts?.mediaTitle,
         mediaInstanceKey: opts?.mediaInstanceKey,
         hasCoverDecor: opts?.coverDecor !== undefined && opts?.coverDecor !== null,
+        coverDecor: opts?.coverDecor,
       });
       const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
       return { id, picture };
@@ -316,6 +319,7 @@ function setupHarness(width = 390, height = 844): TestHarness {
         mediaTitle: opts?.mediaTitle,
         mediaInstanceKey: opts?.mediaInstanceKey,
         hasCoverDecor: opts?.coverDecor !== undefined && opts?.coverDecor !== null,
+        coverDecor: opts?.coverDecor,
       });
       return true;
     },
@@ -870,12 +874,39 @@ describe('MeView pure TS Signals rendering, layout, interaction & lifecycle', ()
       mediaTitle: '测试视频一 · 带分P进度',
       mediaInstanceKey: 'me:recent:0',
       hasCoverDecor: true,
+      coverDecor: {
+        progress: 0.25,
+        progressColor: color4f('#ffffff'),
+        progressTrackColor: color4f('#ffffff', 0.34),
+      },
     });
     expect(recentBindings[1]).toMatchObject({
       mediaKey: undefined,
       mediaTitle: '测试直播间二',
       mediaInstanceKey: 'me:recent:1',
       hasCoverDecor: true,
+    });
+    expect(recentBindings[1]?.coverDecor?.progressTrackColor).toBeUndefined();
+
+    // C2-06: Verify static progress bar node inside first recent CoverCard also uses unified
+    // translucent white track color4f('#ffffff', 0.34) matching 6d8dfca:src/me.rs.
+    const firstRecentCard = harness.findA11yNodes(
+      (spec) => spec.role === A11yRole.Button && spec.label === '测试视频一 · 带分P进度',
+    )[0]!;
+    const firstRecentCoverBox = harness.mock.core.engine.children(firstRecentCard)[0]!;
+    const progressBarNode = harness.mock.core.engine.children(firstRecentCoverBox).find((child) => {
+      const vis = harness.mock.getNodeVisual(child);
+      return (vis?.content?.length ?? 0) === 2;
+    });
+    expect(progressBarNode).toBeDefined();
+    const progressOps = harness.mock.getNodeVisual(progressBarNode!)?.content;
+    expect(progressOps?.[0]).toMatchObject({
+      op: 'shape',
+      paint: { color: color4f('#ffffff', 0.34) },
+    });
+    expect(progressOps?.[1]).toMatchObject({
+      op: 'shape',
+      paint: { color: color4f('#ffffff') },
     });
 
     const clickByLabel = (label: string): NodeHandle => {

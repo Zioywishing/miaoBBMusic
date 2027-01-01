@@ -14,6 +14,7 @@ import {
   HitMode,
   taffy,
   type DrawOp,
+  type NodeHandle,
   type NodeShape,
   type TaffyStyle,
   type VisualSpec,
@@ -35,6 +36,7 @@ import {
   ScrollView,
   Skeleton,
   Spacer,
+  Tabs,
   Text,
   TextInput,
   VirtualList,
@@ -42,7 +44,6 @@ import {
   type SpacingInput,
   type TabItem,
 } from '../../components';
-import { FilterPills } from '../../components/Tabs';
 import { measureAnchorBox } from '../../native/measureAnchor';
 import type { CloudOrderId, FavoritesFolderCardItem } from '../../stores/favorites';
 import { HIT_TARGET_MIN, TYPOGRAPHY, color4f } from '../../theme/tokens';
@@ -258,15 +259,24 @@ export function CloudDetailPane(
                 gap: () => (props.isMobile() ? 8.8 : 10.4),
                 shrink: 0,
               },
-              FilterPills(barScope, {
+              Tabs(barScope, {
                 items: orderItems,
                 activeId: activeOrderId,
                 onSelect: (id) => props.store.setCloudOrder(id),
-                height: 36,
+                variant: 'capsule',
+                layout: 'compact',
+                height: HIT_TARGET_MIN,
+                gap: 6,
                 fontSize: 13,
                 palette: props.palette,
                 interactions: props.interactions,
                 reduced: props.reduced,
+                style: fixed({
+                  margin: {
+                    top: t.LengthPercentageAuto.length(-4),
+                    bottom: t.LengthPercentageAuto.length(-4),
+                  },
+                }),
               }),
               Show({
                 when: showSearch,
@@ -361,12 +371,20 @@ export function CloudDetailPane(
                 fontSize: fixed(13),
                 fontWeight: fixed(500),
                 color: () => props.palette().muted,
-                minHitHeight: 40,
+                minHitHeight: HIT_TARGET_MIN,
                 palette: props.palette,
                 interactions: props.interactions,
                 reduced: props.reduced,
                 onClick: () => props.store.back(),
                 style: fixed({
+                  minSize: {
+                    width: t.Dimension.length(HIT_TARGET_MIN),
+                    height: t.Dimension.length(HIT_TARGET_MIN),
+                  },
+                  margin: {
+                    top: t.LengthPercentageAuto.length(-2),
+                    bottom: t.LengthPercentageAuto.length(-2),
+                  },
                   gap: { width: t.LengthPercentage.length(5.6) },
                   padding: { right: t.LengthPercentage.length(12) },
                 }),
@@ -835,6 +853,8 @@ export function CloudWideSplitBranch(
     const isSelected = computed(
       () => folder().active || folder().id === cloudData()?.activeFolderId,
     );
+    let rowHandle: NodeHandle | null = null;
+    let cancelledByScroll = false;
     const interactive = useInteractive(rowScope, props.interactions, {
       onClick: () => {
         props.store.selectFolder('cloud', folder().id, true);
@@ -844,7 +864,30 @@ export function CloudWideSplitBranch(
           props.store.openFolderMenu(
             'cloud',
             folder().id,
-            measureAnchorBox(handle, pointer, {
+            measureAnchorBox(handle ?? rowHandle, pointer, {
+              fallbackWidth: Math.max(1, railInnerW),
+              fallbackHeight: 56,
+            }),
+          );
+        }
+      },
+      onPressChange: (pressed, detail) => {
+        if (pressed) {
+          cancelledByScroll = false;
+        } else if (
+          detail?.reason === 'scroll' ||
+          detail?.reason === 'cancel' ||
+          detail?.reason === 'slop'
+        ) {
+          cancelledByScroll = true;
+        }
+      },
+      onLongPress: (pointer) => {
+        if (!cancelledByScroll && folder().hasMenu) {
+          props.store.openFolderMenu(
+            'cloud',
+            folder().id,
+            measureAnchorBox(rowHandle, pointer, {
               fallbackWidth: Math.max(1, railInnerW),
               fallbackHeight: 56,
             }),
@@ -917,6 +960,12 @@ export function CloudWideSplitBranch(
           return spec;
         },
         attach: interactive.attach,
+        onMountNode: (h) => {
+          rowHandle = h;
+        },
+        onUnmountNode: () => {
+          rowHandle = null;
+        },
       },
       LimNode(
         {

@@ -495,12 +495,15 @@ describe('CollectionView & mountCollectionPage UI, interactions, states & zero l
     const collectionsTab = spaceTabs.find((n) => h.a11yNodes.get(n)?.label === '合集')!;
     expect(h.a11yNodes.get(collectionsTab)?.selected).toBeTrue();
 
-    // Episode cover Images pass coverDecor with duration rightText and hairline borderColor
+    // C2-06: Episode cover Images pass coverDecor with hairline borderColor ONLY (duration lives in text column, NOT badge on cover)
     const coverBinds = Array.from(h.mediaBindOpts.values()).filter(
       (opts) => opts?.mediaKey?.startsWith('BV1COL') === true,
     );
     expect(coverBinds).toHaveLength(3);
-    expect(coverBinds[0]?.coverDecor?.rightText).toBe('05:18');
+    expect(coverBinds[0]?.coverDecor?.rightText).toBeUndefined();
+    expect(coverBinds[0]?.coverDecor?.badgeInset).toBeUndefined();
+    expect(coverBinds[0]?.coverDecor?.badgeRadius).toBeUndefined();
+    expect(coverBinds[0]?.coverDecor?.badgeFontSize).toBeUndefined();
     expect(coverBinds[0]?.coverDecor?.borderColor).toBeDefined();
 
     // Hovering an episode row reveals the >= 44 dp overflow button and clicking opens the feed card menu

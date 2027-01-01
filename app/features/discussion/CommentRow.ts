@@ -56,6 +56,7 @@ export interface CommentRowProps {
 export const COMMENT_AVATAR_SIZE = 32;
 export const COMMENT_AVATAR_GAP = 12;
 export const COMMENT_AVATAR_COL_WIDTH = COMMENT_AVATAR_SIZE + COMMENT_AVATAR_GAP;
+const COMMENT_AVATAR_HIT_OUTSET = Math.max(0, (HIT_TARGET_MIN - COMMENT_AVATAR_SIZE) * 0.5);
 const LIGHT_LINK_HEX = '#43657d';
 const DARK_LINK_HEX = '#a5c5db';
 const LIGHT_HIGHLIGHT_ACCENT = '#bd335d';
@@ -352,7 +353,7 @@ export function CommentRow(scope: Scope, props: CommentRowProps): LimChild {
           },
         }),
     }),
-    // Left clickable avatar (32 dp diameter + 12 dp gap = 44 dp column matching 0.4.0)
+    // Left clickable avatar (32 dp visual diameter centered inside 44x44 dp hit box with -6 dp margin -> 32 dp layout slot + 12 dp gap = 44 dp column)
     LimNode(
       {
         style: fixed<TaffyStyle>({
@@ -361,8 +362,18 @@ export function CommentRow(scope: Scope, props: CommentRowProps): LimChild {
           justifyContent: t.JustifyContent.Center,
           flexShrink: 0,
           size: {
-            width: t.Dimension.length(COMMENT_AVATAR_SIZE),
-            height: t.Dimension.length(COMMENT_AVATAR_SIZE),
+            width: t.Dimension.length(HIT_TARGET_MIN),
+            height: t.Dimension.length(HIT_TARGET_MIN),
+          },
+          minSize: {
+            width: t.Dimension.length(HIT_TARGET_MIN),
+            height: t.Dimension.length(HIT_TARGET_MIN),
+          },
+          margin: {
+            top: t.LengthPercentageAuto.length(-COMMENT_AVATAR_HIT_OUTSET),
+            right: t.LengthPercentageAuto.length(-COMMENT_AVATAR_HIT_OUTSET),
+            bottom: t.LengthPercentageAuto.length(-COMMENT_AVATAR_HIT_OUTSET),
+            left: t.LengthPercentageAuto.length(-COMMENT_AVATAR_HIT_OUTSET),
           },
         }),
         visual: () => ({

@@ -471,7 +471,9 @@ export function ArticleBlocks(scope: Scope, props: ArticleBlocksProps): LimChild
               },
               emotes: () => {
                 const b = entry().block;
-                return b.kind === 'text' ? b.emotes : [];
+                return b.kind === 'text'
+                  ? b.emotes.filter((e) => e.isText !== true && e.assetKey.trim().length > 0)
+                  : [];
               },
               mentions: () => {
                 const b = entry().block;

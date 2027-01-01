@@ -1312,4 +1312,118 @@ describe('Live room & real-time chat panel', () => {
       gAny.__lim_stage_surface = undefined;
     }
   });
+
+  test('C2-02: LiveRoomView uses Taffy Grid in wide mode and paints Stage AFTER Chat rail with ClipScope.None in wide and narrow modes (zero reparenting)', () => {
+    const h = setupHarness(1280, 800);
+    activeHarness = h;
+    const intents: UiIntent[] = [];
+    const store = createLiveStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+    });
+    const controls = createPlayerControlsStore();
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+
+    let bindCount = 0;
+    let unbindCount = 0;
+    let clipNode: NodeHandle | null = null;
+    const gAny = globalThis as unknown as { __lim_stage_surface?: unknown };
+    gAny.__lim_stage_surface = {
+      bindStage(nodes: { clipNode: NodeHandle }) {
+        bindCount += 1;
+        clipNode = nodes.clipNode;
+        return { id: bindCount };
+      },
+      updateStage() {},
+      unbindStage() {
+        unbindCount += 1;
+        return true;
+      },
+      bindTimeline() {
+        return { id: 1 };
+      },
+      updateTimeline() {},
+      unbindTimeline() {
+        return true;
+      },
+    };
+
+    try {
+      const roomProj = makeProjection({
+        mode: 'room',
+        fullscreen: false,
+        room: makeRoomDetail({ isLive: true }),
+      });
+      const wideAddr: LivePageAddress = {
+        ...makeAddress(roomProj, 1138, 711),
+        safeInsets: { top: 32, right: 0, bottom: 0, left: 0 },
+      };
+      const addr = signal<LivePageAddress>(wideAddr);
+      let mountedPage: ReturnType<typeof mountLivePage> | null = null;
+      activeApp = mountLimApp(
+        (scope) => {
+          mountedPage = mountLivePage(scope, {
+            address: addr,
+            dark: () => false,
+            reduced: () => true,
+            interactions: h.interactions,
+            stores: { live: store, playerControls: controls, overlay },
+          });
+          return mountedPage.node;
+        },
+        { viewport: 1, root: h.root },
+      );
+      flushAll();
+
+      expect(clipNode).not.toBeNull();
+      const t = h.mock.core.taffy;
+      const stageRoot = h.mock.core.engine.parent(clipNode!)!;
+      const stageWrapper = h.mock.core.engine.parent(stageRoot)!;
+      const mainContainer = h.mock.core.engine.parent(stageWrapper)!;
+      const containerStyle = h.mock.getNodeStyle(mainContainer)!;
+      const siblings = h.mock.core.engine.children(mainContainer);
+
+      // Wide mode: Taffy Grid, Chat rail FIRST (col 2), Stage wrapper SECOND (col 1, ClipScope.None)
+      expect(containerStyle.display).toBe(t.Display.Grid);
+      expect(containerStyle.gridTemplateColumns?.length).toBe(2);
+      expect(containerStyle.gridTemplateRows?.length).toBe(1);
+      const stageIdx = siblings.indexOf(stageWrapper);
+      expect(stageIdx).toBe(siblings.length - 1);
+      expect(stageIdx).toBeGreaterThan(0);
+      const chatWrapper = siblings[stageIdx - 1]!;
+      expect(h.mock.getNodeStyle(chatWrapper)?.gridColumn?.start).toEqual({
+        kind: 'line',
+        value: 2,
+      });
+      expect(h.mock.getNodeStyle(stageWrapper)?.gridColumn?.start).toEqual({
+        kind: 'line',
+        value: 1,
+      });
+      expect(h.mock.getNodeVisual(stageWrapper)?.clip).toBe('None');
+
+      // Narrow mode (390x844, safeTop = 44): Stage wrapper STILL after Chat rail, Position.Absolute top=44, ClipScope.None, ZERO reparenting
+      const narrowAddr: LivePageAddress = {
+        ...makeAddress(roomProj, 390, 844),
+        safeInsets: { top: 44, right: 0, bottom: 34, left: 0 },
+      };
+      addr(narrowAddr);
+      mountedPage!.sync(narrowAddr);
+      flushAll();
+
+      expect(bindCount).toBe(1);
+      expect(unbindCount).toBe(0);
+      const narrowSiblings = h.mock.core.engine.children(mainContainer);
+      const narrowStageIdx = narrowSiblings.indexOf(stageWrapper);
+      expect(narrowStageIdx).toBe(narrowSiblings.length - 1);
+      expect(narrowStageIdx).toBeGreaterThan(0);
+      const narrowStageStyle = h.mock.getNodeStyle(stageWrapper)!;
+      expect(narrowStageStyle.position).toBe(t.Position.Absolute);
+      expect(narrowStageStyle.inset?.top).toEqual(t.LengthPercentageAuto.length(44));
+      expect(h.mock.getNodeVisual(stageWrapper)?.clip).toBe('None');
+    } finally {
+      gAny.__lim_stage_surface = undefined;
+    }
+  });
 });

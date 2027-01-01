@@ -24,10 +24,11 @@ import { HitMode, SlotKind, skia, taffy, type VisualSpec } from '@lim/ui-core';
 import type { InteractionRegistry } from '@lim/signals-widgets';
 import {
   Column,
-  EmptyState,
   Grid,
+  PillButton,
   RetryState,
   ScrollView,
+  Text,
   VideoCard,
   VirtualGrid,
   VirtualList,
@@ -462,7 +463,7 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
       });
 
     const renderResultsList = (modeScope: Scope, mode: ResultsViewMode): LimChild => {
-      if (mode === 'retry' || mode === 'empty') {
+      if (mode === 'retry') {
         return Column(
           modeScope,
           {
@@ -473,27 +474,73 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
             padding: resultsPadding,
             visual: fixed({ hit: HitMode.PassThroughSelf }),
           },
-          mode === 'retry'
-            ? RetryState(modeScope, {
-                failure: initialFailure,
-                onRetry: () => triggerRetry('initial'),
-                busy: props.store.loading,
-                width: contentWidth,
-                palette,
-                interactions: props.interactions,
-                reduced: props.reduced,
-                pressInScroll: false,
-              })
-            : EmptyState(modeScope, {
-                icon: fixed('search'),
-                title: props.store.emptyText,
-                actionLabel: () =>
-                  props.store.hasActiveFilters() ? props.store.resetEmptyLabel() : undefined,
-                onAction: () => props.store.resetFilters(),
-                palette,
-                interactions: props.interactions,
-                reduced: props.reduced,
-              }),
+          RetryState(modeScope, {
+            failure: initialFailure,
+            onRetry: () => triggerRetry('initial'),
+            busy: props.store.loading,
+            width: contentWidth,
+            palette,
+            interactions: props.interactions,
+            reduced: props.reduced,
+            pressInScroll: false,
+          }),
+        );
+      }
+
+      if (mode === 'empty') {
+        const emptyBtnHeight = computed(() =>
+          props.store.coarse() || props.width() <= NARROW_BREAKPOINT ? 44 : 36,
+        );
+        return Column(
+          modeScope,
+          {
+            width: props.width,
+            height: resultsViewportHeight,
+            align: 'center',
+            justify: 'start',
+            padding: resultsPadding,
+            visual: fixed({ hit: HitMode.PassThroughSelf }),
+          },
+          Column(
+            modeScope,
+            {
+              width: contentWidth,
+              height: 224,
+              align: 'center',
+              justify: 'center',
+              gap: 16,
+              shrink: 0,
+              visual: fixed({ hit: HitMode.PassThroughSelf }),
+            },
+            Text(modeScope, {
+              text: props.store.emptyText,
+              fontSize: fixed(13.76),
+              fontWeight: fixed(400),
+              lineHeight: fixed(13.76 * 1.5),
+              color: () => color4f(palette().muted),
+              align: fixed('center'),
+              maxWidth: () => Math.max(1, contentWidth() - 32),
+              maxLines: fixed(2),
+            }),
+            Show({
+              when: props.store.hasActiveFilters,
+              children: (btnScope) =>
+                PillButton(btnScope, {
+                  label: props.store.resetEmptyLabel,
+                  variant: fixed('soft'),
+                  height: emptyBtnHeight,
+                  hitHeight: fixed(44),
+                  paddingX: fixed(17),
+                  fontSize: fixed(14),
+                  fontWeight: fixed(500),
+                  palette,
+                  interactions: props.interactions,
+                  reduced: props.reduced,
+                  pressInScroll: false,
+                  onClick: () => props.store.resetFilters(),
+                }),
+            }),
+          ),
         );
       }
 

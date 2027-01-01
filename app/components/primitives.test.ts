@@ -19,7 +19,7 @@ import {
   mountLimApp,
   signal,
 } from '@lim/signals-runtime';
-import { TextAlign } from '@lim/signals-widgets';
+import { TextAffinity, TextAlign } from '@lim/signals-widgets';
 import type { LimTextGlobal, ParagraphSpec, StandardInteractionBridge } from '@lim/signals-widgets';
 import { createStrictMockLimCore } from '../../lim/bindings/js/signals-runtime/tests/mockLimCore';
 import { DARK_PALETTE, LIGHT_PALETTE, color4f } from '../theme/tokens';
@@ -30,11 +30,13 @@ import { createGlassEffects } from '../native/glass';
 import type { GlassBackdropSlots, GlassBackdropSpec, LimLiquidGlassGlobal } from '../native/glass';
 import { createAppInteractions } from '../native/interactions';
 import { observedLayoutCount } from '../native/layoutMeasure';
-import type {
-  LimMediaImageGlobal,
-  MediaCoverDecorSpec,
-  MediaImageBindOptions,
-  MediaImageRole,
+import {
+  bumpMediaImageStatusRevision,
+  type LimMediaImageGlobal,
+  type MediaCoverDecorSpec,
+  type MediaImageBindOptions,
+  type MediaImageRole,
+  type MediaImageStatus,
 } from '../native/mediaImage';
 import {
   createElasticController,
@@ -55,6 +57,7 @@ import { GlassSurface } from './GlassSurface';
 import type { GlassSurfaceMode } from './GlassSurface';
 import { Grid } from './Grid';
 import { Image } from './Image';
+import { RichText, type RichLinkTarget } from './RichText';
 import { ScrollView } from './ScrollView';
 import { Skeleton } from './Skeleton';
 import { Text } from './Text';
@@ -1338,5 +1341,231 @@ describe('layout and surface UI primitives', () => {
         left: 120,
       }),
     ).toEqual({ top: 50, right: 0, bottom: 0, left: 100 });
+  });
+
+  test('c2_06: CoverCard unifies progressTrackColor (default 0.34 white) across static progress track and coverDecor', () => {
+    const { mock, root } = setupMockCore();
+    const interactions = createAppInteractions();
+    const boundOpts: Array<MediaImageBindOptions | undefined> = [];
+    let nextId = 1;
+
+    g.__lim_media_image = {
+      bind(_node, _key, _role, _img, _alpha, opts) {
+        boundOpts.push(opts);
+        const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
+        return { id: nextId++, picture };
+      },
+      update() {
+        return true;
+      },
+      unbind() {
+        return true;
+      },
+    };
+
+    const app = mountLimApp(
+      (s) =>
+        CoverCard(s, {
+          width: () => 200,
+          coverAsset: () => 'cover:recent-1',
+          title: () => '最近观看卡片',
+          mediaKey: () => 'BV1recent99',
+          progress: () => 0.5,
+          palette: () => LIGHT_PALETTE,
+          interactions: interactions.registry,
+          reduced: () => false,
+          onClick: () => {},
+        }),
+      { viewport: 0, root },
+    );
+
+    const expectedTrack = color4f('#ffffff', 0.34);
+    expect(boundOpts[0]?.coverDecor?.progressTrackColor).toEqual(expectedTrack);
+
+    const cardNode = mock.core.engine.children(root)[0]!;
+    const coverContainer = mock.core.engine.children(cardNode)[0]!;
+    const progressBarNode = mock.core.engine.children(coverContainer)[1]!;
+    const trackOp = mock.getNodeVisual(progressBarNode)?.content?.[0];
+    expect(trackOp).toMatchObject({
+      op: 'shape',
+      paint: { color: expectedTrack },
+    });
+
+    app.unmount();
+    flushDeferredDisposals();
+
+    // Custom progressTrackColor is forwarded identically to both coverDecor and static track.
+    const customTrack = color4f('#123456', 0.5);
+    const appCustom = mountLimApp(
+      (s) =>
+        CoverCard(s, {
+          width: () => 200,
+          coverAsset: () => 'cover:recent-2',
+          title: () => '自定义进度底轨',
+          mediaKey: () => 'BV1recent98',
+          progress: () => 0.25,
+          progressTrackColor: customTrack,
+          palette: () => DARK_PALETTE,
+          interactions: interactions.registry,
+          reduced: () => false,
+          onClick: () => {},
+        }),
+      { viewport: 0, root },
+    );
+    expect(boundOpts[1]?.coverDecor?.progressTrackColor).toEqual(customTrack);
+    const customCard = mock.core.engine.children(root)[0]!;
+    const customCover = mock.core.engine.children(customCard)[0]!;
+    const customBar = mock.core.engine.children(customCover)[1]!;
+    expect(mock.getNodeVisual(customBar)?.content?.[0]).toMatchObject({
+      op: 'shape',
+      paint: { color: customTrack },
+    });
+
+    appCustom.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
+  });
+
+  test('c2_10: RichText falls back to raw [doge] text when status is failed/pending and swaps to emote image on ready + bumpMediaImageStatusRevision with exact link UTF-16 hit offsets', () => {
+    const { mock, root } = setupMockCore();
+    const interactions = createAppInteractions();
+
+    let emoteStatus: MediaImageStatus = 'failed';
+    const activeEmotes = new Map<number, string>();
+    let nextMediaId = 1;
+    g.__lim_media_image = {
+      bind(_node, assetKey, role) {
+        const id = nextMediaId++;
+        if (role === 'emote') activeEmotes.set(id, assetKey);
+        const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
+        return { id, picture };
+      },
+      update(id, assetKey, role) {
+        if (role === 'emote') activeEmotes.set(id, assetKey);
+        return true;
+      },
+      unbind(id) {
+        activeEmotes.delete(id);
+        return true;
+      },
+      status(assetKey) {
+        return assetKey === 'm:emote-doge' ? emoteStatus : 'ready';
+      },
+    };
+
+    const paragraphSpecs = new Map<number, ParagraphSpec>();
+    let nextParaId = 1;
+    g.__lim_text = {
+      bindParagraph(_node, spec) {
+        const id = nextParaId++;
+        paragraphSpecs.set(id, spec);
+        const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
+        return { id, picture, width: 200, height: 22 };
+      },
+      updateParagraph(id, _node, spec) {
+        paragraphSpecs.set(id, spec);
+        const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
+        return { picture, width: 200, height: 22 };
+      },
+      destroyParagraph(id) {
+        paragraphSpecs.delete(id);
+      },
+      placeholderRects(id) {
+        const spec = paragraphSpecs.get(id);
+        const count = (spec?.runs ?? []).filter((r) => r.kind === 'placeholder').length;
+        return Array.from({ length: count }, (_, i) => [28 + i * 24, 2, 48 + i * 24, 22] as const);
+      },
+      hitTestPosition(_id, x, _y) {
+        // Encode UTF-16 offset directly in x for deterministic hit-testing.
+        return { offset: Math.round(x), affinity: TextAffinity.Downstream };
+      },
+    };
+
+    const clickedLinks: RichLinkTarget[] = [];
+    const app = mountLimApp(
+      (s) =>
+        RichText(s, {
+          text: '前文[doge]后文 BV1xx411c7mD',
+          emotes: [{ text: '[doge]', assetKey: 'm:emote-doge', size: 1 }],
+          color: () => color4f(LIGHT_PALETTE.ink),
+          linkColor: () => color4f('#43657d'),
+          interactions: interactions.registry,
+          onLinkClick: (target) => clickedLinks.push(target),
+        }),
+      { viewport: 0, root },
+    );
+
+    const wrapperNode = mock.core.engine.children(root)[0]!;
+    const dispatchClickAtOffset = (utf16Offset: number): void => {
+      interactions.bridge.dispatchNodeClick(wrapperNode, {
+        pointerId: 1,
+        device: 'mouse',
+        phase: 'up',
+        viewportPos: [utf16Offset, 10],
+        downPos: [utf16Offset, 10],
+        localPos: [utf16Offset, 10],
+        timestampSecs: 1,
+        shift: false,
+        secondary: false,
+      });
+    };
+
+    // 1. status = 'failed': raw [doge] text preserved, 0 placeholder runs, 0 emote images, link at offset 11..23.
+    const failedSpec = paragraphSpecs.get(1)!;
+    const failedPlaceholders = (failedSpec.runs ?? []).filter((r) => r.kind === 'placeholder');
+    expect(failedPlaceholders).toHaveLength(0);
+    expect(activeEmotes.size).toBe(0);
+    const failedText = (failedSpec.runs ?? [])
+      .filter((r) => r.kind === 'text')
+      .map((r) => r.text)
+      .join('');
+    expect(failedText).toBe('前文[doge]后文 BV1xx411c7mD');
+
+    dispatchClickAtOffset(11);
+    expect(clickedLinks).toHaveLength(1);
+    expect(clickedLinks[0]).toEqual({
+      kind: 'video',
+      videoId: 'BV1xx411c7mD',
+      label: 'BV1xx411c7mD',
+    });
+
+    // 2. status = 'pending': still raw [doge] text, 0 placeholder runs, 0 emote images, link at offset 11..23.
+    emoteStatus = 'pending';
+    bumpMediaImageStatusRevision();
+    flushAll();
+    const pendingSpec = paragraphSpecs.get(1)!;
+    expect((pendingSpec.runs ?? []).filter((r) => r.kind === 'placeholder')).toHaveLength(0);
+    expect(activeEmotes.size).toBe(0);
+    clickedLinks.length = 0;
+    dispatchClickAtOffset(11);
+    expect(clickedLinks).toHaveLength(1);
+
+    // 3. status = 'ready' + bumpMediaImageStatusRevision(): swaps to 1 placeholder + 1 emote <Image>, no raw [doge], link at offset 6..18.
+    emoteStatus = 'ready';
+    bumpMediaImageStatusRevision();
+    flushAll();
+    const readySpec = paragraphSpecs.get(1)!;
+    expect((readySpec.runs ?? []).filter((r) => r.kind === 'placeholder')).toHaveLength(1);
+    const readyText = (readySpec.runs ?? [])
+      .filter((r) => r.kind === 'text')
+      .map((r) => r.text)
+      .join('');
+    expect(readyText).toBe('前文后文 BV1xx411c7mD');
+    expect(readyText.includes('[doge]')).toBe(false);
+    expect(Array.from(activeEmotes.values())).toEqual(['m:emote-doge']);
+
+    clickedLinks.length = 0;
+    dispatchClickAtOffset(6);
+    expect(clickedLinks).toHaveLength(1);
+    expect(clickedLinks[0]).toEqual({
+      kind: 'video',
+      videoId: 'BV1xx411c7mD',
+      label: 'BV1xx411c7mD',
+    });
+
+    app.unmount();
+    flushDeferredDisposals();
+    expect(activeEmotes.size).toBe(0);
+    assertZeroLeaks(mock);
   });
 });

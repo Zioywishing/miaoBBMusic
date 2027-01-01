@@ -1626,13 +1626,42 @@ describe('Wave 6 Stage 2C: layout, safe area, exit preservation & 0.4.0 parity',
     );
     flushAll();
 
-    // Mounted with cue 20 out of view -> smoothly scrolled via animateTo
+    // Before bounds arrive: ZERO premature scroll calls; deliver real bounds -> smoothly scrolled via animateTo
+    expect(h.scrollCalls.length).toBe(0);
+    const cueScrollId = Array.from(h.activeScrolls)[0]!;
+    dispatchScrollStateEvents([
+      {
+        id: cueScrollId,
+        offset: [0, 0],
+        targetOffset: [0, 0],
+        viewport: [340, 360],
+        content: [340, 1296],
+        maxOffset: [0, 936],
+        reason: 'bounds',
+        active: false,
+        settled: true,
+      },
+    ]);
+    flushAll();
+
     expect(h.scrollCalls.length).toBe(1);
     expect(h.scrollCalls[0]!.kind).toBe('animateTo');
     expect(h.scrollCalls[0]!.y).toBeGreaterThan(500);
-    const cueScrollId = h.scrollCalls[0]!.id;
 
     // Advance to cue 21 (already visible in the revealed viewport) -> MUST NOT scroll!
+    dispatchScrollStateEvents([
+      {
+        id: cueScrollId,
+        offset: [0, h.scrollCalls[0]!.y],
+        targetOffset: [0, h.scrollCalls[0]!.y],
+        viewport: [340, 360],
+        content: [340, 1296],
+        maxOffset: [0, 936],
+        reason: 'animation',
+        active: false,
+        settled: true,
+      },
+    ]);
     posMs(21 * 4000 + 500);
     flushAll();
     expect(h.scrollCalls.length).toBe(1);
@@ -1727,11 +1756,42 @@ describe('Wave 6 Stage 2C: layout, safe area, exit preservation & 0.4.0 parity',
     );
     flushAll();
 
+    // Wait for real laid-out bounds before initial auto-scroll reveal
+    expect(h.scrollCalls.length).toBe(0);
+    const queueScrollId = Array.from(h.activeScrolls).pop()!;
+    dispatchScrollStateEvents([
+      {
+        id: queueScrollId,
+        offset: [0, 0],
+        targetOffset: [0, 0],
+        viewport: [328, 380],
+        content: [328, 1496],
+        maxOffset: [0, 1116],
+        reason: 'bounds',
+        active: false,
+        settled: true,
+      },
+    ]);
+    flushAll();
+
     expect(h.scrollCalls.length).toBe(1);
     expect(h.scrollCalls[0]!.kind).toBe('animateTo');
     expect(h.scrollCalls[0]!.y).toBeGreaterThan(700);
 
     // Advance to currentIndex = 19 (already fully visible) -> MUST NOT scroll!
+    dispatchScrollStateEvents([
+      {
+        id: queueScrollId,
+        offset: [0, h.scrollCalls[0]!.y],
+        targetOffset: [0, h.scrollCalls[0]!.y],
+        viewport: [328, 380],
+        content: [328, 1496],
+        maxOffset: [0, 1116],
+        reason: 'animation',
+        active: false,
+        settled: true,
+      },
+    ]);
     drawer.sync(
       sampleProjection({
         section: 'queue',
@@ -1857,6 +1917,303 @@ describe('Wave 6 Stage 2C: layout, safe area, exit preservation & 0.4.0 parity',
     drawer.sync(sampleProjection({ section: 'info', split: true }));
     flushAll();
     expect(h.findTexts((t) => t === '音频规格').length).toBe(1);
+
+    unmountAndAssertZeroLeaks(h);
+  });
+
+  test('C2-08: QueueSection and SubtitlesSection wait for laid-out scroll bounds before auto-reveal and never hijack user scroll', () => {
+    const h = setupHarness(1280, 800);
+    activeHarness = h;
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((i) => intents.push(i));
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const reduced = signal(false);
+
+    // 1) SubtitlesSection: on mount with 0x0 unmeasured bounds, MUST NOT scroll yet!
+    const manyCues = Array.from({ length: 25 }, (_, i) => ({
+      index: i,
+      fromMs: i * 4000,
+      toMs: (i + 1) * 4000,
+      text: `Cue line ${i + 1}`,
+      secondaryText: '',
+      localTranslation: '',
+    }));
+    const posMs = signal(20 * 4000 + 500);
+    const tracksSig = signal<TracksPanelProjection | null>(
+      sampleTracks({ cues: manyCues, localLyrics: null, primaryChoice: 'remote:0' }),
+    );
+
+    activeApp = mountLimApp(
+      (scope) =>
+        SubtitlesSection(scope, {
+          tracks: tracksSig,
+          currentPositionMs: posMs,
+          palette: () => DARK_PALETTE,
+          interactions: h.interactions,
+          reduced,
+          overlay,
+          width: () => 340,
+        }),
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    // Before bounds arrive (viewport[1] === 0): ZERO scroll calls!
+    expect(h.scrollCalls.length).toBe(0);
+    const cueScrollId = Array.from(h.activeScrolls)[0]!;
+    expect(cueScrollId).toBeDefined();
+
+    // Now native layout delivers real bounds -> auto-reveal fires ONCE!
+    dispatchScrollStateEvents([
+      {
+        id: cueScrollId,
+        offset: [0, 0],
+        targetOffset: [0, 0],
+        viewport: [340, 360],
+        content: [340, 1296],
+        maxOffset: [0, 936],
+        reason: 'bounds',
+        active: false,
+        settled: true,
+      },
+    ]);
+    flushAll();
+    expect(h.scrollCalls.length).toBe(1);
+    expect(h.scrollCalls[0]!.y).toBeGreaterThan(500);
+
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
+    flushDeferredDisposals();
+
+    // 2) QueueSection: waits for bounds too, and never hijacks if user already scrolled
+    h.scrollCalls.length = 0;
+    const drawer = createDrawerStore({ emitIntent: (i) => intents.push(i) });
+    const downloads = createDownloadsPageStore((i) => intents.push(i));
+    const makeQueueItems = (cur: number) =>
+      Array.from({ length: 25 }, (_, idx) => ({
+        index: idx,
+        videoId: `BV1q${idx}`,
+        partId: `${idx + 1}`,
+        title: `Queue Item ${idx + 1}`,
+        authorName: 'UP',
+        durationMs: 60_000,
+        coverAsset: '',
+        current: idx === cur,
+      }));
+    drawer.sync(
+      sampleProjection({
+        section: 'queue',
+        split: true,
+        queue: {
+          ...sampleProjection().queue,
+          activeTab: 'queue',
+          availableTabs: ['queue'],
+          currentIndex: 18,
+          items: makeQueueItems(18),
+        },
+      }),
+    );
+
+    activeApp = mountLimApp(
+      (scope) =>
+        PlayerDrawerHost(scope, {
+          drawer,
+          downloads,
+          overlay,
+          viewportWidth: () => 1280,
+          viewportHeight: () => 800,
+          dark: () => true,
+          reduced,
+          interactions: h.interactions,
+        }),
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    // Before bounds arrive: ZERO scroll calls!
+    expect(h.scrollCalls.length).toBe(0);
+    const queueScrollId = Array.from(h.activeScrolls).pop()!;
+
+    // User manually wheels before bounds arrive -> MUST NOT hijack on later bounds event!
+    dispatchScrollStateEvents([
+      {
+        id: queueScrollId,
+        offset: [0, 120],
+        targetOffset: [0, 120],
+        viewport: [328, 380],
+        content: [328, 1496],
+        maxOffset: [0, 1116],
+        reason: 'wheel',
+        active: false,
+        settled: true,
+      },
+      {
+        id: queueScrollId,
+        offset: [0, 120],
+        targetOffset: [0, 120],
+        viewport: [328, 380],
+        content: [328, 1496],
+        maxOffset: [0, 1116],
+        reason: 'bounds',
+        active: false,
+        settled: true,
+      },
+    ]);
+    flushAll();
+    expect(h.scrollCalls.length).toBe(0);
+
+    unmountAndAssertZeroLeaks(h);
+  });
+
+  test('C2-09: DrawerStore and PlayerDrawerHost freeze section, queueTab, download selection & modes during exit until onSettled', () => {
+    const h = setupHarness(1280, 800);
+    activeHarness = h;
+    const intents: UiIntent[] = [];
+    const drawer = createDrawerStore({ emitIntent: (i) => intents.push(i) });
+    const downloads = createDownloadsPageStore((i) => intents.push(i));
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const reduced = signal(false);
+
+    drawer.sync(
+      sampleProjection({
+        open: true,
+        section: 'download',
+        fullscreen: false,
+        split: false,
+        embedded: true,
+      }),
+    );
+    drawer.toggleDownloadPart('102');
+    drawer.setQueueTab('parts');
+    drawer.toggleQueueReorderMode();
+    drawer.toggleSceneManageMode();
+    drawer.togglePluginOrderExpanded();
+
+    expect(drawer.selectedPartIds()).toEqual(['102']);
+    expect(drawer.queueTab()).toBe('parts');
+    expect(drawer.queueReorderMode()).toBe(true);
+    expect(drawer.sceneManageMode()).toBe(true);
+    expect(drawer.pluginOrderExpanded()).toBe(true);
+
+    activeApp = mountLimApp(
+      (scope) =>
+        PlayerDrawerHost(scope, {
+          drawer,
+          downloads,
+          overlay,
+          viewportWidth: () => 1280,
+          viewportHeight: () => 800,
+          dark: () => false,
+          reduced,
+          interactions: h.interactions,
+        }),
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+    stepMockTweens(0.2);
+    flushAll();
+
+    // Begin closing drawer (open: true -> null): ALL state must remain frozen during 160ms exit!
+    drawer.sync(null);
+    flushAll();
+    expect(drawer.selectedPartIds()).toEqual(['102']);
+    expect(drawer.queueTab()).toBe('parts');
+    expect(drawer.queueReorderMode()).toBe(true);
+    expect(drawer.sceneManageMode()).toBe(true);
+    expect(drawer.pluginOrderExpanded()).toBe(true);
+    expect(h.findTexts((t) => t === '缓存到本地').length).toBe(1);
+
+    // Mid-exit (80ms): still frozen!
+    stepMockTweens(0.08);
+    flushAll();
+    expect(drawer.selectedPartIds()).toEqual(['102']);
+    expect(drawer.queueReorderMode()).toBe(true);
+
+    // Past 160ms settle: exit settles and clears cleanly!
+    stepMockTweens(0.12);
+    flushAll();
+    expect(h.findTexts((t) => t === '缓存到本地').length).toBe(0);
+    expect(drawer.selectedPartIds()).toEqual([]);
+    expect(drawer.queueReorderMode()).toBe(false);
+    expect(drawer.sceneManageMode()).toBe(false);
+    expect(drawer.pluginOrderExpanded()).toBe(false);
+
+    unmountAndAssertZeroLeaks(h);
+  });
+
+  test('C1-06: PlayerDrawerHost applies subtle horizontal slide (±14dp -> 0, 160ms ease) on subview switch and snaps under reducedMotion', () => {
+    const h = setupHarness(1280, 800);
+    activeHarness = h;
+    const intents: UiIntent[] = [];
+    const drawer = createDrawerStore({ emitIntent: (i) => intents.push(i) });
+    const downloads = createDownloadsPageStore((i) => intents.push(i));
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const reduced = signal(false);
+
+    drawer.sync(sampleProjection({ open: true, section: 'hub', split: true }));
+    activeApp = mountLimApp(
+      (scope) =>
+        PlayerDrawerHost(scope, {
+          drawer,
+          downloads,
+          overlay,
+          viewportWidth: () => 1280,
+          viewportHeight: () => 800,
+          dark: () => true,
+          reduced,
+          interactions: h.interactions,
+        }),
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+    stepMockTweens(0.2);
+    flushAll();
+
+    const walk = (n: NodeHandle): NodeHandle[] => {
+      const out: NodeHandle[] = [n];
+      for (const c of h.mock.core.engine.children(n)) out.push(...walk(c));
+      return out;
+    };
+    const findHorizontalTranslations = (): number[] => {
+      const out: number[] = [];
+      for (const n of walk(h.root)) {
+        const tr = h.mock.getNodeVisual(n)?.transform;
+        if (tr && typeof tr === 'object' && 'kind' in tr && tr.kind === 'matrix') {
+          const mat = h.mock.core.engine.getSlot(tr);
+          if (Array.isArray(mat) && Math.abs(mat[2]!) > 0.1 && Math.abs(mat[2]!) <= 14.1) {
+            out.push(mat[2]!);
+          }
+        }
+      }
+      return out;
+    };
+
+    // Forward switch: hub -> display slides from +14dp -> 0
+    drawer.sync(sampleProjection({ open: true, section: 'display', fromHub: true, split: true }));
+    flushAll();
+    stepMockTweens(0.04);
+    flushAll();
+    expect(findHorizontalTranslations().some((tx) => tx > 0 && tx < 14)).toBe(true);
+    stepMockTweens(0.16);
+    flushAll();
+    expect(findHorizontalTranslations().length).toBe(0);
+
+    // Back switch: display -> hub slides from -14dp -> 0
+    drawer.sync(sampleProjection({ open: true, section: 'hub', fromHub: false, split: true }));
+    flushAll();
+    stepMockTweens(0.04);
+    flushAll();
+    expect(findHorizontalTranslations().some((tx) => tx < 0 && tx > -14)).toBe(true);
+    stepMockTweens(0.16);
+    flushAll();
+    expect(findHorizontalTranslations().length).toBe(0);
+
+    // Under reducedMotion, snaps immediately to 0
+    reduced(true);
+    drawer.sync(sampleProjection({ open: true, section: 'danmaku', fromHub: true, split: true }));
+    flushAll();
+    expect(findHorizontalTranslations().length).toBe(0);
 
     unmountAndAssertZeroLeaks(h);
   });

@@ -22,7 +22,6 @@ import type { UiIntent } from '../../native/uiIntents';
 import { createChromeStore } from '../../stores/chrome';
 import { createImageViewerStore } from '../../stores/imageViewer';
 import { createTsOverlayStore } from '../../stores/overlay';
-import { RouteSheets } from '../../layouts/RouteSheets';
 import { createSpaceStore } from '../../stores/space';
 import { mountImagePage, type ImagePageAddress } from './view';
 
@@ -53,6 +52,8 @@ interface TestHarness {
   readonly a11yNodes: Map<NodeHandle, LimA11yNodeSpec>;
   readonly activeGalleryBindings: Map<number, GalleryBindingRecord>;
   readonly galleryUpdates: Array<{ readonly id: number; readonly spec: GallerySurfaceBindSpec }>;
+  readonly activeClocks: Map<number, boolean>;
+  readonly clockCreates: number;
   readonly disposalLog: string[];
   findA11yNodes(predicate: (spec: LimA11yNodeSpec) => boolean): NodeHandle[];
   cleanup(): void;
@@ -83,10 +84,13 @@ function setupHarness(width = 1024, height = 768): TestHarness {
   const a11yNodes = new Map<NodeHandle, LimA11yNodeSpec>();
   const activeGalleryBindings = new Map<number, GalleryBindingRecord>();
   const galleryUpdates: Array<{ readonly id: number; readonly spec: GallerySurfaceBindSpec }> = [];
+  const activeClocks = new Map<number, boolean>();
 
   let nextGalleryId = 1;
   let nextSpringId = 1;
   let nextElasticId = 1;
+  let nextClockId = 1;
+  let clockCreates = 0;
 
   g.__lim_host_io = {
     setNodeCapabilities() {},
@@ -134,9 +138,20 @@ function setupHarness(width = 1024, height = 768): TestHarness {
     impulseElastic() {},
     snapElastic() {},
     destroyElastic() {},
-    createClock: () => 0,
-    setClockRunning() {},
-    destroyClock() {},
+    createClock() {
+      const id = nextClockId++;
+      clockCreates++;
+      activeClocks.set(id, false);
+      return id;
+    },
+    setClockRunning(id, running) {
+      if (activeClocks.has(id)) {
+        activeClocks.set(id, running);
+      }
+    },
+    destroyClock(id) {
+      activeClocks.delete(id);
+    },
     isActive: () => false,
     hasActiveAnimations: () => false,
   };
@@ -189,6 +204,10 @@ function setupHarness(width = 1024, height = 768): TestHarness {
     a11yNodes,
     activeGalleryBindings,
     galleryUpdates,
+    activeClocks,
+    get clockCreates() {
+      return clockCreates;
+    },
     disposalLog,
     findA11yNodes,
     cleanup,
@@ -614,8 +633,8 @@ describe('Image page & ImageViewerPanel native GallerySurface binding and chrome
     );
     flushAll();
 
-    // 1. Unified GlassSurface binds liquid device backdrop at dpr=2.5 for all 4 buttons (close, more, prev, next)
-    expect(deviceBinds.length).toBe(4);
+    // 1. Unified GlassSurface binds liquid device backdrop at dpr=2.5 for all 5 controls (counter, more, close, prev, next)
+    expect(deviceBinds.length).toBe(5);
     for (const spec of deviceBinds) {
       expect(spec.tier).toBe('ultra');
       expect(spec.dpr).toBe(2.5);
@@ -640,7 +659,7 @@ describe('Image page & ImageViewerPanel native GallerySurface binding and chrome
       expect(harness.mock.getNodeVisual(slideNode)?.layer?.opacity).toBeUndefined();
     }
 
-    // 3. 4-side safe area applied to stageRect and chrome horizontal margins
+    // 3. 4-side safe area applied to stageRect and exact 0.4.0 chrome positions:
     // toolbarBottom = max(14, 28) + 44 + 8 = 80; stageRect = [48, 80, 1024 - 48 - 44 = 932, 768 - 80 - 24 = 664]
     expect(binding.spec.stageRect).toEqual([48, 80, 932, 664]);
 
@@ -656,35 +675,48 @@ describe('Image page & ImageViewerPanel native GallerySurface binding and chrome
       return visit(harness.root);
     };
 
+    const insetLeft = (node: NodeHandle) =>
+      (harness.mock.getNodeStyle(node)?.inset?.left as { readonly value?: number } | undefined)
+        ?.value;
+    const insetTop = (node: NodeHandle) =>
+      (harness.mock.getNodeStyle(node)?.inset?.top as { readonly value?: number } | undefined)
+        ?.value;
+
+    // Top-left page counter pill at x = 48 + 16 = 64, y = 28
+    const counterNode = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Label && s.label === '2 / 3',
+    )[0]!;
+    expect(counterNode).toBeDefined();
+    expect(insetLeft(counterNode)).toBe(64);
+    expect(insetTop(counterNode)).toBe(28);
+
+    // Top-right close button at x = 1024 - 44 - 16 - 44 = 920, y = 28
     const closeBtn = harness.findA11yNodes(
       (s) => s.role === A11yRole.Button && s.label === '关闭',
     )[0]!;
-    const topBarNode = findParent(closeBtn)!;
-    const topBarStyle = harness.mock.getNodeStyle(topBarNode);
-    expect((topBarStyle?.inset?.left as { readonly value?: number } | undefined)?.value).toBe(
-      48 + 16,
-    );
-    expect((topBarStyle?.inset?.right as { readonly value?: number } | undefined)?.value).toBe(
-      44 + 16,
-    );
+    const closeWrap = findParent(closeBtn)!;
+    expect(insetLeft(closeWrap)).toBe(920);
+    expect(insetTop(closeWrap)).toBe(28);
+
+    // Top-right more button left of close at x = 920 - 44 - 8 = 868, y = 28
+    const moreBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '更多',
+    )[0]!;
+    const moreWrap = findParent(moreBtn)!;
+    expect(insetLeft(moreWrap)).toBe(868);
+    expect(insetTop(moreWrap)).toBe(28);
 
     const prevBtn = harness.findA11yNodes(
       (s) => s.role === A11yRole.Button && s.label === '上一张',
     )[0]!;
     const prevWrap = findParent(prevBtn)!;
-    expect(
-      (harness.mock.getNodeStyle(prevWrap)?.inset?.left as { readonly value?: number } | undefined)
-        ?.value,
-    ).toBe(48 + 16);
+    expect(insetLeft(prevWrap)).toBe(64);
 
     const nextBtn = harness.findA11yNodes(
       (s) => s.role === A11yRole.Button && s.label === '下一张',
     )[0]!;
     const nextWrap = findParent(nextBtn)!;
-    expect(
-      (harness.mock.getNodeStyle(nextWrap)?.inset?.right as { readonly value?: number } | undefined)
-        ?.value,
-    ).toBe(44 + 16);
+    expect(insetLeft(nextWrap)).toBe(920);
 
     // 4. Switching chrome.glassMode to liquidPerformance rebinds via balanced bindBackdrop
     const perfAddr = makeAddress(proj, {
@@ -697,7 +729,7 @@ describe('Image page & ImageViewerPanel native GallerySurface binding and chrome
     addr(perfAddr);
     mountedSync!(perfAddr);
     flushAll();
-    expect(balancedBinds.length).toBe(4);
+    expect(balancedBinds.length).toBe(5);
     for (const spec of balancedBinds) {
       expect(spec.tier).toBe('balanced');
       expect(spec.dpr).toBe(2.5);
@@ -710,9 +742,10 @@ describe('Image page & ImageViewerPanel native GallerySurface binding and chrome
     expect(harness.mock.core.engine.slotCount()).toBe(0);
   });
 
-  test('stage2d: RouteSheets threads chromeStore dpr, glassMode, and 4-side safeArea into ImageViewerPanel', () => {
+  test('stage2d: RouteSheets threads chromeStore dpr, glassMode, and 4-side safeArea into ImageViewerPanel', async () => {
     const harness = setupHarness(1000, 600);
     activeHarness = harness;
+    const { RouteSheets } = await import('../../layouts/RouteSheets');
 
     const deviceBinds: GlassBackdropSpec[] = [];
     let nextEffectsId = 1;
@@ -808,7 +841,7 @@ describe('Image page & ImageViewerPanel native GallerySurface binding and chrome
     );
     flushAll();
 
-    expect(deviceBinds.length).toBe(4);
+    expect(deviceBinds.length).toBe(5);
     expect(deviceBinds[0]!.dpr).toBe(3);
     const binding = Array.from(harness.activeGalleryBindings.values())[0]!;
     // toolbarBottom = max(14, 20) + 44 + 8 = 72; stageRect = [40, 72, 1000 - 40 - 36 = 924, 600 - 72 - 22 = 506]
@@ -816,6 +849,153 @@ describe('Image page & ImageViewerPanel native GallerySurface binding and chrome
 
     activeApp.unmount();
     activeApp = null;
+    expect(harness.activeGalleryBindings.size).toBe(0);
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+  });
+
+  test('w6_c1_04_c1_10: passes exact viewportOrigin at dpr=2.25, drives native loader clock, renders plain-text retry, and opens menu on coarse counter tap', () => {
+    const harness = setupHarness(1000, 700);
+    activeHarness = harness;
+
+    const boundOrigins: Array<readonly [number, number]> = [];
+    let nextEffectsId = 1;
+    g.__lim_liquid_glass = {
+      GLASS_SHADOW_PAD: 24,
+      compileEffects() {
+        return nextEffectsId++;
+      },
+      destroyEffects() {},
+      bindDeviceBackdrop(_effectsId, _spec, slots) {
+        const meta = harness.mock.core.engine.getSlot(slots.viewportMeta) as readonly [
+          number,
+          number,
+          number,
+          number,
+        ];
+        boundOrigins.push([meta[0], meta[1]]);
+        return harness.mock.core.skia.bindBackdropFilter({
+          kind: 'blur',
+          sigmaX: 4,
+          sigmaY: 4,
+          tileMode: 'Clamp',
+        });
+      },
+      bindBackdrop() {
+        return harness.mock.core.skia.bindBackdropFilter({
+          kind: 'blur',
+          sigmaX: 4,
+          sigmaY: 4,
+          tileMode: 'Clamp',
+        });
+      },
+      bindShadow() {
+        return {} as never;
+      },
+    };
+
+    const intents: UiIntent[] = [];
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const store = createImageViewerStore({
+      emitIntent: (i) => intents.push(i),
+      overlay,
+    });
+
+    const reduced = signal(false);
+    const proj = makeProjection({ index: 1, count: 3, coarse: false, originalFailed: false });
+    const addr = signal<ImagePageAddress>(
+      makeAddress(proj, {
+        w: 1000,
+        h: 700,
+        dpr: 2.25,
+        reduced: false,
+        safeInsets: { top: 20, right: 12, bottom: 18, left: 10 },
+        chrome: { glassMode: 'liquid', gpu: true },
+      }),
+    );
+
+    let mountedSync: ((a: ImagePageAddress) => void) | null = null;
+    activeApp = mountLimApp(
+      (scope) => {
+        const page = mountImagePage(scope, {
+          address: addr,
+          dark: signal(true),
+          reduced,
+          interactions: harness.interactions,
+          stores: { imageViewer: store },
+        });
+        mountedSync = page.sync;
+        return page.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // 1. Exact viewportOrigin passed to all 5 GlassSurface controls at dpr=2.25:
+    // close (eager): [1000 - 12 - 16 - 44 = 928, 20]
+    // counter:       [10 + 16 = 26, 20]
+    // more:          [928 - 44 - 8 = 876, 20]
+    // stage:         y = 20 + 44 + 8 = 72, h = 700 - 72 - 18 = 610 -> arrowY = 72 + (610 - 44) * 0.5 = 355
+    // prev:          [26, 355], next: [928, 355]
+    expect(boundOrigins).toEqual([
+      [928, 20],
+      [26, 20],
+      [876, 20],
+      [26, 355],
+      [928, 355],
+    ]);
+
+    // 2. Native loading spinner clock is running when !reduced && !originalFailed
+    expect(harness.clockCreates).toBe(1);
+    expect(Array.from(harness.activeClocks.values())).toEqual([true]);
+
+    // Enabling reducedMotion stops the clock immediately
+    reduced(true);
+    flushAll();
+    expect(Array.from(harness.activeClocks.values())).toEqual([false]);
+    reduced(false);
+    flushAll();
+    expect(Array.from(harness.activeClocks.values())).toEqual([true]);
+
+    // 3. Coarse touch mode makes top-left `2 / 3` counter pill tappable to open slide/action menu,
+    // and originalFailed renders a clean plain-text retry button (no heavy underlay box/icon) + stops clock
+    const coarseFailedAddr = makeAddress(
+      makeProjection({ index: 1, count: 3, coarse: true, originalFailed: true }),
+      {
+        w: 1000,
+        h: 700,
+        dpr: 2.25,
+        reduced: false,
+        safeInsets: { top: 20, right: 12, bottom: 18, left: 10 },
+        chrome: { glassMode: 'liquid', gpu: true },
+      },
+    );
+    addr(coarseFailedAddr);
+    mountedSync!(coarseFailedAddr);
+    flushAll();
+
+    expect(Array.from(harness.activeClocks.values())).toEqual([false]);
+
+    const coarseCounterBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '2 / 3',
+    )[0]!;
+    expect(coarseCounterBtn).toBeDefined();
+    expect(harness.interactions.dispatchClick(coarseCounterBtn)).toBeTrue();
+    flushAll();
+    expect(overlay.activeKind()).toBe('menu');
+    overlay.dismiss(true);
+
+    const retryBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '原图加载失败 · 重试',
+    )[0]!;
+    expect(retryBtn).toBeDefined();
+    // Clean plain-text retry button: zero heavy card/pill underlay and single Text child (no Icon)
+    expect(harness.mock.getNodeVisual(retryBtn)?.underlay).toBeUndefined();
+    expect(harness.mock.core.engine.children(retryBtn)).toHaveLength(1);
+
+    activeApp.unmount();
+    activeApp = null;
+    expect(harness.activeClocks.size).toBe(0);
     expect(harness.activeGalleryBindings.size).toBe(0);
     expect(harness.mock.liveNodeCount()).toBe(1);
     expect(harness.mock.core.engine.slotCount()).toBe(0);
