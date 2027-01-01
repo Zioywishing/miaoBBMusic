@@ -2035,7 +2035,7 @@ dependencies = [
 
 [[package]]
 name = "miaobb-contracts"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "prost",
  "prost-build",
@@ -2046,7 +2046,7 @@ dependencies = [
 
 [[package]]
 name = "miaobb-native-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2071,7 +2071,7 @@ dependencies = [
 
 [[package]]
 name = "miaobb-native-host"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2091,7 +2091,7 @@ dependencies = [
 
 [[package]]
 name = "miaobili-lim"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "arboard",
