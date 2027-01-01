@@ -51,7 +51,8 @@ jobs:
             libgl1-mesa-dev \
             libxkbcommon-dev \
             libwayland-dev \
-            libclang-dev
+            libclang-dev \
+            python3-pil
       - name: Test native client and MBX loader
         run: just check
       - name: Render a fixture screenshot
