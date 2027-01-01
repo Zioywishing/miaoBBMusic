@@ -1,45 +1,43 @@
 /**
  * Related videos recommendation tab (`RelatedTab`).
  *
- * Reuses `VideoCard` + `feedMenu` context menu with loading skeletons,
- * `<RetryState>` failure recovery, and `<EmptyState>`.
+ * `0.4.0` parity (`6d8dfca:src/watch.rs:2691-2830`):
+ * - No duplicate `相关推荐 + 自动连播` header bar (auto-next switch lives on the tab header right end).
+ * - Compact horizontal left-thumbnail (`128×72` / `140×79` 16:9 cover with duration badge,
+ *   `mediaKey`, and `coverDecor`) + right-text (2-line title + author + play count) rows.
+ * - Loading skeletons, `<RetryState>` failure recovery, `<EmptyState>`, and `feedMenu` context menu.
  */
 
-import { HitMode } from '@lim/ui-core';
+import { HitMode, taffy, type NodeHandle, type TaffyStyle, type VisualSpec } from '@lim/ui-core';
 import {
+  LimNode,
   Show,
   computed,
   fixed,
+  untrack,
   type Accessor,
   type LimChild,
   type Scope,
 } from '@lim/signals-runtime';
-import type { InteractionRegistry } from '@lim/signals-widgets';
+import { A11yRole, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
 import {
   Column,
-  Divider,
   EmptyState,
+  Image,
   RetryState,
   Row,
   Skeleton,
-  Switch,
   Text,
-  VideoCard,
   VirtualList,
-  computeVideoCardHeight,
 } from '../../components';
 import type { LoadFailure } from '../../contracts/loadFailure';
 import type { WatchRelatedItem } from '../../contracts/watch';
+import { measureAnchorBox } from '../../native/measureAnchor';
+import type { MediaCoverDecorSpec } from '../../native/mediaImage';
 import type { TsOverlayStore } from '../../stores/overlay';
 import type { WatchStore } from '../../stores/watch';
-import {
-  HIT_TARGET_MIN,
-  RADIUS,
-  SPACING,
-  TYPOGRAPHY,
-  color4f,
-  type ThemePalette,
-} from '../../theme/tokens';
+import { RADIUS, SPACING, TYPOGRAPHY, color4f, type ThemePalette } from '../../theme/tokens';
+import { formatDurationMs, formatPlayCount } from '../../utils/format';
 
 export interface RelatedTabProps {
   readonly store: WatchStore;
@@ -55,8 +53,9 @@ export interface RelatedTabProps {
   readonly onScrollOffsetChange?: ((offsetY: number) => void) | undefined;
 }
 
-const RELATED_HEADER_HEIGHT = HIT_TARGET_MIN + 8;
-const SKELETON_ROWS = [0, 1, 2, 3] as const;
+const SKELETON_ROWS = [0, 1, 2, 3, 4] as const;
+const DURATION_SHADE = color4f('#0e0f12', 199 / 255);
+const DURATION_INK = color4f('#ffffff');
 
 const RELATED_FAILURE: LoadFailure = Object.freeze({
   phase: 'initial',
@@ -64,36 +63,309 @@ const RELATED_FAILURE: LoadFailure = Object.freeze({
   retryable: true,
 });
 
-function RelatedSkeletonList(scope: Scope, palette: Accessor<ThemePalette>): LimChild {
+function RelatedSkeletonList(
+  scope: Scope,
+  coverW: Accessor<number>,
+  coverH: Accessor<number>,
+  palette: Accessor<ThemePalette>,
+): LimChild {
   return Column(
     scope,
     {
       width: '100%',
-      gap: SPACING.md,
-      padding: { top: SPACING.md, bottom: SPACING.md },
+      gap: 12,
+      padding: { top: SPACING.sm, bottom: SPACING.md },
       visual: fixed({ hit: HitMode.IgnoreSubtree }),
     },
     ...SKELETON_ROWS.map(() =>
-      Column(
+      Row(
         scope,
-        { width: '100%', gap: SPACING.xs },
+        { width: '100%', align: 'start', gap: 10 },
         Skeleton(scope, {
-          width: fixed('100%'),
-          height: fixed(168),
-          radius: fixed(RADIUS.cover),
+          width: coverW,
+          height: coverH,
+          radius: fixed(RADIUS.thumb),
           color: () => color4f(palette().soft),
         }),
-        Skeleton(scope, {
-          width: fixed('100%'),
-          height: fixed(14),
-          radius: fixed(6),
-          color: () => color4f(palette().soft),
+        Column(
+          scope,
+          { grow: 1, shrink: 1, minWidth: 0, gap: 6, padding: { top: 2 } },
+          Skeleton(scope, {
+            width: fixed('100%'),
+            height: fixed(13),
+            radius: fixed(6),
+            color: () => color4f(palette().soft),
+          }),
+          Skeleton(scope, {
+            width: fixed(140),
+            height: fixed(13),
+            radius: fixed(6),
+            color: () => color4f(palette().soft),
+          }),
+          Skeleton(scope, {
+            width: fixed(108),
+            height: fixed(11),
+            radius: fixed(5.5),
+            color: () => color4f(palette().soft),
+          }),
+        ),
+      ),
+    ),
+  );
+}
+
+function RelatedHorizontalRow(
+  scope: Scope,
+  props: {
+    readonly item: Accessor<WatchRelatedItem>;
+    readonly coverW: Accessor<number>;
+    readonly coverH: Accessor<number>;
+    readonly palette: Accessor<ThemePalette>;
+    readonly reduced: Accessor<boolean>;
+    readonly interactions: InteractionRegistry;
+    readonly onOpen: () => void;
+    readonly onOpenAuthor: () => void;
+    readonly onContextMenu: (anchor: readonly [number, number, number, number]) => void;
+  },
+): LimChild {
+  const t = taffy();
+  let rowRef: NodeHandle | null = null;
+
+  const durationText = computed(() => {
+    const ms = props.item().durationMs;
+    return ms > 0 ? formatDurationMs(ms) : '';
+  });
+
+  const coverDecor = computed<MediaCoverDecorSpec>(() => {
+    const dur = durationText();
+    return {
+      ...(dur.length > 0 ? { rightText: dur } : {}),
+      badgeInset: 4.8,
+      badgeRadius: 5,
+      badgeFontSize: 11,
+      borderColor: color4f(props.palette().line, 0.08),
+    };
+  });
+
+  let cancelledByScroll = false;
+  const rowInteractive = useInteractive(scope, props.interactions, {
+    onClick: () => props.onOpen(),
+    onLongPress: (ptr) => {
+      if (cancelledByScroll) return;
+      props.onContextMenu(
+        measureAnchorBox(rowRef, ptr, { fallbackWidth: 240, fallbackHeight: 84 }),
+      );
+    },
+    onContextMenu: (h, ptr) => {
+      props.onContextMenu(
+        measureAnchorBox(h ?? rowRef, ptr, { fallbackWidth: 240, fallbackHeight: 84 }),
+      );
+    },
+    onPressChange: (pressed, detail) => {
+      if (pressed) {
+        cancelledByScroll = false;
+      } else if (detail?.reason === 'scroll' || detail?.reason === 'cancel') {
+        cancelledByScroll = true;
+      }
+    },
+    trackPress: true,
+    trackHover: true,
+    pressInScroll: true,
+    a11y: () => ({
+      role: A11yRole.Button,
+      label: `${props.item().title} ${props.item().authorName}`.trim(),
+    }),
+  });
+
+  const authorInteractive = useInteractive(scope, props.interactions, {
+    onClick: () => props.onOpenAuthor(),
+    trackPress: true,
+    trackHover: true,
+    pressInScroll: true,
+    a11y: () => ({
+      role: A11yRole.Button,
+      label: props.item().authorName ? `作者 ${props.item().authorName}` : '作者',
+    }),
+  });
+
+  const viewsText = computed(() => {
+    const views = props.item().viewCount;
+    return views > 0 ? formatPlayCount(views, { withUnit: true }) : '';
+  });
+
+  return LimNode(
+    {
+      style: computed<TaffyStyle>(() => ({
+        display: t.Display.Flex,
+        flexDirection: t.FlexDirection.Row,
+        alignItems: t.AlignItems.FlexStart,
+        gap: { width: t.LengthPercentage.length(10) },
+        padding: {
+          top: t.LengthPercentage.length(6),
+          bottom: t.LengthPercentage.length(6),
+        },
+        size: {
+          width: t.Dimension.percent(1),
+          height: t.Dimension.length(props.coverH() + 12),
+        },
+      })),
+      visual: (): VisualSpec => {
+        const hovered = !props.reduced() && rowInteractive.hovered();
+        const pressed = rowInteractive.pressed();
+        return {
+          hit: HitMode.Auto,
+          shape: { kind: 'SelfRRect', radius: 10 },
+          ...(hovered
+            ? {
+                underlay: [
+                  { op: 'shape', paint: { color: color4f(props.palette().soft), antiAlias: true } },
+                ],
+              }
+            : {}),
+          ...(pressed ? { layer: { opacity: 0.78 } } : {}),
+        };
+      },
+      attach: rowInteractive.attach,
+      onMountNode: (h) => {
+        rowRef = h;
+      },
+      onUnmountNode: () => {
+        rowRef = null;
+      },
+    },
+    // Left 16:9 thumbnail with duration badge & transition anchor
+    LimNode(
+      {
+        style: computed<TaffyStyle>(() => ({
+          position: t.Position.Relative,
+          flexShrink: 0,
+          size: {
+            width: t.Dimension.length(props.coverW()),
+            height: t.Dimension.length(props.coverH()),
+          },
+        })),
+        visual: fixed({ hit: HitMode.IgnoreSubtree }),
+      },
+      Image(scope, {
+        assetKey: () => props.item().coverAsset,
+        role: fixed('cover'),
+        width: props.coverW,
+        height: props.coverH,
+        radius: fixed(RADIUS.thumb),
+        fit: fixed('cover'),
+        mediaKey: () => props.item().videoId,
+        mediaTitle: () => props.item().title,
+        mediaInstanceKey: () => `related:${props.item().index}:${props.item().videoId}`,
+        coverDecor,
+      }),
+      Show({
+        when: () => (durationText().length > 0 ? durationText() : null),
+        children: (durScope, durAcc) =>
+          LimNode(
+            {
+              style: fixed<TaffyStyle>({
+                position: t.Position.Absolute,
+                inset: {
+                  right: t.LengthPercentageAuto.length(5),
+                  bottom: t.LengthPercentageAuto.length(5),
+                },
+                padding: {
+                  left: t.LengthPercentage.length(5),
+                  right: t.LengthPercentage.length(5),
+                  top: t.LengthPercentage.length(1.5),
+                  bottom: t.LengthPercentage.length(1.5),
+                },
+              }),
+              visual: fixed({
+                hit: HitMode.IgnoreSubtree,
+                shape: { kind: 'SelfRRect', radius: 5 },
+                underlay: [{ op: 'shape', paint: { color: DURATION_SHADE, antiAlias: true } }],
+              }),
+            },
+            Text(durScope, {
+              text: durAcc,
+              fontSize: fixed(11),
+              fontWeight: fixed(500),
+              lineHeight: fixed(14),
+              color: fixed(DURATION_INK),
+              maxLines: fixed(1),
+            }),
+          ),
+      }),
+    ),
+    // Right text column: 2-line title + author + play count
+    Column(
+      scope,
+      {
+        grow: 1,
+        shrink: 1,
+        minWidth: 0,
+        justify: 'between',
+        gap: 4,
+        style: computed<TaffyStyle>(() => ({
+          minSize: { height: t.Dimension.length(props.coverH()) },
+        })),
+        visual: fixed({ hit: HitMode.PassThroughSelf }),
+      },
+      Text(scope, {
+        text: () => props.item().title,
+        fontSize: fixed(TYPOGRAPHY.caption),
+        fontWeight: fixed(500),
+        lineHeight: fixed(13 * 1.42),
+        maxLines: fixed(2),
+        ellipsis: fixed(true),
+        color: () => color4f(props.palette().ink),
+        style: fixed({
+          flexShrink: 1,
+          minSize: { width: t.Dimension.length(0) },
         }),
-        Skeleton(scope, {
-          width: fixed(160),
-          height: fixed(12),
-          radius: fixed(6),
-          color: () => color4f(palette().soft),
+      }),
+      Row(
+        scope,
+        {
+          width: '100%',
+          align: 'center',
+          gap: 4,
+          visual: fixed({ hit: HitMode.PassThroughSelf }),
+        },
+        Show({
+          when: () => (props.item().authorName.length > 0 ? props.item().authorName : null),
+          children: (aScope, authorName) =>
+            LimNode(
+              {
+                style: fixed<TaffyStyle>({
+                  flexShrink: 1,
+                  minSize: { width: t.Dimension.length(0) },
+                }),
+                visual: () => ({
+                  hit: props.item().authorMid.length > 0 ? HitMode.Auto : HitMode.IgnoreSubtree,
+                }),
+                attach: authorInteractive.attach,
+              },
+              Text(aScope, {
+                text: authorName,
+                fontSize: fixed(TYPOGRAPHY.micro),
+                maxLines: fixed(1),
+                ellipsis: fixed(true),
+                color: () =>
+                  color4f(
+                    !props.reduced() && authorInteractive.hovered()
+                      ? props.palette().ink
+                      : props.palette().muted,
+                  ),
+              }),
+            ),
+        }),
+        Show({
+          when: () => (viewsText().length > 0 ? viewsText() : null),
+          children: (vScope, viewsAcc) =>
+            Text(vScope, {
+              text: () => (props.item().authorName.length > 0 ? `· ${viewsAcc()}` : viewsAcc()),
+              fontSize: fixed(TYPOGRAPHY.micro),
+              maxLines: fixed(1),
+              color: () => color4f(props.palette().muted),
+              style: fixed({ flexShrink: 0 }),
+            }),
         }),
       ),
     ),
@@ -108,9 +380,9 @@ export function RelatedTab(scope: Scope, props: RelatedTabProps): LimChild {
   const isFailed = computed(() => related()?.failed === true && items().length === 0);
   const failure = computed<LoadFailure | null>(() => (isFailed() ? RELATED_FAILURE : null));
 
-  const cardWidth = computed(() => Math.max(160, props.width() - props.paddingX() * 2));
-  const cardHeight = computed(() => Math.ceil(computeVideoCardHeight(cardWidth())));
-  const listHeight = computed(() => Math.max(120, props.height() - RELATED_HEADER_HEIGHT - 1));
+  const coverW = computed(() => (props.width() >= 400 ? 140 : 128));
+  const coverH = computed(() => Math.round((coverW() * 9) / 16));
+  const rowHeight = computed(() => coverH() + 12);
 
   return Column(
     scope,
@@ -119,42 +391,6 @@ export function RelatedTab(scope: Scope, props: RelatedTabProps): LimChild {
       height: props.height,
       visual: fixed({ hit: HitMode.PassThroughSelf }),
     },
-    // Top bar with auto-next switch
-    Row(
-      scope,
-      {
-        width: '100%',
-        height: RELATED_HEADER_HEIGHT,
-        align: 'center',
-        justify: 'between',
-        padding: () => ({ left: props.paddingX(), right: props.paddingX() }),
-        shrink: 0,
-      },
-      Text(scope, {
-        text: fixed('相关推荐'),
-        fontSize: fixed(TYPOGRAPHY.label),
-        fontWeight: fixed(600),
-        color: () => color4f(props.palette().ink),
-      }),
-      Row(
-        scope,
-        { align: 'center', gap: SPACING.xs },
-        Text(scope, {
-          text: fixed('自动连播'),
-          fontSize: fixed(TYPOGRAPHY.micro),
-          color: () => color4f(props.palette().muted),
-        }),
-        Switch(scope, {
-          checked: () => proj()?.episodes.autoNext === true,
-          palette: props.palette,
-          interactions: props.interactions,
-          reduced: props.reduced,
-          a11yLabel: fixed('自动连播'),
-          onChange: (next) => props.store.toggleAutoNext(next),
-        }),
-      ),
-    ),
-    Divider(scope, { palette: props.palette }),
     Show({
       when: isLoading,
       fallback: () =>
@@ -176,10 +412,10 @@ export function RelatedTab(scope: Scope, props: RelatedTabProps): LimChild {
                   primary: props.primary,
                   items,
                   keyOf: (item) => `rel:${item.index}:${item.videoId}`,
-                  fixedItemHeight: cardHeight,
-                  gap: SPACING.md,
-                  overscan: 3,
-                  viewportHeight: listHeight,
+                  fixedItemHeight: rowHeight,
+                  gap: 4,
+                  overscan: 4,
+                  viewportHeight: props.height,
                   initialOffset: props.store.getTabScrollOffset('related'),
                   onScrollOffsetChange: (y) => {
                     props.store.setTabScrollOffset('related', y);
@@ -188,35 +424,24 @@ export function RelatedTab(scope: Scope, props: RelatedTabProps): LimChild {
                   padding: () => ({
                     left: props.paddingX(),
                     right: props.paddingX(),
-                    top: SPACING.md,
+                    top: SPACING.xs,
                     bottom: SPACING.xxl,
                   }),
                   renderItem: (rowScope, itemAcc) =>
-                    VideoCard(rowScope, {
-                      width: cardWidth,
-                      coverAsset: () => itemAcc().coverAsset,
-                      title: () => itemAcc().title,
-                      author: () => itemAcc().authorName,
-                      mediaKey: () => itemAcc().videoId,
-                      playCount: () => itemAcc().viewCount,
-                      duration: () => Math.floor(itemAcc().durationMs / 1000),
-                      publishDate: () =>
-                        itemAcc().pubdateMs > 0 ? Math.floor(itemAcc().pubdateMs / 1000) : null,
-                      coarse: props.coarse,
+                    RelatedHorizontalRow(rowScope, {
+                      item: itemAcc,
+                      coverW,
+                      coverH,
                       palette: props.palette,
-                      interactions: props.interactions,
                       reduced: props.reduced,
-                      onClick: () => props.store.openRelated(itemAcc().index),
-                      onAuthorClick: () => {
-                        const mid = itemAcc().authorMid;
+                      interactions: props.interactions,
+                      onOpen: () => props.store.openRelated(untrack(itemAcc).index),
+                      onOpenAuthor: () => {
+                        const mid = untrack(itemAcc).authorMid;
                         if (mid.length > 0) props.store.openRelatedAuthor(mid);
                       },
                       onContextMenu: (anchor) => {
-                        props.store.openRelatedCardMenu(
-                          itemAcc(),
-                          [anchor.x, anchor.y, anchor.width, anchor.height],
-                          props.overlay,
-                        );
+                        props.store.openRelatedCardMenu(untrack(itemAcc), anchor, props.overlay);
                       },
                     }),
                 }),
@@ -245,7 +470,7 @@ export function RelatedTab(scope: Scope, props: RelatedTabProps): LimChild {
         Column(
           skScope,
           { width: '100%', padding: () => ({ left: props.paddingX(), right: props.paddingX() }) },
-          RelatedSkeletonList(skScope, props.palette),
+          RelatedSkeletonList(skScope, coverW, coverH, props.palette),
         ),
     }),
   );

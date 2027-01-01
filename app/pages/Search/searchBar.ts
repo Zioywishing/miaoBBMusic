@@ -11,7 +11,10 @@ import {
   LimNode,
   Show,
   computed,
+  createSlot,
+  effect,
   fixed,
+  signal,
   untrack,
   type Accessor,
   type LimChild,
@@ -19,9 +22,12 @@ import {
 } from '@lim/signals-runtime';
 import {
   HitMode,
+  SlotKind,
+  skia,
   taffy,
   type DrawOp,
   type NodeShape,
+  type SlotHandle,
   type TaffyStyle,
   type VisualSpec,
 } from '@lim/ui-core';
@@ -41,6 +47,8 @@ import {
   type GlassSurfaceMode,
   type TextInputInstance,
 } from '../../components';
+import type { GlassSurfaceDynamicInfo } from '../../components/GlassSurface';
+import { computeGlassSpaceMatrix, type GlassBackdropSlots } from '../../native/glass';
 import type { SearchDirectJumpView, SearchStore } from '../../stores/search';
 import { HIT_TARGET_MIN, color4f, type ThemePalette } from '../../theme/tokens';
 
@@ -53,6 +61,16 @@ export const SEARCH_PLACEHOLDER = '搜索视频、UP 主或粘贴链接';
 export const SEARCH_SUGGESTIONS_MAX_HEIGHT = 234;
 export const SEARCH_SUGGESTIONS_MIN_HEIGHT = 58;
 
+export interface SearchBarFlightSlots {
+  readonly searchShift: SlotHandle<'matrix'>;
+  readonly searchIconShift: SlotHandle<'matrix'>;
+  readonly searchTextShift: SlotHandle<'matrix'>;
+  readonly searchChromeShift: SlotHandle<'matrix'>;
+  readonly searchChromeAlpha: SlotHandle<'scalar'>;
+  readonly pillTranslation: SlotHandle<'matrix'>;
+  readonly pillShapeRect: SlotHandle<'vec4'>;
+}
+
 export interface SearchBarSectionProps {
   readonly store: SearchStore;
   readonly barWidth: Accessor<number>;
@@ -62,7 +80,30 @@ export interface SearchBarSectionProps {
   readonly palette: Accessor<ThemePalette>;
   readonly interactions: InteractionRegistry;
   readonly reduced: Accessor<boolean>;
+  readonly flightSlots?: SearchBarFlightSlots | undefined;
+  readonly pillOrigin?: Accessor<readonly [number, number]> | undefined;
+  readonly onPillSlotsChange?:
+    | ((slots: GlassBackdropSlots | null, info: GlassSurfaceDynamicInfo) => void)
+    | undefined;
+  readonly renderChromeExternally?: boolean | undefined;
   readonly onTextInputController?: ((handle: TextInputInstance) => void) | undefined;
+}
+
+export interface SearchBarChromeLayerProps {
+  readonly store: SearchStore;
+  readonly width: Accessor<number>;
+  readonly height: Accessor<number>;
+  readonly fieldX: Accessor<number>;
+  readonly barY: Accessor<number>;
+  readonly pillWidth: Accessor<number>;
+  readonly dark: Accessor<boolean>;
+  readonly dpr: Accessor<number>;
+  readonly glassMode: Accessor<GlassSurfaceMode>;
+  readonly palette: Accessor<ThemePalette>;
+  readonly interactions: InteractionRegistry;
+  readonly reduced: Accessor<boolean>;
+  readonly searchChromeShift: SlotHandle<'matrix'>;
+  readonly searchChromeAlpha: SlotHandle<'scalar'>;
 }
 
 export interface DirectJumpCardProps {
@@ -121,6 +162,8 @@ function buildPanelVisual(opts: {
 
 export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): LimChild {
   const t = taffy();
+  const flightSlots = props.flightSlots;
+  const externalChrome = props.renderChromeExternally === true;
 
   const barHeight = computed(() =>
     props.store.idle() ? SEARCH_BAR_IDLE_HEIGHT : SEARCH_BAR_RESULTS_HEIGHT,
@@ -133,11 +176,27 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
     return Math.max(80, bw - SEARCH_BAR_BACK_WIDTH);
   });
   const pillRadius = computed(() => barHeight() * 0.5);
+  const pillEnvelopeWidth = computed(() =>
+    Math.max(pillWidth(), Math.max(80, props.barWidth() - SEARCH_BAR_BACK_WIDTH)),
+  );
+  const pillEnvelopeHeight = computed(() => Math.max(barHeight(), 60));
 
-  const backButton = Show({
+  const backSlotNode = Show({
     when: () => !props.store.idle(),
-    children: (backScope) =>
-      IconActionButton(backScope, {
+    children: (backScope) => {
+      if (externalChrome) {
+        return LimNode({
+          style: fixed<TaffyStyle>({
+            flexShrink: 0,
+            size: {
+              width: t.Dimension.length(SEARCH_BAR_BACK_WIDTH),
+              height: t.Dimension.length(SEARCH_BAR_RESULTS_HEIGHT),
+            },
+          }),
+          visual: fixed<VisualSpec>({ hit: HitMode.IgnoreSubtree }),
+        });
+      }
+      return IconActionButton(backScope, {
         icon: fixed('back'),
         size: fixed(SEARCH_BAR_BACK_WIDTH),
         visualSize: fixed(HIT_TARGET_MIN),
@@ -155,7 +214,8 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
           },
         }),
         onClick: () => props.store.cancel(),
-      }),
+      });
+    },
   });
 
   const submitButton = Show({
@@ -176,6 +236,107 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
       }),
   });
 
+  const pillFocusInteractive = useInteractive(scope, props.interactions, {
+    onClick: () => props.store.focus(),
+    trackPress: false,
+    trackHover: false,
+  });
+
+  const pillHitBackdrop = LimNode({
+    style: fixed<TaffyStyle>({
+      position: t.Position.Absolute,
+      inset: {
+        left: t.LengthPercentageAuto.length(0),
+        top: t.LengthPercentageAuto.length(0),
+      },
+      size: {
+        width: t.Dimension.percent(1),
+        height: t.Dimension.percent(1),
+      },
+    }),
+    visual: fixed<VisualSpec>({
+      hit: HitMode.Auto,
+      ...(flightSlots !== undefined ? { transform: flightSlots.searchShift } : {}),
+    }),
+    attach: pillFocusInteractive.attach,
+  });
+
+  // Magnifying glass centered at `x + 26` (`16 + 20/2`), driven by `searchIconShift` so it
+  // translates smoothly without aspect stretching during morphs (`6d8dfca:src/ui.rs:1106-1114`).
+  const searchIconNode = LimNode(
+    {
+      style: fixed<TaffyStyle>({
+        display: t.Display.Flex,
+        alignItems: t.AlignItems.Center,
+        justifyContent: t.JustifyContent.Center,
+        flexShrink: 0,
+        size: {
+          width: t.Dimension.length(20),
+          height: t.Dimension.length(20),
+        },
+      }),
+      visual: fixed<VisualSpec>({
+        hit: HitMode.IgnoreSubtree,
+        ...(flightSlots !== undefined ? { transform: flightSlots.searchIconShift } : {}),
+      }),
+    },
+    Icon(scope, {
+      name: fixed('search'),
+      size: fixed(20),
+      color: () => color4f(props.palette().ink),
+    }),
+  );
+
+  // Input + clear + submit group driven by `searchTextShift` + `searchChromeAlpha`
+  // (`6d8dfca:src/ui.rs:1118-1147`), keeping text unstretched during pill expansion.
+  const textAndSubmitGroup = Row(
+    scope,
+    {
+      grow: 1,
+      shrink: 1,
+      minWidth: 0,
+      height: '100%',
+      align: 'center',
+      gap: 2,
+      visual: fixed<VisualSpec>({
+        hit: HitMode.PassThroughSelf,
+        ...(flightSlots !== undefined
+          ? {
+              transform: flightSlots.searchTextShift,
+              layer: { opacity: flightSlots.searchChromeAlpha },
+            }
+          : {}),
+      }),
+    },
+    TextInput(scope, {
+      value: props.store.draft,
+      focused: props.store.editing,
+      imeAction: 'search',
+      onChange: (text, source) =>
+        source === 'host' ? props.store.syncDraftFromHost(text) : props.store.setDraft(text),
+      onSubmit: (text) => props.store.submit(text, true),
+      onFocus: () => props.store.focus(),
+      onBlur: () => props.store.blur(),
+      onClear: () => props.store.clearInput(),
+      clearable: fixed(true),
+      placeholder: fixed(SEARCH_PLACEHOLDER),
+      variant: 'ghost',
+      height: barHeight,
+      fontSize: fixed(15),
+      palette: props.palette,
+      interactions: props.interactions,
+      reduced: props.reduced,
+      a11yLabel: fixed(SEARCH_PLACEHOLDER),
+      style: fixed({
+        flexGrow: 1,
+        flexShrink: 1,
+        minSize: { width: t.Dimension.length(0) },
+      }),
+      onController: props.onTextInputController,
+    }),
+    submitButton,
+  );
+
   const inputGlassPill = GlassSurface(
     scope,
     {
@@ -185,55 +346,54 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
       radius: pillRadius,
       light: () => !props.dark(),
       dpr: props.dpr,
+      ...(props.pillOrigin !== undefined ? { viewportOrigin: props.pillOrigin } : {}),
+      ...(flightSlots !== undefined
+        ? {
+            dynamic: {
+              translationSlot: flightSlots.pillTranslation,
+              shapeRectSlot: flightSlots.pillShapeRect,
+              envelopeWidth: pillEnvelopeWidth,
+              envelopeHeight: pillEnvelopeHeight,
+              onSlotsChange: props.onPillSlotsChange,
+            },
+          }
+        : {}),
       style: fixed({
         flexShrink: 0,
         alignItems: t.AlignItems.Center,
       }),
     },
+    pillHitBackdrop,
     Row(
       scope,
       {
         width: '100%',
         height: '100%',
         align: 'center',
-        padding: { left: 10, right: 4 },
-        gap: 2,
+        padding: { left: 16, right: 4 },
+        gap: 4,
         visual: fixed({ hit: HitMode.PassThroughSelf }),
       },
-      TextInput(scope, {
-        value: props.store.draft,
-        focused: props.store.editing,
-        imeAction: 'search',
-        onChange: (text, source) =>
-          source === 'host' ? props.store.syncDraftFromHost(text) : props.store.setDraft(text),
-        onSubmit: (text) => props.store.submit(text, true),
-        onFocus: () => props.store.focus(),
-        onBlur: () => props.store.blur(),
-        onClear: () => props.store.clearInput(),
-        leadingIcon: fixed('search'),
-        clearable: fixed(true),
-        placeholder: fixed(SEARCH_PLACEHOLDER),
-        variant: 'ghost',
-        height: barHeight,
-        fontSize: fixed(15),
-        palette: props.palette,
-        interactions: props.interactions,
-        reduced: props.reduced,
-        a11yLabel: fixed(SEARCH_PLACEHOLDER),
-        style: fixed({
-          flexGrow: 1,
-          flexShrink: 1,
-          minSize: { width: t.Dimension.length(0) },
-        }),
-        onController: props.onTextInputController,
-      }),
-      submitButton,
+      searchIconNode,
+      textAndSubmitGroup,
     ),
   );
 
-  const idleCloseButton = Show({
+  const idleCloseSlotNode = Show({
     when: props.store.idle,
     children: (closeScope) => {
+      if (externalChrome) {
+        return LimNode({
+          style: fixed<TaffyStyle>({
+            flexShrink: 0,
+            size: {
+              width: t.Dimension.length(SEARCH_BAR_IDLE_HEIGHT),
+              height: t.Dimension.length(SEARCH_BAR_IDLE_HEIGHT),
+            },
+          }),
+          visual: fixed<VisualSpec>({ hit: HitMode.IgnoreSubtree }),
+        });
+      }
       const interactive = useInteractive(closeScope, props.interactions, {
         onClick: () => props.store.cancel(),
         trackPress: true,
@@ -289,8 +449,173 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
       shrink: 0,
       visual: fixed({ hit: HitMode.PassThroughSelf }),
     },
-    backButton,
+    backSlotNode,
     inputGlassPill,
+    idleCloseSlotNode,
+  );
+}
+
+/**
+ * Full-page `(0, 0)` companion chrome overlay for `idleCloseButton` and `backButton`.
+ *
+ * Keeps `searchChromeShift` in page-origin coordinates so its pivot scales around each button's
+ * exact center (`6d8dfca:src/search_ui.rs:682`), and passes `searchChromeAlpha` into
+ * `GlassSurface.dynamic.opacitySlot` so the idle close glass backdrop samples the real blurred
+ * background rather than an empty enclosing SaveLayer.
+ */
+export function SearchBarChromeLayer(scope: Scope, props: SearchBarChromeLayerProps): LimChild {
+  const t = taffy();
+
+  const backButton = Show({
+    when: () => !props.store.idle(),
+    children: (backScope) =>
+      LimNode(
+        {
+          style: computed<TaffyStyle>(() => ({
+            position: t.Position.Absolute,
+            inset: {
+              left: t.LengthPercentageAuto.length(props.fieldX()),
+              top: t.LengthPercentageAuto.length(props.barY()),
+            },
+            size: {
+              width: t.Dimension.length(SEARCH_BAR_BACK_WIDTH),
+              height: t.Dimension.length(SEARCH_BAR_RESULTS_HEIGHT),
+            },
+          })),
+          visual: fixed<VisualSpec>({
+            hit: HitMode.PassThroughSelf,
+            layer: { opacity: props.searchChromeAlpha },
+          }),
+        },
+        IconActionButton(backScope, {
+          icon: fixed('back'),
+          size: fixed(SEARCH_BAR_BACK_WIDTH),
+          visualSize: fixed(HIT_TARGET_MIN),
+          iconSize: fixed(20),
+          tone: fixed('ghost'),
+          label: fixed('返回'),
+          palette: props.palette,
+          reduced: props.reduced,
+          interactions: props.interactions,
+          pressInScroll: false,
+          style: fixed({
+            size: {
+              width: t.Dimension.length(SEARCH_BAR_BACK_WIDTH),
+              height: t.Dimension.length(SEARCH_BAR_RESULTS_HEIGHT),
+            },
+          }),
+          onClick: () => props.store.cancel(),
+        }),
+      ),
+  });
+
+  const idleCloseButton = Show({
+    when: props.store.idle,
+    children: (closeScope) => {
+      const btnX = computed<number>(() => props.fieldX() + props.pillWidth() + SEARCH_BAR_IDLE_GAP);
+      const btnY = computed<number>(() => props.barY());
+      const closeTranslation = createSlot(closeScope, SlotKind.Matrix, skia().Matrix.identity());
+      const closeShapeRect = createSlot(closeScope, SlotKind.Vec4, [
+        0,
+        0,
+        SEARCH_BAR_IDLE_HEIGHT,
+        SEARCH_BAR_IDLE_HEIGHT,
+      ]);
+      const closeSpaceScale = signal<number>(1);
+
+      effect(closeScope, () => {
+        const s = closeSpaceScale();
+        const bx = btnX();
+        const by = btnY();
+        closeShapeRect.set([0, 0, SEARCH_BAR_IDLE_HEIGHT * s, SEARCH_BAR_IDLE_HEIGHT * s]);
+        const mat = computeGlassSpaceMatrix(bx, by, s);
+        closeTranslation.set(mat ?? skia().Matrix.identity());
+      });
+
+      const interactive = useInteractive(closeScope, props.interactions, {
+        onClick: () => props.store.cancel(),
+        trackPress: true,
+        trackHover: true,
+        a11y: { role: A11yRole.Button, label: '取消搜索' },
+      });
+
+      return GlassSurface(
+        closeScope,
+        {
+          mode: props.glassMode,
+          width: fixed(SEARCH_BAR_IDLE_HEIGHT),
+          height: fixed(SEARCH_BAR_IDLE_HEIGHT),
+          radius: fixed(SEARCH_BAR_IDLE_HEIGHT * 0.5),
+          light: () => !props.dark(),
+          dpr: props.dpr,
+          viewportOrigin: () => [btnX(), btnY()] as const,
+          dynamic: {
+            translationSlot: closeTranslation.handle,
+            shapeRectSlot: closeShapeRect.handle,
+            opacitySlot: props.searchChromeAlpha,
+            envelopeWidth: fixed(SEARCH_BAR_IDLE_HEIGHT),
+            envelopeHeight: fixed(SEARCH_BAR_IDLE_HEIGHT),
+            onSlotsChange: (_slots, info) => {
+              if (!closeScope.disposed && !closeScope.closing) {
+                closeSpaceScale(info.spaceScale);
+              }
+            },
+          },
+          style: computed<TaffyStyle>(() => ({
+            position: t.Position.Absolute,
+            inset: {
+              left: t.LengthPercentageAuto.length(btnX()),
+              top: t.LengthPercentageAuto.length(btnY()),
+            },
+          })),
+        },
+        LimNode(
+          {
+            style: fixed<TaffyStyle>({
+              display: t.Display.Flex,
+              alignItems: t.AlignItems.Center,
+              justifyContent: t.JustifyContent.Center,
+              size: {
+                width: t.Dimension.length(SEARCH_BAR_IDLE_HEIGHT),
+                height: t.Dimension.length(SEARCH_BAR_IDLE_HEIGHT),
+              },
+            }),
+            visual: (): VisualSpec => ({
+              shape: { kind: 'SelfRRect', radius: SEARCH_BAR_IDLE_HEIGHT * 0.5 },
+              hit: HitMode.Auto,
+              layer: { opacity: interactive.pressed() ? 0.72 : props.searchChromeAlpha },
+            }),
+            attach: interactive.attach,
+          },
+          Icon(closeScope, {
+            name: fixed('close'),
+            size: fixed(20),
+            color: () => color4f(props.palette().ink),
+          }),
+        ),
+      );
+    },
+  });
+
+  return LimNode(
+    {
+      style: computed<TaffyStyle>(() => ({
+        position: t.Position.Absolute,
+        inset: {
+          left: t.LengthPercentageAuto.length(0),
+          top: t.LengthPercentageAuto.length(0),
+        },
+        size: {
+          width: t.Dimension.length(props.width()),
+          height: t.Dimension.length(props.height()),
+        },
+      })),
+      visual: fixed<VisualSpec>({
+        hit: HitMode.PassThroughSelf,
+        transform: props.searchChromeShift,
+      }),
+    },
+    backButton,
     idleCloseButton,
   );
 }

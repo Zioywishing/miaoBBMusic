@@ -686,6 +686,41 @@
 
 ---
 
+## Wave 6（0.4.1 高保真还原 · 动效、通用液态玻璃、播放页 Taffy 重构与 0.4.0 视觉对齐）已交付资产清单
+
+> **范围覆盖**：对照真实 `0.4.0 @ 6d8dfca`（含 `3ff08dc` `CoverDecor`）LIM 黄金基线与 `0.4.1-beta` 独立双审报告，一并闭合 P0-1..P0-5 与 P1-1..P1-2 全部 8 大板块。严守禁区零改动（`src/core/`、`src/host/`、`tests/host_driver.rs`、`app/theme/tokens.ts` 调色板色值及 `miaoBBMusic` 零触碰）与 100% 通用 LIM 背后图层液态玻璃死线（零视频专有采样 / 零 PixelCopy）。
+
+### 1. 100% 领域无关 LIM 最小原语反哺（全绿通过 `check-lim`）
+- [lim/crates/lim-ui-core/src/node.rs](../lim/crates/lim-ui-core/src/node.rs) & [self_rrect_and_layer.rs](../lim/crates/lim-ui-core/tests/self_rrect_and_layer.rs)：为 `BindingTarget::NodeShape` 补齐 `BindingEffects::BACKDROP`，确保动态圆角形状变更时背后图层采样与局部 damage 脏区精确失效、零残影。
+- [lim/bindings/lim-rquickjs/src/visual.rs](../lim/bindings/lim-rquickjs/src/visual.rs)、[w31b_primitives.rs](../lim/bindings/lim-rquickjs/tests/w31b_primitives.rs) & [lim/bindings/js/ui-core/src/types.ts](../lim/bindings/js/ui-core/src/types.ts)：新增领域无关 `NodeShapeKind.SlotRRect`（支持 `Slot<Vec4>` 矩形、`Slot<Scalar>` 圆角与非负 `inset`）。
+
+### 2. 八大板块核心交付
+1. **P0-1 · 统一窗口事实源**：[src/app/render.rs](../src/app/render.rs) 补齐页面 `view` 窗口字段（`dpr`、`chrome.glassMode`/`chrome.gpu`、`coarse`、`fullscreen`、`pip`、`reduced`、`top`/`bottom` 及原始 `safeInsets` 与组合 `frame.bottom` 分离）；新增 [app/contracts/window.ts](../app/contracts/window.ts) 统一全站消费。
+2. **P0-2 · 搜索框双向液态玻璃飞行 & 消除 `+8dp` 错位**：彻底删除 `Search/view.ts` 越权 `entranceSlots` 与 `render.rs` `Mode::Tint` 空壳替身；新增通用 Rust Slot 步进器 [src/bindings/glass_motion.rs](../src/bindings/glass_motion.rs)（`__lim_glass_motion`）与 TS 封装 [app/native/glassMotion.ts](../app/native/glassMotion.ts)、[app/layouts/SearchTransitionOverlay.ts](../app/layouts/SearchTransitionOverlay.ts)，双端接入通用 [GlassSurface.ts](../app/components/GlassSurface.ts) 动态 `GlassSpace(dpr)` 契约（2 节点透明层 / 1 节点 `DrawOp::Backdrop`）与关闭搜索单帧原子隐藏交接（0 双圆钮叠影、0 逐帧 JS 重入）；同时修复 [NavigationBar.ts](../app/layouts/NavigationBar.ts) 首帧 `darkToneAlphaRef`/`lightToneAlphaRef` 初始值与 `page_scrollable` 浅色底栏对比度。
+3. **P0-3 · 视频中央暂停通用液态玻璃**：[PlayerControls.ts](../app/features/playback/PlayerControls.ts) `PauseCenterBadge` 完整接入通用 `GlassSurface`（`SaveLayerSpec::backdrop` 采样 LIM 背后图层，零视频专有采样），还原窗口宽度直径（`60/72/76/88 dp`，44% 舞台上限）、`0.26 -> ~1.07 -> 1.0 -> 0.26` 双向 320ms 可逆弹簧、全屏中心跟随与无画面回落半透明圆。
+4. **P0-4 · 视频封面飞入/飞回全链路 & `CoverDecor` 还原**：恢复 [src/scene/cover_decor.rs](../src/scene/cover_decor.rs) 与 [src/bindings/media_image.rs](../src/bindings/media_image.rs) `CoverDecor` 数据透传与转场绘制（静止卡片绝不双绘，仅用于 `PosterOverlay` + `evenOdd` 挖孔）；补齐 `DynamicPostCard` 与 `Me` 最近观看 `mediaKey`、`Space`/`Collection` 顶层 `initialScrollY` / `scrollResetToken` 与返回长列表先同步滚动再查 `visible_media`；修复 `active_stage_rect` 映射失败返回 `None` 及播放中退场视频帧捕获。
+5. **P0-5 · 播放页 0.4.0 布局、舞台局部安全区、播控 Taffy 重构与 Drawer 宿主**：
+   - 新增 [app/features/playback/stageSafeArea.ts](../app/features/playback/stageSafeArea.ts)（`localTop = max(0, safeTop - stageTop)`、`localBottom = max(0, stageBottom - (vh - safeBottom))`），根治双倍 `safeTop` 与内嵌误叠 `safeBottom`（同步修复 `VideoDetail` 与 `Live/roomView.ts`）；
+   - 宽屏 `VideoDetail` 还原左侧全高通边直角（`radius = 0`）纯黑大舞台 + 右侧暖灰 `WatchInfoHeader` + 白底阅读栏；窄屏还原黑色安全区融合、自然测量可收起信息区与吸顶标签行；
+   - [PlayerStageView.ts](../app/features/playback/PlayerStageView.ts) 收敛为唯一稳定实例，全屏过渡全元素槽同步且保持 A1 含有效弹幕+字幕全周期 `+0` `PictureRecorder` 重录；[PlayerControls.ts](../app/features/playback/PlayerControls.ts) 转为外层单一 Taffy Flex `Column(SpaceBetween)` 驱动；[PlayerDrawerHost.ts](../app/features/drawer/PlayerDrawerHost.ts) 修复窄屏底边展开、宽屏 368/416 对齐、`SubtitlesSection`/`QueueSection` 自动滚至高亮项及直播画质/线路真实锚点。
+6. **P1-1 · 公共组件 1:1 还原 0.4.0**：还原 [Tabs.ts](../app/components/Tabs.ts) 左对齐紧凑自然宽 + `FilterPills` 白底激活轻浮胶囊、评论三件套（`CommentListPanel` / `CommentRow` / `CommentComposer` + 无边框 [ThumbnailStrip.ts](../app/components/ThumbnailStrip.ts)）与 [VideoCard.ts](../app/components/VideoCard.ts) 紧凑行距（`1280x800 home-dark` diff 从 `46.2%` 降至 `3.11%`，零改动 `app/theme/tokens.ts`）。
+7. **P1-2 · 全站页面 0.4.0 对齐**：收口 `VideoDetail`（齿轮设置、`expand` 斜箭头全屏、无前导零时间、4 项无边框互动与 `YYYY-MM-DD` 日期）、`Following`（四宫格“全部”、直播头像环、左对齐 `视频/全部动态/图文`、`DynamicPostCard`）、`Space`（人像默认头像、单行统计项、通栏黑底关注、`space-drawer` 右侧 Sheet）、`Live`（`关注主播/热门直播` 与横排紧凑卡）、`Image`（统一 `GlassSurface` + 160ms 原图交叉淡入 + 仅背景透明 + 四边安全区）、`Collection`、`History`、`Favorites`/`PGC`、`WatchLater`、`Downloads`、`Messages`、`Me`、`Groups` 及 Drawer 9 面板。
+
+### 3. Wave 6 门禁、回归测试与 0.4.0 视觉核验摘要
+- **新增自动化回归**：
+  - [src/app/tests.rs](../src/app/tests.rs) 6 项可见节点与关键帧回归（`wave6_p01..p06`，全部通过）；
+  - [tests/test_host_projection_contract.py](../tests/test_host_projection_contract.py) 5 项宿主投影/跨层契约回归（5/5 OK）；
+  - [tests/verify_040_baseline.py](../tests/verify_040_baseline.py) 严格锁定 6 个真实 `0.4.0 @ 6d8dfca` LIM 基线目录（50 用例 / 146 组合 / 145 项 ROI 与几何断言），产出保留于未入库目录 `artifacts/wave6-verify/` 供人工目检。
+- **全量门禁全绿**：
+  - **`check-lim`**（`lim` Rust 全工作区单测、`lim-ui-core --features profiling,ganesh`、`clippy -D warnings`、`rustdoc -D warnings`、`lim/bindings/js` fmt/lint/typecheck/44 tests）：**0 警告、0 失败**；
+  - **TS / Python / MBX**：`tsc --noEmit` 0 errors、`oxlint` 418 文件 0 warnings / 0 errors、`oxfmt --check app` 415 文件全过、`bun test ./app` **617 pass / 0 fail / 20,488 assertions**、`ownership.py --check` PASS、`unittest discover -s tests` **50/50 OK**、`extensions/tests/mbx/run.sh` PASS；
+  - **Rust 全工作区测试**：`cargo +1.95.0 test --locked --workspace --features fixtures`（`miaobili-lim` **478 lib + 2 bin + 12/12 `tests/host_driver.rs`** + `mbx_runtime` + `miaobb_contracts` + `miaobb_native_core` 全绿）；
+  - **转场与性能基准**：`examples/transition --first-cover` 9/9 trial 全过；`examples/perf --release` 全三视口 `idle tick p50/p95 = 0.001 ms`、`home replay p50 = 0.010–0.013 ms`。
+- **视觉对照摘要（`artifacts/wave6-verify/`，对比真实 `0.4.0 @ 6d8dfca` LIM 截图）**：
+  - 重点页面显著回归基线：`1280x800 home-dark` `46.2% → 3.11%`、`home` `3.15%`、`following` `0.92%`、`following-dark` `0.98%`、`live` `0.58%`、`messages` `0.79%`、`image` `0.39%`、`detail` `4.44%`（`right_rail_white_top_y` 与 `top_right_stage_icons` 通过）、`390x844 detail` 5/5 ROI 全过、`space` `22.2% → 10.1%`（单行统计 + 通栏关注）、`space-drawer` `97.4% → 9.27%`、`search-bangumi/ft/live/user` 桌面端全过（`< 1.7%`）。
+
+---
+
 ## 踩坑备忘（每波必读，避免重复踩坑）
 
 1. **Taffy 0.16 包含块**：含 `Position.Absolute` 角标/浮层的容器必须显式写 `position: t.Position.Relative`，否则绝对定位子节点会逃逸到祖先容器。

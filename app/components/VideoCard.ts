@@ -35,9 +35,10 @@ import {
   type PointerDetail,
 } from '@lim/signals-widgets';
 import { measureAnchorRect } from '../native/measureAnchor';
+import type { MediaCoverDecorSpec } from '../native/mediaImage';
 import { createTactileScale } from '../native/motion';
 import { SCALE } from '../theme/motion';
-import { RADIUS, TYPOGRAPHY, color4f, type ThemePalette } from '../theme/tokens';
+import { RADIUS, color4f, type ThemePalette } from '../theme/tokens';
 import {
   formatDurationSeconds,
   formatPlayCount as formatPlayCountUtil,
@@ -63,6 +64,8 @@ export interface VideoCardProps {
   readonly author: Accessor<string>;
   /** Optional opaque media ID (`BV...`, `ep...`, `ss...`) exposing the cover node as a shared transition anchor. */
   readonly mediaKey?: Accessor<string | undefined> | undefined;
+  /** Optional instance key disambiguating multiple visible cards sharing the same `mediaKey`. */
+  readonly mediaInstanceKey?: Accessor<string | undefined> | undefined;
   /** Optional 1-based rank badge shown inline before the title on Ranking charts. */
   readonly rank?: Accessor<number | null | undefined> | undefined;
   /** Optional 2-line editorial note rendered below the author row on Ranking charts. */
@@ -88,9 +91,13 @@ export interface VideoCardHeightOptions {
 }
 
 const COVER_ASPECT_RATIO = 9 / 16;
-/** Fixed caption block height: 8dp top gap + 2-line 14dp title (~42dp) + 4dp gap + 12dp meta row (18dp). */
-const VIDEO_CARD_CAPTION_HEIGHT = 72;
-const VIDEO_CARD_EDITORIAL_NOTE_EXTRA_HEIGHT = 38;
+/** Compact 0.4.0 caption block estimate (8dp top gap + 13.44*1.42 title + 4dp gap + 16.8dp meta row). */
+const VIDEO_CARD_CAPTION_HEIGHT = 50;
+const VIDEO_CARD_EDITORIAL_NOTE_EXTRA_HEIGHT = 32;
+const VIDEO_CARD_TITLE_FONT_SIZE = 13.44;
+const VIDEO_CARD_TITLE_LINE_HEIGHT_RATIO = 1.42;
+const VIDEO_CARD_META_FONT_SIZE = 11.5;
+const VIDEO_CARD_META_LINE_HEIGHT_RATIO = 1.4;
 
 const BADGE_SHADE = color4f('#0e0f12b8');
 const BADGE_TEXT_COLOR = color4f('#ffffff');
@@ -232,6 +239,10 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
     const raw = props.mediaKey?.();
     return raw !== null && raw !== undefined ? raw.trim() : '';
   });
+  const mediaInstanceKeyText = computed(() => {
+    const raw = props.mediaInstanceKey?.();
+    return raw !== null && raw !== undefined ? raw.trim() : '';
+  });
   const totalHeight = computed(() =>
     computeVideoCardHeight(cardWidth(), {
       hasEditorialNote: editorialNoteText().length > 0,
@@ -271,6 +282,34 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
   });
 
   const badgeBottomInset = computed(() => (progressRatio() !== null ? 9 : 6));
+  const coverBorderColor = computed(() =>
+    props.palette().dark ? color4f('#ffffff', 20 / 255) : color4f('#0f172a', 20 / 255),
+  );
+  const coverDecor = computed<MediaCoverDecorSpec>(() => {
+    const leftText = playCountText();
+    const rightText = durationText();
+    const topLeftText = topBadgeText();
+    const prog = progressRatio();
+    return {
+      ...(leftText.length > 0 ? { leftText, leftIcon: 'play' as const } : {}),
+      ...(rightText.length > 0 ? { rightText } : {}),
+      ...(topLeftText.length > 0 ? { topLeftText } : {}),
+      badgeInset: 6,
+      badgeRadius: BADGE_RADIUS,
+      badgeFontSize: BADGE_FONT_SIZE,
+      ...(prog !== null
+        ? {
+            progress: prog,
+            progressColor: color4f(props.palette().accent),
+            progressHeight: PROGRESS_HEIGHT,
+            progressInsetX: 0,
+            progressBottom: 0,
+            progressRadius: 0,
+          }
+        : {}),
+      borderColor: coverBorderColor(),
+    };
+  });
 
   let cardHandle: NodeHandle | null = null;
   let cancelledByScroll = false;
@@ -354,9 +393,7 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
     const w = cardWidth();
     const h = coverHeight();
     const r = Math.min(RADIUS.cover, w * 0.5, h * 0.5);
-    const borderColor = props.palette().dark
-      ? color4f('#ffffff', 20 / 255)
-      : color4f('#0f172a', 20 / 255);
+    const borderColor = coverBorderColor();
 
     const shape: NodeShape =
       r > 0
@@ -427,6 +464,8 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
         backdrop: () => color4f(props.palette().soft),
         mediaKey: mediaKeyText,
         mediaTitle: props.title,
+        ...(props.mediaInstanceKey !== undefined ? { mediaInstanceKey: mediaInstanceKeyText } : {}),
+        coverDecor,
       }),
       Show({
         when: progressRatio,
@@ -616,9 +655,9 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
               children: (rankScope, rankVal) =>
                 Text(rankScope, {
                   text: () => pad2(rankVal()),
-                  fontSize: fixed(15),
+                  fontSize: fixed(14.5),
                   fontWeight: () => (rankVal() <= 3 ? 650 : 500),
-                  lineHeight: fixed(15 * TYPOGRAPHY.lineHeightRatio),
+                  lineHeight: fixed(14.5 * VIDEO_CARD_TITLE_LINE_HEIGHT_RATIO),
                   color: () =>
                     color4f(rankVal() <= 3 ? props.palette().ink : props.palette().muted),
                   maxLines: fixed(1),
@@ -627,9 +666,9 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
             }),
             Text(scope, {
               text: props.title,
-              fontSize: fixed(TYPOGRAPHY.label),
+              fontSize: fixed(VIDEO_CARD_TITLE_FONT_SIZE),
               fontWeight: fixed(500),
-              lineHeight: fixed(TYPOGRAPHY.label * TYPOGRAPHY.lineHeightRatio),
+              lineHeight: fixed(VIDEO_CARD_TITLE_FONT_SIZE * VIDEO_CARD_TITLE_LINE_HEIGHT_RATIO),
               color: () => color4f(props.palette().ink),
               maxWidth: () => (rankNumber() !== null ? Math.max(1, cardWidth() - 26) : cardWidth()),
               maxLines: fixed(2),
@@ -642,9 +681,9 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
           )
         : Text(scope, {
             text: props.title,
-            fontSize: fixed(TYPOGRAPHY.label),
+            fontSize: fixed(VIDEO_CARD_TITLE_FONT_SIZE),
             fontWeight: fixed(500),
-            lineHeight: fixed(TYPOGRAPHY.label * TYPOGRAPHY.lineHeightRatio),
+            lineHeight: fixed(VIDEO_CARD_TITLE_FONT_SIZE * VIDEO_CARD_TITLE_LINE_HEIGHT_RATIO),
             color: () => color4f(props.palette().ink),
             maxWidth: cardWidth,
             maxLines: fixed(2),
@@ -665,9 +704,9 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
           if (props.onAuthorClick === undefined) {
             return Text(scope, {
               text: props.author,
-              fontSize: fixed(TYPOGRAPHY.micro),
+              fontSize: fixed(VIDEO_CARD_META_FONT_SIZE),
               fontWeight: fixed(400),
-              lineHeight: fixed(TYPOGRAPHY.micro * TYPOGRAPHY.lineHeightRatio),
+              lineHeight: fixed(12 * VIDEO_CARD_META_LINE_HEIGHT_RATIO),
               color: () => color4f(props.palette().muted),
               maxLines: fixed(1),
               maxWidth: () => (publishDateText().length === 0 ? cardWidth() : undefined),
@@ -702,9 +741,9 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
             },
             Text(scope, {
               text: props.author,
-              fontSize: fixed(TYPOGRAPHY.micro),
+              fontSize: fixed(VIDEO_CARD_META_FONT_SIZE),
               fontWeight: fixed(400),
-              lineHeight: fixed(TYPOGRAPHY.micro * TYPOGRAPHY.lineHeightRatio),
+              lineHeight: fixed(12 * VIDEO_CARD_META_LINE_HEIGHT_RATIO),
               color: () =>
                 color4f(
                   !isCoarse() && authorInteractive.hovered()
@@ -729,9 +768,9 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
           children: (dateScope, dateText) =>
             Text(dateScope, {
               text: dateText,
-              fontSize: fixed(TYPOGRAPHY.micro),
+              fontSize: fixed(VIDEO_CARD_META_FONT_SIZE),
               fontWeight: fixed(400),
-              lineHeight: fixed(TYPOGRAPHY.micro * TYPOGRAPHY.lineHeightRatio),
+              lineHeight: fixed(12 * VIDEO_CARD_META_LINE_HEIGHT_RATIO),
               color: () => color4f(props.palette().muted),
               maxLines: fixed(1),
               style: fixed({
@@ -750,7 +789,7 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
             text: noteText,
             fontSize: fixed(12),
             fontWeight: fixed(400),
-            lineHeight: fixed(12 * TYPOGRAPHY.lineHeightRatio),
+            lineHeight: fixed(12 * VIDEO_CARD_META_LINE_HEIGHT_RATIO),
             color: () => color4f(props.palette().muted),
             maxWidth: cardWidth,
             maxLines: fixed(2),

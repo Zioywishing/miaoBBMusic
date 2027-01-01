@@ -923,6 +923,7 @@ pub(crate) enum UiIntent {
 #[derive(Default)]
 pub(crate) struct UiIntentStore {
     pending: Vec<UiIntent>,
+    pending_drawer_anchors: std::collections::HashMap<String, Option<[f32; 4]>>,
 }
 
 impl UiIntentStore {
@@ -936,9 +937,20 @@ impl UiIntentStore {
         std::mem::take(&mut self.pending)
     }
 
+    /// Stores the latest validated anchor rect for a drawer section open intent.
+    pub(crate) fn set_drawer_anchor(&mut self, section: String, anchor: Option<[f32; 4]>) {
+        self.pending_drawer_anchors.insert(section, anchor);
+    }
+
+    /// Consumes any validated anchor rect queued for `section`.
+    pub(crate) fn take_drawer_anchor(&mut self, section: &str) -> Option<[f32; 4]> {
+        self.pending_drawer_anchors.remove(section).flatten()
+    }
+
     /// Drops all pending intents (e.g. during teardown or unmount).
     pub(crate) fn clear(&mut self) {
         self.pending.clear();
+        self.pending_drawer_anchors.clear();
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -3936,8 +3948,13 @@ fn parse_watch_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
             }))
         }
         "openDrawer" => {
-            check_allowed_keys(obj, "watchAction.openDrawer", &["kind", "op", "section"])?;
+            check_allowed_keys(
+                obj,
+                "watchAction.openDrawer",
+                &["kind", "op", "section", "anchor"],
+            )?;
             let section = req_token_str(obj, "section", 48)?;
+            let _ = parse_optional_anchor(obj)?;
             Ok(UiIntent::WatchAction(WatchActionOp::OpenDrawer { section }))
         }
         "selectTab" => {
@@ -4097,8 +4114,13 @@ fn parse_player_action(obj: &Object<'_>) -> Result<UiIntent, String> {
             }))
         }
         "openDrawer" => {
-            check_allowed_keys(obj, "playerAction.openDrawer", &["kind", "op", "section"])?;
+            check_allowed_keys(
+                obj,
+                "playerAction.openDrawer",
+                &["kind", "op", "section", "anchor"],
+            )?;
             let section = req_token_str(obj, "section", 48)?;
+            let _ = parse_optional_anchor(obj)?;
             Ok(UiIntent::PlayerAction(PlayerActionOp::OpenDrawer {
                 section,
             }))
@@ -4770,6 +4792,45 @@ fn parse_palette_action(obj: &Object<'_>) -> Result<UiIntent, ParseError> {
     }
 }
 
+fn parse_optional_anchor(obj: &Object<'_>) -> Result<Option<[f32; 4]>, String> {
+    let val: JsValue<'_> = obj.get("anchor").map_err(|e| format!("JsError: {e}"))?;
+    if val.is_undefined() || val.is_null() {
+        return Ok(None);
+    }
+    let read_num = |v: &JsValue<'_>, field: &str| -> Result<f32, String> {
+        let raw = v
+            .as_float()
+            .or_else(|| v.as_int().map(f64::from))
+            .ok_or_else(|| format!("TypeMismatch: expected number for '{field}'"))?;
+        if !raw.is_finite() || !(-100_000.0..=100_000.0).contains(&raw) {
+            return Err(format!("InvalidParams: '{field}' must be finite in [-100000, 100000]"));
+        }
+        Ok(raw as f32)
+    };
+    let rect = if let Some(arr) = val.as_array() {
+        if arr.len() != 4 {
+            return Err("InvalidParams: anchor must be a 4-tuple [x, y, w, h]".into());
+        }
+        let x = read_num(&arr.get::<JsValue<'_>>(0).map_err(|e| format!("JsError: {e}"))?, "anchor[0]")?;
+        let y = read_num(&arr.get::<JsValue<'_>>(1).map_err(|e| format!("JsError: {e}"))?, "anchor[1]")?;
+        let w = read_num(&arr.get::<JsValue<'_>>(2).map_err(|e| format!("JsError: {e}"))?, "anchor[2]")?;
+        let h = read_num(&arr.get::<JsValue<'_>>(3).map_err(|e| format!("JsError: {e}"))?, "anchor[3]")?;
+        [x, y, w, h]
+    } else if let Some(aobj) = val.as_object() {
+        let x = read_num(&aobj.get::<_, JsValue<'_>>("x").map_err(|e| format!("JsError: {e}"))?, "anchor.x")?;
+        let y = read_num(&aobj.get::<_, JsValue<'_>>("y").map_err(|e| format!("JsError: {e}"))?, "anchor.y")?;
+        let w = read_num(&aobj.get::<_, JsValue<'_>>("width").map_err(|e| format!("JsError: {e}"))?, "anchor.width")?;
+        let h = read_num(&aobj.get::<_, JsValue<'_>>("height").map_err(|e| format!("JsError: {e}"))?, "anchor.height")?;
+        [x, y, w, h]
+    } else {
+        return Err("TypeMismatch: anchor must be [x, y, w, h] or { x, y, width, height }".into());
+    };
+    if rect[2] < 0.0 || rect[3] < 0.0 {
+        return Err("InvalidParams: anchor width and height must be non-negative".into());
+    }
+    Ok(Some(rect))
+}
+
 /// Installs the strictly validated global `__lim_ui_intents = { emit }` bridge
 /// into QuickJS.
 pub(crate) fn install<'js>(
@@ -4785,10 +4846,23 @@ pub(crate) fn install<'js>(
             move |ctx: Ctx<'js>, intent_val: JsValue<'js>| -> rquickjs::Result<Object<'js>> {
                 match parse_intent(&intent_val) {
                     Ok(intent) => {
+                        let drawer_anchor = match &intent {
+                            UiIntent::PlayerAction(PlayerActionOp::OpenDrawer { section })
+                            | UiIntent::WatchAction(WatchActionOp::OpenDrawer { section }) => {
+                                let anchor = intent_val
+                                    .as_object()
+                                    .and_then(|o| parse_optional_anchor(&o).ok().flatten());
+                                Some((section.clone(), anchor))
+                            }
+                            _ => None,
+                        };
                         let mut guard = store
                             .try_borrow_mut()
                             .map_err(|_| throw_js(&ctx, "ReentrantBorrow: UiIntentStore"))?;
                         guard.push(intent).map_err(|m| throw_js(&ctx, m))?;
+                        if let Some((section, anchor)) = drawer_anchor {
+                            guard.set_drawer_anchor(section, anchor);
+                        }
                         let res = Object::new(ctx.clone())?;
                         res.set("ok", true)?;
                         Ok(res)

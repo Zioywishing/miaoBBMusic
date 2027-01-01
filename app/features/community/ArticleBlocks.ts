@@ -81,8 +81,8 @@ function renderQuoteBlock(
         alignItems: t.AlignItems.Stretch,
         gap: { width: t.LengthPercentage.length(12), height: t.LengthPercentage.length(0) },
         padding: {
-          top: t.LengthPercentage.length(12),
-          bottom: t.LengthPercentage.length(12),
+          top: t.LengthPercentage.length(10),
+          bottom: t.LengthPercentage.length(10),
           left: t.LengthPercentage.length(12),
           right: t.LengthPercentage.length(14),
         },
@@ -176,7 +176,7 @@ function renderListBlock(
           Text(rowScope, {
             text: () => row().text,
             fontSize: fixed(14.5),
-            lineHeight: fixed(14.5 * 1.65),
+            lineHeight: fixed(14.5 * 1.68),
             color: () => color4f(palette().ink),
             style: fixed({
               flexGrow: 1,
@@ -300,10 +300,10 @@ function renderCodeBlock(
         display: t.Display.Flex,
         flexDirection: t.FlexDirection.Column,
         padding: {
-          top: t.LengthPercentage.length(12),
-          bottom: t.LengthPercentage.length(12),
-          left: t.LengthPercentage.length(14),
-          right: t.LengthPercentage.length(14),
+          top: t.LengthPercentage.length(13),
+          bottom: t.LengthPercentage.length(13),
+          left: t.LengthPercentage.length(15),
+          right: t.LengthPercentage.length(15),
         },
         size: { width: t.Dimension.percent(1), height: t.Dimension.auto() },
         minSize: { width: t.Dimension.length(0) },
@@ -381,14 +381,14 @@ export function ArticleBlocks(scope: Scope, props: ArticleBlocksProps): LimChild
                 const b = entry().block;
                 return b.kind === 'heading' ? b.text : '';
               },
-              fontSize: fixed(17),
+              fontSize: fixed(16),
               fontWeight: fixed(600),
-              lineHeight: fixed(17 * 1.45),
+              lineHeight: fixed(16 * 1.45),
               color: () => color4f(props.palette().ink),
               a11yRole: fixed(A11yRole.Heading),
               a11yLevel: fixed(2),
               style: () => ({
-                margin: { top: t.LengthPercentageAuto.length(entry().index > 0 ? 8 : 0) },
+                margin: { top: t.LengthPercentageAuto.length(entry().index > 0 ? 4 : 0) },
               }),
             });
 

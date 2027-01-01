@@ -48,6 +48,7 @@ import type {
 import { SPRING_PRESETS } from '../../theme/motion';
 import { TYPOGRAPHY, color4f, type ThemePalette } from '../../theme/tokens';
 import { clamp } from '../../utils/collections';
+import { extractWeeklySpan } from '../../utils/format';
 
 export const RANKING_STACK_BREAKPOINT = 640;
 export const HOME_STRIP_TOUCH_HEIGHT = 44;
@@ -245,6 +246,20 @@ function FeedPillStrip(scope: Scope, props: FeedPillStripProps): LimChild {
     const content: DrawOp[] =
       active !== null && w > 0 && h > 0
         ? [
+            ...(!p.dark
+              ? [
+                  {
+                    op: 'shape' as const,
+                    geometry: { kind: 'SelfRRect' as const, radius, inset: 0 },
+                    paint: {
+                      style: 'Stroke' as const,
+                      strokeWidth: 1,
+                      color: color4f('#0f172a', 0.045),
+                      antiAlias: true,
+                    },
+                  },
+                ]
+              : []),
             { op: 'shape', paint: { color: color4f(fillHex), antiAlias: true } },
             ...(w > 1 && h > 1
               ? [
@@ -361,7 +376,7 @@ function FeedPillStrip(scope: Scope, props: FeedPillStripProps): LimChild {
             Text(itemScope, {
               text: () => entry().tab.label,
               fontSize: props.fontSize,
-              fontWeight: fixed(500),
+              fontWeight: () => (isActive() ? 550 : 500),
               color: () => color4f(isActive() ? props.palette().ink : props.palette().muted),
               maxLines: fixed(1),
             }),
@@ -523,6 +538,20 @@ function WeeklyPickerTrigger(scope: Scope, props: WeeklyPickerTriggerProps): Lim
     const hovered = !props.coarse() && !props.reduced() && interactive.hovered();
     const bgHex = hovered ? p.hover : p.dark ? p.surfaceElevated : p.surface;
     const underlay: DrawOp[] = [
+      ...(!p.dark
+        ? [
+            {
+              op: 'shape' as const,
+              geometry: { kind: 'SelfRRect' as const, radius: 9999, inset: 0 },
+              paint: {
+                style: 'Stroke' as const,
+                strokeWidth: 1,
+                color: color4f('#0f172a', 0.045),
+                antiAlias: true,
+              },
+            },
+          ]
+        : []),
       { op: 'shape', paint: { color: color4f(bgHex), antiAlias: true } },
       {
         op: 'shape',
@@ -782,6 +811,24 @@ export function RankingFeedHeader(scope: Scope, props: RankingFeedHeaderProps): 
     return 'text';
   });
 
+  // Restore 0.4.0 weekly picker trigger vs date-span summary split (`src/tiles.rs:990,1061`):
+  // keep the date span in the adjacent summary line without duplicating it inside the trigger.
+  const weeklyPickerLabel = computed<string>(() => {
+    const issues = rankingStore.weeklyIssues();
+    const selected = issues.find((item) => item.active) ?? issues[0] ?? null;
+    const rawLabel = rankingStore.weeklySelectedLabel();
+    if (selected === null) return rawLabel;
+    const meta = rankingStore.weeklySummaryMeta().trim();
+    const span = extractWeeklySpan(selected.name);
+    if (span.length > 0 && meta.startsWith(span)) {
+      const suffix = ` · ${span}`;
+      if (rawLabel.endsWith(suffix)) {
+        return rawLabel.slice(0, rawLabel.length - suffix.length);
+      }
+    }
+    return rawLabel;
+  });
+
   const softColor = computed(() => color4f(palette().soft));
 
   return Column(
@@ -847,12 +894,12 @@ export function RankingFeedHeader(scope: Scope, props: RankingFeedHeaderProps): 
               {
                 direction: () => (isMobile() ? 'column' : 'row'),
                 align: () => (isMobile() ? 'start' : 'center'),
-                gap: () => (isMobile() ? 6 : 10),
+                gap: () => (isMobile() ? 5.6 : 10.4),
                 width: summaryInnerWidth,
                 shrink: 0,
               },
               WeeklyPickerTrigger(sumScope, {
-                label: rankingStore.weeklySelectedLabel,
+                label: weeklyPickerLabel,
                 mobile: isMobile,
                 maxWidth: summaryInnerWidth,
                 coarse: rankingStore.coarse,

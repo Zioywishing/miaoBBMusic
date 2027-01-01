@@ -8,16 +8,7 @@ import {
 } from '@lim/signals-runtime';
 import { HitMode, taffy } from '@lim/ui-core';
 import type { InteractionRegistry } from '@lim/signals-widgets';
-import {
-  Button,
-  Column,
-  Divider,
-  IconActionButton,
-  Row,
-  Skeleton,
-  Spacer,
-  Tabs,
-} from '../../components';
+import { Button, Column, IconActionButton, Row, Skeleton, Spacer, Tabs } from '../../components';
 import type { LoadFailure } from '../../contracts/loadFailure';
 import type { WatchLaterStore } from '../../stores/watchLater';
 import { HIT_TARGET_MIN, TYPOGRAPHY, color4f, type ThemePalette } from '../../theme/tokens';
@@ -61,15 +52,14 @@ export function WatchLaterTopTabsBar(scope: Scope, props: WatchLaterTopTabsProps
       activeId: props.store.activeTopTab,
       onSelect: (id) => props.store.switchTopTab(id),
       variant: 'underline',
+      layout: 'compact',
+      fontSize: 15,
       height: WATCH_LATER_TOP_TABS_HEIGHT,
       width: props.contentWidth,
-      itemWidth: () =>
-        props.isMobile() ? props.contentWidth() / 4 : Math.min(104, props.contentWidth() / 4),
       palette: props.palette,
       interactions: props.interactions,
       reduced: props.reduced,
     }),
-    Divider(scope, { palette: props.palette }),
   );
 }
 
@@ -106,17 +96,14 @@ export function WatchLaterFilterTabsBar(scope: Scope, props: WatchLaterFilterBar
       activeId: props.store.activeFilter,
       onSelect: (id) => props.store.setFilter(id === 'unfinished'),
       variant: 'underline',
+      layout: 'compact',
+      fontSize: 14,
       height: WATCH_LATER_FILTER_TABS_HEIGHT,
       width: props.contentWidth,
-      itemWidth: () =>
-        props.isMobile()
-          ? Math.min(116, Math.max(92, Math.floor(props.contentWidth() * 0.34)))
-          : 108,
       palette: props.palette,
       interactions: props.interactions,
       reduced: props.reduced,
     }),
-    Divider(scope, { palette: props.palette }),
   );
 }
 

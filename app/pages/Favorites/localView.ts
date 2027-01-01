@@ -441,6 +441,9 @@ export function LocalDetailPane(
               },
               EmptyState(emptyScope, {
                 icon: fixed('favorites'),
+                iconTone: 'subtle',
+                compact: true,
+                minHeight: () => Math.max(220, Math.round(props.viewportHeight() * 0.45)),
                 title: () =>
                   localData()?.emptyText ||
                   (props.store.localQuery().length > 0

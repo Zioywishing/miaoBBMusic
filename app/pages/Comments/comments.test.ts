@@ -1238,7 +1238,232 @@ describe('Comments page, CommentListPanel, CommentThreadPanel & CommentComposer 
       repliesPreview: [],
     });
     const estimated = estimateCommentRowHeight(multiLine, 380);
-    // 12 hard lines * 22px lineHeight = 264px body alone + 104px chrome >= 360px!
+    // 12 hard lines * 22px lineHeight = 264px body alone + 98px chrome >= 360px!
     expect(estimated).toBeGreaterThanOrEqual(360);
+  });
+
+  test('stage2d: restores UP, plain-text 置顶 (no pin icon), LV badges, 2dp vertical-line reply preview, inner-pill smile button, hideHeader, and 1138 3-thumbnail single row', () => {
+    const harness = setupHarness(1138, 711);
+    activeHarness = harness;
+
+    const intents: UiIntent[] = [];
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const store = createDiscussionStore({
+      emitIntent: (i): UiIntentEmitResult => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+
+    const threeThumbComment = makeComment({
+      rpid: '701',
+      memberName: 'UP主本人',
+      isUp: true,
+      pinned: true,
+      memberLevel: 6,
+      pictures: [
+        { assetKey: 'm:pic-a', width: 800, height: 800 },
+        { assetKey: 'm:pic-b', width: 800, height: 800 },
+        { assetKey: 'm:pic-c', width: 800, height: 800 },
+      ],
+      replyCount: 5,
+      repliesPreview: [
+        {
+          rpid: '7001',
+          memberMid: '3001',
+          memberName: '一楼',
+          message: '第一条预览',
+          hasPictures: false,
+        },
+        {
+          rpid: '7002',
+          memberMid: '3002',
+          memberName: '二楼',
+          message: '第二条预览',
+          hasPictures: false,
+        },
+        {
+          rpid: '7003',
+          memberMid: '3003',
+          memberName: '三楼',
+          message: '不应渲染的第三条',
+          hasPictures: false,
+        },
+      ],
+    });
+    store.sync(
+      makeProjection({
+        showCommentBadges: true,
+        items: [threeThumbComment],
+        pinned: null,
+        total: 1,
+      }),
+    );
+
+    const hideHeaderSig = signal(true);
+    const darkSig = signal(false);
+
+    // Mount CommentListPanel in 368dp watch right rail at 1138x711 (`narrow = false`, `hideHeader = true`)
+    activeApp = mountLimApp(
+      (scope) =>
+        CommentListPanel(scope, {
+          store,
+          overlay,
+          width: signal(368),
+          height: signal(640),
+          narrow: signal(false),
+          coarse: signal(false),
+          palette: () => resolvePalette(darkSig()),
+          reduced: signal(true),
+          interactions: harness.interactions,
+          hideHeader: hideHeaderSig(),
+          showComposerBar: true,
+        }),
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // 1. hideHeader === true omits duplicate 评论 / 最热 / 最新 header banner
+    expect(
+      harness.findA11yNodes((s) => s.role === A11yRole.Tab && s.label === '最热'),
+    ).toHaveLength(0);
+    expect(
+      harness.findA11yNodes((s) => s.role === A11yRole.Tab && s.label === '最新'),
+    ).toHaveLength(0);
+
+    const findParent = (target: NodeHandle): NodeHandle | null => {
+      const visit = (node: NodeHandle): NodeHandle | null => {
+        for (const child of harness.mock.core.engine.children(node)) {
+          if (child === target) return node;
+          const found = visit(child);
+          if (found !== null) return found;
+        }
+        return null;
+      };
+      return visit(harness.root);
+    };
+
+    // 2. Author badges: UP, plain-text 置顶 (zero icon siblings, 1px line stroke), LV6
+    const upNodes = harness.findA11yNodes((s) => s.label === 'UP');
+    expect(upNodes).toHaveLength(1);
+    const pinTextNodes = harness.findA11yNodes((s) => s.label === '置顶');
+    expect(pinTextNodes).toHaveLength(1);
+    const pinBadgeParent = findParent(pinTextNodes[0]!);
+    expect(pinBadgeParent).not.toBeNull();
+    // Plain-text 置顶 badge has ONLY the text node child (NO pin icon!) and includes stroke border
+    expect(harness.mock.core.engine.children(pinBadgeParent!)).toHaveLength(1);
+    const pinBadgeVisual = harness.mock.getNodeVisual(pinBadgeParent!);
+    expect(
+      (pinBadgeVisual?.underlay ?? []).some(
+        (op) =>
+          op.op === 'shape' &&
+          typeof op.paint === 'object' &&
+          op.paint !== null &&
+          'style' in op.paint &&
+          op.paint.style === 'Stroke',
+      ),
+    ).toBeTrue();
+    const lvNodes = harness.findA11yNodes((s) => s.label === 'LV6');
+    expect(lvNodes).toHaveLength(1);
+
+    // 3. Reply preview: NO rounded box background, 2dp left vertical bar, max 2 replies + 查看全部 5 条回复 ›
+    const previewBtnNodes = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '查看全部 5 条回复',
+    );
+    expect(previewBtnNodes).toHaveLength(1);
+    const previewBox = previewBtnNodes[0]!;
+    const previewVisual = harness.mock.getNodeVisual(previewBox);
+    expect(previewVisual?.underlay).toBeUndefined();
+    const previewStyle = harness.mock.getNodeStyle(previewBox);
+    expect((previewStyle?.padding?.left as { readonly value?: number } | undefined)?.value).toBe(
+      12,
+    );
+    const previewChildren = harness.mock.core.engine.children(previewBox);
+    const barNode = previewChildren[0]!;
+    const barStyle = harness.mock.getNodeStyle(barNode);
+    expect((barStyle?.size?.width as { readonly value?: number } | undefined)?.value).toBe(2);
+    expect((barStyle?.inset?.top as { readonly value?: number } | undefined)?.value).toBe(2);
+    expect((barStyle?.inset?.bottom as { readonly value?: number } | undefined)?.value).toBe(3);
+    // Max 2 replies rendered (third preview omitted)
+    expect(harness.findA11yNodes((s) => (s.label ?? '').includes('第一条预览'))).toHaveLength(1);
+    expect(harness.findA11yNodes((s) => (s.label ?? '').includes('第二条预览'))).toHaveLength(1);
+    expect(harness.findA11yNodes((s) => (s.label ?? '').includes('不应渲染的第三条'))).toHaveLength(
+      0,
+    );
+    expect(harness.findA11yNodes((s) => s.label === '查看全部 5 条回复 ›')).toHaveLength(1);
+
+    // 4. Inner-pill emoji button: `发表评论` trigger and `打开表情发表评论` smile button share the same 42dp pill parent
+    const composeBtns = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '发表评论',
+    );
+    const smileBtns = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '打开表情发表评论',
+    );
+    expect(composeBtns).toHaveLength(1);
+    expect(smileBtns).toHaveLength(1);
+    const pillParent = findParent(composeBtns[0]!);
+    expect(pillParent).not.toBeNull();
+    expect(findParent(smileBtns[0]!)).toBe(pillParent);
+    const pillStyle = harness.mock.getNodeStyle(pillParent!);
+    expect((pillStyle?.size?.height as { readonly value?: number } | undefined)?.value).toBe(42);
+    // Clicking inner-pill smile button opens composer directly with emote grid open
+    expect(harness.interactions.dispatchClick(smileBtns[0]!)).toBeTrue();
+    flushAll();
+    expect(overlay.activeKind()).toBe('composer');
+    expect(store.composerGridOpen()).toBeTrue();
+    overlay.dismiss(true);
+    flushAll();
+
+    // 5. 1138x711 368dp rail 3-thumbnail single row fit (pad=20 -> inner=328 -> body=284; 3*84+2*8=268 <= 284)
+    const { layoutCommentThumbnails } =
+      require('../../components/ThumbnailStrip') as typeof import('../../components/ThumbnailStrip');
+    const { COMMENT_AVATAR_COL_WIDTH, estimateCommentRowHeight } =
+      require('../../features/discussion/CommentRow') as typeof import('../../features/discussion/CommentRow');
+    const innerAt1138 = 368 - 20 * 2;
+    const bodyAt1138 = innerAt1138 - COMMENT_AVATAR_COL_WIDTH;
+    expect(bodyAt1138).toBe(284);
+    const thumbLayout = layoutCommentThumbnails(threeThumbComment.pictures, bodyAt1138);
+    expect(thumbLayout.rows).toBe(1);
+    expect(thumbLayout.height).toBe(84);
+    expect(thumbLayout.widths).toEqual([84, 84, 84]);
+    const singleRowH = estimateCommentRowHeight(threeThumbComment, innerAt1138);
+    const noPicH = estimateCommentRowHeight({ ...threeThumbComment, pictures: [] }, innerAt1138);
+    expect(singleRowH - noPicH).toBe(92);
+
+    // Also verify all 3 thumbnails in the mounted tree have width=84, height=84
+    const picButtons = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && (s.label ?? '').startsWith('查看第 '),
+    );
+    expect(picButtons).toHaveLength(3);
+    for (const btn of picButtons) {
+      const st = harness.mock.getNodeStyle(btn);
+      expect((st?.size?.width as { readonly value?: number } | undefined)?.value).toBe(84);
+      expect((st?.size?.height as { readonly value?: number } | undefined)?.value).toBe(84);
+    }
+
+    activeApp.unmount();
+    activeApp = null;
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+  });
+
+  test('stage2d: Comments standalone view consumes unified safeInsets and coarse from address', () => {
+    const { resolveCommentsFrame } = require('./view') as typeof import('./view');
+    const proj = makeProjection({
+      frame: { x: 0, y: 0, width: 900, height: 500, top: 20, bottom: 16 },
+    });
+    const addr = makeAddress(proj, {
+      w: 900,
+      h: 500,
+      viewportHeight: 500,
+      coarse: true,
+      safeInsets: { top: 24, right: 44, bottom: 20, left: 44 },
+    });
+    const frame = resolveCommentsFrame(addr);
+    expect(frame.top).toBe(24);
+    expect(frame.bottom).toBe(20);
+    // 900 - 44 - 44 = 812, clamped to COMMENTS_MAX_RAIL_WIDTH (780)
+    expect(frame.width).toBe(780);
   });
 });

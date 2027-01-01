@@ -183,7 +183,7 @@ function buildSkeletonGrid(
     {
       columns: () => metrics().columns,
       columnGap: () => metrics().columnGap,
-      rowGap: () => metrics().rowGap,
+      rowGap: () => (metrics().mobile ? Math.max(0, metrics().rowGap - 2.3125) : metrics().rowGap),
       width: contentWidth,
       style: fixed({ flexShrink: 0 }),
     },
@@ -279,6 +279,11 @@ export function FeedGridView(scope: Scope, props: FeedGridViewProps): LimChild {
       isRanking,
       props.store.hasEditorialNotes(),
     ),
+  );
+  // Align mobile pitch to 0.4.0 tiles.rs (row 1 y=16, row 2 y=181 -> 165dp pitch on 390x844
+  // with VideoCard CAPTION_HEIGHT = 50 vs 0.4.0 single-line mobile caption ~47.6875dp).
+  const effectiveRowGap = computed(() =>
+    metrics().mobile ? Math.max(0, metrics().rowGap - 2.3125) : metrics().rowGap,
   );
 
   const scrollOffsetSig = signal(untrack(props.store.initialScrollY));
@@ -440,7 +445,7 @@ export function FeedGridView(scope: Scope, props: FeedGridViewProps): LimChild {
         card.mediaKey.length > 0 ? `${card.mediaKey}:${card.index}` : `idx:${card.index}`,
       columns: () => metrics().columns,
       columnGap: () => metrics().columnGap,
-      rowGap: () => metrics().rowGap,
+      rowGap: effectiveRowGap,
       rowHeight: () => metrics().rowHeight,
       overscanRows: 1,
       primary: true,
@@ -577,6 +582,10 @@ export function FeedGridView(scope: Scope, props: FeedGridViewProps): LimChild {
             title: () => card().title,
             author: () => card().author,
             mediaKey: () => card().mediaKey,
+            mediaInstanceKey: () => {
+              const cur = card();
+              return `feed:${cur.index}:${cur.mediaKey}`;
+            },
             ...(isRanking
               ? {
                   rank: () => card().rank,

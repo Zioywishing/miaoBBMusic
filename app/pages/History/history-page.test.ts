@@ -1165,13 +1165,13 @@ describe('HistoryView mounted UI and interactions', () => {
     activeApps.push(app);
     flushAll();
 
-    // Verify business chips: 全部 / 视频 / 番剧 / 直播.
+    // Verify business FilterPills: 全部 / 视频 / 番剧 / 直播.
     for (const label of ['全部', '视频', '番剧', '直播']) {
-      const chip = h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === label)[0];
-      expect(chip).toBeDefined();
+      const pill = h.findA11yNodes((s) => s.role === A11yRole.Tab && s.label === label)[0];
+      expect(pill).toBeDefined();
     }
-    const allChip = h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '全部')[0]!;
-    const pgcChip = h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '番剧')[0]!;
+    const allChip = h.findA11yNodes((s) => s.role === A11yRole.Tab && s.label === '全部')[0]!;
+    const pgcChip = h.findA11yNodes((s) => s.role === A11yRole.Tab && s.label === '番剧')[0]!;
     expect(h.a11yNodes.get(allChip)?.selected).toBe(true);
     expect(h.a11yNodes.get(pgcChip)?.selected).toBe(false);
     h.interactions.dispatchClick(pgcChip);
@@ -1730,7 +1730,7 @@ describe('HistoryView mounted UI and interactions', () => {
       1,
     );
     expect(estimateHistoryVirtualRowHeight(sampleRow[0]!, 358, 390)).toBe(34);
-    expect(estimateHistoryVirtualRowHeight(sampleRow[1]!, 358, 390)).toBe(104);
+    expect(estimateHistoryVirtualRowHeight(sampleRow[1]!, 358, 390)).toBe(90);
     expect(estimateHistoryVirtualRowHeight(sampleRow[1]!, 976, 1280)).toBeGreaterThan(220);
 
     app.unmount();

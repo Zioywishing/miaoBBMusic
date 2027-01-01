@@ -1,17 +1,32 @@
 /**
  * Pure TS Signals `VideoDetail` / `Player` native page view (`mountVideoDetailPage`).
  *
- * Responsive three-breakpoint geometry (`docs/ui-guidelines.md`):
+ * `0.4.0` three-breakpoint layout parity (`docs/ui-guidelines.md`, `6d8dfca:src/watch.rs`):
  * - Fullscreen / PiP (`fullscreen || pip`): full-viewport `PlayerStageView` (`radius = 0`),
  *   reading column unmounted with zero placeholder.
- * - Narrow (`w <= 750`): black top safe-area fusion + top 16:9 stage (max 52% height,
- *   `radius = 0`) + independent scrollable reading region below.
- * - Wide (`w > 750`): left scrollable column (rounded 16:9 `PlayerStageView` +
- *   `WatchInfoHeader`) + fixed right reading rail (`368 dp` for `750 < w < 1280`,
- *   `416 dp` for `w >= 1280`) hosting `WatchReadingTabs` with active `primaryScroll`.
+ * - Wide (`w > 750`): root Taffy Flex `Row`:
+ *   - Left: full-height, flush-edge, `radius = 0`, pure black `PlayerStageView`
+ *     (`stageWidth = w - railWidth`, `stageHeight = viewportHeight`, `railWidth = 368 / 416 dp`).
+ *   - Right rail (`width = railWidth, height = viewportHeight`, theme `bg` `safeTop` inset +
+ *     top status fade): naturally measured collapsible warm-grey `WatchInfoHeader` +
+ *     continuous white (`palette.surface`) `WatchReadingTabs` (`20dp -> 0dp` top radius).
+ * - Narrow (`w <= 750`): root Taffy Flex `Column`:
+ *   - Pure black top safe-area filler ONLY when `safeTop > 0`;
+ *   - Top 16:9 `PlayerStageView` (`max 52%` height, `radius = 0`);
+ *   - Naturally measured collapsible warm-grey `WatchInfoHeader` + continuous white
+ *     (`palette.surface`) `WatchReadingTabs` (`20dp -> 0dp` top radius).
+ * - UNIQUE STABLE `PlayerStageView` IDENTITY: mounted ONCE across fullscreen, narrow, and wide
+ *   transitions so toggling fullscreen or resizing across `750dp` NEVER destroys/recreates it.
  */
 
-import { ClipScope, HitMode, taffy, type TaffyStyle } from '@lim/ui-core';
+import {
+  ClipScope,
+  HitMode,
+  taffy,
+  type NodeHandle,
+  type TaffyStyle,
+  type VisualSpec,
+} from '@lim/ui-core';
 import {
   LimNode,
   Show,
@@ -27,21 +42,27 @@ import {
 import type { InteractionRegistry } from '@lim/signals-widgets';
 import {
   Column,
-  Divider,
   EmptyState,
   IconActionButton,
   RetryState,
   Row,
-  ScrollView,
   Text,
+  type GlassSurfaceMode,
 } from '../../components';
 import { normalizeLoadFailure, type LoadFailure } from '../../contracts/loadFailure';
 import type { PageFrame } from '../../contracts/page';
 import type { PlayerStageProjection } from '../../contracts/player';
 import type { PageInput, Snapshot } from '../../contracts/sections';
 import type { WatchErrorState, WatchProjection } from '../../contracts/watch';
+import {
+  resolveWindowGlassMode,
+  resolveWindowSafeInsets,
+  type WindowSafeInsets,
+} from '../../contracts/window';
 import { PlayerStageView } from '../../features/playback/PlayerStageView';
+import { computeLocalStageSafeArea, type StageRect } from '../../features/playback/stageSafeArea';
 import { syncFeedCardMenuFacts } from '../../features/videoCard/feedMenu';
+import { observeNodeLayout } from '../../native/layoutMeasure';
 import { emitUiIntent } from '../../native/uiIntents';
 import type { DiscussionStore } from '../../stores/discussion';
 import type { DomainStores } from '../../stores/domains';
@@ -51,7 +72,6 @@ import type { WatchStore } from '../../stores/watch';
 import {
   HIT_TARGET_MIN,
   NARROW_BREAKPOINT,
-  RADIUS,
   SPACING,
   TYPOGRAPHY,
   WIDE_BREAKPOINT,
@@ -86,6 +106,7 @@ export interface WatchLayoutMetrics {
   readonly stageWidth: number;
   readonly stageHeight: number;
   readonly stageRadius: number;
+  readonly stageRect: StageRect;
   readonly readingWidth: number;
   readonly readingHeight: number;
   readonly availableHeight: number;
@@ -122,6 +143,9 @@ export interface VideoDetailViewProps {
   readonly viewportHeight: Accessor<number>;
   readonly safeTop: Accessor<number>;
   readonly safeBottom: Accessor<number>;
+  readonly safeInsets?: Accessor<WindowSafeInsets> | undefined;
+  readonly dpr?: Accessor<number> | undefined;
+  readonly glassMode?: Accessor<GlassSurfaceMode> | undefined;
   readonly coarse: Accessor<boolean>;
   readonly dark: Accessor<boolean>;
   readonly reduced: Accessor<boolean>;
@@ -198,8 +222,9 @@ const DEFAULT_STAGE_PROJECTION: PlayerStageProjection = Object.freeze({
 
 const SPLIT_DRAWER_WIDTH = 360;
 const SPLIT_DRAWER_MIN_VIEWPORT = 960;
+const DEFAULT_INFO_HEADER_ESTIMATE = 178;
 
-/** Pure three-breakpoint responsive layout calculator for `VideoDetail` / `Player`. */
+/** Pure three-breakpoint responsive layout calculator for `VideoDetail` / `Player` (`0.4.0` parity). */
 export function computeWatchLayout(input: WatchLayoutInput): WatchLayoutMetrics {
   const width = Math.max(1, sanitizeNonNegative(input.width, 1));
   const viewportHeight = Math.max(1, sanitizeNonNegative(input.viewportHeight, 1));
@@ -224,6 +249,7 @@ export function computeWatchLayout(input: WatchLayoutInput): WatchLayoutMetrics 
       stageWidth,
       stageHeight: viewportHeight,
       stageRadius: 0,
+      stageRect: { x: 0, y: 0, width: stageWidth, height: viewportHeight },
       readingWidth: 0,
       readingHeight: 0,
       availableHeight: viewportHeight,
@@ -249,23 +275,19 @@ export function computeWatchLayout(input: WatchLayoutInput): WatchLayoutMetrics 
       stageWidth: width,
       stageHeight,
       stageRadius: 0,
+      stageRect: { x: 0, y: safeTop, width, height: stageHeight },
       readingWidth: width,
-      readingHeight: Math.max(1, availableHeight - stageHeight - safeBottom),
+      readingHeight: Math.max(1, availableHeight - stageHeight),
       availableHeight,
       infoPadding: SPACING.lg,
     };
   }
 
+  // Wide (`w > 750`): full-height flush-edge pure-black left stage (`radius = 0`) + right rail (`368 / 416 dp`).
   const isWide = width >= WIDE_BREAKPOINT;
   const railWidth = isWide ? WATCH_RAIL_WIDE_WIDTH : WATCH_RAIL_MEDIUM_WIDTH;
   const infoPadding = isWide ? SPACING.xxl : SPACING.xl;
-  const mainWidth = Math.max(240, width - railWidth);
-  const stageWidth = Math.max(160, mainWidth - infoPadding * 2);
-  const stageHeight = Math.max(
-    120,
-    Math.min(Math.floor((stageWidth * 9) / 16), Math.floor(availableHeight * 0.68)),
-  );
-  const readingHeight = Math.max(1, availableHeight - safeBottom);
+  const stageWidth = Math.max(1, width - railWidth);
 
   return {
     mode: isWide ? 'wide' : 'medium',
@@ -273,23 +295,28 @@ export function computeWatchLayout(input: WatchLayoutInput): WatchLayoutMetrics 
     readingMounted: true,
     safeTop,
     safeBottom,
-    stageTopInset: safeTop,
+    stageTopInset: 0,
     railWidth,
-    mainWidth,
+    mainWidth: stageWidth,
     stageWidth,
-    stageHeight,
-    stageRadius: RADIUS.cover,
+    stageHeight: viewportHeight,
+    stageRadius: 0,
+    stageRect: { x: 0, y: 0, width: stageWidth, height: viewportHeight },
     readingWidth: railWidth,
-    readingHeight,
-    availableHeight: readingHeight,
+    readingHeight: viewportHeight,
+    availableHeight: viewportHeight,
     infoPadding,
   };
 }
 
 function resolveWatchFrame(address: WatchPageAddress): PageFrame {
   const f = address.snapshot?.frame;
-  const top = Math.max(0, f?.top ?? address.top);
-  const bottom = Math.max(0, f?.bottom ?? address.bottom);
+  const rawSafe = resolveWindowSafeInsets(address);
+  const top = Math.max(0, address.safeInsets !== undefined ? rawSafe.top : (f?.top ?? address.top));
+  const bottom = Math.max(
+    0,
+    address.safeInsets !== undefined ? rawSafe.bottom : (f?.bottom ?? address.bottom),
+  );
   const w = Math.max(1, f?.width && f.width > 0 ? f.width : address.w);
   const vpH = address.viewportHeight > 0 ? address.viewportHeight : address.h;
   return {
@@ -306,10 +333,16 @@ export function toWatchProjection(address: WatchPageAddress): WatchProjection {
   const frame = resolveWatchFrame(address);
   const projected = address.snapshot?.watchData;
   if (projected !== undefined && projected !== null) {
-    return { ...projected, frame, fullscreen: projected.fullscreen || address.fullscreen };
+    return {
+      ...projected,
+      frame,
+      fullscreen: projected.fullscreen || address.fullscreen,
+      pip: projected.pip || address.pip === true,
+    };
   }
   const snap = address.snapshot;
   const loadFailure = normalizeLoadFailure(address.loadFailure);
+  const rawSafe = resolveWindowSafeInsets(address);
   return {
     frame,
     route: address.route === 'player' ? 'player' : 'detail',
@@ -319,7 +352,7 @@ export function toWatchProjection(address: WatchPageAddress): WatchProjection {
     supplemented: false,
     attached: snap?.attached === true,
     fullscreen: address.fullscreen,
-    pip: false,
+    pip: address.pip === true,
     coarse: address.coarse === true,
     loadFailure,
     errorState:
@@ -329,10 +362,13 @@ export function toWatchProjection(address: WatchPageAddress): WatchProjection {
     stage: {
       ...DEFAULT_STAGE_PROJECTION,
       fullscreen: address.fullscreen,
+      pip: address.pip === true,
       coarse: address.coarse === true,
       reduced: address.reduced,
-      safeTop: frame.top,
-      safeBottom: frame.bottom,
+      safeTop: rawSafe.top,
+      safeRight: rawSafe.right,
+      safeBottom: rawSafe.bottom,
+      safeLeft: rawSafe.left,
     },
     detail: null,
     activeTab: 'comments',
@@ -399,25 +435,46 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
   const palette = computed(() => resolvePalette(props.dark()));
   const proj = props.watchStore.projection;
 
+  const rawSafeInsets = computed<WindowSafeInsets>(() => {
+    if (props.safeInsets !== undefined) {
+      return props.safeInsets();
+    }
+    return {
+      top: sanitizeNonNegative(props.safeTop()),
+      right: 0,
+      bottom: sanitizeNonNegative(props.safeBottom()),
+      left: 0,
+    };
+  });
+
   const layout = computed<WatchLayoutMetrics>(() => {
     const p = proj();
+    const safe = rawSafeInsets();
     return computeWatchLayout({
       width: props.width(),
       viewportHeight: props.viewportHeight(),
-      safeTop: props.safeTop(),
-      safeBottom: props.safeBottom(),
+      safeTop: safe.top,
+      safeBottom: safe.bottom,
       fullscreen: p?.fullscreen === true,
       pip: p?.pip === true,
       drawerSplit: p?.stage.drawerSplit === true,
     });
   });
 
+  const localStageSafeArea = computed<WindowSafeInsets>(() =>
+    computeLocalStageSafeArea(
+      layout().stageRect,
+      props.width(),
+      props.viewportHeight(),
+      rawSafeInsets(),
+    ),
+  );
+
   const stageProj = computed<PlayerStageProjection>(
     () => proj()?.stage ?? DEFAULT_STAGE_PROJECTION,
   );
   const narrow = computed(() => !layout().wide);
   const isFullscreen = computed(() => layout().mode === 'fullscreen');
-
   const blockingError = computed<WatchErrorState | null>(() => props.watchStore.errorState());
 
   const refreshFailure = computed<LoadFailure | null>(() => {
@@ -425,36 +482,111 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
     return f !== null && f.phase === 'refresh' && proj()?.detail !== null ? f : null;
   });
 
-  const renderStage = (stageScope: Scope): LimChild =>
-    PlayerStageView(stageScope, {
-      stage: stageProj,
-      controls: props.playerControlsStore,
-      palette,
-      interactions: props.interactions,
-      reduced: props.reduced,
-      width: () => layout().stageWidth,
-      height: () => layout().stageHeight,
-      radius: () => layout().stageRadius,
-      mediaKey: () => props.watchStore.projection()?.detail?.videoId ?? '',
-      onBack: () => props.watchStore.back(),
-      onOpenDrawer: (section) => props.watchStore.openDrawer(section),
-      onRetry: () => emitUiIntent({ kind: 'playerAction', op: 'retry' }),
-      onAuthorClick: () => {
-        const mid = untrack(proj)?.detail?.authorMid ?? '';
-        if (mid.length > 0) props.watchStore.openAuthor(mid);
-      },
-      onAction: (intent) => emitUiIntent(intent),
-    });
+  // Naturally measured collapsible WatchInfoHeader height (shared across narrow and wide rail)
+  const measuredInfoHeight = signal<number | null>(null);
+  const collapseScrollY = signal(0);
+  let unobserveInfoHeader: (() => void) | undefined;
+  const cleanupInfoObserver = (): void => {
+    unobserveInfoHeader?.();
+    unobserveInfoHeader = undefined;
+  };
+  scope.onCleanup(cleanupInfoObserver);
+
+  watch(
+    scope,
+    () => props.watchStore.projection()?.detail?.videoId ?? '',
+    () => {
+      collapseScrollY(0);
+      measuredInfoHeight(null);
+    },
+  );
+
+  const readingBodyHeight = computed(() => {
+    const l = layout();
+    const topInset = l.wide ? l.safeTop : 0;
+    return Math.max(160, l.readingHeight - topInset);
+  });
+
+  const naturalInfoHeight = computed(() => {
+    const m = measuredInfoHeight();
+    const raw = m !== null && m > 0 ? m : DEFAULT_INFO_HEADER_ESTIMATE;
+    const cap = Math.max(
+      120,
+      Math.floor(readingBodyHeight() * (props.watchStore.infoExpanded() ? 0.65 : 0.6)),
+    );
+    return Math.min(raw, cap);
+  });
+
+  const collapsedHeaderHeight = computed(() => {
+    const maxH = naturalInfoHeight();
+    const offset = Math.max(0, Math.min(maxH, collapseScrollY()));
+    return Math.max(0, Math.round(maxH - offset));
+  });
+
+  const isHeaderCollapsing = computed(() => collapseScrollY() > 0.5);
+
+  const readingTabsHeight = computed(() => {
+    const bodyH = readingBodyHeight();
+    const safeBot = layout().safeBottom;
+    const usedHeaderH = collapsedHeaderHeight();
+    return Math.max(160, bodyH - usedHeaderH - safeBot);
+  });
+
+  // `6d8dfca:src/watch/rail.rs:106-109`: smoothly shrinks top corner radius 20dp -> 0dp as header collapses.
+  const readingTopRadius = computed(() => {
+    if (!isHeaderCollapsing()) return 20;
+    return Math.max(0, Math.min(20, collapsedHeaderHeight()));
+  });
+
+  // UNIQUE STABLE PlayerStageView mounted ONCE — NEVER destroyed/recreated on fullscreen or breakpoint changes!
+  const stageNode = PlayerStageView(scope, {
+    stage: stageProj,
+    controls: props.playerControlsStore,
+    palette,
+    interactions: props.interactions,
+    reduced: props.reduced,
+    width: () => layout().stageWidth,
+    height: () => layout().stageHeight,
+    windowWidth: props.width,
+    localSafeArea: localStageSafeArea,
+    ...(props.dpr !== undefined ? { dpr: props.dpr } : {}),
+    ...(props.glassMode !== undefined ? { glassMode: props.glassMode } : {}),
+    radius: () => layout().stageRadius,
+    mediaKey: () => props.watchStore.projection()?.detail?.videoId ?? '',
+    onBack: () => props.watchStore.back(),
+    onOpenDrawer: (section, anchor) =>
+      emitUiIntent({
+        kind: 'watchAction',
+        op: 'openDrawer',
+        section,
+        ...(anchor !== undefined ? { anchor } : {}),
+      }),
+    onRetry: () => emitUiIntent({ kind: 'playerAction', op: 'retry' }),
+    onAuthorClick: () => {
+      const mid = untrack(proj)?.detail?.authorMid ?? '';
+      if (mid.length > 0) props.watchStore.openAuthor(mid);
+    },
+    onAction: (intent) => emitUiIntent(intent),
+  });
 
   const renderBlockingError = (errScope: Scope, errAcc: Accessor<WatchErrorState>): LimChild =>
     Column(
       errScope,
       {
-        width: props.width,
-        height: props.viewportHeight,
+        style: computed<TaffyStyle>(() => ({
+          position: t.Position.Absolute,
+          inset: {
+            left: t.LengthPercentageAuto.length(0),
+            top: t.LengthPercentageAuto.length(0),
+          },
+          size: {
+            width: t.Dimension.length(Math.max(1, props.width())),
+            height: t.Dimension.length(Math.max(1, props.viewportHeight())),
+          },
+        })),
         padding: () => ({ top: layout().safeTop, bottom: layout().safeBottom }),
         visual: () => ({
-          hit: HitMode.PassThroughSelf,
+          hit: HitMode.SelfOnly,
           underlay: [{ op: 'shape', paint: { color: color4f(palette().bg), antiAlias: true } }],
         }),
       },
@@ -522,36 +654,10 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
       }),
     );
 
-  const narrowInfoBaseHeight = computed(() =>
-    Math.max(
-      120,
-      Math.floor(layout().readingHeight * (props.watchStore.infoExpanded() ? 0.46 : 0.36)),
-    ),
-  );
-  const narrowCollapseScrollY = signal(0);
-  watch(
-    scope,
-    () => props.watchStore.projection()?.detail?.videoId ?? '',
-    () => {
-      narrowCollapseScrollY(0);
-    },
-  );
-  const narrowCollapsedHeaderHeight = computed(() => {
-    const maxH = narrowInfoBaseHeight();
-    const offset = Math.max(0, Math.min(maxH, narrowCollapseScrollY()));
-    return Math.max(0, Math.round(maxH - offset));
-  });
-  const narrowTabsHeight = computed(() =>
-    Math.max(160, layout().readingHeight - narrowCollapsedHeaderHeight()),
-  );
-  const narrowReadingTopRadius = computed(() => (narrowCollapsedHeaderHeight() > 1 ? 12 : 0));
-  const wideInfoScrollHeight = computed(() =>
-    Math.max(120, layout().availableHeight - layout().stageHeight - SPACING.md),
-  );
-
   return LimNode(
     {
       style: computed<TaffyStyle>(() => ({
+        position: t.Position.Relative,
         display: t.Display.Flex,
         flexDirection: t.FlexDirection.Column,
         size: {
@@ -569,244 +675,293 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
         ],
       }),
     },
-    Show({
-      when: isFullscreen,
-      children: renderStage,
-      fallback: () =>
-        Show({
-          when: blockingError,
-          children: renderBlockingError,
-          fallback: () =>
+    // Main layout container: Row in wide (`w > 750`), Column in narrow (`w <= 750`) / fullscreen
+    LimNode(
+      {
+        style: computed<TaffyStyle>(() => ({
+          display: t.Display.Flex,
+          flexDirection:
+            layout().wide && !isFullscreen() ? t.FlexDirection.Row : t.FlexDirection.Column,
+          size: {
+            width: t.Dimension.percent(1),
+            height: t.Dimension.percent(1),
+          },
+        })),
+        visual: fixed({ hit: HitMode.PassThroughSelf }),
+      },
+      // Narrow black top safe-area filler (ONLY when `safeTop > 0` in narrow non-fullscreen)
+      Show({
+        when: () => !isFullscreen() && !layout().wide && layout().stageTopInset > 0,
+        children: () =>
+          LimNode({
+            style: () => ({
+              flexShrink: 0,
+              size: {
+                width: t.Dimension.percent(1),
+                height: t.Dimension.length(layout().stageTopInset),
+              },
+            }),
+            visual: fixed({
+              hit: HitMode.IgnoreSubtree,
+              underlay: [{ op: 'shape', paint: { color: color4f('#000000'), antiAlias: false } }],
+            }),
+          }),
+      }),
+      // Single stable PlayerStageView instance (pure black stage backdrop behind video)
+      LimNode(
+        {
+          style: computed<TaffyStyle>(() => ({
+            flexShrink: 0,
+            size: {
+              width: t.Dimension.length(layout().stageWidth),
+              height: t.Dimension.length(layout().stageHeight),
+            },
+          })),
+          visual: fixed({
+            hit: HitMode.PassThroughSelf,
+            underlay: [{ op: 'shape', paint: { color: color4f('#000000'), antiAlias: false } }],
+          }),
+        },
+        stageNode,
+      ),
+      // Sibling reading column (Right Rail in wide mode; Bottom Reading Area in narrow mode)
+      Show({
+        when: () => !isFullscreen() && blockingError() === null,
+        children: (readScope) =>
+          LimNode(
+            {
+              style: computed<TaffyStyle>(() => ({
+                position: t.Position.Relative,
+                display: t.Display.Flex,
+                flexDirection: t.FlexDirection.Column,
+                flexShrink: 0,
+                size: {
+                  width: t.Dimension.length(layout().readingWidth),
+                  height: t.Dimension.length(layout().readingHeight),
+                },
+              })),
+              visual: () => ({
+                hit: HitMode.PassThroughSelf,
+                underlay: [
+                  { op: 'shape', paint: { color: color4f(palette().bg), antiAlias: false } },
+                ],
+              }),
+            },
+            // Wide right rail top safe-area spacer
             Show({
-              when: () => layout().wide,
-              fallback: (narrowScope) =>
+              when: () => layout().wide && layout().safeTop > 0,
+              children: () =>
+                LimNode({
+                  style: computed<TaffyStyle>(() => ({
+                    flexShrink: 0,
+                    size: {
+                      width: t.Dimension.percent(1),
+                      height: t.Dimension.length(layout().safeTop),
+                    },
+                  })),
+                  visual: fixed({ hit: HitMode.IgnoreSubtree }),
+                }),
+            }),
+            // Optional refresh failure banner
+            Show({
+              when: () => refreshFailure() !== null,
+              children: (rfScope) =>
                 Column(
-                  narrowScope,
+                  rfScope,
                   {
                     width: '100%',
-                    height: props.viewportHeight,
-                    visual: fixed({ hit: HitMode.PassThroughSelf }),
+                    shrink: 0,
+                    padding: () => ({
+                      left: layout().infoPadding,
+                      right: layout().infoPadding,
+                      top: SPACING.xs,
+                    }),
                   },
-                  Show({
-                    when: () => layout().stageTopInset > 0,
-                    children: () =>
-                      LimNode({
-                        style: () => ({
-                          flexShrink: 0,
-                          size: {
-                            width: t.Dimension.percent(1),
-                            height: t.Dimension.length(layout().stageTopInset),
-                          },
-                        }),
-                        visual: fixed({
-                          hit: HitMode.IgnoreSubtree,
-                          underlay: [
-                            { op: 'shape', paint: { color: color4f('#000000'), antiAlias: false } },
-                          ],
-                        }),
-                      }),
-                  }),
-                  renderStage(narrowScope),
-                  Show({
-                    when: () => refreshFailure() !== null,
-                    children: (rfScope) =>
-                      Column(
-                        rfScope,
-                        {
-                          width: '100%',
-                          padding: { left: SPACING.lg, right: SPACING.lg, top: SPACING.xs },
-                        },
-                        RetryState(rfScope, {
-                          failure: refreshFailure,
-                          onRetry: () => props.watchStore.retry('refresh'),
-                          palette,
-                          interactions: props.interactions,
-                          reduced: props.reduced,
-                        }),
-                      ),
-                  }),
-                  LimNode(
-                    {
-                      style: computed<TaffyStyle>(() => ({
-                        display: t.Display.Flex,
-                        flexDirection: t.FlexDirection.Column,
-                        flexShrink: 0,
-                        size: {
-                          width: t.Dimension.percent(1),
-                          height: t.Dimension.length(narrowCollapsedHeaderHeight()),
-                        },
-                      })),
-                      visual: fixed({
-                        clip: ClipScope.Children,
-                        hit: HitMode.PassThroughSelf,
-                      }),
-                    },
-                    ScrollView(
-                      narrowScope,
-                      {
-                        axes: 'vertical',
-                        primary: false,
-                        width: fixed('100%'),
-                        height: narrowInfoBaseHeight,
-                      },
-                      WatchInfoHeader(narrowScope, {
-                        store: props.watchStore,
-                        overlay: props.overlayStore,
-                        width: () => layout().readingWidth,
-                        paddingX: () => layout().infoPadding,
-                        palette,
-                        reduced: props.reduced,
-                        interactions: props.interactions,
-                      }),
-                    ),
-                  ),
-                  Show({
-                    when: () => narrowCollapsedHeaderHeight() > 0,
-                    children: (divScope) => Divider(divScope, { palette }),
-                  }),
-                  LimNode(
-                    {
-                      style: computed<TaffyStyle>(() => ({
-                        display: t.Display.Flex,
-                        flexDirection: t.FlexDirection.Column,
-                        flexShrink: 0,
-                        size: {
-                          width: t.Dimension.percent(1),
-                          height: t.Dimension.length(narrowTabsHeight()),
-                        },
-                      })),
-                      visual: () => {
-                        const r = narrowReadingTopRadius();
-                        return {
-                          ...(r > 0
-                            ? {
-                                shape: { kind: 'SelfRRect' as const, radius: r },
-                                clip: ClipScope.Children,
-                              }
-                            : {}),
-                          hit: HitMode.PassThroughSelf,
-                        };
-                      },
-                    },
-                    WatchReadingTabs(narrowScope, {
-                      store: props.watchStore,
-                      discussionStore: props.discussionStore,
-                      overlay: props.overlayStore,
-                      width: () => layout().readingWidth,
-                      height: narrowTabsHeight,
-                      paddingX: () => layout().infoPadding,
-                      narrow,
-                      coarse: props.coarse,
-                      primary: true,
-                      palette,
-                      reduced: props.reduced,
-                      interactions: props.interactions,
-                      onScrollOffsetChange: (y) => {
-                        narrowCollapseScrollY(Math.max(0, y));
-                      },
-                    }),
-                  ),
-                ),
-              children: (wideScope) =>
-                Row(
-                  wideScope,
-                  {
-                    width: '100%',
-                    height: props.viewportHeight,
-                    padding: () => ({ top: layout().safeTop, bottom: layout().safeBottom }),
-                    visual: fixed({ hit: HitMode.PassThroughSelf }),
-                  },
-                  Column(
-                    wideScope,
-                    {
-                      width: () => layout().mainWidth,
-                      height: () => layout().availableHeight,
-                      shrink: 0,
-                      visual: fixed({ hit: HitMode.PassThroughSelf }),
-                    },
-                    Column(
-                      wideScope,
-                      {
-                        width: '100%',
-                        shrink: 0,
-                        padding: () => ({
-                          top: SPACING.md,
-                          left: layout().infoPadding,
-                          right: layout().infoPadding,
-                        }),
-                        visual: fixed({ hit: HitMode.PassThroughSelf }),
-                      },
-                      Show({
-                        when: () => refreshFailure() !== null,
-                        children: (rfScope) =>
-                          Column(
-                            rfScope,
-                            { width: '100%', padding: { bottom: SPACING.sm } },
-                            RetryState(rfScope, {
-                              failure: refreshFailure,
-                              onRetry: () => props.watchStore.retry('refresh'),
-                              palette,
-                              interactions: props.interactions,
-                              reduced: props.reduced,
-                            }),
-                          ),
-                      }),
-                      renderStage(wideScope),
-                    ),
-                    ScrollView(
-                      wideScope,
-                      {
-                        axes: 'vertical',
-                        primary: false,
-                        width: () => layout().mainWidth,
-                        height: wideInfoScrollHeight,
-                      },
-                      WatchInfoHeader(wideScope, {
-                        store: props.watchStore,
-                        overlay: props.overlayStore,
-                        width: () => layout().mainWidth,
-                        paddingX: () => layout().infoPadding,
-                        palette,
-                        reduced: props.reduced,
-                        interactions: props.interactions,
-                      }),
-                    ),
-                  ),
-                  LimNode({
-                    style: () => ({
-                      flexShrink: 0,
-                      size: {
-                        width: t.Dimension.length(1),
-                        height: t.Dimension.length(layout().availableHeight),
-                      },
-                    }),
-                    visual: () => ({
-                      hit: HitMode.IgnoreSubtree,
-                      underlay: [
-                        {
-                          op: 'shape',
-                          paint: { color: color4f(palette().line), antiAlias: false },
-                        },
-                      ],
-                    }),
-                  }),
-                  WatchReadingTabs(wideScope, {
-                    store: props.watchStore,
-                    discussionStore: props.discussionStore,
-                    overlay: props.overlayStore,
-                    width: () => layout().readingWidth,
-                    height: () => layout().readingHeight,
-                    paddingX: () => layout().infoPadding,
-                    narrow,
-                    coarse: props.coarse,
-                    primary: true,
+                  RetryState(rfScope, {
+                    failure: refreshFailure,
+                    onRetry: () => props.watchStore.retry('refresh'),
                     palette,
-                    reduced: props.reduced,
                     interactions: props.interactions,
+                    reduced: props.reduced,
                   }),
                 ),
             }),
-        }),
+            // Naturally measured collapsible warm-grey WatchInfoHeader
+            LimNode(
+              {
+                style: computed<TaffyStyle>(() => {
+                  const collapsing = isHeaderCollapsing();
+                  const maxAllowed = Math.max(
+                    120,
+                    Math.floor(
+                      readingBodyHeight() * (props.watchStore.infoExpanded() ? 0.65 : 0.6),
+                    ),
+                  );
+                  return {
+                    display: t.Display.Flex,
+                    flexDirection: t.FlexDirection.Column,
+                    flexShrink: 0,
+                    size: {
+                      width: t.Dimension.percent(1),
+                      height: collapsing
+                        ? t.Dimension.length(collapsedHeaderHeight())
+                        : t.Dimension.auto(),
+                    },
+                    maxSize: {
+                      height: t.Dimension.length(collapsing ? collapsedHeaderHeight() : maxAllowed),
+                    },
+                  };
+                }),
+                visual: fixed({
+                  clip: ClipScope.Children,
+                  hit: HitMode.PassThroughSelf,
+                }),
+              },
+              LimNode(
+                {
+                  style: computed<TaffyStyle>(() => {
+                    const maxH = naturalInfoHeight();
+                    const shift = isHeaderCollapsing()
+                      ? Math.max(0, Math.min(maxH, collapseScrollY()))
+                      : 0;
+                    return {
+                      display: t.Display.Flex,
+                      flexDirection: t.FlexDirection.Column,
+                      flexShrink: 0,
+                      size: { width: t.Dimension.percent(1), height: t.Dimension.auto() },
+                      ...(shift > 0
+                        ? { margin: { top: t.LengthPercentageAuto.length(-shift) } }
+                        : {}),
+                    };
+                  }),
+                  visual: fixed({ hit: HitMode.PassThroughSelf }),
+                  onMountNode: (h: NodeHandle) => {
+                    cleanupInfoObserver();
+                    unobserveInfoHeader = observeNodeLayout(h, (box) => {
+                      if (box.height > 0) {
+                        const prev = untrack(measuredInfoHeight);
+                        if (prev === null || Math.abs(prev - box.height) > 0.5) {
+                          measuredInfoHeight(box.height);
+                        }
+                      }
+                    });
+                  },
+                  onUnmountNode: () => {
+                    cleanupInfoObserver();
+                  },
+                },
+                WatchInfoHeader(readScope, {
+                  store: props.watchStore,
+                  overlay: props.overlayStore,
+                  width: () => layout().readingWidth,
+                  paddingX: () => layout().infoPadding,
+                  coarse: props.coarse,
+                  palette,
+                  reduced: props.reduced,
+                  interactions: props.interactions,
+                }),
+              ),
+            ),
+            // Continuous white (`palette.surface`) WatchReadingTabs with `20dp -> 0dp` top corners
+            LimNode(
+              {
+                style: computed<TaffyStyle>(() => ({
+                  display: t.Display.Flex,
+                  flexDirection: t.FlexDirection.Column,
+                  flexGrow: 1,
+                  flexShrink: 1,
+                  minSize: { height: t.Dimension.length(0) },
+                  size: { width: t.Dimension.percent(1), height: t.Dimension.auto() },
+                  padding: { bottom: t.LengthPercentage.length(layout().safeBottom) },
+                })),
+                visual: (): VisualSpec => {
+                  const r = readingTopRadius();
+                  return {
+                    hit: HitMode.PassThroughSelf,
+                    ...(r > 0
+                      ? {
+                          shape: {
+                            kind: 'SelfRRect',
+                            radii: [r, r, r, r, 0, 0, 0, 0],
+                          },
+                          clip: ClipScope.Children,
+                        }
+                      : {}),
+                    underlay: [
+                      {
+                        op: 'shape',
+                        paint: { color: color4f(palette().surface), antiAlias: true },
+                      },
+                    ],
+                  };
+                },
+              },
+              WatchReadingTabs(readScope, {
+                store: props.watchStore,
+                discussionStore: props.discussionStore,
+                overlay: props.overlayStore,
+                width: () => layout().readingWidth,
+                height: readingTabsHeight,
+                paddingX: () => layout().infoPadding,
+                narrow,
+                coarse: props.coarse,
+                primary: true,
+                palette,
+                reduced: props.reduced,
+                interactions: props.interactions,
+                onScrollOffsetChange: (y) => {
+                  collapseScrollY(Math.max(0, y));
+                },
+              }),
+            ),
+            // Wide right rail top status-bar fade mask (fades scrolled content cleanly under status bar)
+            Show({
+              when: () => layout().wide && layout().safeTop > 0,
+              children: () =>
+                LimNode({
+                  style: computed<TaffyStyle>(() => ({
+                    position: t.Position.Absolute,
+                    inset: {
+                      left: t.LengthPercentageAuto.length(0),
+                      top: t.LengthPercentageAuto.length(0),
+                    },
+                    size: {
+                      width: t.Dimension.percent(1),
+                      height: t.Dimension.length(layout().safeTop),
+                    },
+                  })),
+                  visual: (): VisualSpec => {
+                    const topH = layout().safeTop;
+                    const fade = Math.min(topH, 6);
+                    const solidRatio = topH > 0 ? Math.max(0, (topH - fade) / topH) : 1;
+                    const bgHex = palette().bg;
+                    return {
+                      hit: HitMode.SelfOnly,
+                      underlay: [
+                        {
+                          op: 'shape',
+                          paint: {
+                            gradient: {
+                              kind: 'linear',
+                              start: [0, 0],
+                              end: [0, topH],
+                              colors: [color4f(bgHex, 1), color4f(bgHex, 1), color4f(bgHex, 0)],
+                              positions: [0, solidRatio, 1],
+                            },
+                          },
+                        },
+                      ],
+                    };
+                  },
+                }),
+            }),
+          ),
+      }),
+    ),
+    // Blocking error overlay (non-fullscreen)
+    Show({
+      when: () => (!isFullscreen() ? blockingError() : null),
+      children: renderBlockingError,
     }),
   );
 }
@@ -852,12 +1007,25 @@ export function mountVideoDetailPage(
 
   syncAndTrackDrafts(untrack(ctx.address));
 
+  const safeInsets = computed<WindowSafeInsets>(() => resolveWindowSafeInsets(ctx.address()));
+  const dpr = computed<number>(() => {
+    const raw = ctx.address().dpr;
+    return Number.isFinite(raw) && raw > 0 ? raw : 1;
+  });
+  const glassMode = computed<GlassSurfaceMode>(() => {
+    const d = dpr();
+    return resolveWindowGlassMode(ctx.address().chrome, 88 * d * (88 * d));
+  });
+
   const node = VideoDetailView(scope, {
     width: () => ctx.address().w,
     viewportHeight: () =>
       ctx.address().viewportHeight > 0 ? ctx.address().viewportHeight : ctx.address().h,
-    safeTop: () => ctx.address().snapshot?.frame?.top ?? ctx.address().top,
-    safeBottom: () => ctx.address().snapshot?.frame?.bottom ?? ctx.address().bottom,
+    safeTop: () => safeInsets().top,
+    safeBottom: () => safeInsets().bottom,
+    safeInsets,
+    dpr,
+    glassMode,
     coarse: () => ctx.address().coarse === true,
     dark: ctx.dark,
     reduced: ctx.reduced,

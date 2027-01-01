@@ -1287,6 +1287,12 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
       );
       expect(harness.hasText(expectedTitle)).toBeTrue();
       expect(harness.hasText(DOWNLOADS_EMPTY_HINT)).toBeTrue();
+      // EmptyState uses 0.45 * viewportHeight proportional minHeight (360dp on 1280x800)
+      const emptyMinH = harness
+        .walkSubtree(harness.root)
+        .map((n) => dimLength(harness.mock.getNodeStyle(n)?.minSize?.height))
+        .find((h) => h === Math.max(280, Math.round(800 * 0.45)));
+      expect(emptyMinH).toBe(360);
     }
 
     // Verify light vs dark surface color on 16dp outlined Cards

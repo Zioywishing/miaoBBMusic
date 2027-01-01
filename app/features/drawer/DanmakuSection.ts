@@ -1,8 +1,10 @@
 /**
  * Danmaku controls and sender bar (`DanmakuSection`):
- * master toggle, 4 continuous `Slider` parameters (opacity, area, fontSize, speed),
- * 4 filter/layout `Switch` controls (block scroll/top/bottom, prevent overlap),
- * and a 100-char `<TextInput>` composer with mode & `#RRGGBB` swatch picker.
+ * aligns 1:1 with `0.4.0 @ 6d8dfca`:
+ * master toggle, 100-char `<TextInput>` composer with mode & `#RRGGBB` swatch picker,
+ * 3 continuous `Slider` parameters (`透明度`, `字号`, `速度`) + segmented option-pill selector
+ * for `显示区域` (`1/4` / `1/2` / `3/4` / `全屏`), and 4 filter/layout `Switch` controls
+ * (`屏蔽顶部`, `屏蔽底部`, `屏蔽滚动`, `防重叠`).
  */
 
 import {
@@ -45,6 +47,7 @@ export interface DanmakuSectionProps {
 }
 
 type DanmakuModeStr = '1' | '5' | '4';
+type DanmakuAreaId = '0.25' | '0.5' | '0.75' | '1';
 
 const MODE_ITEMS: readonly TabItem<DanmakuModeStr>[] = Object.freeze([
   { id: '1', label: '滚动' },
@@ -52,11 +55,18 @@ const MODE_ITEMS: readonly TabItem<DanmakuModeStr>[] = Object.freeze([
   { id: '4', label: '底部' },
 ]);
 
-function formatAreaLabel(area: number): string {
-  if (area <= 0.3) return '1/4 屏';
-  if (area <= 0.55) return '1/2 屏';
-  if (area <= 0.8) return '3/4 屏';
-  return '全屏';
+const AREA_ITEMS: readonly TabItem<DanmakuAreaId>[] = Object.freeze([
+  { id: '0.25', label: '1/4' },
+  { id: '0.5', label: '1/2' },
+  { id: '0.75', label: '3/4' },
+  { id: '1', label: '全屏' },
+]);
+
+function resolveAreaId(area: number): DanmakuAreaId {
+  if (area <= 0.375) return '0.25';
+  if (area <= 0.625) return '0.5';
+  if (area <= 0.875) return '0.75';
+  return '1';
 }
 
 function ColorSwatchButton(
@@ -162,7 +172,7 @@ function ColorSwatchButton(
 }
 
 interface SliderSpec {
-  readonly key: 'opacity' | 'area' | 'fontSize' | 'speed';
+  readonly key: 'opacity' | 'fontSize' | 'speed';
   readonly title: string;
   readonly min: number;
   readonly max: number;
@@ -172,10 +182,54 @@ interface SliderSpec {
 }
 
 interface FilterSwitchSpec {
-  readonly key: 'scroll' | 'top' | 'bottom' | 'overlap';
+  readonly key: 'top' | 'bottom' | 'scroll' | 'overlap';
   readonly label: string;
   readonly checked: Accessor<boolean>;
   readonly onChange: (next: boolean) => void;
+}
+
+function StyleSliderRow(
+  scope: Scope,
+  spec: SliderSpec,
+  sliderWidth: Accessor<number>,
+  palette: Accessor<ThemePalette>,
+  interactions: InteractionRegistry,
+  onChange: (value: number) => void,
+): LimChild {
+  return Column(
+    scope,
+    { width: '100%', gap: 2 },
+    Row(
+      scope,
+      { width: '100%', align: 'center', justify: 'between' },
+      Text(scope, {
+        text: fixed(spec.title),
+        fontSize: fixed(TYPOGRAPHY.caption),
+        color: () => color4f(palette().secondary),
+        maxLines: fixed(1),
+      }),
+      Text(scope, {
+        text: spec.display,
+        fontSize: fixed(TYPOGRAPHY.micro),
+        color: () => color4f(palette().muted),
+        maxLines: fixed(1),
+      }),
+    ),
+    Slider(scope, {
+      value: spec.value,
+      min: fixed(spec.min),
+      max: fixed(spec.max),
+      step: fixed(spec.step),
+      width: sliderWidth,
+      palette,
+      interactions,
+      a11yLabel: fixed(spec.title),
+      onChange: (val) => {
+        const rounded = Math.round(val * 100) / 100;
+        onChange(rounded);
+      },
+    }),
+  );
 }
 
 export function DanmakuSection(scope: Scope, props: DanmakuSectionProps): LimChild {
@@ -183,67 +237,58 @@ export function DanmakuSection(scope: Scope, props: DanmakuSectionProps): LimChi
   const styleSig = computed(() => projection().tracks.danmakuStyle);
   const sliderWidth = computed(() => Math.max(80, contentWidth() - 28));
 
-  const sliders: readonly SliderSpec[] = [
-    {
-      key: 'opacity',
-      title: '不透明度',
-      min: 0.2,
-      max: 1.0,
-      step: 0.05,
-      value: () => styleSig().opacity,
-      display: () => `${Math.round(styleSig().opacity * 100)}%`,
-    },
-    {
-      key: 'area',
-      title: '显示区域',
-      min: 0.25,
-      max: 1.0,
-      step: 0.25,
-      value: () => styleSig().area,
-      display: () => formatAreaLabel(styleSig().area),
-    },
-    {
-      key: 'fontSize',
-      title: '弹幕字号',
-      min: 14,
-      max: 28,
-      step: 1,
-      value: () => styleSig().fontSize,
-      display: () => `${Math.round(styleSig().fontSize)}px`,
-    },
-    {
-      key: 'speed',
-      title: '弹幕速度',
-      min: 0.6,
-      max: 1.6,
-      step: 0.1,
-      value: () => styleSig().speed,
-      display: () => `${styleSig().speed.toFixed(1)}×`,
-    },
-  ];
+  const opacitySlider: SliderSpec = {
+    key: 'opacity',
+    title: '透明度',
+    min: 0.2,
+    max: 1.0,
+    step: 0.05,
+    value: () => styleSig().opacity,
+    display: () => `${Math.round(styleSig().opacity * 100)}%`,
+  };
+
+  const fontSizeSlider: SliderSpec = {
+    key: 'fontSize',
+    title: '字号',
+    min: 14,
+    max: 28,
+    step: 1,
+    value: () => styleSig().fontSize,
+    display: () => `${Math.round(styleSig().fontSize)}px`,
+  };
+
+  const speedSlider: SliderSpec = {
+    key: 'speed',
+    title: '速度',
+    min: 0.6,
+    max: 1.6,
+    step: 0.1,
+    value: () => styleSig().speed,
+    display: () => `${styleSig().speed.toFixed(1)}×`,
+  };
 
   const switches: readonly FilterSwitchSpec[] = [
     {
-      key: 'scroll',
-      label: '屏蔽滚动弹幕',
-      checked: () => !styleSig().scroll,
-      onChange: (blocked) => drawer.setDanmakuStyleToggle('scroll', !blocked),
-    },
-    {
       key: 'top',
-      label: '屏蔽顶部弹幕',
+      label: '屏蔽顶部',
       checked: () => !styleSig().top,
       onChange: (blocked) => drawer.setDanmakuStyleToggle('top', !blocked),
     },
     {
       key: 'bottom',
-      label: '屏蔽底部弹幕',
+      label: '屏蔽底部',
       checked: () => !styleSig().bottom,
       onChange: (blocked) => drawer.setDanmakuStyleToggle('bottom', !blocked),
     },
     {
+      key: 'scroll',
+      label: '屏蔽滚动',
+      checked: () => !styleSig().scroll,
+      onChange: (blocked) => drawer.setDanmakuStyleToggle('scroll', !blocked),
+    },
+    {
       key: 'overlap',
-      label: '防重叠显示',
+      label: '防重叠',
       checked: () => styleSig().preventOverlap,
       onChange: (on) => drawer.setDanmakuStyleToggle('overlap', on),
     },
@@ -429,48 +474,38 @@ export function DanmakuSection(scope: Scope, props: DanmakuSectionProps): LimChi
         radius: 12,
         background: () => palette().soft,
         outlined: true,
-        padding: { left: 14, right: 14, top: 12, bottom: 8 },
-        style: fixed({ flexShrink: 0, gap: { height: taffy().LengthPercentage.length(8) } }),
+        padding: { left: 14, right: 14, top: 12, bottom: 10 },
+        style: fixed({ flexShrink: 0, gap: { height: taffy().LengthPercentage.length(10) } }),
       },
-      For({
-        each: () => sliders,
-        key: (s) => s.key,
-        children: (sScope, spec) =>
-          Column(
-            sScope,
-            { width: '100%', gap: 2 },
-            Row(
-              sScope,
-              { width: '100%', align: 'center', justify: 'between' },
-              Text(sScope, {
-                text: () => spec().title,
-                fontSize: fixed(TYPOGRAPHY.caption),
-                color: () => color4f(palette().secondary),
-                maxLines: fixed(1),
-              }),
-              Text(sScope, {
-                text: () => spec().display(),
-                fontSize: fixed(TYPOGRAPHY.micro),
-                color: () => color4f(palette().muted),
-                maxLines: fixed(1),
-              }),
-            ),
-            Slider(sScope, {
-              value: () => spec().value(),
-              min: () => spec().min,
-              max: () => spec().max,
-              step: () => spec().step,
-              width: sliderWidth,
-              palette,
-              interactions,
-              a11yLabel: () => spec().title,
-              onChange: (val) => {
-                const rounded = Math.round(val * 100) / 100;
-                drawer.setDanmakuStyleNumber(spec().key, rounded);
-              },
-            }),
-          ),
-      }),
+      StyleSliderRow(scope, opacitySlider, sliderWidth, palette, interactions, (val) =>
+        drawer.setDanmakuStyleNumber('opacity', val),
+      ),
+      Column(
+        scope,
+        { width: '100%', gap: 6 },
+        Text(scope, {
+          text: fixed('显示区域'),
+          fontSize: fixed(TYPOGRAPHY.caption),
+          color: () => color4f(palette().secondary),
+          maxLines: fixed(1),
+        }),
+        SegmentedControl<DanmakuAreaId>(scope, {
+          items: () => AREA_ITEMS,
+          activeId: () => resolveAreaId(styleSig().area),
+          onSelect: (id) => drawer.setDanmakuStyleNumber('area', Number(id)),
+          palette,
+          interactions,
+          reduced,
+          width: sliderWidth,
+          height: HIT_TARGET_MIN,
+        }),
+      ),
+      StyleSliderRow(scope, fontSizeSlider, sliderWidth, palette, interactions, (val) =>
+        drawer.setDanmakuStyleNumber('fontSize', val),
+      ),
+      StyleSliderRow(scope, speedSlider, sliderWidth, palette, interactions, (val) =>
+        drawer.setDanmakuStyleNumber('speed', val),
+      ),
     ),
     Card(
       scope,

@@ -16,6 +16,24 @@ export type MediaImageRole =
 
 export type MediaImageFit = 'cover' | 'contain';
 
+export interface MediaCoverDecorSpec {
+  readonly leftText?: string | undefined;
+  readonly leftIcon?: 'play' | undefined;
+  readonly rightText?: string | undefined;
+  readonly topLeftText?: string | undefined;
+  readonly badgeInset?: number | undefined;
+  readonly badgeRadius?: number | undefined;
+  readonly badgeFontSize?: number | undefined;
+  readonly progress?: number | undefined;
+  readonly progressColor?: readonly [number, number, number, number] | undefined;
+  readonly progressHeight?: number | undefined;
+  readonly progressInsetX?: number | undefined;
+  readonly progressBottom?: number | undefined;
+  readonly progressRadius?: number | undefined;
+  readonly borderColor?: readonly [number, number, number, number] | undefined;
+  readonly tintColor?: readonly [number, number, number, number] | undefined;
+}
+
 export interface MediaImageBindOptions {
   readonly fit?: MediaImageFit | undefined;
   readonly width?: number | undefined;
@@ -23,6 +41,8 @@ export interface MediaImageBindOptions {
   readonly radius?: number | undefined;
   readonly mediaKey?: string | undefined;
   readonly mediaTitle?: string | undefined;
+  readonly mediaInstanceKey?: string | undefined;
+  readonly coverDecor?: MediaCoverDecorSpec | null | undefined;
 }
 
 export interface MediaImageBindResult {

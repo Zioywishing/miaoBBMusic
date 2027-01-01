@@ -211,6 +211,7 @@ interface MediaBindingRecord {
   readonly role: string;
   readonly mediaKey?: string | undefined;
   readonly mediaTitle?: string | undefined;
+  readonly mediaInstanceKey?: string | undefined;
 }
 
 interface ScrollCall {
@@ -491,6 +492,7 @@ function setupHarness(width = 1138, height = 711): TestHarness {
         role,
         mediaKey: opts?.mediaKey,
         mediaTitle: opts?.mediaTitle,
+        mediaInstanceKey: opts?.mediaInstanceKey,
       });
       const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
       return { id, picture };
@@ -504,6 +506,7 @@ function setupHarness(width = 1138, height = 711): TestHarness {
         role,
         mediaKey: opts?.mediaKey,
         mediaTitle: opts?.mediaTitle,
+        mediaInstanceKey: opts?.mediaInstanceKey,
       });
       return true;
     },
@@ -1565,7 +1568,7 @@ describe('Ranking FeedGridView & mountRankingPage', () => {
     flushAll();
 
     const pickerBtn = harness.findA11yNodes(
-      (s) => s.role === A11yRole.Button && s.label === '第 371 期 · 05.01 - 05.07',
+      (s) => s.role === A11yRole.Button && s.label === '第 371 期',
     )[0]!;
     // Auto-width capsule pill directly uses NodeShape::SelfRRect (zero observeNodeLayout round-trip)
     const pickerVisual = harness.mock.getNodeVisual(pickerBtn);
@@ -1573,15 +1576,22 @@ describe('Ranking FeedGridView & mountRankingPage', () => {
       kind: 'SelfRRect',
       radius: 9999,
     });
-    expect(pickerVisual?.underlay?.[1]).toMatchObject({
-      op: 'shape',
-      geometry: {
-        kind: 'SelfRRect',
-        radius: 9999,
-        inset: 0.5,
-      },
-    });
+    expect(pickerVisual?.underlay).toContainEqual(
+      expect.objectContaining({
+        op: 'shape',
+        geometry: {
+          kind: 'SelfRRect',
+          radius: 9999,
+          inset: 0.5,
+        },
+      }),
+    );
     expect(harness.getAllTexts()).toContain('05.01 - 05.07 · 共 4 个视频');
+    // Verify mediaInstanceKey disambiguates feed cards (`feed:<index>:<mediaKey>`)
+    const boundInstanceKeys = Array.from(harness.activeMediaBindings.values()).map(
+      (rec) => rec.mediaInstanceKey,
+    );
+    expect(boundInstanceKeys).toContain('feed:0:BV1TEST00000');
 
     // Mock layout rect for measureAnchorBox click anchor resolution -> opens TsOverlayStore select menu
     harness.setMockLayout(pickerBtn, { x: 48, y: 92, width: 228, height: 40 });

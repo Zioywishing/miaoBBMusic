@@ -1,5 +1,4 @@
 import {
-  For,
   LimNode,
   Show,
   computed,
@@ -14,9 +13,7 @@ import type { InteractionRegistry } from '@lim/signals-widgets';
 import {
   Button,
   Card,
-  Chip,
   Column,
-  Divider,
   Icon,
   IconActionButton,
   PillButton,
@@ -30,7 +27,8 @@ import {
   type TabItem,
   type TextInputInstance,
 } from '../../components';
-import type { HistoryStore, HistoryTabId } from '../../stores/history';
+import { FilterPills } from '../../components/Tabs';
+import type { HistoryBusinessId, HistoryStore, HistoryTabId } from '../../stores/history';
 import { HIT_TARGET_MIN, RADIUS, TYPOGRAPHY, color4f, type ThemePalette } from '../../theme/tokens';
 import {
   HISTORY_CLOUD_STACK_BREAKPOINT,
@@ -82,15 +80,14 @@ export function HistoryTopTabsBar(scope: Scope, props: HistoryTopTabsProps): Lim
       activeId: props.store.activeTab,
       onSelect: (id) => props.store.switchTab(id),
       variant: 'underline',
+      layout: 'compact',
+      fontSize: 15,
       height: HISTORY_TABS_HEIGHT,
       width: props.contentWidth,
-      itemWidth: () =>
-        props.isMobile() ? props.contentWidth() / Math.max(1, props.topTabItems().length) : 108,
       palette: props.palette,
       interactions: props.interactions,
       reduced: props.reduced,
     }),
-    Divider(scope, { palette: props.palette }),
   );
 }
 
@@ -289,32 +286,24 @@ export function HistoryCloudToolbar(scope: Scope, props: HistoryCloudToolbarProp
       onController: props.onSearchInputController,
     });
 
+  const businessTabItems = computed<readonly TabItem<HistoryBusinessId>[]>(() =>
+    props.store.businessFilters().map((entry) => ({
+      id: entry.id,
+      label: entry.label,
+    })),
+  );
+
   const buildBusinessChips = (chipsScope: Scope): LimChild =>
-    Row(
-      chipsScope,
-      {
-        align: 'center',
-        gap: 8,
-        wrap: true,
-        shrink: 1,
-        visual: fixed({ hit: HitMode.PassThroughSelf }),
-      },
-      For({
-        each: props.store.businessFilters,
-        key: (entry) => entry.id,
-        children: (chipScope, entry) =>
-          Chip(chipScope, {
-            label: () => entry().label,
-            selected: () => entry().active,
-            onClick: () => props.store.selectBusiness(entry().id),
-            palette: props.palette,
-            interactions: props.interactions,
-            reduced: props.reduced,
-            pressInScroll: true,
-            minHitHeight: HIT_TARGET_MIN,
-          }),
-      }),
-    );
+    FilterPills(chipsScope, {
+      items: businessTabItems,
+      activeId: props.store.activeBusiness,
+      onSelect: (id) => props.store.selectBusiness(id),
+      height: 36,
+      fontSize: 13,
+      palette: props.palette,
+      interactions: props.interactions,
+      reduced: props.reduced,
+    });
 
   const buildCloudMenuButton = (btnScope: Scope): LimChild =>
     IconActionButton(btnScope, {

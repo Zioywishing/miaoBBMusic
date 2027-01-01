@@ -1,9 +1,14 @@
 /**
  * Pure TS Signals Live directory view (`LiveDirectoryView`).
  *
- * Top `Tabs` (`热门直播` / `我的关注`), guest login gate for `我的关注`, horizontal parent
- * & sub-area filter `Chip` strips (>= 44 dp), and responsive `VirtualGrid` of `LiveRoomCard`
- * tiles with `primaryScroll`, infinite pagination (`loadMore`), skeleton, and `RetryState`.
+ * Restores exact `0.4.0` (`6d8dfca:src/social_ui.rs:3658-3759`) directory chrome:
+ * - Left-aligned compact `Tabs` (`关注主播` / `热门直播`, natural text width, no full-width
+ *   divider, no standalone refresh button).
+ * - Guest login gate for `关注主播`, horizontal parent & sub-area filter `Chip` strips
+ *   (>= 44 dp), and responsive `VirtualGrid` of `LiveRoomCard` tiles (1-column compact
+ *   horizontal left-cover/right-info cards on mobile `<= 600dp`; multi-column 0.4.0 cards
+ *   on tablet/desktop) with `primaryScroll`, infinite pagination (`loadMore`), skeleton,
+ *   and `RetryState`.
  */
 
 import {
@@ -21,11 +26,9 @@ import {
 import { HitMode, taffy, type TaffyStyle, type VisualSpec } from '@lim/ui-core';
 import type { InteractionRegistry } from '@lim/signals-widgets';
 import {
-  Button,
   Card,
   Chip,
   Column,
-  Divider,
   EmptyState,
   Grid,
   RetryState,
@@ -49,22 +52,18 @@ import type {
 import type { LoadFailure } from '../../contracts/loadFailure';
 import type { PageFrame } from '../../contracts/page';
 import type { LiveStore } from '../../stores/live';
+import { HIT_TARGET_MIN, RADIUS, TYPOGRAPHY, color4f, type ThemePalette } from '../../theme/tokens';
 import {
-  HIT_TARGET_MIN,
-  NARROW_BREAKPOINT,
-  RADIUS,
-  TYPOGRAPHY,
-  WIDE_BREAKPOINT,
-  color4f,
-  type ThemePalette,
-} from '../../theme/tokens';
-import { clamp } from '../../utils/collections';
-import { LiveRoomCard, computeLiveRoomCardHeight } from './liveRoomCard';
+  LIVE_ROOM_MOBILE_BREAKPOINT,
+  LiveRoomCard,
+  computeLiveRoomCardHeight,
+  computeLiveRoomCoverWidth,
+} from './liveRoomCard';
 
 export const LIVE_TABS_HEIGHT = HIT_TARGET_MIN;
 export const LIVE_DIRECTORY_TABS: readonly TabItem<LiveDirectoryTab>[] = Object.freeze([
+  { id: 'followed', label: '关注主播' },
   { id: 'popular', label: '热门直播' },
-  { id: 'followed', label: '我的关注' },
 ]);
 
 const EMPTY_ROOMS: readonly LiveRoomCardItem[] = Object.freeze([]);
@@ -78,6 +77,7 @@ export interface LiveGridMetrics {
   readonly columnGap: number;
   readonly rowGap: number;
   readonly cardWidth: number;
+  readonly coverWidth: number;
   readonly coverHeight: number;
   readonly rowHeight: number;
 }
@@ -88,21 +88,25 @@ export function computeLiveGridMetrics(
 ): LiveGridMetrics {
   const safeVp = Number.isFinite(viewportWidth) ? Math.max(1, viewportWidth) : 1;
   const safeContent = Number.isFinite(contentWidth) ? Math.max(1, contentWidth) : 1;
-  const mobile = safeVp <= NARROW_BREAKPOINT;
-  const columnGap = mobile ? 12 : 16;
-  const rowGap = mobile ? 18 : 22;
-  const maxCols = mobile ? 2 : safeVp < WIDE_BREAKPOINT ? 3 : 4;
-  const rawCols = Math.floor((safeContent + columnGap) / (220 + columnGap));
-  const columns = mobile && safeContent >= 340 ? 2 : clamp(rawCols, 1, maxCols);
-  const cardWidth = Math.max(1, (safeContent - columnGap * (columns - 1)) / columns);
+  const mobile = safeVp <= LIVE_ROOM_MOBILE_BREAKPOINT;
+  const columnGap = 18;
+  const rowGap = mobile ? 14 : 24;
+  const columns = mobile
+    ? 1
+    : Math.max(1, Math.floor((safeContent + columnGap) / (248 + columnGap)));
+  const cardWidth = mobile
+    ? safeContent
+    : Math.max(1, (safeContent - columnGap * (columns - 1)) / columns);
+  const coverWidth = computeLiveRoomCoverWidth(cardWidth, safeVp);
   return {
     mobile,
     columns,
     columnGap,
     rowGap,
     cardWidth,
-    coverHeight: (cardWidth * 9) / 16,
-    rowHeight: computeLiveRoomCardHeight(cardWidth),
+    coverWidth,
+    coverHeight: (coverWidth * 9) / 16,
+    rowHeight: computeLiveRoomCardHeight(cardWidth, safeVp),
   };
 }
 
@@ -141,50 +145,73 @@ function buildSkeletonGrid(
     For({
       each: keys,
       key: (idx) => idx,
-      children: (itemScope) => {
+      children: (_itemScope) => {
         const cardW = computed(() => metrics().cardWidth);
-        return Column(
-          itemScope,
-          { width: cardW, shrink: 0, visual: fixed({ hit: HitMode.IgnoreSubtree }) },
-          Skeleton(itemScope, {
-            width: cardW,
-            height: () => metrics().coverHeight,
-            radius: fixed(RADIUS.cover),
-            color: softColor,
-          }),
+        const coverW = computed(() => metrics().coverWidth);
+        const coverH = computed(() => metrics().coverHeight);
+        const isMobile = computed(() => metrics().mobile);
+        const textW = computed(() => (isMobile() ? Math.max(1, cardW() - coverW() - 12) : cardW()));
+        const infoBars = (s: Scope) =>
           Column(
-            itemScope,
-            { width: cardW, gap: 6, padding: { top: 8 }, shrink: 0 },
-            Skeleton(itemScope, {
-              width: cardW,
-              height: fixed(14),
-              radius: fixed(6),
-              color: softColor,
-            }),
-            Skeleton(itemScope, {
-              width: () => Math.max(1, cardW() * 0.68),
+            s,
+            {
+              width: textW,
+              gap: 6,
+              padding: () => (isMobile() ? { top: 2 } : { top: 10 }),
+              shrink: 0,
+            },
+            Skeleton(s, {
+              width: textW,
               height: fixed(13),
               radius: fixed(6),
               color: softColor,
             }),
+            Skeleton(s, {
+              width: () => Math.max(1, textW() * 0.72),
+              height: fixed(13),
+              radius: fixed(6),
+              color: softColor,
+            }),
+            Skeleton(s, {
+              width: () => Math.max(1, textW() * 0.45),
+              height: fixed(12),
+              radius: fixed(5),
+              color: softColor,
+            }),
+          );
+        return Show({
+          when: isMobile,
+          children: (ms) =>
             Row(
-              itemScope,
-              { align: 'center', gap: 8, padding: { top: 4 } },
-              Skeleton(itemScope, {
-                width: fixed(28),
-                height: fixed(28),
-                radius: fixed(14),
+              ms,
+              {
+                width: cardW,
+                align: 'start',
+                gap: 12,
+                shrink: 0,
+                visual: fixed({ hit: HitMode.IgnoreSubtree }),
+              },
+              Skeleton(ms, {
+                width: coverW,
+                height: coverH,
+                radius: fixed(8),
                 color: softColor,
               }),
-              Skeleton(itemScope, {
-                width: () => Math.max(1, cardW() * 0.48),
-                height: fixed(12),
-                radius: fixed(5),
-                color: softColor,
-              }),
+              infoBars(ms),
             ),
-          ),
-        );
+          fallback: (ws) =>
+            Column(
+              ws,
+              { width: cardW, shrink: 0, visual: fixed({ hit: HitMode.IgnoreSubtree }) },
+              Skeleton(ws, {
+                width: coverW,
+                height: coverH,
+                radius: fixed(12),
+                color: softColor,
+              }),
+              infoBars(ws),
+            ),
+        });
       },
     }),
   );
@@ -236,7 +263,7 @@ export function LiveDirectoryView(scope: Scope, props: LiveDirectoryViewProps): 
   });
 
   const bodyViewportHeight = computed(() =>
-    Math.max(1, props.viewportHeight() - (props.frame().y + LIVE_TABS_HEIGHT + 1)),
+    Math.max(1, props.viewportHeight() - (props.frame().y + LIVE_TABS_HEIGHT)),
   );
   const gridMetrics = computed(() => computeLiveGridMetrics(props.width(), contentWidth()));
   const tabFade = createTabContentFade(
@@ -500,6 +527,8 @@ export function LiveDirectoryView(scope: Scope, props: LiveDirectoryViewProps): 
           return LiveRoomCard(itemScope, {
             room,
             width: () => gridMetrics().cardWidth,
+            viewportWidth: props.width,
+            horizontal: () => gridMetrics().mobile,
             palette: props.palette,
             interactions: props.interactions,
             reduced: props.reduced,
@@ -654,7 +683,7 @@ export function LiveDirectoryView(scope: Scope, props: LiveDirectoryViewProps): 
         {
           width: contentWidth,
           align: 'center',
-          justify: 'between',
+          justify: 'start',
           height: LIVE_TABS_HEIGHT,
           shrink: 0,
           visual: fixed({ hit: HitMode.PassThroughSelf }),
@@ -663,26 +692,16 @@ export function LiveDirectoryView(scope: Scope, props: LiveDirectoryViewProps): 
           items: () => LIVE_DIRECTORY_TABS,
           activeId: activeTab,
           onSelect: (tab) => props.store.selectTab(tab),
-          itemWidth: () => 96,
+          variant: 'underline',
+          layout: 'compact',
+          gap: 20,
+          fontSize: 15,
           height: LIVE_TABS_HEIGHT,
           palette: props.palette,
           interactions: props.interactions,
           reduced: props.reduced,
         }),
-        Button(scope, {
-          variant: 'ghost',
-          icon: fixed('refresh'),
-          label: fixed('刷新'),
-          minHitHeight: HIT_TARGET_MIN,
-          fontSize: fixed(TYPOGRAPHY.caption),
-          disabled: dirLoading,
-          palette: props.palette,
-          interactions: props.interactions,
-          reduced: props.reduced,
-          onClick: () => props.store.refresh(),
-        }),
       ),
-      Divider(scope, { palette: props.palette }),
     ),
     Show({ when: showFollowLoginGate, children: renderLoginGate, fallback: renderRoomsGrid }),
   );

@@ -41,6 +41,7 @@ const SKELETON_ROWS: readonly number[] = Object.freeze([0, 1, 2, 3]);
 export interface GroupsTagListSectionProps {
   readonly store: GroupsStore;
   readonly contentWidth: Accessor<number>;
+  readonly coarse?: Accessor<boolean> | undefined;
   readonly palette: Accessor<ThemePalette>;
   readonly reduced: Accessor<boolean>;
   readonly interactions: InteractionRegistry;
@@ -68,7 +69,7 @@ function buildTagsSkeleton(
     {
       palette,
       width: contentWidth,
-      radius: fixed(RADIUS.card),
+      radius: fixed(RADIUS.cover),
       outlined: fixed(true),
       style: fixed({ flexShrink: 0 }),
     },
@@ -125,6 +126,7 @@ function GroupTagRow(
   props: {
     readonly tag: Accessor<FollowGroupItem>;
     readonly showDivider: Accessor<boolean>;
+    readonly coarse: Accessor<boolean>;
     readonly store: GroupsStore;
     readonly palette: Accessor<ThemePalette>;
     readonly reduced: Accessor<boolean>;
@@ -170,7 +172,7 @@ function GroupTagRow(
         gap: 8,
         padding: { left: 16, right: 16, top: 10, bottom: 10 },
         shrink: 0,
-        style: fixed({ minSize: { height: t.Dimension.length(64) } }),
+        style: () => ({ minSize: { height: t.Dimension.length(props.coarse() ? 68 : 62) } }),
         visual: fixed({ hit: HitMode.PassThroughSelf }),
       },
       LimNode(
@@ -205,8 +207,8 @@ function GroupTagRow(
             }),
           },
           Icon(scope, {
-            name: () => (isEditableGroupTag(props.tag().tagId) ? 'folder' : 'users'),
-            size: fixed(17),
+            name: fixed('folder-plus'),
+            size: fixed(16),
             color: () => color4f(props.palette().secondary),
           }),
         ),
@@ -253,10 +255,10 @@ function GroupTagRow(
             PillButton(actionsScope, {
               label: fixed('重命名'),
               variant: fixed('soft'),
-              height: fixed(34),
+              height: () => (props.coarse() ? HIT_TARGET_MIN : 32),
               hitHeight: fixed(HIT_TARGET_MIN),
               fontSize: fixed(12),
-              paddingX: fixed(12),
+              paddingX: fixed(11),
               disabled: props.store.pending,
               palette: props.palette,
               reduced: props.reduced,
@@ -269,10 +271,10 @@ function GroupTagRow(
             PillButton(actionsScope, {
               label: fixed('删除'),
               variant: fixed('danger'),
-              height: fixed(34),
+              height: () => (props.coarse() ? HIT_TARGET_MIN : 32),
               hitHeight: fixed(HIT_TARGET_MIN),
               fontSize: fixed(12),
-              paddingX: fixed(12),
+              paddingX: fixed(11),
               disabled: props.store.pending,
               palette: props.palette,
               reduced: props.reduced,
@@ -289,6 +291,8 @@ function GroupTagRow(
 }
 
 export function GroupsTagListSection(scope: Scope, props: GroupsTagListSectionProps): LimChild {
+  const coarse = computed(() => props.coarse?.() === true);
+
   return Column(
     scope,
     {
@@ -309,8 +313,8 @@ export function GroupsTagListSection(scope: Scope, props: GroupsTagListSectionPr
       Button(scope, {
         variant: 'primary',
         label: fixed('新建分组'),
-        icon: fixed('plus'),
         minHitHeight: HIT_TARGET_MIN,
+        visualHeight: () => (coarse() ? HIT_TARGET_MIN : 38),
         disabled: props.store.pending,
         pressInScroll: true,
         palette: props.palette,
@@ -330,7 +334,7 @@ export function GroupsTagListSection(scope: Scope, props: GroupsTagListSectionPr
               {
                 palette: props.palette,
                 width: props.contentWidth,
-                radius: fixed(RADIUS.card),
+                radius: fixed(RADIUS.cover),
                 outlined: fixed(true),
                 style: fixed({ flexShrink: 0 }),
               },
@@ -352,7 +356,7 @@ export function GroupsTagListSection(scope: Scope, props: GroupsTagListSectionPr
           {
             palette: props.palette,
             width: props.contentWidth,
-            radius: fixed(RADIUS.card),
+            radius: fixed(RADIUS.cover),
             outlined: fixed(true),
             style: fixed({ flexShrink: 0 }),
           },
@@ -363,6 +367,7 @@ export function GroupsTagListSection(scope: Scope, props: GroupsTagListSectionPr
               GroupTagRow(rowScope, {
                 tag,
                 showDivider: () => index() > 0,
+                coarse,
                 store: props.store,
                 palette: props.palette,
                 reduced: props.reduced,

@@ -198,7 +198,10 @@ export function PluginsView(scope: Scope, props: PluginsViewProps): LimChild {
               Button(previewScope, {
                 variant: 'primary',
                 label: () => (preview().replacing ? '确认更新' : '确认安装'),
+                fontSize: fixed(13),
+                fontWeight: fixed(600),
                 minHitHeight: HIT_TARGET_MIN,
+                visualHeight: fixed(40),
                 palette,
                 interactions: props.interactions,
                 reduced: props.reduced,
@@ -209,7 +212,10 @@ export function PluginsView(scope: Scope, props: PluginsViewProps): LimChild {
               Button(previewScope, {
                 variant: 'secondary',
                 label: fixed('取消'),
+                fontSize: fixed(13),
+                fontWeight: fixed(500),
                 minHitHeight: HIT_TARGET_MIN,
+                visualHeight: fixed(40),
                 palette,
                 interactions: props.interactions,
                 reduced: props.reduced,
@@ -241,7 +247,10 @@ export function PluginsView(scope: Scope, props: PluginsViewProps): LimChild {
                     Button(deferBtnScope, {
                       variant: 'secondary',
                       label: fixed('本次播放结束后更新'),
+                      fontSize: fixed(13),
+                      fontWeight: fixed(500),
                       minHitHeight: HIT_TARGET_MIN,
+                      visualHeight: fixed(40),
                       palette,
                       interactions: props.interactions,
                       reduced: props.reduced,
@@ -267,8 +276,11 @@ export function PluginsView(scope: Scope, props: PluginsViewProps): LimChild {
             Button(importScope, {
               variant: 'primary',
               label: () => (props.store.busy() ? '正在读取…' : '导入 .mbx'),
+              fontSize: fixed(13),
+              fontWeight: fixed(600),
               disabled: props.store.busy,
               minHitHeight: HIT_TARGET_MIN,
+              visualHeight: fixed(40),
               palette,
               interactions: props.interactions,
               reduced: props.reduced,
@@ -300,7 +312,7 @@ export function PluginsView(scope: Scope, props: PluginsViewProps): LimChild {
         listScope,
         {
           width: contentWidth,
-          gap: 8,
+          gap: 0,
           shrink: 0,
           visual: fixed({ hit: HitMode.PassThroughSelf }),
         },
@@ -553,7 +565,7 @@ export function PluginsView(scope: Scope, props: PluginsViewProps): LimChild {
                             style: fixed({
                               flexShrink: 0,
                               minSize: { height: t.Dimension.length(PLUGINS_ITEM_CARD_HEIGHT) },
-                              justifyContent: t.JustifyContent.Center,
+                              justifyContent: t.JustifyContent.FlexStart,
                             }),
                           },
                           Text(emptyScope, {

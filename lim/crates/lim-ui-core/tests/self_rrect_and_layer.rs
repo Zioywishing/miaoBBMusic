@@ -1,8 +1,8 @@
 use lim_ui_core::node::resolve_self_rrect;
 use lim_ui_core::*;
 use skia_safe::{
-    AlphaType, BlendMode, Color, Color4f, ColorType, ImageInfo, Paint, PaintStyle, Rect, Size,
-    Surface, Vector, rrect::Corner, surfaces,
+    AlphaType, BlendMode, ClipOp, Color, Color4f, ColorType, ImageInfo, Paint, PaintStyle, RRect,
+    Rect, Size, Surface, TileMode, Vector, image_filters, rrect::Corner, surfaces,
 };
 use taffy::prelude::*;
 
@@ -689,4 +689,253 @@ fn test_push_group_layer_skips_redundant_save_layer_at_full_opacity() {
     // 1 for `nested_inner` (0.5) + 1 for `non_alpha_group` (BlendMode::Multiply);
     // `static_group`, `slot_group`, and `nested_outer` (all alpha-only 1.0) are skipped.
     assert_eq!(stats_mul.save_layer_calls, 2);
+}
+
+#[test]
+fn test_dynamic_node_shape_backdrop_partial_repaint_restored() {
+    let vp = ViewportId(1);
+    let mut engine = UiEngine::new();
+    let vp_size = Size::new(240.0, 140.0);
+    let root = engine
+        .create_viewport(
+            vp,
+            vp_size,
+            1.0,
+            Style {
+                size: taffy::Size {
+                    width: length(vp_size.width),
+                    height: length(vp_size.height),
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // High-contrast multi-band background so any missed backdrop sample or ghost pixel is visible.
+    let bg_left = engine
+        .create_node(
+            vp,
+            abs_box(0.0, 0.0, 120.0, 140.0),
+            VisualSpec {
+                content: vec![solid_shape(0.9, 0.1, 0.1, 1.0)],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let bg_right = engine
+        .create_node(
+            vp,
+            abs_box(120.0, 0.0, 120.0, 140.0),
+            VisualSpec {
+                content: vec![solid_shape(0.1, 0.2, 0.9, 1.0)],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let bg_band = engine
+        .create_node(
+            vp,
+            abs_box(40.0, 20.0, 160.0, 100.0),
+            VisualSpec {
+                content: vec![solid_shape(0.1, 0.85, 0.2, 1.0)],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    engine.append_child(root, bg_left).unwrap();
+    engine.append_child(root, bg_right).unwrap();
+    engine.append_child(root, bg_band).unwrap();
+
+    let rect_slot_a = engine.create_slot([16.0_f32, 14.0, 56.0, 32.0]);
+    let rect_slot_b = engine.create_slot([16.0_f32, 80.0, 56.0, 32.0]);
+    let alpha_slot = engine.create_slot(0.8_f32);
+
+    let make_rrect_shape = |slot: Slot<[f32; 4]>| {
+        Reactive::dynamic([Dependency::from(slot)], move |ctx| {
+            let [x, y, w, h] = *ctx.read(slot)?;
+            if !x.is_finite()
+                || !y.is_finite()
+                || !w.is_finite()
+                || !h.is_finite()
+                || w <= 0.0
+                || h <= 0.0
+            {
+                return Ok(NodeShape::RRect(RRect::new_empty()));
+            }
+            let r = w.min(h) * 0.5;
+            Ok(NodeShape::RRect(RRect::new_rect_xy(
+                Rect::from_xywh(x, y, w, h),
+                r,
+                r,
+            )))
+        })
+    };
+
+    let blur = image_filters::blur((4.0, 4.0), TileMode::Clamp, None, None).unwrap();
+
+    // Top half: DrawOp::Backdrop clipped by a dynamic NodeShape.
+    let backdrop_op_node = engine
+        .create_node(
+            vp,
+            abs_box(0.0, 0.0, 240.0, 64.0),
+            VisualSpec {
+                shape: make_rrect_shape(rect_slot_a),
+                clip: ClipScope::Content,
+                underlay: vec![DrawOp::Backdrop {
+                    filter: Reactive::Static(blur.clone()),
+                    tile_mode: TileMode::Clamp,
+                    bounds: BoundsPolicy::Auto,
+                }],
+                content: vec![solid_shape(1.0, 1.0, 1.0, 0.2)],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    engine.append_child(root, backdrop_op_node).unwrap();
+
+    // Bottom half: 2-node SaveLayerSpec::backdrop pattern clipped by a dynamic NodeShape.
+    let layer_clip_node = engine
+        .create_node(
+            vp,
+            abs_box(0.0, 0.0, 240.0, 140.0),
+            VisualSpec {
+                shape: make_rrect_shape(rect_slot_b),
+                clip: ClipScope::Children,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let layer_backdrop_node = engine
+        .create_node(
+            vp,
+            abs_box(0.0, 0.0, 240.0, 140.0),
+            VisualSpec {
+                shape: make_rrect_shape(rect_slot_b),
+                clip: ClipScope::Content,
+                layer: Some(SaveLayerSpec {
+                    opacity: Prop::Slot(alpha_slot),
+                    backdrop: Some(Reactive::Static(blur)),
+                    backdrop_tile_mode: TileMode::Clamp,
+                    bounds: BoundsPolicy::Auto,
+                    ..Default::default()
+                }),
+                content: vec![solid_shape(1.0, 1.0, 1.0, 0.25)],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    engine
+        .append_child(layer_clip_node, layer_backdrop_node)
+        .unwrap();
+    engine.append_child(root, layer_clip_node).unwrap();
+
+    let mut retained = new_surface(240, 140);
+    let mut reference = new_surface(240, 140);
+
+    // Frame 0: initial full repaint into both retained and reference surfaces.
+    {
+        let frame = engine.prepare_frame(vp).unwrap();
+        frame
+            .replay_frame(
+                retained.canvas(),
+                ReplayRequest {
+                    repaint: RepaintRegion::Full,
+                    background: Background::Clear(Color4f::new(0.0, 0.0, 0.0, 0.0)),
+                },
+            )
+            .unwrap();
+        frame
+            .replay_frame(
+                reference.canvas(),
+                ReplayRequest {
+                    repaint: RepaintRegion::Full,
+                    background: Background::Clear(Color4f::new(0.0, 0.0, 0.0, 0.0)),
+                },
+            )
+            .unwrap();
+        frame.commit_frame();
+    }
+    assert_eq!(read_all_pixels(&mut retained), read_all_pixels(&mut reference));
+
+    // Frame 1 & Frame 2: mutate dynamic shapes across 2 partial-repaint frames with
+    // `Background::Restored`, verifying old+new clip + backdrop sample expansion and zero ghosts.
+    let transitions: [([f32; 4], [f32; 4], Rect, bool); 2] = [
+        (
+            [96.0, 16.0, 64.0, 36.0],
+            [100.0, 82.0, 60.0, 34.0],
+            Rect::from_ltrb(16.0, 14.0, 160.0, 116.0),
+            true,
+        ),
+        (
+            [50.0, 20.0, 36.0, 24.0],
+            [46.0, 86.0, 40.0, 24.0],
+            Rect::from_ltrb(46.0, 16.0, 160.0, 116.0),
+            false,
+        ),
+    ];
+
+    for (idx, (next_a, next_b, min_union, expands_right)) in transitions.into_iter().enumerate() {
+        engine.set_slot(rect_slot_a, next_a).unwrap();
+        engine.set_slot(rect_slot_b, next_b).unwrap();
+
+        let frame = engine.prepare_frame(vp).unwrap();
+        let dmg = frame.logical_damage();
+        match dmg {
+            Damage::Rect(r) => {
+                let sample_expanded = if expands_right {
+                    r.right > min_union.right
+                } else {
+                    r.left < min_union.left
+                };
+                assert!(
+                    r.left <= min_union.left
+                        && r.top <= min_union.top
+                        && r.right >= min_union.right
+                        && r.bottom >= min_union.bottom
+                        && sample_expanded,
+                    "frame {} logical_damage {r:?} must cover old+new clip {min_union:?} plus backdrop sample input",
+                    idx + 1,
+                );
+            }
+            Damage::Full => {}
+            Damage::Empty => panic!("frame {} expected non-empty logical_damage", idx + 1),
+        }
+
+        let dev_r = dmg
+            .to_device_irect(vp_size, 1.0)
+            .expect("non-empty device damage");
+        {
+            let c = retained.canvas();
+            c.save();
+            c.clip_irect(dev_r, ClipOp::Intersect);
+            c.clear(Color::TRANSPARENT);
+            c.restore();
+        }
+        frame
+            .replay_frame(
+                retained.canvas(),
+                ReplayRequest {
+                    repaint: RepaintRegion::Rect(dev_r),
+                    background: Background::Restored,
+                },
+            )
+            .unwrap();
+        frame
+            .replay_frame(
+                reference.canvas(),
+                ReplayRequest {
+                    repaint: RepaintRegion::Full,
+                    background: Background::Clear(Color4f::new(0.0, 0.0, 0.0, 0.0)),
+                },
+            )
+            .unwrap();
+        frame.commit_frame();
+
+        assert_eq!(
+            read_all_pixels(&mut retained),
+            read_all_pixels(&mut reference),
+            "frame {} partial repaint with Background::Restored must match full repaint",
+            idx + 1,
+        );
+    }
 }

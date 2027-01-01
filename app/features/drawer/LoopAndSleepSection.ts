@@ -41,7 +41,7 @@ export interface LoopAndSleepSectionProps {
   readonly reduced: Accessor<boolean>;
 }
 
-const SLEEP_PRESETS = Object.freeze([0, 15, 30, 45, 60, 90] as const);
+const SLEEP_PRESETS = Object.freeze([0, 15, 30, 45, 60] as const);
 
 function formatPointStamp(ms: number | null): string {
   if (ms === null || !Number.isFinite(ms) || ms < 0) return '--:--.-';
@@ -176,7 +176,7 @@ function PointRow(
     ),
     Button(scope, {
       variant: 'secondary',
-      label: fixed('设为当前'),
+      label: fixed('设当前'),
       minHitHeight: HIT_TARGET_MIN,
       palette,
       interactions,
@@ -315,7 +315,7 @@ export function LoopAndSleepSection(scope: Scope, props: LoopAndSleepSectionProp
   });
   const sleepSummary = computed(() => {
     const p = projection();
-    if (p.sleepFading) return '音量渐弱中，即将自动暂停…';
+    if (p.sleepFading) return '音量渐弱中，即将暂停…';
     if (p.sleepMode === 'end-of-track') return '当前视频播完后自动停止';
     if (p.sleepMode === 'end-of-queue') return '当前队列播完后自动停止';
     const txt = resolvedSleepText();
@@ -375,7 +375,7 @@ export function LoopAndSleepSection(scope: Scope, props: LoopAndSleepSectionProp
                 }),
                 Button(bScope, {
                   variant: 'secondary',
-                  label: () => (projection().sleepFading ? '取消渐隐' : '取消定时'),
+                  label: () => (projection().sleepFading ? '取消定时' : '取消'),
                   minHitHeight: HIT_TARGET_MIN,
                   palette,
                   interactions,
@@ -391,7 +391,7 @@ export function LoopAndSleepSection(scope: Scope, props: LoopAndSleepSectionProp
           ...SLEEP_PRESETS.map((minutes) =>
             SleepOptionRow(
               sleepScope,
-              minutes === 0 ? '关闭定时' : `${minutes} 分钟`,
+              minutes === 0 ? '关闭' : `${minutes} 分钟`,
               () =>
                 minutes === 0
                   ? !sleepActive()
@@ -418,14 +418,20 @@ export function LoopAndSleepSection(scope: Scope, props: LoopAndSleepSectionProp
                   interactions,
                   () => drawer.setSleepStopAt('end-of-track'),
                 ),
-                SleepOptionRow(
-                  vodScope,
-                  '播完当前队列停止',
-                  () => projection().sleepMode === 'end-of-queue',
-                  palette,
-                  interactions,
-                  () => drawer.setSleepStopAt('end-of-queue'),
-                ),
+                Show({
+                  when: () =>
+                    projection().queue.items.length >= 2 ||
+                    projection().sleepMode === 'end-of-queue',
+                  children: (queueStopScope) =>
+                    SleepOptionRow(
+                      queueStopScope,
+                      '播完当前队列停止',
+                      () => projection().sleepMode === 'end-of-queue',
+                      palette,
+                      interactions,
+                      () => drawer.setSleepStopAt('end-of-queue'),
+                    ),
+                }),
               ),
           }),
         ),
@@ -451,8 +457,9 @@ export function LoopAndSleepSection(scope: Scope, props: LoopAndSleepSectionProp
           Text(loopScope, {
             text: () => {
               const p = projection();
-              if (loopActive()) return `A–B 循环中 · 已循环 ${p.loopCount} 次`;
-              return p.loopA !== null ? '已设 A 点，请设定 B 点' : '设定 A / B 两点开启区间循环';
+              if (loopActive()) return `循环中 · 已循环 ${p.loopCount} 次`;
+              if (p.loopCount > 0) return `已循环 ${p.loopCount} 次`;
+              return p.loopA !== null ? '已设 A 点，请设定 B 点' : '按 A / B 键快速标记区间';
             },
             fontSize: fixed(TYPOGRAPHY.caption),
             color: () => color4f(palette().muted),
@@ -486,7 +493,7 @@ export function LoopAndSleepSection(scope: Scope, props: LoopAndSleepSectionProp
           },
           PointRow(
             loopScope,
-            '起点 A',
+            'A 点',
             () => formatPointStamp(projection().loopA),
             palette,
             interactions,
@@ -496,7 +503,7 @@ export function LoopAndSleepSection(scope: Scope, props: LoopAndSleepSectionProp
           Divider(loopScope, { palette, inset: fixed(14) }),
           PointRow(
             loopScope,
-            '终点 B',
+            'B 点',
             () => formatPointStamp(projection().loopB),
             palette,
             interactions,
@@ -531,7 +538,7 @@ export function LoopAndSleepSection(scope: Scope, props: LoopAndSleepSectionProp
               value: drawer.bookmarkDraft,
               onChange: (val) => drawer.setBookmarkDraft(val),
               onSubmit: () => drawer.addBookmark(),
-              placeholder: fixed('书签名称（选填）'),
+              placeholder: fixed('书签名称'),
               maxUtf16Len: UI_INTENT_LIMITS.bookmarkLabel,
               height: HIT_TARGET_MIN,
               palette,

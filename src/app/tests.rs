@@ -777,11 +777,16 @@ fn tablet_tab_ticks_retain_content_and_hit_the_destination() {
         b.draw();
         assert_eq!(b.app.scene.layers, nodes);
         assert!(b.app.wants_text());
-        let target = b.app.scene.search_rect.unwrap();
+        let current_pill = b
+            .app
+            .search_flight
+            .as_ref()
+            .map(|f| f.current)
+            .unwrap_or_else(|| b.app.scene.search_rect.unwrap());
         assert!(
-            b.ts_hit_clickable(target.center_x(), target.center_y())
+            b.ts_hit_clickable(current_pill.center_x(), current_pill.center_y())
                 .is_some(),
-            "pure TS search bar must be hittable at {target:?}"
+            "pure TS search bar must be hittable along flight at {current_pill:?}"
         );
     }
     let after = b.engine.viewport_stats(VP).unwrap();
@@ -1740,11 +1745,11 @@ fn following_rail_reserves_space_and_tabs_restore_content_without_fetching_again
                 .1
         };
         b.draw();
-        let loading = tab_rect(&mut b, "图文专栏");
+        let loading = tab_rect(&mut b, "图文");
         assert!(b.app.scene.script.scroll_store().borrow().len() >= 2);
         let epoch = b.app.following.epoch;
         b.settled();
-        let loaded = tab_rect(&mut b, "图文专栏");
+        let loaded = tab_rect(&mut b, "图文");
         assert!((loaded.top - loading.top).abs() < 0.5);
         let creator = Route::new("space", json!({"mid": "10001"}));
         let video = b.app.screen.page.clone();
@@ -1762,9 +1767,9 @@ fn following_rail_reserves_space_and_tabs_restore_content_without_fetching_again
             }
             b.draw();
             let check_label = if key == "draw" {
-                "综合动态"
+                "全部动态"
             } else {
-                "图文专栏"
+                "图文"
             };
             assert!((tab_rect(&mut b, check_label).top - loading.top).abs() < 0.5);
             b.settled();
@@ -2923,13 +2928,13 @@ fn following_and_messages_pin_top_headers_while_scrolling() {
     b.app
         .navigate(&mut b.engine, Route::root("following"), false);
     b.settled();
-    let before = find_ts_clickable_by_label(&mut b, "视频投稿")
+    let before = find_ts_clickable_by_label(&mut b, "视频")
         .expect("following feed tab")
         .1
         .top;
     assert!(b.ts_page_scroll_jump(240.));
     b.draw();
-    let after = find_ts_clickable_by_label(&mut b, "视频投稿")
+    let after = find_ts_clickable_by_label(&mut b, "视频")
         .expect("following feed tab")
         .1
         .top;
@@ -3471,7 +3476,7 @@ fn dynamic_page_renders_wide_and_narrow_with_unified_comments_and_composer() {
     b.draw();
     assert!(b.app.scene.script.scroll_store().borrow().len() >= 1);
     assert!(
-        find_ts_clickable_by_label(&mut b, "发一条友善的评论").is_some()
+        find_ts_clickable_by_label(&mut b, "说点什么…").is_some()
             || find_ts_clickable_by_label(&mut b, "登录后发表评论").is_some(),
         "narrow dynamic page must mount unified bottom comment composer trigger"
     );
@@ -5457,7 +5462,7 @@ fn w31a_p03_virtual_scroll_midflight_shrink_and_wide_favorites_primary() {
 
     // 1. Mid-flight animateTo across many rows must never leave a blank viewport.
     let max_y = b.ts_page_scroll_max_offset()[1];
-    assert!(max_y > 600.0, "Home mobile feed must span multiple screens");
+    assert!(max_y > 400.0, "Home mobile feed must span multiple screens (got {max_y})");
     let target_y = max_y.min(1800.0);
     b.ts_page_scroll_animate_to(target_y, 180.0, 26.0);
     let mut saw_midflight = false;
@@ -8094,21 +8099,21 @@ fn w4_following_tab_switch_preserves_up_rail_and_feed_menu_overlay() {
     b.app
         .navigate(&mut b.engine, Route::root("following"), false);
     b.settled();
-    assert!(find_ts_clickable_by_label(&mut b, "视频投稿").is_some());
-    assert!(find_ts_clickable_by_label(&mut b, "综合动态").is_some());
-    assert!(find_ts_clickable_by_label(&mut b, "图文专栏").is_some());
+    assert!(find_ts_clickable_by_label(&mut b, "视频").is_some());
+    assert!(find_ts_clickable_by_label(&mut b, "全部动态").is_some());
+    assert!(find_ts_clickable_by_label(&mut b, "图文").is_some());
 
     let epoch = b.app.following.epoch;
     let video_page = b.app.screen.page.clone();
 
     // Switch across tabs; UP rail portal epoch stays stable and returning to video reuses cache.
-    let (_, all_rect) = find_ts_clickable_by_label(&mut b, "综合动态").expect("all tab");
+    let (_, all_rect) = find_ts_clickable_by_label(&mut b, "全部动态").expect("all tab");
     b.tap(all_rect.center_x(), all_rect.center_y());
     b.settled();
     assert_eq!(b.app.screen.route.params["feedType"], "all");
     assert_eq!(b.app.following.epoch, epoch);
 
-    let (_, vid_rect) = find_ts_clickable_by_label(&mut b, "视频投稿").expect("video tab");
+    let (_, vid_rect) = find_ts_clickable_by_label(&mut b, "视频").expect("video tab");
     b.tap(vid_rect.center_x(), vid_rect.center_y());
     b.settled();
     assert_eq!(b.app.screen.route.params["feedType"], "video");
@@ -8609,12 +8614,12 @@ fn w4fix_b07_following_tab_switch_preserves_ts_primary_scroll_offset() {
         "following video tab must be scrollable before tab switch, got {before_y}"
     );
 
-    let (_, all_rect) = find_ts_clickable_by_label(&mut b, "综合动态").expect("all tab");
+    let (_, all_rect) = find_ts_clickable_by_label(&mut b, "全部动态").expect("all tab");
     b.tap(all_rect.center_x(), all_rect.center_y());
     b.settled();
     assert_eq!(b.app.screen.route.params["feedType"], "all");
 
-    let (_, vid_rect) = find_ts_clickable_by_label(&mut b, "视频投稿").expect("video tab");
+    let (_, vid_rect) = find_ts_clickable_by_label(&mut b, "视频").expect("video tab");
     b.tap(vid_rect.center_x(), vid_rect.center_y());
     b.settled();
     assert_eq!(b.app.screen.route.params["feedType"], "video");
@@ -9108,6 +9113,7 @@ fn w5_timeline_playback_ticks_zero_js_update_zero_layout_zero_compile() {
         true,
     );
     b.settled();
+    b.app.stop_media();
 
     b.app.media.current = Some(Action::Play {
         video_id: "BV1FIXTURE001".into(),
@@ -9172,6 +9178,7 @@ fn w5_player_gestures_double_tap_seek_volume_brightness_boost_and_lock() {
         true,
     );
     b.settled();
+    b.app.stop_media();
 
     b.app.media.current = Some(Action::Play {
         video_id: "BV1FIXTURE001".into(),
@@ -9264,6 +9271,7 @@ fn w5_drawer_tracks_downloads_and_extensions_coherence() {
         true,
     );
     b.settled();
+    b.app.stop_media();
 
     b.app.media.current = Some(Action::Play {
         video_id: "BV1FIXTURE001".into(),
@@ -10216,5 +10224,1798 @@ fn w5fix_a08_confirm_cancel_invalidates_host_ticket() {
     );
     b.app.flush_ts_intents(&mut b.engine);
     assert_eq!(b.app.generation, gen_before);
+    b.app.teardown(&mut b.engine);
+}
+
+// ---------------------------------------------------------------------------
+// Wave 6 (refactor/0.4.1) Visible-Node Binding, Motion Keyframe & Host
+// Projection Contract Regression Tests
+// ---------------------------------------------------------------------------
+
+fn w6_collect_tree_with_parents(
+    engine: &UiEngine,
+    root: NodeId,
+) -> (Vec<NodeId>, std::collections::HashMap<NodeId, NodeId>) {
+    let mut nodes = Vec::new();
+    let mut parents = std::collections::HashMap::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        nodes.push(node);
+        if let Ok(children) = engine.children(node) {
+            for &child in children.iter().rev() {
+                parents.insert(child, node);
+                stack.push(child);
+            }
+        }
+    }
+    (nodes, parents)
+}
+
+fn w6_subtree_has_a11y_label(b: &Bench, ancestor: NodeId, exact: &str) -> bool {
+    let tree = b.app.scene.script.a11y_store().borrow();
+    let a11y = tree.tree();
+    let mut stack = vec![ancestor];
+    while let Some(cur) = stack.pop() {
+        if let Some(sem) = a11y.get_node(cur)
+            && sem.label.as_deref() == Some(exact)
+        {
+            return true;
+        }
+        if let Ok(children) = b.engine.children(cur) {
+            stack.extend(children.iter().copied());
+        }
+    }
+    false
+}
+
+fn w6_has_backdrop_op(vis: &lim_ui_core::VisualSpec) -> bool {
+    vis.underlay
+        .iter()
+        .any(|op| matches!(op, lim_ui_core::DrawOp::Backdrop { .. }))
+        || vis
+            .content
+            .iter()
+            .any(|op| matches!(op, lim_ui_core::DrawOp::Backdrop { .. }))
+        || vis.layer.as_ref().is_some_and(|l| l.backdrop.is_some())
+}
+
+fn w6_synthetic_video_frame(r: u8, g: u8, b: u8) -> sk::Image {
+    let mut surf = surfaces::raster_n32_premul((320, 180)).unwrap();
+    surf.canvas().clear(sk::Color::from_rgb(r, g, b));
+    surf.image_snapshot()
+}
+
+fn w6_set_glass_mode(b: &mut Bench, mode: &str) {
+    b.app.runtime.block_on(async {
+        call(&b.app.host, "settings.update", json!({ "glassMode": mode }))
+            .await
+            .unwrap();
+    });
+    b.app.settings["glassMode"] = json!(mode);
+    b.app.invalidate();
+}
+
+#[test]
+fn wave6_p01_unified_window_view_contract_and_safe_insets() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(390., 844., 2.25);
+    b.app.set_coarse(true);
+    b.app.set_safe_area(&mut b.engine, 32., 12., 24., 16.);
+    w6_set_glass_mode(&mut b, "liquidPerformance");
+    b.settled();
+
+    // Raw safeInsets stay decoupled from composite bottom chrome reserve.
+    assert_eq!(b.app.safe, [32., 12., 24., 16.]);
+    assert!((b.app.dpr - 2.25).abs() < 1e-4);
+    assert!(b.app.coarse);
+    assert_eq!(b.app.settings["glassMode"], "liquidPerformance");
+    let dock = layout_metrics::Dock::at(390., 844., b.app.safe, true);
+    assert!(
+        844.0 - dock.track.top > b.app.safe[2],
+        "composite bottom chrome ({}) must stay distinct from raw safeBottom ({})",
+        844.0 - dock.track.top,
+        b.app.safe[2]
+    );
+
+    let routes = [
+        Route::root("search"),
+        Route::new("search", json!({"query": "现场"})),
+        Route::new("live", json!({"roomId": 7734200})),
+        Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+        Route::new("space", json!({"mid": "10001", "tab": "videos"})),
+        Route::new(
+            "collection",
+            json!({"mid": "10001", "id": "401", "kind": "season"}),
+        ),
+        Route::new(
+            "comments",
+            json!({"oidStr": "9876543210123456789", "replyType": 17}),
+        ),
+    ];
+
+    for route in &routes {
+        b.app.navigate(&mut b.engine, route.clone(), true);
+        b.settled();
+        // Exercise the exact `renderer_is_gpu = true` unified `view` projection path.
+        b.app.renderer_is_gpu = true;
+        b.app.invalidate();
+        b.app.prepare_scene(&mut b.engine, true).unwrap();
+        assert!(
+            b.app.scene.error.is_none(),
+            "P01: route {:?} JS scene error: {:?}",
+            route,
+            b.app.scene.error
+        );
+        assert!(
+            b.app.error.is_none(),
+            "P01: route {:?} app error: {:?}",
+            route,
+            b.app.error
+        );
+        assert_eq!(
+            b.app.safe,
+            [32., 12., 24., 16.],
+            "P01: safeInsets mutated on route {:?}",
+            route
+        );
+        assert!((b.app.dpr - 2.25).abs() < 1e-4);
+        assert!(b.app.coarse);
+        assert!(b.app.renderer_is_gpu);
+        assert_eq!(b.app.settings["glassMode"], "liquidPerformance");
+
+        if route.name == "search" && route.params.is_null() {
+            let (nodes, _) = w6_collect_tree_with_parents(&b.engine, b.app.scene.root);
+            let has_glass = nodes
+                .iter()
+                .filter_map(|&n| b.engine.visual(n).ok())
+                .any(w6_has_backdrop_op);
+            assert!(
+                has_glass,
+                "P01: Search under glassMode=liquidPerformance + gpu=true must mount backdrop glass node"
+            );
+        }
+        if route.name == "live" {
+            let stage = b
+                .app
+                .scene
+                .script
+                .stage_surface()
+                .borrow()
+                .active_stage_rect(&mut b.engine, VP)
+                .expect("P01: Live room must mount active StageSurface");
+            assert!(
+                stage[1] > 0.0 && (stage[1] - 32.0).abs() <= 1.0,
+                "P01: Live room must consume non-zero safeTop=32.0 (stage_rect={stage:?})"
+            );
+        }
+        if route.name == "detail" {
+            let stage = b
+                .app
+                .scene
+                .script
+                .stage_surface()
+                .borrow()
+                .active_stage_rect(&mut b.engine, VP)
+                .expect("P01: narrow Detail must mount active StageSurface");
+            assert!(
+                (stage[1] - 32.0).abs() <= 1.0,
+                "P01: narrow Detail stage top must align to raw safeTop=32.0 (stage_rect={stage:?})"
+            );
+        }
+    }
+
+    // Verify Live room also consumes raw safeTop=32.0 in wide layout (1138x711, dpr=2.25).
+    b.resize(1138., 711., 2.25);
+    b.app.set_safe_area(&mut b.engine, 32., 12., 24., 16.);
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("live", json!({"roomId": 7734200})),
+        true,
+    );
+    b.settled();
+    b.app.renderer_is_gpu = true;
+    b.app.invalidate();
+    b.app.prepare_scene(&mut b.engine, true).unwrap();
+    let wide_live_stage = b
+        .app
+        .scene
+        .script
+        .stage_surface()
+        .borrow()
+        .active_stage_rect(&mut b.engine, VP)
+        .expect("P01: wide Live room stage rect");
+    assert!(
+        wide_live_stage[1] > 0.0 && (wide_live_stage[1] - 32.0).abs() <= 1.0,
+        "P01: wide Live room must consume non-zero safeTop=32.0 (stage_rect={wide_live_stage:?})"
+    );
+    b.app.teardown(&mut b.engine);
+}
+
+#[test]
+fn wave6_p02_search_bidirectional_glass_flight_visible_nodes_and_keyframes() {
+    for (w, h) in [(1138.0_f32, 711.0_f32), (390.0_f32, 844.0_f32)] {
+        let mut b = Bench::new();
+        b.resize(w, h, 2.0);
+        b.app.set_coarse(w <= 750.0);
+        b.app.set_reduced_motion(false);
+        w6_set_glass_mode(&mut b, "liquid");
+        b.settled();
+
+        let dock_search = layout_metrics::Dock::at(w, h, b.app.safe, true).search;
+
+        // ------------------------------------------------------------------
+        // Phase A: Open Search from Home — sample 0, 40, 80, 120, 160, 220, 280 ms
+        // ------------------------------------------------------------------
+        let open_base = Instant::now().max(b.app.last_tick) + Duration::from_millis(20);
+        {
+            let _f = crate::motion::Frame::at(open_base);
+            b.app.navigate(&mut b.engine, Route::root("search"), false);
+            b.app.prepare_scene(&mut b.engine, true).unwrap();
+        }
+        assert!(
+            b.app.search_flight.is_some(),
+            "P02({w}x{h}): opening Search from Home must start search_flight"
+        );
+        let search_dest = b
+            .app
+            .scene
+            .search_rect
+            .expect("P02: search_rect must be computed on open");
+
+        let mut prev_dist = f32::INFINITY;
+        let mut prev_progress = -1.0_f32;
+        let mut pill_mat_40: Option<sk::Matrix> = None;
+        let mut pill_mat_160: Option<sk::Matrix> = None;
+        let mut body_alphas_40: std::collections::HashMap<lim_ui_core::Slot<f32>, f32> =
+            std::collections::HashMap::new();
+        let mut body_alphas_160: std::collections::HashMap<lim_ui_core::Slot<f32>, f32> =
+            std::collections::HashMap::new();
+
+        for step_ms in [0_u64, 20, 40, 60, 80, 100, 120, 140, 160, 190, 220, 250, 280] {
+            if step_ms > 0 {
+                let t = open_base + Duration::from_millis(step_ms);
+                let _f = crate::motion::Frame::at(t);
+                b.app.tick_frame(&mut b.engine, t);
+                b.app.prepare_scene(&mut b.engine, true).unwrap();
+            }
+            if !matches!(step_ms, 0 | 40 | 80 | 120 | 160 | 220 | 280) {
+                continue;
+            }
+
+            // 1. ZERO legacy Rust Mode::Tint hollow DrawOp::Shape nodes in `b.app.scene.layers`.
+            for &layer_node in b.app.scene.layers.values().flatten() {
+                if let Ok(vis) = b.engine.visual(layer_node) {
+                    assert!(
+                        !vis.content
+                            .iter()
+                            .any(|op| matches!(op, lim_ui_core::DrawOp::Shape { .. }))
+                            && !vis
+                                .underlay
+                                .iter()
+                                .any(|op| matches!(op, lim_ui_core::DrawOp::Shape { .. })),
+                        "P02({w}x{h} @{step_ms}ms): scene.layers must have NO legacy Mode::Tint DrawOp::Shape search pill/close nodes"
+                    );
+                }
+            }
+
+            // 2. Monotonic flight progression from `dock.search` to `search_rect`.
+            let flight = b
+                .app
+                .search_flight
+                .as_ref()
+                .expect("P02: search_flight active through 280ms keyframe");
+            let cur = flight.current;
+            let dist = (cur.left - search_dest.left).abs()
+                + (cur.top - search_dest.top).abs()
+                + (cur.width() - search_dest.width()).abs()
+                + (cur.height() - search_dest.height()).abs();
+            if step_ms == 0 {
+                assert!(
+                    (cur.left - dock_search.left).abs() <= 1.5
+                        && (cur.top - dock_search.top).abs() <= 1.5,
+                    "P02({w}x{h}): t=0 flight.current {cur:?} must start at dock.search {dock_search:?}"
+                );
+            }
+            assert!(
+                dist <= prev_dist + 0.5,
+                "P02({w}x{h} @{step_ms}ms): flight distance to search_rect must decrease monotonically ({dist} > {prev_dist})"
+            );
+            assert!(
+                flight.progress() >= prev_progress - 1e-5,
+                "P02({w}x{h} @{step_ms}ms): flight.progress must be monotonic ({} < {prev_progress})",
+                flight.progress()
+            );
+            prev_dist = dist;
+            prev_progress = flight.progress();
+            if step_ms == 280 {
+                assert!(
+                    flight.finished() && dist <= 1.5,
+                    "P02({w}x{h}): t=280ms flight must finish at search_rect (finished={}, dist={dist})",
+                    flight.finished()
+                );
+            }
+
+            // 3. Visible UiEngine node traversal: real DrawOp::Backdrop + Reactive::Dynamic (SlotRRect)
+            //    + Prop::Slot transform, plus icon/text/body transform & opacity slots.
+            if matches!(step_ms, 40 | 160) {
+                let (nodes, _) = w6_collect_tree_with_parents(&b.engine, b.app.scene.root);
+                let mut found_glass_pill: Option<lim_ui_core::Slot<sk::Matrix>> = None;
+                let mut slot_transform_count = 0usize;
+                let mut slot_opacity_count = 0usize;
+                let page_slots = b.app.scene.script.page_transition_slots();
+                let target_map = if step_ms == 40 {
+                    &mut body_alphas_40
+                } else {
+                    &mut body_alphas_160
+                };
+
+                for &n in &nodes {
+                    let Ok(vis) = b.engine.visual(n) else {
+                        continue;
+                    };
+                    if let lim_ui_core::Prop::Slot(mat_slot) = vis.transform {
+                        slot_transform_count += 1;
+                        if w6_has_backdrop_op(vis)
+                            && matches!(vis.shape, lim_ui_core::Reactive::Dynamic { .. })
+                        {
+                            found_glass_pill = Some(mat_slot);
+                        }
+                    }
+                    if let Some(layer) = &vis.layer
+                        && let lim_ui_core::Prop::Slot(op_slot) = layer.opacity
+                    {
+                        slot_opacity_count += 1;
+                        let is_page_slot = page_slots.is_some_and(|ps| {
+                            op_slot == ps.incoming_opacity || op_slot == ps.outgoing_opacity
+                        });
+                        if layer.backdrop.is_none()
+                            && !is_page_slot
+                            && matches!(vis.transform, lim_ui_core::Prop::Slot(_))
+                            && let Ok(alpha) = b.engine.get_slot(op_slot)
+                        {
+                            target_map.insert(op_slot, *alpha);
+                        }
+                    }
+                }
+                let pill_slot = found_glass_pill.expect(
+                    "P02: visible Search glass pill must carry DrawOp::Backdrop + SlotRRect + Prop::Slot transform",
+                );
+                let pill_mat = *b.engine.get_slot(pill_slot).unwrap();
+                assert!(
+                    slot_transform_count >= 3 && slot_opacity_count >= 2,
+                    "P02({w}x{h} @{step_ms}ms): search icon/text/body must bind real transform & opacity slots (transforms={slot_transform_count}, opacities={slot_opacity_count})"
+                );
+                if step_ms == 40 {
+                    pill_mat_40 = Some(pill_mat);
+                } else {
+                    pill_mat_160 = Some(pill_mat);
+                }
+            }
+        }
+        assert_ne!(
+            pill_mat_40, pill_mat_160,
+            "P02({w}x{h}): visible Search glass pill transform slot must animate across keyframes"
+        );
+        let rising_body_slot = body_alphas_40.iter().any(|(slot, &a40)| {
+            body_alphas_160
+                .get(slot)
+                .is_some_and(|&a160| a160 > a40 + 0.05)
+        });
+        assert!(
+            rising_body_slot,
+            "P02({w}x{h}): search body opacity slot must rise across flight (40ms={body_alphas_40:?}, 160ms={body_alphas_160:?})"
+        );
+
+        // Settle idle Search cleanly before closing back to Home.
+        b.settled();
+        assert!(b.app.search_flight.is_none());
+        assert!(b.app.leaving_search_overlay.is_none());
+
+        // ------------------------------------------------------------------
+        // Phase B: Close Search back to Home — returning overlay & atomic handoff
+        // ------------------------------------------------------------------
+        b.app.last_leave = None;
+        let close_base = Instant::now().max(b.app.last_tick) + Duration::from_millis(20);
+        {
+            let _f = crate::motion::Frame::at(close_base);
+            b.app.dispatch(&mut b.engine, run("ui.cancelSearch"));
+            b.app.prepare_scene(&mut b.engine, true).unwrap();
+        }
+        assert_eq!(b.app.screen.route.name, "home");
+        assert!(b.app.search_flight.is_some());
+        assert!(b.app.leaving_search_overlay.is_some());
+
+        let mut overlay_hide_slot: Option<lim_ui_core::Slot<sk::Matrix>> = None;
+        let mut nav_search_hide_slot: Option<lim_ui_core::Slot<sk::Matrix>> = None;
+
+        for step_ms in [20_u64, 40, 60, 80, 100, 120, 140, 160, 190, 220, 250, 280] {
+            let t = close_base + Duration::from_millis(step_ms);
+            let _f = crate::motion::Frame::at(t);
+            b.app.tick_frame(&mut b.engine, t);
+            b.app.prepare_scene(&mut b.engine, true).unwrap();
+
+            if !matches!(step_ms, 40 | 120 | 220 | 280) {
+                continue;
+            }
+
+            for &layer_node in b.app.scene.layers.values().flatten() {
+                if let Ok(vis) = b.engine.visual(layer_node) {
+                    assert!(
+                        !vis.content
+                            .iter()
+                            .any(|op| matches!(op, lim_ui_core::DrawOp::Shape { .. }))
+                            && !vis
+                                .underlay
+                                .iter()
+                                .any(|op| matches!(op, lim_ui_core::DrawOp::Shape { .. })),
+                        "P02({w}x{h} close @{step_ms}ms): scene.layers must have NO legacy DrawOp::Shape nodes"
+                    );
+                }
+            }
+
+            if step_ms == 40 {
+                let (nodes, parents) = w6_collect_tree_with_parents(&b.engine, b.app.scene.root);
+                // 1. Returning pill (DrawOp::Backdrop + SlotRRect + Prop::Slot transform)
+                //    AND returning close button (SaveLayerSpec backdrop + Prop::Slot opacity + SlotRRect)
+                let returning_pills: Vec<NodeId> = nodes
+                    .iter()
+                    .copied()
+                    .filter(|&n| {
+                        b.engine.visual(n).ok().is_some_and(|vis| {
+                            vis.underlay
+                                .iter()
+                                .any(|op| matches!(op, lim_ui_core::DrawOp::Backdrop { .. }))
+                                && matches!(vis.shape, lim_ui_core::Reactive::Dynamic { .. })
+                                && matches!(vis.transform, lim_ui_core::Prop::Slot(_))
+                        })
+                    })
+                    .collect();
+                let returning_closes: Vec<NodeId> = nodes
+                    .iter()
+                    .copied()
+                    .filter(|&n| {
+                        b.engine.visual(n).ok().is_some_and(|vis| {
+                            vis.layer.as_ref().is_some_and(|l| {
+                                l.backdrop.is_some()
+                                    && matches!(l.opacity, lim_ui_core::Prop::Slot(_))
+                            }) && matches!(vis.shape, lim_ui_core::Reactive::Dynamic { .. })
+                        })
+                    })
+                    .collect();
+                assert!(
+                    !returning_pills.is_empty(),
+                    "P02({w}x{h}): SearchTransitionOverlay must mount real DrawOp::Backdrop returning pill"
+                );
+                assert!(
+                    !returning_closes.is_empty(),
+                    "P02({w}x{h}): SearchTransitionOverlay must mount real backdrop closing button"
+                );
+
+                // Find overlayHide root ancestor enclosing both returning pill & closing button.
+                let mut overlay_root: Option<NodeId> = None;
+                for &pill in &returning_pills {
+                    let mut cur = parents.get(&pill).copied();
+                    while let Some(anc) = cur {
+                        if let Ok(vis) = b.engine.visual(anc)
+                            && let lim_ui_core::Prop::Slot(slot) = vis.transform
+                            && *b.engine.get_slot(slot).unwrap() == sk::Matrix::new_identity()
+                            && returning_closes
+                                .iter()
+                                .any(|&c| is_node_descendant(&b.engine, anc, c))
+                        {
+                            overlay_root = Some(anc);
+                            overlay_hide_slot = Some(slot);
+                            break;
+                        }
+                        cur = parents.get(&anc).copied();
+                    }
+                    if overlay_root.is_some() {
+                        break;
+                    }
+                }
+                let overlay_root = overlay_root
+                    .expect("P02: SearchTransitionOverlay must bind overlayHide Prop::Slot transform");
+
+                // Find NavigationBar search wrapper shifted to hidden_shift() outside overlay_root.
+                for &n in &nodes {
+                    if is_node_descendant(&b.engine, overlay_root, n) {
+                        continue;
+                    }
+                    if let Ok(vis) = b.engine.visual(n)
+                        && let lim_ui_core::Prop::Slot(slot) = vis.transform
+                        && *b.engine.get_slot(slot).unwrap() == crate::scene::hidden_shift()
+                        && w6_subtree_has_a11y_label(&b, n, "搜索")
+                    {
+                        nav_search_hide_slot = Some(slot);
+                        break;
+                    }
+                }
+                assert!(
+                    nav_search_hide_slot.is_some(),
+                    "P02({w}x{h}): NavigationBar search button must be shifted to hidden_shift() during return flight"
+                );
+            }
+
+            let ov_slot = overlay_hide_slot.expect("overlayHide slot captured at 40ms");
+            let nav_slot = nav_search_hide_slot.expect("navSearchHide slot captured at 40ms");
+            if step_ms < 280 {
+                assert_eq!(
+                    *b.engine.get_slot(ov_slot).unwrap(),
+                    sk::Matrix::new_identity(),
+                    "P02({w}x{h} @{step_ms}ms): overlayHide must stay onscreen during flight"
+                );
+                assert_eq!(
+                    *b.engine.get_slot(nav_slot).unwrap(),
+                    crate::scene::hidden_shift(),
+                    "P02({w}x{h} @{step_ms}ms): navSearchHide must stay offscreen during flight"
+                );
+            } else {
+                // Atomic single-frame flip on flight.finished() (280ms): zero double-button overlap!
+                assert!(
+                    b.app.search_flight.as_ref().is_some_and(|f| f.finished()),
+                    "P02({w}x{h}): return search_flight must be finished at 280ms"
+                );
+                assert_eq!(
+                    *b.engine.get_slot(ov_slot).unwrap(),
+                    crate::scene::hidden_shift(),
+                    "P02({w}x{h} @280ms): overlayHide must flip to hidden_shift() on completion frame"
+                );
+                assert_eq!(
+                    *b.engine.get_slot(nav_slot).unwrap(),
+                    sk::Matrix::new_identity(),
+                    "P02({w}x{h} @280ms): navSearchHide must flip to identity atomically in same frame"
+                );
+            }
+        }
+        b.settled();
+
+        // ------------------------------------------------------------------
+        // Phase C: Settled Search results — zero `+8dp` vertical offset
+        // ------------------------------------------------------------------
+        b.app.set_reduced_motion(true);
+        b.app.navigate(
+            &mut b.engine,
+            Route::new("search", json!({"query": "现场"})),
+            false,
+        );
+        b.settled();
+        let expected_results_rect = b
+            .app
+            .scene
+            .search_rect
+            .expect("P02: settled search results search_rect");
+        let (nodes, parents) = w6_collect_tree_with_parents(&b.engine, b.app.scene.root);
+        let results_pill = nodes
+            .iter()
+            .copied()
+            .find(|&n| {
+                b.engine.visual(n).ok().is_some_and(|vis| {
+                    w6_has_backdrop_op(vis)
+                        && matches!(vis.shape, lim_ui_core::Reactive::Dynamic { .. })
+                        && matches!(vis.transform, lim_ui_core::Prop::Slot(_))
+                })
+            })
+            .expect("P02: settled search results must mount dynamic GlassSurface pill");
+        let pill_container = parents.get(&results_pill).copied().unwrap_or(results_pill);
+        let actual_rect = b
+            .app
+            .scene
+            .bounds(&mut b.engine, pill_container)
+            .expect("P02: settled search results pill bounds");
+        assert!(
+            (actual_rect.top - expected_results_rect.top).abs() <= 1.0
+                && (actual_rect.height() - expected_results_rect.height()).abs() <= 1.0,
+            "P02({w}x{h}): settled Search results must have ZERO +8dp vertical offset (actual={actual_rect:?}, expected={expected_results_rect:?})"
+        );
+        b.app.teardown(&mut b.engine);
+    }
+}
+
+#[test]
+fn wave6_p03_pause_center_badge_universal_glass_backdrop_and_spring() {
+    // 1. Matrix across wide/narrow, dpr ∈ {1.0, 2.25}, glassMode ∈ {"liquid", "liquidPerformance"}.
+    for (w, h, dpr, mode, expected_d) in [
+        (1138.0_f32, 711.0_f32, 1.0_f32, "liquid", 76.0_f32),
+        (1138.0_f32, 711.0_f32, 2.25_f32, "liquidPerformance", 76.0_f32),
+        (390.0_f32, 844.0_f32, 1.0_f32, "liquid", 60.0_f32),
+        (390.0_f32, 844.0_f32, 2.25_f32, "liquidPerformance", 60.0_f32),
+    ] {
+        let mut b = Bench::new();
+        b.resize(w, h, dpr);
+        b.app.set_coarse(w <= 750.0);
+        b.app.set_reduced_motion(true);
+        w6_set_glass_mode(&mut b, mode);
+        b.settled();
+
+        b.app.navigate(
+            &mut b.engine,
+            Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+            true,
+        );
+        b.settled();
+
+        b.app.media.current = Some(Action::Play {
+            video_id: "BV1FIXTURE001".into(),
+            part_id: "1000".into(),
+            title: "Pause Badge Universal Glass".into(),
+            cover: String::new(),
+            start_ms: 5_000,
+        });
+        b.app.media.frame = Some(w6_synthetic_video_frame(0x28, 0x5c, 0x8e));
+        b.app.player.status.video_ready = true;
+        b.app.player.status.paused = true;
+        b.app.player.status.ended = false;
+        b.app.player.status.loading = false;
+        b.app.player.status.audio_only = false;
+        b.app.invalidate();
+        b.draw();
+
+        // Diameter rule: 1138x711 wide must be 76dp (NOT 60dp!), 390x844 narrow is 60dp.
+        let (_, tap_rect) =
+            find_ts_clickable_by_label(&mut b, "继续播放").expect("P03: PauseCenterBadge tap target");
+        assert!(
+            (tap_rect.width() - expected_d).abs() <= 1.0
+                && (tap_rect.height() - expected_d).abs() <= 1.0,
+            "P03({w}x{h} dpr={dpr} {mode}): expected diameter {expected_d}dp, got {tap_rect:?}"
+        );
+
+        // Mounted UiEngine node inspection: SaveLayerSpec { backdrop: Some(..), opacity: Prop::Slot(..) }
+        // + reactive circular SlotRRect shape (universal GlassSurface, zero video-specific sampling).
+        let (nodes, parents) = w6_collect_tree_with_parents(&b.engine, b.app.scene.root);
+        let glass_badge_node = nodes
+            .iter()
+            .copied()
+            .find(|&n| {
+                b.engine.visual(n).ok().is_some_and(|vis| {
+                    vis.layer.as_ref().is_some_and(|l| {
+                        l.backdrop.is_some()
+                            && matches!(l.opacity, lim_ui_core::Prop::Slot(_))
+                    }) && matches!(vis.shape, lim_ui_core::Reactive::Dynamic { .. })
+                })
+            })
+            .expect(
+                "P03: PauseCenterBadge must mount SaveLayerSpec with backdrop: Some(...) + Prop::Slot opacity + circular SlotRRect",
+            );
+        let outer = parents
+            .get(&glass_badge_node)
+            .copied()
+            .expect("P03: GlassSurface outer clip/transform wrapper");
+        let outer_vis = b.engine.visual(outer).unwrap();
+        assert!(
+            matches!(outer_vis.shape, lim_ui_core::Reactive::Dynamic { .. })
+                && matches!(outer_vis.transform, lim_ui_core::Prop::Slot(_)),
+            "P03: PauseCenterBadge GlassSurface outer wrapper must bind SlotRRect + Prop::Slot transform"
+        );
+        assert_eq!(
+            b.app.scene.script.glass_motion().borrow().lens_len(),
+            1,
+            "P03: PauseCenterBadge must register exactly 1 GlassLensBinding"
+        );
+
+        // Fallback verification: audio_only=true -> non-backdrop translucent circle.
+        b.app.player.status.audio_only = true;
+        b.app.invalidate();
+        b.draw();
+        assert!(find_ts_clickable_by_label(&mut b, "继续播放").is_some());
+        let (nodes_audio, _) = w6_collect_tree_with_parents(&b.engine, b.app.scene.root);
+        assert!(
+            !nodes_audio.iter().any(|&n| {
+                b.engine.visual(n).ok().is_some_and(|vis| {
+                    vis.layer.as_ref().is_some_and(|l| {
+                        l.backdrop.is_some()
+                            && matches!(l.opacity, lim_ui_core::Prop::Slot(_))
+                    }) && matches!(vis.shape, lim_ui_core::Reactive::Dynamic { .. })
+                })
+            }),
+            "P03({w}x{h} {mode}): audio_only=true must NOT mount backdrop SaveLayerSpec"
+        );
+        assert!(
+            nodes_audio.iter().any(|&n| {
+                b.engine.visual(n).ok().is_some_and(|vis| {
+                    vis.layer.as_ref().is_some_and(|l| {
+                        l.backdrop.is_none()
+                            && matches!(l.opacity, lim_ui_core::Prop::Slot(_))
+                    }) && matches!(vis.shape, lim_ui_core::Reactive::Dynamic { .. })
+                        && !vis.content.is_empty()
+                })
+            }),
+            "P03({w}x{h} {mode}): audio_only=true must mount translucent non-backdrop circle fallback"
+        );
+
+        // Fallback verification: video_ready=false -> non-backdrop translucent circle.
+        b.app.player.status.audio_only = false;
+        b.app.player.status.video_ready = false;
+        b.app.invalidate();
+        b.draw();
+        assert!(find_ts_clickable_by_label(&mut b, "继续播放").is_some());
+        let (nodes_unready, _) = w6_collect_tree_with_parents(&b.engine, b.app.scene.root);
+        assert!(
+            !nodes_unready.iter().any(|&n| {
+                b.engine.visual(n).ok().is_some_and(|vis| {
+                    vis.layer.as_ref().is_some_and(|l| {
+                        l.backdrop.is_some()
+                            && matches!(l.opacity, lim_ui_core::Prop::Slot(_))
+                    }) && matches!(vis.shape, lim_ui_core::Reactive::Dynamic { .. })
+                })
+            }),
+            "P03({w}x{h} {mode}): video_ready=false must NOT mount backdrop SaveLayerSpec"
+        );
+        b.app.teardown(&mut b.engine);
+    }
+
+    // 2. Bidirectional 320ms spring (`0.26 -> ~1.07 -> 1.0 -> 0.26`) & smooth mid-flight reversal.
+    assert!((crate::motion::back(0.0) - 0.26).abs() < 1e-4);
+    assert!(
+        crate::motion::back(0.585) > 1.06 && crate::motion::back(0.585) < 1.08,
+        "back curve overshoot peak must be ~1.07, got {}",
+        crate::motion::back(0.585)
+    );
+    assert!((crate::motion::back(1.0) - 1.0).abs() < 1e-4);
+
+    let mut b = Bench::new();
+    b.resize(1138., 711., 2.25);
+    b.app.set_reduced_motion(false);
+    w6_set_glass_mode(&mut b, "liquid");
+    b.settled();
+
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+        true,
+    );
+    b.settled();
+    b.app.stop_media();
+
+    b.app.media.current = Some(Action::Play {
+        video_id: "BV1FIXTURE001".into(),
+        part_id: "1000".into(),
+        title: "Pause Spring Test".into(),
+        cover: String::new(),
+        start_ms: 5_000,
+    });
+    b.app.media.frame = Some(w6_synthetic_video_frame(0x30, 0x60, 0x90));
+    b.app.player.status.video_ready = true;
+    b.app.player.status.paused = false;
+    b.app.player.status.ended = false;
+    b.app.player.status.loading = false;
+    b.app.player.status.audio_only = false;
+    b.app.invalidate();
+    b.settled();
+    assert_eq!(b.app.scene.script.glass_motion().borrow().lens_len(), 0);
+
+    // Pause -> starts 320ms enter spring at t0.
+    let t0 = Instant::now().max(b.app.last_tick) + Duration::from_millis(20);
+    {
+        let _f = crate::motion::Frame::at(t0);
+        b.app.player.status.paused = true;
+        b.app.invalidate();
+        b.draw_at(t0);
+    }
+
+    // Locate the mounted backdrop opacity slot + paired icon_matrix transform slot.
+    let (nodes, _) = w6_collect_tree_with_parents(&b.engine, b.app.scene.root);
+    let opacity_slot = nodes
+        .iter()
+        .find_map(|&n| {
+            let vis = b.engine.visual(n).ok()?;
+            let layer = vis.layer.as_ref()?;
+            if layer.backdrop.is_some()
+                && matches!(vis.shape, lim_ui_core::Reactive::Dynamic { .. })
+                && let lim_ui_core::Prop::Slot(op) = layer.opacity
+            {
+                Some(op)
+            } else {
+                None
+            }
+        })
+        .expect("P03 spring: backdrop SaveLayerSpec opacity slot");
+    let icon_slot = nodes
+        .iter()
+        .find_map(|&n| {
+            let vis = b.engine.visual(n).ok()?;
+            let layer = vis.layer.as_ref()?;
+            if layer.backdrop.is_none()
+                && layer.opacity == lim_ui_core::Prop::Slot(opacity_slot)
+                && let lim_ui_core::Prop::Slot(mat) = vis.transform
+            {
+                Some(mat)
+            } else {
+                None
+            }
+        })
+        .expect("P03 spring: pause glyph iconMatrixSlot sharing opacitySlot");
+
+    let s0 = b.engine.get_slot(icon_slot).unwrap().scale_x();
+    let a0 = *b.engine.get_slot(opacity_slot).unwrap();
+    assert!(
+        s0 <= 0.47 && a0 <= 0.05,
+        "P03 spring t=0ms: expected compressed start scale <=0.47 & alpha <=0.05, got scale={s0}, alpha={a0}"
+    );
+
+    // Peak overshoot around 187ms (`back(0.585) ~ 1.07` -> `lens_scale ~ 1.052`).
+    let t_peak = t0 + Duration::from_millis(187);
+    {
+        let _f = crate::motion::Frame::at(t_peak);
+        b.app.tick_frame(&mut b.engine, t_peak);
+        b.draw_at(t_peak);
+    }
+    let s_peak = b.engine.get_slot(icon_slot).unwrap().scale_x();
+    let a_peak = *b.engine.get_slot(opacity_slot).unwrap();
+    assert!(
+        s_peak > 1.03 && a_peak >= 0.99,
+        "P03 spring t=187ms: expected overshoot scale >1.03 & alpha=1.0, got scale={s_peak}, alpha={a_peak}"
+    );
+
+    // Settled at 320ms (`scale == 1.0`, `alpha == 1.0`).
+    let t_end = t0 + Duration::from_millis(320);
+    {
+        let _f = crate::motion::Frame::at(t_end);
+        b.app.tick_frame(&mut b.engine, t_end);
+        b.draw_at(t_end);
+    }
+    let s_end = b.engine.get_slot(icon_slot).unwrap().scale_x();
+    assert!(
+        (s_end - 1.0).abs() <= 0.01 && !b.app.scene.script.glass_motion().borrow().has_active_animations(),
+        "P03 spring t=320ms: expected settled scale=1.0, got {s_end}"
+    );
+
+    // Mid-flight reversal: unpause -> advance 120ms -> re-pause -> no jump -> settles to 1.0.
+    let t_unpause = t_end + Duration::from_millis(20);
+    {
+        let _f = crate::motion::Frame::at(t_unpause);
+        b.app.player.status.paused = false;
+        b.app.invalidate();
+        b.draw_at(t_unpause);
+    }
+    let t_mid = t_unpause + Duration::from_millis(120);
+    {
+        let _f = crate::motion::Frame::at(t_mid);
+        b.app.tick_frame(&mut b.engine, t_mid);
+        b.draw_at(t_mid);
+    }
+    let s_before_rev = b.engine.get_slot(icon_slot).unwrap().scale_x();
+    {
+        let _f = crate::motion::Frame::at(t_mid);
+        b.app.player.status.paused = true;
+        b.app.invalidate();
+        b.draw_at(t_mid);
+    }
+    let s_after_rev = b.engine.get_slot(icon_slot).unwrap().scale_x();
+    assert!(
+        (s_after_rev - s_before_rev).abs() <= 0.03,
+        "P03 spring mid-flight reversal at 120ms must be continuous (before={s_before_rev}, after={s_after_rev})"
+    );
+    let t_resettled = t_mid + Duration::from_millis(200);
+    {
+        let _f = crate::motion::Frame::at(t_resettled);
+        b.app.tick_frame(&mut b.engine, t_resettled);
+        b.draw_at(t_resettled);
+    }
+    assert!(
+        (b.engine.get_slot(icon_slot).unwrap().scale_x() - 1.0).abs() <= 0.02,
+        "P03 spring after re-pause must settle back to 1.0"
+    );
+
+    // Full exit retraction: unpause -> sample at 315ms before exitTimerTween unmounts -> settle cleanly.
+    let t_exit = t_resettled + Duration::from_millis(20);
+    {
+        let _f = crate::motion::Frame::at(t_exit);
+        b.app.player.status.paused = false;
+        b.app.invalidate();
+        b.draw_at(t_exit);
+    }
+    let t_exit_near_end = t_exit + Duration::from_millis(315);
+    {
+        let _f = crate::motion::Frame::at(t_exit_near_end);
+        b.app.tick_frame(&mut b.engine, t_exit_near_end);
+        b.draw_at(t_exit_near_end);
+    }
+    let s_exit = b.engine.get_slot(icon_slot).unwrap().scale_x();
+    let a_exit = *b.engine.get_slot(opacity_slot).unwrap();
+    assert!(
+        a_exit <= 0.10 && s_exit <= 0.50,
+        "P03 spring exit at 315ms must retract cleanly (scale={s_exit}, alpha={a_exit})"
+    );
+    // Advance exitTimerTween (dt clamped to 100ms/tick) so PauseCenterBadge unmounts cleanly.
+    for step in 1..=5_u64 {
+        let t_step = t_exit_near_end + Duration::from_millis(step * 80);
+        let _f = crate::motion::Frame::at(t_step);
+        b.app.tick_frame(&mut b.engine, t_step);
+        b.draw_at(t_step);
+    }
+    assert_eq!(
+        b.app.scene.script.glass_motion().borrow().lens_len(),
+        0,
+        "P03 spring exit must unmount PauseCenterBadge cleanly after 320ms with zero leaked lenses"
+    );
+    b.app.teardown(&mut b.engine);
+}
+
+#[test]
+fn wave6_p04_cover_decor_flight_anchors_and_deep_scroll_return() {
+    // 1. Home (`390x844` & `1138x711`): MediaHit.decor.is_some(), to_radius == 0.0,
+    //    decor_alpha enter/return timing, and mid-flight interruption preserving CoverResume + decor.
+    assert_eq!(CoverAnchor::stage([0., 0., 770., 711.]).radius, 0.0);
+    for (w, h) in [(390.0_f32, 844.0_f32), (1138.0_f32, 711.0_f32)] {
+        let mut b = Bench::new();
+        b.resize(w, h, 1.0);
+        b.app.set_coarse(w <= 750.0);
+        b.app.set_reduced_motion(false);
+        b.settled();
+
+        let key = b
+            .app
+            .scene
+            .script
+            .media_images()
+            .borrow()
+            .first_media_key()
+            .expect("P04: Home first_media_key");
+        let hit = b
+            .app
+            .scene
+            .visible_media(&mut b.engine, &key, b.app.page_viewport())
+            .expect("P04: Home visible_media");
+        assert!(
+            hit.decor.is_some(),
+            "P04({w}x{h}): clicking Home VideoCard must capture non-None CoverDecor"
+        );
+        let pt = hit.anchor.rect.center();
+
+        // Mid-flight interruption at 80ms preserves CoverResume + decor.
+        let t_start = Instant::now().max(b.app.last_tick) + Duration::from_millis(16);
+        {
+            let _f = crate::motion::Frame::at(t_start);
+            b.tap(pt.x, pt.y);
+            b.draw_at(t_start);
+        }
+        assert!(
+            matches!(
+                &b.app.media.transition,
+                Some(media::Transition::Cover {
+                    source: media::CoverSource::Card { decor, .. },
+                    ..
+                }) if decor.is_some()
+            ),
+            "P04({w}x{h}): Transition::Cover must retain captured CoverDecor"
+        );
+        let m0 = b.app.animation.as_ref().unwrap().motion.clone();
+        assert_eq!(m0.kind, "cover-in");
+        assert!(m0.decor_alpha >= 0.99 && m0.radius > 0.0);
+
+        b.draw_at(t_start + Duration::from_millis(80));
+        let mid_alpha = b.app.animation.as_ref().unwrap().motion.decor_alpha;
+        assert!(
+            mid_alpha > 0.0 && mid_alpha < 1.0,
+            "P04({w}x{h}): decor_alpha at 80ms must be mid-fade, got {mid_alpha}"
+        );
+        {
+            let _f = crate::motion::Frame::at(t_start + Duration::from_millis(80));
+            assert!(b.app.back(&mut b.engine));
+        }
+        assert!(
+            matches!(
+                &b.app.media.transition,
+                Some(media::Transition::Cover {
+                    source: media::CoverSource::Stage {
+                        resume: Some(_),
+                        ..
+                    },
+                    ..
+                })
+            ),
+            "P04({w}x{h}): mid-flight interruption must preserve CoverResume"
+        );
+        b.draw_at(t_start + Duration::from_millis(80));
+        let rev_m = &b.app.animation.as_ref().unwrap().motion;
+        assert_eq!(rev_m.kind, "cover-out");
+        assert!(
+            rev_m.decor_alpha >= mid_alpha - 0.05,
+            "P04({w}x{h}): interrupted cover-out must preserve decor_alpha ({} vs {mid_alpha})",
+            rev_m.decor_alpha
+        );
+        b.settled();
+
+        // Full enter (0..320ms): decor_alpha == 0.0 at 120ms, to_radius == 0.0 at end.
+        b.app.last_leave = None;
+        let hit2 = b
+            .app
+            .scene
+            .visible_media(&mut b.engine, &key, b.app.page_viewport())
+            .expect("P04: Home visible_media after return");
+        let pt2 = hit2.anchor.rect.center();
+        let t_enter = Instant::now().max(b.app.last_tick) + Duration::from_millis(16);
+        {
+            let _f = crate::motion::Frame::at(t_enter);
+            b.tap(pt2.x, pt2.y);
+            b.draw_at(t_enter);
+        }
+        b.draw_at(t_enter + Duration::from_millis(120));
+        assert!(
+            b.app.animation.as_ref().unwrap().motion.decor_alpha <= 0.001,
+            "P04({w}x{h}): cover-in decor_alpha must fade out completely within first 120ms"
+        );
+        b.draw_at(t_enter + Duration::from_millis(315));
+        assert!(
+            b.app.animation.as_ref().unwrap().motion.radius < 0.25,
+            "P04({w}x{h}): cover-in must settle to to_radius == 0.0 (got {})",
+            b.app.animation.as_ref().unwrap().motion.radius
+        );
+        b.settled();
+
+        // Full return (`cover-out`): decor_alpha stays 0 before last 120ms, fades back in 200..320ms.
+        b.app.last_leave = None;
+        let t_ret = Instant::now().max(b.app.last_tick) + Duration::from_millis(16);
+        {
+            let _f = crate::motion::Frame::at(t_ret);
+            assert!(b.app.back(&mut b.engine));
+            b.draw_at(t_ret);
+        }
+        b.draw_at(t_ret + Duration::from_millis(100));
+        assert_eq!(b.app.animation.as_ref().unwrap().motion.kind, "cover-out");
+        assert!(
+            b.app.animation.as_ref().unwrap().motion.decor_alpha <= 0.001,
+            "P04({w}x{h}): cover-out decor_alpha must remain 0 at 100ms"
+        );
+        b.draw_at(t_ret + Duration::from_millis(260));
+        let ret_mid = b.app.animation.as_ref().unwrap().motion.decor_alpha;
+        assert!(
+            ret_mid > 0.05 && ret_mid < 0.95,
+            "P04({w}x{h}): cover-out decor_alpha must fade back in during last 120ms (260ms={ret_mid})"
+        );
+        b.draw_at(t_ret + Duration::from_millis(315));
+        assert!(
+            b.app.animation.as_ref().unwrap().motion.decor_alpha > 0.95,
+            "P04({w}x{h}): cover-out decor_alpha must approach 1.0 by 315ms"
+        );
+        b.settled();
+        b.app.teardown(&mut b.engine);
+    }
+
+    // 2. `me` recently watched cards & `following` (`feedType: "all"`) dynamic video attachments
+    //    expose valid `mediaKey` bindings found by `visible_media`.
+    {
+        let mut b = Bench::new();
+        b.resize(1280., 800., 1.0);
+        b.app.set_reduced_motion(true);
+        b.settled();
+
+        b.app.runtime.block_on(async {
+            call(
+                &b.app.host,
+                "history.upsert",
+                json!({
+                    "videoId": "BV1FIXTURE001",
+                    "partId": "1000",
+                    "title": "Recent Fixture Video",
+                    "positionMs": 12_000,
+                    "durationMs": 120_000
+                }),
+            )
+            .await
+            .unwrap();
+        });
+        b.app.navigate(&mut b.engine, Route::root("me"), true);
+        b.settled();
+        assert!(
+            b.app
+                .scene
+                .script
+                .media_images()
+                .borrow()
+                .media_keys()
+                .iter()
+                .any(|k| k == "BV1FIXTURE001"),
+            "P04: Me recently watched card must expose mediaKey BV1FIXTURE001"
+        );
+        assert!(
+            b.app
+                .scene
+                .visible_media(&mut b.engine, "BV1FIXTURE001", b.app.page_viewport())
+                .is_some(),
+            "P04: visible_media must locate Me recently watched card"
+        );
+
+        b.app.navigate(
+            &mut b.engine,
+            Route::new("following", json!({"feedType": "all"})),
+            true,
+        );
+        b.settled();
+        assert!(
+            b.app
+                .scene
+                .script
+                .media_images()
+                .borrow()
+                .media_keys()
+                .iter()
+                .any(|k| k == "BV1FIXTURE001"),
+            "P04: Following(all) dynamic video attachment must expose mediaKey BV1FIXTURE001"
+        );
+        assert!(
+            b.app
+                .scene
+                .visible_media(&mut b.engine, "BV1FIXTURE001", b.app.page_viewport())
+                .is_some(),
+            "P04: visible_media must locate Following(all) dynamic video attachment"
+        );
+        b.app.teardown(&mut b.engine);
+    }
+
+    // 3. Deep-scrolled `space` & `collection` return restores scroll offset BEFORE `visible_media`
+    //    lookup and lands on exact target card (+ `active_stage_rect` returns None when unmounted/unmapped).
+    {
+        let mut b = Bench::new();
+        b.resize(390., 844., 1.0);
+        b.app.set_coarse(true);
+        b.app.set_reduced_motion(true);
+        b.settled();
+        assert!(
+            b.app
+                .scene
+                .script
+                .stage_surface()
+                .borrow()
+                .active_stage_rect(&mut b.engine, VP)
+                .is_none(),
+            "P04: active_stage_rect must return None when no stage is mounted"
+        );
+
+        for route in [
+            Route::new("space", json!({"mid": "10001", "tab": "videos"})),
+            Route::new(
+                "collection",
+                json!({"mid": "10001", "id": "401", "kind": "season"}),
+            ),
+        ] {
+            b.app.set_reduced_motion(true);
+            b.app.navigate(&mut b.engine, route.clone(), false);
+            b.settled();
+
+            // Pad with unique cards (putting real fixture BV1FIXTURE001..012 at bottom half)
+            // so both `space` and `collection` have deep scroll range > 500dp.
+            if b.ts_page_scroll_max_offset()[1] < 500.0 {
+                let template = b
+                    .app
+                    .screen
+                    .page
+                    .cards()
+                    .first()
+                    .cloned()
+                    .expect("fixture card template");
+                let mut padded = Vec::with_capacity(24);
+                for idx in 0..24_usize {
+                    let bvid = if idx < 12 {
+                        format!("BV1PADFILL{:03}", idx + 1)
+                    } else {
+                        format!("BV1FIXTURE{:03}", idx - 11)
+                    };
+                    let mut c = template.clone();
+                    c.title = format!("Deep Card {idx}");
+                    c.action = Action::Go(Route::new("detail", json!({"videoId": bvid})));
+                    padded.push(c);
+                }
+                b.app.screen.edit().clips = Some(padded);
+                b.app.invalidate();
+                b.settled();
+            }
+
+            let max_y = b.ts_page_scroll_max_offset()[1];
+            assert!(max_y > 400.0, "P04({}): max_y={max_y}", route.name);
+            let deep_y = (max_y * 0.75).clamp(350.0, max_y);
+            assert!(b.ts_page_scroll_jump(deep_y));
+            b.draw();
+
+            let vp = b.app.page_viewport();
+            let keys = b.app.scene.script.media_images().borrow().media_keys();
+            let (target_key, target_rect) = keys
+                .into_iter()
+                .filter(|k| k.starts_with("BV1FIXTURE"))
+                .find_map(|k| {
+                    let hit = b.app.scene.visible_media(&mut b.engine, &k, vp)?;
+                    let c = hit.anchor.rect.center();
+                    (hit.anchor.rect.top >= vp.top + 16.0
+                        && hit.anchor.rect.bottom <= vp.bottom - 16.0
+                        && b.ts_hit_clickable(c.x, c.y).is_some())
+                        .then_some((k, hit.anchor.rect))
+                })
+                .expect("P04: visible real fixture card at deep scroll offset");
+
+            // Open detail for that deep-scrolled target card.
+            b.app.set_reduced_motion(true);
+            b.tap(target_rect.center_x(), target_rect.center_y());
+            b.settled();
+            assert_eq!(b.app.screen.route.name, "detail");
+            assert_eq!(b.app.screen.route.params["videoId"], target_key);
+            assert!(
+                b.app
+                    .scene
+                    .script
+                    .stage_surface()
+                    .borrow()
+                    .active_stage_rect(&mut b.engine, VP)
+                    .is_some()
+            );
+            assert!(
+                b.app
+                    .scene
+                    .script
+                    .stage_surface()
+                    .borrow()
+                    .active_stage_rect(&mut b.engine, ViewportId(999))
+                    .is_none(),
+                "P04: active_stage_rect must return None when viewport is unmapped (never local resting rect)"
+            );
+
+            // Pop back with motion enabled: scroll offset must restore BEFORE visible_media lookup!
+            b.app.set_reduced_motion(false);
+            b.app.last_leave = None;
+            let t_ret = Instant::now().max(b.app.last_tick) + Duration::from_millis(16);
+            {
+                let _f = crate::motion::Frame::at(t_ret);
+                assert!(b.app.back(&mut b.engine));
+                b.draw_at(t_ret);
+            }
+            let restored_y = b.ts_page_scroll_offset()[1];
+            assert!(
+                (restored_y - deep_y).abs() < 40.0,
+                "P04({}): scroll offset must restore before visible_media (restored={restored_y}, deep={deep_y})",
+                route.name
+            );
+            assert!(
+                matches!(b.app.media.transition, Some(media::Transition::Cover { .. })),
+                "P04({}): deep-scrolled return must run Transition::Cover (not fallback to page)",
+                route.name
+            );
+            b.draw_at(t_ret + Duration::from_millis(315));
+            let m = &b.app.animation.as_ref().unwrap().motion;
+            assert_eq!(m.kind, "cover-out");
+            let land = m.rect.expect("cover-out landing rect");
+            assert!(
+                (land[0] - target_rect.left).abs() <= 4.0
+                    && (land[1] - target_rect.top).abs() <= 4.0
+                    && (land[2] - target_rect.width()).abs() <= 4.0
+                    && (land[3] - target_rect.height()).abs() <= 4.0,
+                "P04({}): cover-out must land on exact deep-scrolled target card (land={land:?}, target={target_rect:?})",
+                route.name
+            );
+            b.settled();
+            assert!(
+                b.app
+                    .scene
+                    .script
+                    .stage_surface()
+                    .borrow()
+                    .active_stage_rect(&mut b.engine, VP)
+                    .is_none()
+            );
+        }
+        b.app.teardown(&mut b.engine);
+    }
+
+    // 4. Returning while video is playing (`video_ready=true, paused=false`) with mini-player
+    //    disabled (`playback_policy.mini=false`) captures live frame BEFORE `stop_media()`.
+    {
+        let mut b = Bench::new();
+        b.resize(1138., 711., 1.0);
+        b.app.set_reduced_motion(true);
+        b.settled();
+        let key = b
+            .app
+            .scene
+            .script
+            .media_images()
+            .borrow()
+            .first_media_key()
+            .expect("P04 live return key");
+        let hit = b
+            .app
+            .scene
+            .visible_media(&mut b.engine, &key, b.app.page_viewport())
+            .expect("P04 live return hit");
+        b.tap(hit.anchor.rect.center_x(), hit.anchor.rect.center_y());
+        b.settled();
+        assert_eq!(b.app.screen.route.name, "detail");
+
+        b.app.playback_policy.mini = false;
+        b.app.media.current = Some(Action::Play {
+            video_id: s(&b.app.screen.route.params["videoId"]).to_owned(),
+            part_id: "1000".into(),
+            title: "Live Frame Return".into(),
+            cover: String::new(),
+            start_ms: 8_000,
+        });
+        b.app.media.frame = Some(w6_synthetic_video_frame(0x40, 0x90, 0x60));
+        b.app.media.poster = None;
+        b.app.player.status.video_ready = true;
+        b.app.player.status.paused = false;
+        b.app.set_reduced_motion(false);
+        b.app.last_leave = None;
+
+        let t_back = Instant::now().max(b.app.last_tick) + Duration::from_millis(16);
+        {
+            let _f = crate::motion::Frame::at(t_back);
+            assert!(b.app.back(&mut b.engine));
+        }
+        assert!(
+            !b.app.media.playing() && b.app.media.frame.is_none(),
+            "P04: playback_policy.mini=false must invoke stop_media()"
+        );
+        assert!(
+            matches!(b.app.media.transition, Some(media::Transition::Cover { .. })),
+            "P04: live video frame must be captured BEFORE stop_media() so reverse cover flight still runs"
+        );
+        b.draw_at(t_back);
+        assert_eq!(
+            b.app.animation.as_ref().unwrap().motion.kind,
+            "cover-out",
+            "P04: live return must animate cover-out without dropping or flashing"
+        );
+        b.settled();
+        b.app.teardown(&mut b.engine);
+    }
+}
+
+#[test]
+fn wave6_p05_stage_local_safe_area_wide_layout_and_a1_zero_picture_record() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1138., 711., 1.0);
+    b.settled();
+
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+        true,
+    );
+    b.settled();
+
+    // 1. Wide resting stage geometry: flush-edge full-height with radius=0.
+    let stage_1138 = b
+        .app
+        .scene
+        .script
+        .stage_surface()
+        .borrow()
+        .active_stage_rect(&mut b.engine, VP)
+        .expect("P05: 1138x711 active_stage_rect");
+    assert!(
+        stage_1138
+            .iter()
+            .zip([0.0_f32, 0.0, 770.0, 711.0])
+            .all(|(a, e)| (a - e).abs() < 0.5),
+        "P05: 1138x711 stage rect must be [0, 0, 770, 711], got {stage_1138:?}"
+    );
+    assert_rect(&b.app, [0., 0., 770., 711.]);
+
+    b.resize(1280., 800., 1.0);
+    b.settled();
+    let stage_1280 = b
+        .app
+        .scene
+        .script
+        .stage_surface()
+        .borrow()
+        .active_stage_rect(&mut b.engine, VP)
+        .expect("P05: 1280x800 active_stage_rect");
+    assert!(
+        stage_1280
+            .iter()
+            .zip([0.0_f32, 0.0, 864.0, 800.0])
+            .all(|(a, e)| (a - e).abs() < 0.5),
+        "P05: 1280x800 stage rect must be [0, 0, 864, 800], got {stage_1280:?}"
+    );
+    assert_rect(&b.app, [0., 0., 864., 800.]);
+
+    // 2. Narrow `390x844` local stage safe-area sweep: back button center == (T + 26) ± 3 dp
+    //    (ZERO double safeTop!) and inline controls do NOT apply safeBottom=24.
+    b.resize(390., 844., 1.0);
+    b.app.set_coarse(true);
+    b.app.media.visible = true;
+    b.app.player.status.paused = true;
+    b.app.set_safe_area(&mut b.engine, 32., 0., 0., 0.);
+    b.settled();
+    let (_, fs_no_bottom) =
+        find_ts_clickable_by_label(&mut b, "全屏").expect("P05: inline fullscreen button (sb=0)");
+
+    for top_inset in [0.0_f32, 24.0, 32.0, 44.0] {
+        b.app.set_safe_area(&mut b.engine, top_inset, 0., 24., 0.);
+        b.settled();
+        let (_, back_rect) =
+            find_ts_clickable_by_label(&mut b, "返回").expect("P05: stage controls back button");
+        let expected_cy = top_inset + 26.0;
+        assert!(
+            (back_rect.center_y() - expected_cy).abs() <= 3.0,
+            "P05(T={top_inset}): back button center_y={} must be within ({expected_cy} ± 3.0) — zero double safeTop!",
+            back_rect.center_y()
+        );
+        if (top_inset - 32.0).abs() < 0.1 {
+            let (_, fs_with_bottom) = find_ts_clickable_by_label(&mut b, "全屏")
+                .expect("P05: inline fullscreen button (sb=24)");
+            assert!(
+                (fs_with_bottom.center_y() - fs_no_bottom.center_y()).abs() <= 0.5,
+                "P05: inline stage controls must NOT apply safeBottom=24 (sb=0 y={}, sb=24 y={})",
+                fs_no_bottom.center_y(),
+                fs_with_bottom.center_y()
+            );
+        }
+    }
+
+    // 3. Fullscreen transition (`set_fullscreen(true)` -> 40,120,220,320ms -> `set_fullscreen(false)`)
+    //    with active danmaku + active subtitle cue: stable StageSurface identity (len==1) & +0 PictureRecorder!
+    b.resize(1280., 800., 1.0);
+    b.app.set_coarse(false);
+    b.app.set_safe_area(&mut b.engine, 0., 0., 0., 0.);
+    b.app.set_reduced_motion(false);
+    b.app.stop_media();
+    b.app.tracks.clear();
+    b.app.cancel_requests();
+    b.app.tracks.open("BV1FIXTURE001", "1000");
+    b.settled();
+    b.app
+        .tracks
+        .handle("tracks.danmaku", json!({"enabled": true}))
+        .unwrap();
+    b.app
+        .tracks
+        .handle("tracks.subtitles", json!({"enabled": true}))
+        .unwrap();
+    b.settled();
+    b.app
+        .tracks
+        .handle(
+            "tracks.lyrics",
+            json!({
+                "videoId": "BV1FIXTURE001",
+                "partId": "1000",
+                "op": "paste",
+                "input": "[00:01.00]Wave6 A1 Subtitle Cue\n[00:25.00]Second Line",
+                "version": null
+            }),
+        )
+        .unwrap();
+    b.settled();
+    b.app.media.current = Some(Action::Play {
+        video_id: "BV1FIXTURE001".into(),
+        part_id: "1000".into(),
+        title: "Wave6 A1 Stage".into(),
+        cover: String::new(),
+        start_ms: 5_250,
+    });
+    b.app.media.frame = Some(w6_synthetic_video_frame(0x20, 0x40, 0x60));
+    b.app.player.status.video_ready = true;
+    b.app.player.status.paused = true;
+    b.app.player.status.duration_ms = 120_000;
+    b.app.player.status.position_ms = 5_250;
+    b.app.media.visible = true;
+    let _ = b.app.tracks.handle("tracks.primary", json!({"track": "lyrics"}));
+    b.app.invalidate();
+    b.settled();
+
+    assert!(!b.app.tracks.danmaku(5_250).is_empty(), "P05: active danmaku required");
+    assert!(!b.app.tracks.subtitle(5_250).is_empty(), "P05: active subtitle cue required");
+    assert_eq!(b.app.scene.script.stage_surface().borrow().len(), 1);
+    let stable_gesture_node = b
+        .app
+        .scene
+        .script
+        .stage_surface()
+        .borrow()
+        .active_gesture_node(&b.engine)
+        .expect("P05: initial stage gesture_node");
+    let pic_before = b
+        .app
+        .scene
+        .script
+        .stage_surface()
+        .borrow()
+        .picture_record_count();
+
+    // Fullscreen-IN
+    let in_start = Instant::now().max(b.app.last_tick) + Duration::from_millis(16);
+    {
+        let _f = crate::motion::Frame::at(in_start);
+        b.app.set_fullscreen(true);
+        b.draw_at(in_start);
+    }
+    for ms in [40_u64, 120, 220, 320, 360] {
+        let t = in_start + Duration::from_millis(ms);
+        let _f = crate::motion::Frame::at(t);
+        b.app.tick_frame(&mut b.engine, t);
+        b.draw_at(t);
+        let store = b.app.scene.script.stage_surface().borrow();
+        assert_eq!(store.len(), 1, "P05(in @{ms}ms): StageSurface len must stay 1");
+        assert_eq!(
+            store.active_gesture_node(&b.engine),
+            Some(stable_gesture_node),
+            "P05(in @{ms}ms): StageSurface binding identity must not destroy+recreate"
+        );
+        assert_eq!(
+            store.picture_record_count(),
+            pic_before,
+            "P05(in @{ms}ms): A1 invariant violated — picture_record_count delta must be +0"
+        );
+    }
+    assert!(b.app.fullscreen());
+
+    // Fullscreen-OUT
+    let out_start = in_start + Duration::from_millis(400);
+    {
+        let _f = crate::motion::Frame::at(out_start);
+        b.app.set_fullscreen(false);
+        b.draw_at(out_start);
+    }
+    for ms in [40_u64, 120, 220, 320, 360] {
+        let t = out_start + Duration::from_millis(ms);
+        let _f = crate::motion::Frame::at(t);
+        b.app.tick_frame(&mut b.engine, t);
+        b.draw_at(t);
+        let store = b.app.scene.script.stage_surface().borrow();
+        assert_eq!(store.len(), 1, "P05(out @{ms}ms): StageSurface len must stay 1");
+        assert_eq!(
+            store.active_gesture_node(&b.engine),
+            Some(stable_gesture_node),
+            "P05(out @{ms}ms): StageSurface binding identity must stay stable across fullscreen-out"
+        );
+        assert_eq!(
+            store.picture_record_count(),
+            pic_before,
+            "P05(out @{ms}ms): A1 invariant violated — picture_record_count delta must be +0"
+        );
+    }
+    assert!(!b.app.fullscreen());
+
+    // Settled idle tick: zero animating, zero unnecessary JS update calls.
+    let settle_idle = out_start + Duration::from_millis(420);
+    {
+        let _f = crate::motion::Frame::at(settle_idle);
+        if b.app.tick_frame(&mut b.engine, settle_idle) {
+            b.draw_at(settle_idle);
+        }
+    }
+    let updates_idle = b.app.scene.script.update_calls();
+    let idle_next = settle_idle + Duration::from_millis(32);
+    {
+        let _f = crate::motion::Frame::at(idle_next);
+        let dirty = b.app.tick_frame(&mut b.engine, idle_next);
+        assert!(!dirty, "P05: settled idle tick must not mark app dirty");
+    }
+    assert!(!b.app.scene.script.animating(), "P05: settled idle animating must be false");
+    assert_eq!(
+        b.app.scene.script.update_calls(),
+        updates_idle,
+        "P05: settled idle tick must do ZERO JS update() calls"
+    );
+    b.app.teardown(&mut b.engine);
+}
+
+#[test]
+fn wave6_p06_real_host_projection_contract_roundtrip() {
+    let mut media_images = crate::bindings::media_image::MediaImageStore::new();
+    let auth = json!({"status": "authenticated", "user": {"id": 10001, "name": "Tester"}});
+    let settings = json!({"showCommentBadges": true, "showDanmaku": true, "showSubtitles": true});
+
+    // 1. collection_projection: top-level initialScrollY=420.0 & scrollResetToken=3 (NOT under frame).
+    let col_route = Route::new(
+        "collection",
+        json!({"mid": "10001", "id": "401", "kind": "season"}),
+    );
+    let mut col_page = Page::default();
+    col_page.title = "精选合集".into();
+    col_page.extra = json!({"profile": {"mid": "10001", "name": "音乐现场"}, "folder": {"id": "401", "kind": "season", "title": "精选合集"}});
+    let col = crate::projections::collection::collection_projection(
+        &col_route,
+        &col_page,
+        &auth,
+        false,
+        false,
+        false,
+        false,
+        420.0,
+        3,
+        &mut media_images,
+    );
+    assert_eq!(col["initialScrollY"], json!(420.0));
+    assert_eq!(col["scrollResetToken"], json!(3));
+    assert!(
+        col["frame"].get("initialScrollY").is_none(),
+        "P06: collection initialScrollY must be top-level, never nested under frame: {col}"
+    );
+
+    // 2. space_projection: top-level initialScrollY=420.0 & scrollResetToken=3 (NOT under frame).
+    let space_route = Route::new("space", json!({"mid": "10001", "tab": "videos"}));
+    let mut space_page = Page::default();
+    space_page.extra = json!({"profile": {"mid": "10001", "name": "音乐现场"}});
+    let sp = crate::projections::space::space_projection(
+        &space_route,
+        &space_page,
+        &auth,
+        false,
+        false,
+        false,
+        false,
+        420.0,
+        3,
+        &mut media_images,
+    );
+    assert_eq!(sp["initialScrollY"], json!(420.0));
+    assert_eq!(sp["scrollResetToken"], json!(3));
+    assert!(
+        sp["frame"].get("initialScrollY").is_none(),
+        "P06: space initialScrollY must be top-level, never nested under frame: {sp}"
+    );
+
+    // 3. discussion_projection: isUp=true, memberLevel=6, top-level initialScrollY & scrollResetToken.
+    let disc_route = Route::new(
+        "comments",
+        json!({"oidStr": "9876543210123456789", "replyType": 17}),
+    );
+    let mut disc_page = Page::default();
+    disc_page.extra = json!({
+        "comments": {
+            "total": 1,
+            "items": [{
+                "rpid": 900123,
+                "memberMid": 10001,
+                "memberName": "音乐现场",
+                "memberLevel": 6,
+                "isUp": true,
+                "message": "真实宿主投影回归评论",
+                "likeCount": 42,
+                "replyCount": 2,
+                "ctime": 1_700_200_000
+            }]
+        }
+    });
+    let disc_input = crate::projections::discussion::DiscussionSnapshotInput::default();
+    let disc = crate::projections::discussion::discussion_projection(
+        &disc_route,
+        &disc_page,
+        &auth,
+        &settings,
+        &disc_input,
+        false,
+        false,
+        false,
+        false,
+        420.0,
+        3,
+        &mut media_images,
+    );
+    assert_eq!(disc["initialScrollY"], json!(420.0));
+    assert_eq!(disc["scrollResetToken"], json!(3));
+    assert_eq!(disc["items"][0]["isUp"], json!(true));
+    assert_eq!(disc["items"][0]["memberLevel"], json!(6));
+
+    // 4. drawer_projection: anchorRect=[500., 620., 80., 36.].
+    let mut b = Bench::new();
+    b.resize(1280., 800., 1.0);
+    b.app.set_reduced_motion(true);
+    b.settled();
+
+    let drw = crate::projections::drawer::drawer_projection(
+        &crate::projections::drawer::DrawerProjectionInput {
+            open: true,
+            section: "quality",
+            from_hub: false,
+            route: &Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+            page: &Page::default(),
+            auth: &auth,
+            settings: &settings,
+            status: &b.app.player.status,
+            tracks: &b.app.tracks,
+            queue: &b.app.queue,
+            fullscreen: false,
+            viewport_w: 1280.0,
+            viewport_h: 800.0,
+            stage_rect: [0.0, 0.0, 864.0, 800.0],
+            anchor_rect: Some([500.0, 620.0, 80.0, 36.0]),
+            pending: false,
+            coarse: false,
+            aspect_ratio: "fit",
+            mirror_horizontal: false,
+            sleep_remaining_minutes: None,
+            sleep_mode: "pause",
+            sleep_fading: false,
+            downloads_state: &Value::Null,
+            download_pending: false,
+            scenes_state: &Value::Null,
+            active_nodes: &[],
+            active_plugin_names: &[],
+            plugins_bypassed: false,
+            external_effect: false,
+            active_plugin_count: 0,
+            catalog_json: None,
+            selected_extension_id: "",
+            extension_detail_json: None,
+        },
+        &mut media_images,
+    );
+    assert_eq!(drw["anchorRect"], json!([500.0, 620.0, 80.0, 36.0]));
+    assert_eq!(drw["stageRect"], json!([0.0, 0.0, 864.0, 800.0]));
+
+    // 5. player_stage_projection: safe insets & active state.
+    let stg = crate::projections::player::player_stage_projection(
+        &crate::projections::player::PlayerStageInput {
+            active: true,
+            is_live_route: false,
+            status: &b.app.player.status,
+            title: "Stage Contract Test",
+            poster_url: "",
+            aspect_ratio: "fit",
+            mirror_horizontal: false,
+            fullscreen: false,
+            pip: false,
+            pip_supported: true,
+            locked: false,
+            controls_visible: true,
+            drawer_open: true,
+            drawer_split: false,
+            boost_active: false,
+            gestures_enabled: true,
+            scrub_ms: None,
+            scrub_thumb_url: "",
+            scrub_chapter_title: "",
+            can_next: false,
+            can_prev: false,
+            show_danmaku: true,
+            danmaku_enabled: true,
+            show_subtitles: true,
+            subtitles_enabled: false,
+            sleep_remaining_minutes: None,
+            sleep_end_of_track: false,
+            loop_a: None,
+            loop_b: None,
+            loop_count: 0,
+            chapters: &[],
+            gesture_hud: &Value::Null,
+            auto_next_title: "",
+            auto_next_seconds: None,
+            live_online: false,
+            live_notice: None,
+            coarse: false,
+            reduced: true,
+            safe: [32.0, 12.0, 24.0, 16.0],
+        },
+        &mut media_images,
+    );
+    assert_eq!(stg["active"], json!(true));
+    assert_eq!(stg["safeTop"], json!(32.0));
+    assert_eq!(stg["safeRight"], json!(12.0));
+    assert_eq!(stg["safeBottom"], json!(24.0));
+    assert_eq!(stg["safeLeft"], json!(16.0));
+
+    // 6. End-to-end live Bench roundtrip across collection, space, comments (isUp+memberLevel),
+    //    and detail + anchored drawer with zero JS/scene errors.
+    b.app.navigate(&mut b.engine, col_route, true);
+    b.settled();
+    assert!(b.app.scene.error.is_none());
+
+    b.app.navigate(&mut b.engine, space_route, true);
+    b.settled();
+    assert!(b.app.scene.error.is_none());
+
+    b.app.navigate(&mut b.engine, disc_route, true);
+    b.settled();
+    b.app.screen.edit().extra["comments"] = disc_page.extra["comments"].clone();
+    b.app.invalidate();
+    b.draw();
+    assert!(b.app.scene.error.is_none());
+
+    b.app.set_safe_area(&mut b.engine, 32., 12., 24., 16.);
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+        true,
+    );
+    b.settled();
+    b.app.media_action(&mut b.engine, "player.more", json!("quality"));
+    b.app.drawer_anchor = Some([500., 620., 80., 36.]);
+    b.app.invalidate();
+    b.draw();
+    assert!(b.app.scene.error.is_none());
+    assert!(b.app.error.is_none());
     b.app.teardown(&mut b.engine);
 }

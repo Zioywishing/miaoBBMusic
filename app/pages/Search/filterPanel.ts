@@ -127,7 +127,10 @@ export function SearchTabBar(scope: Scope, props: SearchTabBarProps): LimChild {
       justify: 'between',
       shrink: 0,
       style: fixed({
-        margin: { top: t.LengthPercentageAuto.length(8), bottom: t.LengthPercentageAuto.length(8) },
+        margin: {
+          top: t.LengthPercentageAuto.length(12),
+          bottom: t.LengthPercentageAuto.length(13),
+        },
       }),
       visual: fixed({ hit: HitMode.PassThroughSelf }),
     },

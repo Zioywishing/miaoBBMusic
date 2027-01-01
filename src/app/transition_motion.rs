@@ -867,7 +867,8 @@ mod tests {
             assert_eq!(m.kind, "fullscreen-in");
             assert_rect_near(m.rect, [0.0, y, 390.0, h], "fullscreen-in rect");
             assert_near(m.radius, radius, "fullscreen-in radius");
-            assert!(m.fullscreen_frame().is_some());
+            let frame = m.fullscreen_frame().expect("fullscreen-in frame");
+            assert_eq!(Some(frame.progress), m.fullscreen_progress);
         }
 
         let fs_out = TransitionPlayback {

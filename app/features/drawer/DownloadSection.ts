@@ -55,7 +55,7 @@ export interface DownloadSectionProps {
 type DownloadModeTab = 'video' | 'audio';
 
 const MODE_TABS: readonly TabItem<DownloadModeTab>[] = Object.freeze([
-  { id: 'video', label: '完整视频' },
+  { id: 'video', label: '视频' },
   { id: 'audio', label: '仅音频' },
 ]);
 
@@ -72,7 +72,7 @@ function statusBadgeLabel(rawStatus: string, fallbackDurationMs: number): string
     case 'active':
       return '进行中';
     case 'failed':
-      return '失败 · 可重试';
+      return '失败，可重试';
     default:
       return fallbackDurationMs > 0 ? formatDurationMs(fallbackDurationMs) : '';
   }
@@ -301,7 +301,7 @@ export function DownloadSection(scope: Scope, props: DownloadSectionProps): LimC
           qScope,
           { width: contentWidth, gap: 6, shrink: 0 },
           Text(qScope, {
-            text: fixed('下载清晰度'),
+            text: fixed('选择清晰度'),
             fontSize: fixed(TYPOGRAPHY.micro),
             fontWeight: fixed(600),
             color: () => color4f(palette().muted),
@@ -435,9 +435,7 @@ export function DownloadSection(scope: Scope, props: DownloadSectionProps): LimC
           Button(bodyScope, {
             variant: 'primary',
             label: () =>
-              dl().pending
-                ? '正在加入下载队列…'
-                : `开始批量下载 (${drawer.selectedPartIds().length})`,
+              dl().pending ? '正在加入队列…' : `开始缓存 (${drawer.selectedPartIds().length})`,
             disabled: () => dl().pending || drawer.selectedPartIds().length === 0,
             minHitHeight: HIT_TARGET_MIN,
             palette,
@@ -447,6 +445,17 @@ export function DownloadSection(scope: Scope, props: DownloadSectionProps): LimC
             onClick: () => {
               drawer.submitBatchDownload();
             },
+          }),
+          Show({
+            when: () => drawer.eligibleDownloadPartIds().length > DRAWER_BATCH_DOWNLOAD_LIMIT,
+            children: (noticeScope) =>
+              Text(noticeScope, {
+                text: fixed(`单批最多同时缓存 ${DRAWER_BATCH_DOWNLOAD_LIMIT} 集`),
+                fontSize: fixed(TYPOGRAPHY.micro),
+                align: fixed('center'),
+                color: () => color4f(palette().muted),
+                maxLines: fixed(1),
+              }),
           }),
         ),
     }),

@@ -45,10 +45,12 @@ import { createLiveStore } from '../../stores/live';
 import { createTsOverlayStore } from '../../stores/overlay';
 import { createPlayerControlsStore } from '../../stores/player/controls';
 import { LIGHT_PALETTE, edgeMargin } from '../../theme/tokens';
+import { computeLocalStageSafeArea } from '../../features/playback/stageSafeArea';
 import { LiveChatPanel, resolveSuperChatAccent } from './chatPanel';
-import { computeLiveGridMetrics } from './directoryView';
+import { LIVE_DIRECTORY_TABS, computeLiveGridMetrics } from './directoryView';
 import {
   computeLiveRoomCardHeight,
+  computeLiveRoomCoverWidth,
   formatLiveOnline,
   formatLiveOnlineCompact,
 } from './liveRoomCard';
@@ -531,7 +533,12 @@ describe('LiveStore', () => {
 });
 
 describe('Live directory & responsive geometry', () => {
-  test('formats Chinese online counts and computes grid/room responsive layouts', () => {
+  test('formats Chinese online counts and computes 0.4.0 grid/card/room responsive layouts', () => {
+    expect(LIVE_DIRECTORY_TABS).toEqual([
+      { id: 'followed', label: '关注主播' },
+      { id: 'popular', label: '热门直播' },
+    ]);
+
     expect(formatLiveOnlineCompact(520)).toBe('520');
     expect(formatLiveOnlineCompact(12500)).toBe('1.3万');
     expect(formatLiveOnline(12000)).toBe('1.2万人气');
@@ -539,30 +546,54 @@ describe('Live directory & responsive geometry', () => {
     expect(resolveSuperChatAccent({ color: '', price: 1200 })).toBe('#e53935');
     expect(resolveSuperChatAccent({ color: '#123456', price: 30 })).toBe('#123456');
 
+    // Mobile <= 600dp: 1-column compact horizontal left-cover / right-info cards
+    const narrow390 = computeLiveGridMetrics(390, 358);
+    expect(narrow390.mobile).toBe(true);
+    expect(narrow390.columns).toBe(1);
+    expect(narrow390.coverWidth).toBe(120);
+    expect(narrow390.rowHeight).toBe(80);
+    expect(computeLiveRoomCoverWidth(308, 340)).toBe(104);
+    expect(computeLiveGridMetrics(600, 568)).toMatchObject({
+      mobile: true,
+      columns: 1,
+      coverWidth: 120,
+      rowHeight: 80,
+    });
+
+    // Tablet/desktop > 600dp: 0.4.0 multi-column grid (min 248dp, gap 18dp)
+    expect(computeLiveGridMetrics(1138, 1006).columns).toBe(3);
     expect(computeLiveGridMetrics(1280, 1200).columns).toBe(4);
-    expect(computeLiveGridMetrics(600, 568).columns).toBe(2);
 
     expect(computeLiveRoomLayout(1000, 700, 24, false)).toMatchObject({
       mode: 'wide',
       chatWidth: 368,
       stageHeight: 676,
+      stageRect: { x: 0, y: 24, width: 631, height: 676 },
     });
     expect(computeLiveRoomLayout(1440, 900, 0, false)).toMatchObject({
       mode: 'wide',
       chatWidth: 416,
       stageHeight: 900,
+      stageRect: { x: 0, y: 0, width: 1023, height: 900 },
     });
-    expect(computeLiveRoomLayout(400, 800, 40, false).stageHeight).toBeCloseTo(225, 1);
+    expect(computeLiveRoomLayout(400, 800, 40, false)).toMatchObject({
+      mode: 'narrow',
+      safeTopFill: 40,
+      stageWidth: 400,
+      stageHeight: 225,
+      stageRect: { x: 0, y: 40, width: 400, height: 225 },
+    });
     expect(computeLiveRoomLayout(700, 500, 0, false).stageHeight).toBe(260);
     expect(computeLiveRoomLayout(1280, 720, 40, true)).toMatchObject({
       mode: 'fullscreen',
       stageWidth: 1280,
       stageHeight: 720,
+      stageRect: { x: 0, y: 0, width: 1280, height: 720 },
       chatWidth: 0,
     });
   });
 
-  test('renders directory tabs, area/sub-area chips, guest login gate, and RetryState', () => {
+  test('renders 0.4.0 directory tabs (关注主播 / 热门直播), no refresh button, area chips, guest login gate, and RetryState', () => {
     const h = setupHarness(1280, 800);
     activeHarness = h;
     const intents: UiIntent[] = [];
@@ -600,6 +631,14 @@ describe('Live directory & responsive geometry', () => {
     flushAll();
 
     expect(getPrimaryScrollId()).not.toBeNull();
+    // Exact 0.4.0 tab order & labels: 关注主播 first, 热门直播 second
+    const tabLabels = h
+      .findA11y((s) => s.role === A11yRole.Tab)
+      .map((node) => h.a11yNodes.get(node)?.label);
+    expect(tabLabels).toEqual(['关注主播', '热门直播']);
+    // No unauthorized standalone refresh button in directory header
+    expect(h.findA11y((s) => s.role === A11yRole.Button && s.label === '刷新').length).toBe(0);
+
     const subChips = h.findA11y((s) => s.role === A11yRole.Button && s.label === '英雄联盟');
     expect(subChips.length).toBe(1);
     h.clickNode(subChips[0]!);
@@ -610,7 +649,7 @@ describe('Live directory & responsive geometry', () => {
       areaId: '86',
     });
 
-    const followedTab = h.findA11y((s) => s.role === A11yRole.Tab && s.label === '我的关注');
+    const followedTab = h.findA11y((s) => s.role === A11yRole.Tab && s.label === '关注主播');
     expect(followedTab.length).toBe(1);
     h.clickNode(followedTab[0]!);
     expect(intents[intents.length - 1]).toEqual({
@@ -1017,5 +1056,260 @@ describe('Live room & real-time chat panel', () => {
     const compensatedY = g.__lim_scroll!.offset(sid)[1];
     expect(compensatedY).toBeLessThan(600);
     expect(compensatedY).toBeGreaterThan(200);
+  });
+
+  test('keeps unique stable PlayerStageView across fullscreen toggle & 750dp resize, projects safeInsets to localSafeArea, and forwards openDrawer anchor', () => {
+    const h = setupHarness(1280, 800);
+    activeHarness = h;
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((intent) => intents.push(intent));
+    const store = createLiveStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+    });
+    const controls = createPlayerControlsStore();
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+
+    let bindCount = 0;
+    let unbindCount = 0;
+    const stageState: { rect: number[] | null } = { rect: null };
+    const gAny = globalThis as unknown as { __lim_stage_surface?: unknown };
+    gAny.__lim_stage_surface = {
+      bindStage(_nodes: unknown, _slots: unknown, spec: { stageRect: number[] }) {
+        bindCount++;
+        stageState.rect = spec.stageRect;
+        return { id: bindCount };
+      },
+      updateStage(_id: number, spec: { stageRect: number[] }) {
+        stageState.rect = spec.stageRect;
+      },
+      unbindStage() {
+        unbindCount++;
+      },
+      bindTimeline() {
+        return { id: 1 };
+      },
+      updateTimeline() {},
+      unbindTimeline() {},
+    };
+
+    const makeLiveStage = (fullscreen: boolean, coarse: boolean) => ({
+      active: true,
+      live: true,
+      videoReady: true,
+      paused: false,
+      ended: false,
+      loading: false,
+      error: null,
+      audioOnly: false,
+      audioFocus: false,
+      fullscreen,
+      pip: false,
+      pipSupported: false,
+      locked: false,
+      controlsVisible: true,
+      drawerOpen: false,
+      drawerSplit: false,
+      boostActive: false,
+      gesturesEnabled: true,
+      title: '不插电现场 Live',
+      posterAsset: '',
+      aspectRatio: 'fit' as const,
+      mirrorHorizontal: false,
+      positionMs: 0,
+      durationMs: 0,
+      bufferedMs: 0,
+      scrubMs: null,
+      scrubThumbAsset: '',
+      scrubChapterTitle: '',
+      speed: 1,
+      volume: 1,
+      muted: false,
+      canNext: false,
+      canPrev: false,
+      showDanmaku: true,
+      danmakuEnabled: true,
+      showSubtitles: false,
+      subtitlesEnabled: false,
+      sleepLabel: '',
+      sleepEndOfTrack: false,
+      loopA: null,
+      loopB: null,
+      loopCount: 0,
+      chapters: [],
+      gestureHud: null,
+      autoNext: null,
+      liveOnline: true,
+      liveQuality: 10000,
+      liveQualityLabel: '原画',
+      liveQualities: [
+        { id: 10000, label: '原画' },
+        { id: 400, label: '蓝光' },
+      ],
+      liveLineIndex: 0,
+      liveLines: ['线路 1', '线路 2'],
+      liveNotice: null,
+      coarse,
+      reduced: true,
+      safeTop: 0,
+      safeRight: 0,
+      safeBottom: 0,
+      safeLeft: 0,
+    });
+
+    try {
+      const safeInsets = { top: 44, right: 12, bottom: 34, left: 16 };
+      const initialProj = makeProjection({
+        mode: 'room',
+        fullscreen: false,
+        coarse: true,
+        room: makeRoomDetail({ isLive: true }),
+        stage: makeLiveStage(false, true),
+      });
+      const baseAddr: LivePageAddress = {
+        ...makeAddress(initialProj, 1280, 800),
+        // Intentionally zero legacy top/bottom to prove unified safeInsets is authoritative
+        top: 0,
+        bottom: 0,
+        safeLeft: 0,
+        safeRight: 0,
+        safeInsets,
+        coarse: true,
+        chrome: { glassMode: 'blur', gpu: false },
+      };
+      const addr = signal<LivePageAddress>(baseAddr);
+      let mountedPage: ReturnType<typeof mountLivePage> | null = null;
+
+      activeApp = mountLimApp(
+        (scope) => {
+          mountedPage = mountLivePage(scope, {
+            address: addr,
+            dark: () => false,
+            reduced: () => true,
+            interactions: h.interactions,
+            stores: { live: store, playerControls: controls, overlay },
+          });
+          return mountedPage.node;
+        },
+        { viewport: 1, root: h.root },
+      );
+      flushAll();
+
+      // Mounted ONCE in wide mode; height excludes safeInsets.top (800 - 44 = 756)
+      expect(bindCount).toBe(1);
+      expect(unbindCount).toBe(0);
+      expect(stageState.rect).toEqual([0, 0, 863, 756]);
+
+      // Verify localSafeArea math for wide, narrow, and fullscreen
+      const wideLayout = computeLiveRoomLayout(1280, 800, safeInsets.top, false);
+      expect(computeLocalStageSafeArea(wideLayout.stageRect, 1280, 800, safeInsets)).toEqual({
+        top: 0,
+        left: 16,
+        bottom: 34,
+        right: 0,
+      });
+      const narrowLayout = computeLiveRoomLayout(390, 844, safeInsets.top, false);
+      expect(computeLocalStageSafeArea(narrowLayout.stageRect, 390, 844, safeInsets)).toEqual({
+        top: 0,
+        left: 16,
+        bottom: 0,
+        right: 12,
+      });
+      const fullLayout = computeLiveRoomLayout(1280, 800, safeInsets.top, true);
+      expect(computeLocalStageSafeArea(fullLayout.stageRect, 1280, 800, safeInsets)).toEqual({
+        top: 44,
+        left: 16,
+        bottom: 34,
+        right: 12,
+      });
+
+      // Toggle fullscreen -> true: PlayerStageView MUST NOT destroy/recreate!
+      const fullProj = makeProjection({
+        mode: 'room',
+        fullscreen: true,
+        coarse: true,
+        room: makeRoomDetail({ isLive: true }),
+        stage: makeLiveStage(true, true),
+      });
+      const fullAddr: LivePageAddress = {
+        ...baseAddr,
+        fullscreen: true,
+        snapshot: { ...baseAddr.snapshot!, liveData: fullProj },
+      };
+      addr(fullAddr);
+      mountedPage!.sync(fullAddr);
+      flushAll();
+      expect(bindCount).toBe(1);
+      expect(unbindCount).toBe(0);
+      expect(stageState.rect).toEqual([0, 0, 1280, 800]);
+
+      // Resize across 750dp into narrow non-fullscreen (390x844): STILL unique stable stage!
+      const narrowProj = makeProjection({
+        mode: 'room',
+        fullscreen: false,
+        coarse: true,
+        room: makeRoomDetail({ isLive: true }),
+        stage: makeLiveStage(false, true),
+      });
+      const narrowAddr: LivePageAddress = {
+        ...baseAddr,
+        w: 390,
+        h: 844,
+        viewportHeight: 844,
+        fullscreen: false,
+        snapshot: { ...baseAddr.snapshot!, liveData: narrowProj, frame: makeFrame(390, 844) },
+      };
+      addr(narrowAddr);
+      mountedPage!.sync(narrowAddr);
+      flushAll();
+      expect(bindCount).toBe(1);
+      expect(unbindCount).toBe(0);
+      expect(stageState.rect?.[2]).toBe(390);
+
+      // Click live quality & line buttons on coarse narrow stage -> openDrawer MUST forward measured anchor tuple!
+      const qualityBtns = h.findA11y(
+        (s) => s.role === A11yRole.Button && s.label === '切换直播画质',
+      );
+      expect(qualityBtns.length).toBe(1);
+      h.clickNode(qualityBtns[0]!);
+      const qualityIntent = intents.find(
+        (i) => i.kind === 'playerAction' && i.op === 'openDrawer' && i.section === 'quality',
+      );
+      expect(qualityIntent).toBeDefined();
+      expect(
+        qualityIntent &&
+          qualityIntent.kind === 'playerAction' &&
+          qualityIntent.op === 'openDrawer' &&
+          Array.isArray(qualityIntent.anchor) &&
+          qualityIntent.anchor.length === 4,
+      ).toBe(true);
+
+      const lineBtns = h.findA11y((s) => s.role === A11yRole.Button && s.label === '切换直播线路');
+      expect(lineBtns.length).toBe(1);
+      h.clickNode(lineBtns[0]!);
+      const lineIntent = intents.find(
+        (i) => i.kind === 'playerAction' && i.op === 'openDrawer' && i.section === 'line',
+      );
+      expect(lineIntent).toBeDefined();
+      expect(
+        lineIntent &&
+          lineIntent.kind === 'playerAction' &&
+          lineIntent.op === 'openDrawer' &&
+          Array.isArray(lineIntent.anchor) &&
+          lineIntent.anchor.length === 4,
+      ).toBe(true);
+
+      // Unmount releases the single bound stage cleanly
+      activeApp.unmount();
+      activeApp = null;
+      flushAll();
+      flushDeferredDisposals();
+      expect(bindCount).toBe(1);
+      expect(unbindCount).toBe(1);
+    } finally {
+      gAny.__lim_stage_surface = undefined;
+    }
   });
 });

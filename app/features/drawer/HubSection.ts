@@ -61,13 +61,30 @@ function resolveAudioSummary(p: PlayerDrawerProjection): string {
   return audioLabel(p.audioQuality);
 }
 
-function resolveQueueSummary(p: PlayerDrawerProjection): string {
+function resolveQueueEntry(p: PlayerDrawerProjection): readonly [string, string] {
   const q = p.queue;
-  if (q.enabled && q.items.length > 0) return `${q.items.length} 首`;
-  if (q.episodes.length > 0) return `合集 · ${q.episodes.length} 集`;
-  if (q.chapters.length > 0) return `章节 · ${q.chapters.length} 章`;
-  if (q.parts.length > 1) return `${q.parts.length} P`;
-  return q.playMode === 'single' ? '单曲循环' : q.autoNext ? '自动连播' : '顺序播放';
+  const episodes = q.episodes.length;
+  const chapters = q.chapters.length;
+  const parts = q.parts.length;
+  if (!q.enabled) {
+    if (episodes > 0) return ['合集', `${episodes} 集`];
+    if (chapters > 0) return ['章节', `${chapters} 章`];
+    if (parts > 1) return ['分 P', `${parts} P`];
+    return [
+      '播放模式',
+      q.playMode === 'single' ? '单曲循环' : q.autoNext ? '自动连播' : '顺序播放',
+    ];
+  }
+  const label = episodes > 0 ? '合集与队列' : chapters > 0 ? '章节与队列' : '播放队列与分 P';
+  const summary =
+    q.items.length > 0
+      ? `${q.items.length} 首`
+      : episodes > 0
+        ? `合集 · ${episodes} 集`
+        : chapters > 0
+          ? `章节 · ${chapters} 章`
+          : `${parts} P`;
+  return [label, summary];
 }
 
 function resolveSubtitleSummary(p: PlayerDrawerProjection): string {
@@ -88,7 +105,7 @@ function resolveLoopSummary(p: PlayerDrawerProjection): string {
 
 interface HubLinkRowProps {
   readonly icon: IconName;
-  readonly label: string;
+  readonly label: string | Accessor<string>;
   readonly summary: Accessor<string>;
   readonly disabled?: Accessor<boolean> | undefined;
   readonly palette: Accessor<ThemePalette>;
@@ -98,6 +115,7 @@ interface HubLinkRowProps {
 
 function HubLinkRow(scope: Scope, props: HubLinkRowProps): LimChild {
   const t = taffy();
+  const labelText = typeof props.label === 'function' ? props.label : () => props.label as string;
   const isDisabled = computed(() => props.disabled?.() ?? false);
   const interactive = useInteractive(scope, props.interactions, {
     onClick: () => {
@@ -108,7 +126,7 @@ function HubLinkRow(scope: Scope, props: HubLinkRowProps): LimChild {
     pressInScroll: true,
     a11y: () => ({
       role: A11yRole.Button,
-      label: `${props.label} ${props.summary()}`.trim(),
+      label: `${labelText()} ${props.summary()}`.trim(),
       disabled: isDisabled(),
     }),
   });
@@ -150,7 +168,7 @@ function HubLinkRow(scope: Scope, props: HubLinkRowProps): LimChild {
       color: () => color4f(props.palette().secondary),
     }),
     Text(scope, {
-      text: fixed(props.label),
+      text: labelText,
       fontSize: fixed(TYPOGRAPHY.caption),
       fontWeight: fixed(500),
       color: () => color4f(props.palette().ink),
@@ -217,7 +235,7 @@ export function HubSection(scope: Scope, props: HubSectionProps): LimChild {
         scope,
         HubLinkRow(scope, {
           icon: 'film',
-          label: '清晰度',
+          label: '画质',
           summary: () => resolveQualitySummary(projection()),
           disabled: () => projection().pending || projection().videoQualities.length === 0,
           palette,
@@ -233,7 +251,7 @@ export function HubSection(scope: Scope, props: HubSectionProps): LimChild {
               Divider(s, { palette, inset: fixed(14) }),
               HubLinkRow(s, {
                 icon: 'live',
-                label: '直播线路',
+                label: '线路',
                 summary: () => {
                   const p = projection();
                   return p.liveLines[p.liveLineIndex] ?? `线路 ${p.liveLineIndex + 1}`;
@@ -333,7 +351,7 @@ export function HubSection(scope: Scope, props: HubSectionProps): LimChild {
               Divider(s, { palette, inset: fixed(14) }),
               HubLinkRow(s, {
                 icon: 'comment',
-                label: '弹幕设置',
+                label: '弹幕设置与发送',
                 summary: () => {
                   const tInfo = projection().tracks;
                   return tInfo.danmakuEnabled ? `已开 · ${tInfo.danmakuCount}` : '已关';
@@ -353,8 +371,8 @@ export function HubSection(scope: Scope, props: HubSectionProps): LimChild {
               Divider(s, { palette, inset: fixed(14) }),
               HubLinkRow(s, {
                 icon: 'queue',
-                label: '播放队列',
-                summary: () => resolveQueueSummary(projection()),
+                label: () => resolveQueueEntry(projection())[0],
+                summary: () => resolveQueueEntry(projection())[1],
                 palette,
                 interactions,
                 onClick: () => drawer.selectSection('queue'),
@@ -373,7 +391,7 @@ export function HubSection(scope: Scope, props: HubSectionProps): LimChild {
         Divider(scope, { palette, inset: fixed(14) }),
         HubLinkRow(scope, {
           icon: 'flip-horizontal',
-          label: '画面显示',
+          label: '画面设置',
           summary: () => {
             const p = projection();
             const base = ASPECT_LABELS[p.aspectRatio] ?? '适应';
@@ -392,8 +410,8 @@ export function HubSection(scope: Scope, props: HubSectionProps): LimChild {
               Divider(s, { palette, inset: fixed(14) }),
               HubLinkRow(s, {
                 icon: 'downloads',
-                label: '离线下载',
-                summary: () => (projection().download.pending ? '加入队列中' : '视频 / 音频'),
+                label: '缓存到本地',
+                summary: () => (projection().download.pending ? '添加中' : '视频 / 音频'),
                 disabled: () => projection().download.pending,
                 palette,
                 interactions,
@@ -470,7 +488,7 @@ export function HubSection(scope: Scope, props: HubSectionProps): LimChild {
               Divider(s, { palette, inset: fixed(14) }),
               HubLinkRow(s, {
                 icon: 'captions',
-                label: '字幕歌词',
+                label: '字幕',
                 summary: () => resolveSubtitleSummary(projection()),
                 palette,
                 interactions,
@@ -487,7 +505,7 @@ export function HubSection(scope: Scope, props: HubSectionProps): LimChild {
               Divider(s, { palette, inset: fixed(14) }),
               HubLinkRow(s, {
                 icon: 'repeat',
-                label: 'AB 循环与书签',
+                label: '区间循环与书签',
                 summary: () => resolveLoopSummary(projection()),
                 palette,
                 interactions,
@@ -518,16 +536,16 @@ export function HubSection(scope: Scope, props: HubSectionProps): LimChild {
     Column(
       scope,
       { width: contentWidth, gap: 6, shrink: 0 },
-      GroupLabel(scope, '音频插件与场景', palette),
+      GroupLabel(scope, '插件', palette),
       sectionCard(
         scope,
         HubLinkRow(scope, {
           icon: 'plugins',
-          label: '音频插件与场景',
+          label: '管理插件',
           summary: () => {
             const pl = projection().plugins;
             const total = pl.activeCount + (pl.externalEffect ? 1 : 0);
-            if (pl.bypassed) return '已旁路直通';
+            if (pl.bypassed) return '已全部直通';
             return total > 0 ? `已启用 ${total} 项` : '未启用';
           },
           palette,

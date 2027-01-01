@@ -52,7 +52,7 @@ export {
 };
 
 export const DOWNLOADS_MAX_WIDTH = 768;
-export const DOWNLOADS_EMPTY_CARD_HEIGHT = 236;
+export const DOWNLOADS_EMPTY_CARD_HEIGHT = 280;
 
 const EMPTY_LIST: readonly DownloadItemView[] = Object.freeze([]);
 
@@ -167,7 +167,6 @@ export function DownloadsView(scope: Scope, props: DownloadsViewProps): LimChild
       {
         palette,
         width: contentWidth,
-        height: fixed(DOWNLOADS_EMPTY_CARD_HEIGHT),
         radius: DOWNLOADS_CARD_RADIUS,
         outlined: true,
         style: fixed({
@@ -177,6 +176,9 @@ export function DownloadsView(scope: Scope, props: DownloadsViewProps): LimChild
       },
       EmptyState(footerScope, {
         icon: fixed('downloads'),
+        iconTone: 'subtle',
+        compact: true,
+        minHeight: () => Math.max(280, Math.round(props.viewportHeight() * 0.45)),
         title: props.store.emptyTitle,
         description: props.store.emptyHint,
         palette,

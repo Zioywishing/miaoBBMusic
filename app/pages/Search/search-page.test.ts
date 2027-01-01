@@ -50,6 +50,11 @@ import type {
   SearchUserItemProjection,
 } from '../../contracts/search';
 import type { LimLiquidGlassGlobal } from '../../native/glass';
+import type {
+  LimGlassMotionGlobal,
+  SearchGlassFlightSlots,
+  SearchGlassFlightSpec,
+} from '../../native/glassMotion';
 import { observedLayoutCount } from '../../native/layoutMeasure';
 import type { LimMediaImageGlobal } from '../../native/mediaImage';
 import {
@@ -78,6 +83,9 @@ import {
   type UiIntent,
   type UiIntentEmitResult,
 } from '../../native/uiIntents';
+import { NavigationBar } from '../../layouts/NavigationBar';
+import { SearchTransitionOverlay } from '../../layouts/SearchTransitionOverlay';
+import { createChromeStore } from '../../stores/chrome';
 import {
   DEFAULT_SEARCH_PROJECTION,
   DEFAULT_SEARCH_TABS,
@@ -119,6 +127,7 @@ interface TestGlobals {
   __lim_motion?: LimMotionGlobal | undefined;
   __lim_media_image?: LimMediaImageGlobal | undefined;
   __lim_liquid_glass?: LimLiquidGlassGlobal | undefined;
+  __lim_glass_motion?: LimGlassMotionGlobal | undefined;
   __lim_text_input?: LimTextInputGlobal | undefined;
 }
 
@@ -677,6 +686,7 @@ function setupHarness(width = 390, height = 844): TestHarness {
     interactions.clearAll();
     resetA11yRegistry();
     g.__lim_text_input = undefined;
+    g.__lim_glass_motion = undefined;
     g.__lim_liquid_glass = undefined;
     g.__lim_media_image = undefined;
     g.__lim_motion = undefined;
@@ -2757,6 +2767,393 @@ describe('Search IME, primary scroll, right-click isolation & RetryState', () =>
     expect(storeIntents).toEqual([]);
     guardedStore.retry('append');
     expect(storeIntents).toEqual([{ kind: 'retry', phase: 'append' }]);
+
+    activeApp.unmount();
+    activeApp = null;
+    h.assertZeroLeaks();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 7. Bidirectional Search Glass Flight, Zero +8dp Shift & Returning Overlay
+// ---------------------------------------------------------------------------
+
+describe('Search bidirectional glass flight, zero +8dp shift & returning overlay', () => {
+  test('SearchView binds active SearchGlassFlight with zero +8dp shift, reactive destRect/glassSlots updates, and unified chrome/dpr resolution', () => {
+    const h = setupHarness(1024, 768);
+    activeHarness = h;
+
+    interface RecordedFlight {
+      readonly id: number;
+      readonly slots: SearchGlassFlightSlots;
+      spec: SearchGlassFlightSpec;
+      glassSlots: SearchGlassFlightSlots['glassSlots'];
+      updates: number;
+    }
+
+    const activeFlights = new Map<number, RecordedFlight>();
+    let nextFlightId = 1;
+    let bindCalls = 0;
+    let unbindCalls = 0;
+
+    g.__lim_glass_motion = {
+      bindLens: () => ({ id: 999 }),
+      updateLens: () => true,
+      unbindLens: () => true,
+      bindSearchFlight(slots, spec) {
+        bindCalls += 1;
+        const id = nextFlightId++;
+        activeFlights.set(id, {
+          id,
+          slots,
+          spec,
+          glassSlots: slots.glassSlots ?? null,
+          updates: 0,
+        });
+        return { id };
+      },
+      updateSearchFlight(id, spec, glassSlots) {
+        const rec = activeFlights.get(id);
+        if (!rec) return false;
+        rec.spec = spec;
+        if (glassSlots !== undefined) {
+          rec.glassSlots = glassSlots;
+        }
+        rec.updates += 1;
+        return true;
+      },
+      unbindSearchFlight(id) {
+        unbindCalls += 1;
+        return activeFlights.delete(id);
+      },
+    };
+
+    const store = createSearchStore(
+      makeProjection({
+        query: '',
+        draft: '',
+        showDiscovery: true,
+        history: ['进击的巨人'],
+      }),
+      (intent) => h.intents.push(intent),
+    );
+
+    const frame = makeFrame(1024, 768, 24);
+    const makeAddr = (overrides: Partial<SearchPageAddress> = {}): SearchPageAddress => ({
+      route: 'search',
+      w: 1024,
+      h: 768,
+      viewportHeight: 768,
+      dpr: 2,
+      top: 24,
+      bottom: 24,
+      mini: 0,
+      safeLeft: 0,
+      safeRight: 0,
+      safeInsets: { top: 24, right: 0, bottom: 0, left: 0 },
+      chrome: { glassMode: 'liquid', gpu: true },
+      params: {},
+      settings: null,
+      systemDark: false,
+      fullscreen: false,
+      reduced: false,
+      loading: false,
+      coarse: false,
+      failed: false,
+      generation: 'g1',
+      snapshot: {
+        frame,
+        searchData: makeProjection({
+          query: '',
+          draft: '',
+          showDiscovery: true,
+          history: ['进击的巨人'],
+        }),
+        empty: false,
+        hasGrid: false,
+        next: false,
+        pending: false,
+        authenticated: true,
+        userId: '1',
+      },
+      ...overrides,
+    });
+
+    const addressSig = signal<SearchPageAddress>(makeAddr());
+    const dark = signal(false);
+    const reduced = signal(false);
+    let mountedSync: ((addr: SearchPageAddress) => void) | null = null;
+
+    activeApp = mountLimApp(
+      (scope) => {
+        const mounted = mountSearchPage(scope, {
+          address: addressSig,
+          dark,
+          reduced,
+          interactions: h.interactions,
+          stores: { search: store },
+        });
+        mountedSync = mounted.sync;
+        return mounted.node;
+      },
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    // Active flight bound once with role='active' and real liquid glassSlots.
+    expect(bindCalls).toBe(1);
+    expect(activeFlights.size).toBe(1);
+    const flight = activeFlights.get(1)!;
+    expect(flight.spec.role).toBe('active');
+    expect(flight.spec.dpr).toBe(2);
+    expect(flight.spec.light).toBe(true);
+    expect(flight.spec.performance).toBe(false);
+    expect(flight.spec.spaceScale).toBe(2);
+    expect(flight.glassSlots).not.toBeNull();
+
+    // Verify destRect matches Rust `search_bar_rect` in idle mode.
+    const expectedBarW = Math.min(frame.width, SEARCH_BAR_MAX_WIDTH);
+    const expectedFieldX = frame.x + (frame.width - expectedBarW) * 0.5;
+    const expectedIdleY = frame.y + computeSearchIdlePadding(768, frame.y);
+    const expectedIdlePillW = expectedBarW - SEARCH_BAR_IDLE_HEIGHT - 12;
+    expect(flight.spec.destRect[0]).toBeCloseTo(expectedFieldX, 2);
+    expect(flight.spec.destRect[1]).toBeCloseTo(expectedIdleY, 2);
+    expect(flight.spec.destRect[2]).toBeCloseTo(expectedIdlePillW, 2);
+    expect(flight.spec.destRect[3]).toBe(SEARCH_BAR_IDLE_HEIGHT);
+
+    // Zero +8dp entrance shift: zero entrance elastic/spring events on mount, body starts at identity + alpha=1.
+    expect(h.elasticEvents.length).toBe(0);
+    expect(h.springEvents.length).toBe(0);
+    expect(h.mock.core.engine.getSlot(flight.slots.searchBodyShift)).toEqual([
+      1, 0, 0, 0, 1, 0, 0, 0, 1,
+    ]);
+    expect(h.mock.core.engine.getSlot(flight.slots.searchBodyAlpha)).toBe(1);
+
+    // Transition to results mode + dark + liquidPerformance -> updates destRect, light, performance, spaceScale.
+    const resultsAddr = makeAddr({
+      generation: 'g2',
+      dpr: 1.5,
+      chrome: { glassMode: 'liquidPerformance', gpu: true },
+      snapshot: {
+        frame,
+        searchData: makeProjection({
+          query: '测试',
+          draft: '测试',
+          activeTab: 'video',
+          videos: makeVideos(2),
+          total: 2,
+        }),
+        empty: false,
+        hasGrid: true,
+        next: false,
+        pending: false,
+        authenticated: true,
+        userId: '1',
+      },
+    });
+    dark(true);
+    addressSig(resultsAddr);
+    mountedSync!(resultsAddr);
+    flushAll();
+
+    expect(flight.spec.role).toBe('active');
+    expect(flight.spec.light).toBe(false);
+    expect(flight.spec.performance).toBe(true);
+    expect(flight.spec.dpr).toBe(1.5);
+    expect(flight.spec.spaceScale).toBe(1); // performance mode uses logical 1x GlassSpace
+    expect(flight.spec.destRect[0]).toBeCloseTo(expectedFieldX + 44, 2);
+    expect(flight.spec.destRect[1]).toBeCloseTo(frame.y, 2);
+    expect(flight.spec.destRect[2]).toBeCloseTo(expectedBarW - 44, 2);
+    expect(flight.spec.destRect[3]).toBe(SEARCH_BAR_RESULTS_HEIGHT);
+
+    // Still zero +8dp entrance shift after idle -> results switch: body remains at identity + alpha=1.
+    expect(h.elasticEvents.filter((e) => Math.abs(e.ty) >= 7.5)).toEqual([]);
+    expect(h.mock.core.engine.getSlot(flight.slots.searchBodyShift)).toEqual([
+      1, 0, 0, 0, 1, 0, 0, 0, 1,
+    ]);
+    expect(h.mock.core.engine.getSlot(flight.slots.searchBodyAlpha)).toBe(1);
+
+    // Unmount cleanly unbinds SearchGlassFlight and leaves zero leaks.
+    activeApp.unmount();
+    activeApp = null;
+    expect(unbindCalls).toBe(1);
+    expect(activeFlights.size).toBe(0);
+    h.assertZeroLeaks();
+  });
+
+  test('SearchTransitionOverlay mounts real liquid glass returning flight with navSearchHide handoff and zero leaks', () => {
+    const h = setupHarness(390, 844);
+    activeHarness = h;
+
+    interface RecordedFlight {
+      readonly id: number;
+      readonly slots: SearchGlassFlightSlots;
+      spec: SearchGlassFlightSpec;
+      glassSlots: SearchGlassFlightSlots['glassSlots'];
+    }
+
+    const activeFlights = new Map<number, RecordedFlight>();
+    let nextFlightId = 1;
+    let bindCalls = 0;
+    let unbindCalls = 0;
+
+    g.__lim_glass_motion = {
+      bindLens: () => ({ id: 999 }),
+      updateLens: () => true,
+      unbindLens: () => true,
+      bindSearchFlight(slots, spec) {
+        bindCalls += 1;
+        const id = nextFlightId++;
+        activeFlights.set(id, {
+          id,
+          slots,
+          spec,
+          glassSlots: slots.glassSlots ?? null,
+        });
+        return { id };
+      },
+      updateSearchFlight(id, spec, glassSlots) {
+        const rec = activeFlights.get(id);
+        if (!rec) return false;
+        rec.spec = spec;
+        if (glassSlots !== undefined) rec.glassSlots = glassSlots;
+        return true;
+      },
+      unbindSearchFlight(id) {
+        unbindCalls += 1;
+        return activeFlights.delete(id);
+      },
+    };
+
+    const chromeStore = createChromeStore({
+      width: 390,
+      height: 844,
+      dpr: 2,
+      safeTop: 44,
+      safeRight: 0,
+      safeBottom: 16,
+      safeLeft: 0,
+      dark: false,
+      reduced: false,
+      gpu: true,
+      glassMode: 'liquid',
+      route: 'home',
+      fromRoute: null,
+      fullscreen: false,
+      unread: 0,
+      pageScrollable: true,
+      mini: null,
+      returningSearch: {
+        active: false,
+        rect: [314, 748, 60, 60],
+        leavingRect: null,
+        light: false,
+        query: '',
+      },
+      nowMs: 0,
+    });
+
+    let navHandle!: ReturnType<typeof NavigationBar>;
+    let overlayHandle!: ReturnType<typeof SearchTransitionOverlay>;
+
+    activeApp = mountLimApp(
+      (scope) => {
+        navHandle = NavigationBar(scope, {
+          store: chromeStore,
+          interactions: h.interactions,
+        });
+        overlayHandle = SearchTransitionOverlay(scope, {
+          store: chromeStore,
+          navSearchHideSlot: navHandle.searchShiftSlot,
+          interactions: h.interactions,
+        });
+        return [navHandle.node, overlayHandle.node];
+      },
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    // Inactive initially -> zero returning flight bindings.
+    expect(overlayHandle.active()).toBe(false);
+    expect(bindCalls).toBe(0);
+
+    // Activate returningSearch from idle search -> mounts real liquid glass returning overlay.
+    chromeStore.sync({
+      width: 390,
+      height: 844,
+      dpr: 2,
+      safeTop: 44,
+      safeRight: 0,
+      safeBottom: 16,
+      safeLeft: 0,
+      dark: false,
+      reduced: false,
+      gpu: true,
+      glassMode: 'liquid',
+      route: 'home',
+      fromRoute: 'search',
+      fullscreen: false,
+      unread: 0,
+      pageScrollable: true,
+      mini: null,
+      returningSearch: {
+        active: true,
+        rect: [314, 748, 60, 60],
+        leavingRect: [16, 200, 294, 52],
+        light: false,
+        query: '离开关键词',
+      },
+      nowMs: 16,
+    });
+    flushAll();
+
+    expect(overlayHandle.active()).toBe(true);
+    expect(bindCalls).toBe(1);
+    const returningFlight = activeFlights.get(1)!;
+    expect(returningFlight.spec.role).toBe('returning');
+    expect(returningFlight.spec.destRect).toEqual([314, 748, 60, 60]);
+    expect(returningFlight.spec.light).toBe(false);
+    expect(returningFlight.spec.dpr).toBe(2);
+    expect(returningFlight.spec.spaceScale).toBe(2);
+    expect(returningFlight.slots.navSearchHide).toBe(navHandle.searchShiftSlot);
+    expect(returningFlight.slots.overlayHide).toBeDefined();
+    expect(returningFlight.glassSlots).not.toBeNull();
+    expect(h.collectTexts()).toContain('离开关键词');
+
+    // End returningSearch -> overlay unmounts and unbinds cleanly while NavigationBar stays mounted.
+    chromeStore.sync({
+      width: 390,
+      height: 844,
+      dpr: 2,
+      safeTop: 44,
+      safeRight: 0,
+      safeBottom: 16,
+      safeLeft: 0,
+      dark: false,
+      reduced: false,
+      gpu: true,
+      glassMode: 'liquid',
+      route: 'home',
+      fromRoute: null,
+      fullscreen: false,
+      unread: 0,
+      pageScrollable: true,
+      mini: null,
+      returningSearch: {
+        active: false,
+        rect: [314, 748, 60, 60],
+        leavingRect: null,
+        light: false,
+        query: '',
+      },
+      nowMs: 320,
+    });
+    flushAll();
+
+    expect(overlayHandle.active()).toBe(false);
+    expect(unbindCalls).toBe(1);
+    expect(activeFlights.size).toBe(0);
+    expect(h.collectTexts()).not.toContain('离开关键词');
 
     activeApp.unmount();
     activeApp = null;

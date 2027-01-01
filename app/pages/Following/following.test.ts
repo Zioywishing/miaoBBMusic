@@ -562,17 +562,29 @@ describe('FollowingView & mountFollowingPage', () => {
     h.clickNode(liveCreatorNodes[0]!);
     expect(intents).toEqual([{ kind: 'followingAction', op: 'openAuthor', mid: '10001' }]);
 
-    // Clicking "全部关注" opens standalone relations page (openRelations per UI spec).
+    // Clicking "全部" opens standalone relations page (openRelations per UI spec).
     const allCreatorNodes = h.findA11yNodes(
-      (s) => s.role === A11yRole.Button && (s.label === '全部' || s.label === '全部关注'),
+      (s) => s.role === A11yRole.Button && s.label === '全部',
     );
     expect(allCreatorNodes.length).toBe(1);
     intents.length = 0;
     h.clickNode(allCreatorNodes[0]!);
     expect(intents).toEqual([{ kind: 'followingAction', op: 'openRelations' }]);
 
-    // Clicking tab '综合动态' emits selectFeedType('all').
-    const allTabNodes = h.findA11yNodes((s) => s.role === A11yRole.Tab && s.label === '综合动态');
+    // Verify restored 0.4.0 tab labels ('视频' / '全部动态' / '图文') and compact layout.
+    const tabLabels = h
+      .findA11yNodes((s) => s.role === A11yRole.Tab)
+      .map((node) => h.a11yNodes.get(node)?.label);
+    expect(tabLabels).toEqual(['视频', '全部动态', '图文']);
+    const tabListNodes = h.findA11yNodes((s) => s.role === A11yRole.TabList);
+    expect(tabListNodes.length).toBe(1);
+    expect(h.mock.getNodeStyle(tabListNodes[0]!)?.size?.width).not.toEqual({
+      tag: 'length',
+      value: 300,
+    });
+
+    // Clicking tab '全部动态' emits selectFeedType('all').
+    const allTabNodes = h.findA11yNodes((s) => s.role === A11yRole.Tab && s.label === '全部动态');
     expect(allTabNodes.length).toBe(1);
     intents.length = 0;
     h.clickNode(allTabNodes[0]!);
@@ -760,9 +772,7 @@ describe('FollowingView & mountFollowingPage', () => {
     flushAll();
 
     // Clicking "全部" must open standalone followings/followers page (NOT selectCreator).
-    const allBtn = h.findA11yNodes(
-      (s) => s.role === A11yRole.Button && (s.label === '全部' || s.label === '全部关注'),
-    );
+    const allBtn = h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '全部');
     expect(allBtn.length).toBe(1);
     intents.length = 0;
     h.clickNode(allBtn[0]!);
@@ -770,13 +780,58 @@ describe('FollowingView & mountFollowingPage', () => {
       { kind: 'followingAction', op: 'openRelations' } as unknown as UiIntent,
     ]);
 
+    // Verify 0.4.0 "全部" circle visual: soft bg + 4 solid RRect grid squares, no Icon child.
+    const allChildren = h.mock.core.engine.children(allBtn[0]!);
+    expect(allChildren.length).toBe(2);
+    const allCircleVisual = h.mock.getNodeVisual(allChildren[0]!);
+    expect(allCircleVisual?.underlay?.length).toBe(5);
+    expect(h.mock.core.engine.children(allChildren[0]!).length).toBe(0);
+
     // Clicking a live UP avatar must navigate to creator space (openAuthor, NOT selectCreator).
     const liveCreatorBtn = h.findA11yNodes(
       (s) => s.role === A11yRole.Button && (s.label ?? '').includes('直播主播'),
     );
     expect(liveCreatorBtn.length).toBe(1);
+    // Verify crisp explicit RRect circular live dot (10x10 r=5 outer, 6x6 r=3 inner).
+    const liveChildren = h.mock.core.engine.children(liveCreatorBtn[0]!);
+    const ringChildren = h.mock.core.engine.children(liveChildren[0]!);
+    const liveDotNode = ringChildren[ringChildren.length - 1]!;
+    const liveDotVisual = h.mock.getNodeVisual(liveDotNode);
+    expect(liveDotVisual?.shape).toEqual({
+      kind: 'RRect',
+      rect: { x: 0, y: 0, width: 10, height: 10 },
+      radius: 5,
+    });
+    expect(liveDotVisual?.underlay?.[1]).toMatchObject({
+      op: 'shape',
+      geometry: {
+        kind: 'RRect',
+        rect: { x: 2, y: 2, width: 6, height: 6 },
+        radius: 3,
+      },
+    });
     intents.length = 0;
     h.clickNode(liveCreatorBtn[0]!);
     expect(intents).toEqual([{ kind: 'followingAction', op: 'openAuthor', mid: '10001' }]);
+
+    // Verify narrow video dynamic height estimator accounts for vertical 16:9 cover.
+    const videoPost = makeDynamic({
+      attachments: [
+        {
+          kind: 'video',
+          videoId: 'BV1EST000001',
+          aid: 1,
+          title: '竖排封面估高测试',
+          coverAsset: 'm:cover-est',
+          durationMs: 180_000,
+          playCount: 1000,
+          authorName: '音乐台',
+          authorId: '10001',
+        },
+      ],
+    });
+    expect(estimateDynamicCardHeight(videoPost, true)).toBeGreaterThan(
+      estimateDynamicCardHeight(videoPost, false),
+    );
   });
 });

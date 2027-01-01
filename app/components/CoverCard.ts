@@ -9,6 +9,7 @@ import {
 } from '@lim/signals-runtime';
 import { HitMode, taffy, type DrawOp, type TaffyStyle, type VisualSpec } from '@lim/ui-core';
 import { A11yRole, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
+import type { MediaCoverDecorSpec } from '../native/mediaImage';
 import { createTactileScale } from '../native/motion';
 import { SCALE } from '../theme/motion';
 import { RADIUS, TYPOGRAPHY, color4f, type ThemePalette } from '../theme/tokens';
@@ -22,6 +23,9 @@ export interface CoverCardProps {
   readonly radius?: number | undefined;
   readonly coverAsset: Accessor<string>;
   readonly title: Accessor<string>;
+  readonly mediaKey?: Accessor<string | undefined> | undefined;
+  readonly mediaTitle?: Accessor<string | undefined> | undefined;
+  readonly mediaInstanceKey?: Accessor<string | undefined> | undefined;
   readonly progress?: Accessor<number | null> | undefined;
   readonly palette: Accessor<ThemePalette>;
   readonly interactions: InteractionRegistry;
@@ -42,6 +46,41 @@ export function CoverCard(scope: Scope, props: CoverCardProps): LimChild {
   const cardWidth = computed(() => Math.max(1, props.width()));
   const coverHeight = computed(() => cardWidth() / aspectRatio);
   const totalHeight = computed(() => coverHeight() + TITLE_BLOCK_HEIGHT);
+  const mediaKeyText = computed(() => {
+    const raw = props.mediaKey?.();
+    return raw !== null && raw !== undefined ? raw.trim() : '';
+  });
+  const mediaTitleText = computed(() => {
+    const explicit = props.mediaTitle?.();
+    return explicit !== undefined && explicit.length > 0 ? explicit : props.title();
+  });
+  const mediaInstanceKeyText = computed(() => {
+    const raw = props.mediaInstanceKey?.();
+    return raw !== null && raw !== undefined ? raw.trim() : '';
+  });
+  const progressRatio = computed<number | null>(() => {
+    const ratio = props.progress?.();
+    if (ratio === null || ratio === undefined || !Number.isFinite(ratio)) return null;
+    return Math.max(0, Math.min(1, ratio));
+  });
+  const coverDecor = computed<MediaCoverDecorSpec>(() => {
+    const p = props.palette();
+    const borderColor = p.dark ? color4f('#ffffff', 20 / 255) : color4f('#0f172a', 20 / 255);
+    const prog = progressRatio();
+    return {
+      ...(prog !== null
+        ? {
+            progress: prog,
+            progressColor: color4f('#ffffff'),
+            progressHeight: 2,
+            progressInsetX: 10,
+            progressBottom: 4,
+            progressRadius: 1,
+          }
+        : {}),
+      borderColor,
+    };
+  });
 
   const interactive = useInteractive(scope, props.interactions, {
     onClick: () => props.onClick(),
@@ -102,12 +141,15 @@ export function CoverCard(scope: Scope, props: CoverCardProps): LimChild {
         radius: fixed(radius),
         fit: fixed('cover'),
         backdrop: () => color4f(props.palette().soft),
+        ...(props.mediaKey !== undefined ? { mediaKey: mediaKeyText } : {}),
+        ...(props.mediaKey !== undefined || props.mediaTitle !== undefined
+          ? { mediaTitle: mediaTitleText }
+          : {}),
+        ...(props.mediaInstanceKey !== undefined ? { mediaInstanceKey: mediaInstanceKeyText } : {}),
+        coverDecor,
       }),
       Show({
-        when: () => {
-          const ratio = props.progress?.();
-          return ratio !== null && ratio !== undefined && Number.isFinite(ratio) ? ratio : null;
-        },
+        when: progressRatio,
         children: (_progressScope, ratio) => {
           const trackWidth = computed(() => Math.max(0, cardWidth() - 20));
           return LimNode({

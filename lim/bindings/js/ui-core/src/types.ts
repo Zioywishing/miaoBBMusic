@@ -419,6 +419,7 @@ export enum NodeShapeKind {
   Rect = 'Rect',
   RRect = 'RRect',
   Path = 'Path',
+  SlotRRect = 'SlotRRect',
 }
 
 export type NodeShape =
@@ -427,7 +428,13 @@ export type NodeShape =
   | { kind: 'Rect'; rect: RectInput }
   | ({ kind: 'RRect' } & RRect)
   | ({ kind: 'Path' } & PathSpec)
-  | { kind: 'Path'; path: PathSpec };
+  | { kind: 'Path'; path: PathSpec }
+  | {
+      readonly kind: 'SlotRRect';
+      readonly rect: SlotHandle<'vec4'>;
+      readonly radius?: SlotHandle<'scalar'> | number | undefined;
+      readonly inset?: number | undefined;
+    };
 
 export enum ClipScope {
   None = 'None',

@@ -29,7 +29,6 @@ import { A11yRole, useInteractive, type InteractionRegistry } from '@lim/signals
 import {
   Avatar,
   Column,
-  CoverOverlayBadge,
   Flex,
   Icon,
   Image,
@@ -147,14 +146,14 @@ export function computeSearchResultGridMetrics(
 
 export function searchPgcPosterDims(viewportWidth: number): SearchPgcPosterDims {
   if (viewportWidth <= 420) {
-    return { pad: 12, posterWidth: 72, posterHeight: 96, gap: 12 };
+    return { pad: 12.2, posterWidth: 72, posterHeight: 96, gap: 12 };
   }
-  return { pad: 14.5, posterWidth: 88, posterHeight: 117, gap: 15 };
+  return { pad: 14.6, posterWidth: 88, posterHeight: 117, gap: 15.2 };
 }
 
 export function estimateSearchUserRowHeight(viewportWidth: number): number {
-  const padY = viewportWidth <= 420 ? 14.5 : 16;
-  return Math.ceil(padY * 2 + 14.7 * 1.5 + 12.5 * 1.45 + 11.8 * 1.5 + 6.4);
+  const padY = viewportWidth <= 420 ? 14.6 : 16.2;
+  return Math.ceil(padY * 2 + 14.72 * 1.5 + 12.48 * 1.45 + 11.84 * 1.5 + 6.4);
 }
 
 export function estimateSearchPgcRowHeight(
@@ -174,11 +173,13 @@ export function estimateSearchPgcRowHeight(
     const titleLines =
       item.title.length * titleFont * 0.82 > Math.max(40, bodyW - scoreReserve) ? 2 : 1;
     let body = Math.max(titleLines * titleFont * 1.4, scoreReserve > 0 ? 22 : 0);
-    if (item.meta.length > 0) body += 23;
-    if (item.indexShowText.length > 0) body += 25.5;
+    if (item.meta.length > 0) body += 5.6 + 17.4;
+    if (item.indexShowText.length > 0 || item.badgeLabel.length > 0) {
+      body += 5.6 + (item.badgeLabel.length > 0 ? 19.4 : 18);
+    }
     if (item.desc.trim().length > 0) {
-      const descLines = compact ? 1 : item.desc.length * 12.5 * 0.8 > bodyW ? 2 : 1;
-      body += 5.5 + descLines * 12.5 * 1.5;
+      const descLines = compact ? 1 : item.desc.length * 12.48 * 0.8 > bodyW ? 2 : 1;
+      body += 5.6 + descLines * 12.48 * 1.5;
     }
     maxH = Math.max(maxH, Math.ceil(pad * 2 + Math.max(posterHeight, body)));
   }
@@ -252,7 +253,7 @@ export function SearchUserCard(scope: Scope, props: SearchUserCardProps): LimChi
   const t = taffy();
   const isSmall = computed(() => props.viewportWidth() <= 420);
   const isMobile = computed(() => props.viewportWidth() <= SEARCH_LIVE_MOBILE_BREAKPOINT);
-  const avatarSize = computed(() => (isSmall() ? 42 : 48));
+  const avatarSize = computed(() => (isSmall() ? 42.4 : 48));
   const followButtonHeight = computed(() => (isMobile() || props.coarse?.() === true ? 40 : 36));
 
   const cardInteractive = useInteractive(scope, props.interactions, {
@@ -275,8 +276,8 @@ export function SearchUserCard(scope: Scope, props: SearchUserCardProps): LimChi
       gap: () => (isSmall() ? 11.2 : 14.4),
       padding: () => {
         const small = isSmall();
-        const h = small ? 14.5 : 17.8;
-        const v = small ? 14.5 : 16.2;
+        const h = small ? 14.6 : 17.8;
+        const v = small ? 14.6 : 16.2;
         return { top: v, right: h, bottom: v, left: h };
       },
       visual: (): VisualSpec => {
@@ -304,12 +305,12 @@ export function SearchUserCard(scope: Scope, props: SearchUserCardProps): LimChi
       { grow: 1, shrink: 1, minWidth: 0, gap: 3.2, visual: fixed({ hit: HitMode.IgnoreSubtree }) },
       Row(
         scope,
-        { width: '100%', align: 'center', gap: 7, visual: fixed({ hit: HitMode.IgnoreSubtree }) },
+        { width: '100%', align: 'center', gap: 7.2, visual: fixed({ hit: HitMode.IgnoreSubtree }) },
         Text(scope, {
           text: () => props.user().name,
-          fontSize: fixed(14.7),
+          fontSize: fixed(14.72),
           fontWeight: fixed(600),
-          lineHeight: fixed(14.7 * 1.5),
+          lineHeight: fixed(14.72 * 1.5),
           color: () => color4f(props.palette().ink),
           maxLines: fixed(1),
           ellipsis: fixed(true),
@@ -318,30 +319,62 @@ export function SearchUserCard(scope: Scope, props: SearchUserCardProps): LimChi
         Show({
           when: () => props.user().isLive,
           children: (liveScope) =>
-            CoverOverlayBadge(liveScope, {
-              text: fixed('直播中'),
-              tone: fixed('dark'),
-              dotColor: () => liveIndicatorHex(props.palette().dark),
-              fontSize: fixed(11),
-              radius: fixed(9999),
-              paddingX: fixed(7),
-              paddingY: fixed(1.5),
-              palette: props.palette,
-            }),
+            Row(
+              liveScope,
+              {
+                align: 'center',
+                gap: 4.8,
+                shrink: 0,
+                padding: { top: 1.6, right: 7.2, bottom: 1.6, left: 7.2 },
+                visual: (): VisualSpec =>
+                  roundedPanelVisual({
+                    radius: 9999,
+                    fillColor: color4f(props.palette().soft),
+                    hit: HitMode.IgnoreSubtree,
+                  }),
+              },
+              LimNode({
+                style: fixed<TaffyStyle>({
+                  flexShrink: 0,
+                  size: { width: t.Dimension.length(6), height: t.Dimension.length(6) },
+                }),
+                visual: (): VisualSpec => ({
+                  shape: { kind: 'SelfRRect', radius: 3 },
+                  hit: HitMode.IgnoreSubtree,
+                  content: [
+                    {
+                      op: 'shape',
+                      paint: {
+                        color: color4f(liveIndicatorHex(props.palette().dark)),
+                        antiAlias: true,
+                      },
+                    },
+                  ],
+                }),
+              }),
+              Text(liveScope, {
+                text: fixed('直播中'),
+                fontSize: fixed(11.2),
+                fontWeight: fixed(500),
+                lineHeight: fixed(11.2 * 1.5),
+                color: () => color4f(props.palette().ink),
+                maxLines: fixed(1),
+              }),
+            ),
         }),
       ),
       Text(scope, {
         text: () => props.user().bioText,
-        fontSize: fixed(12.5),
-        lineHeight: fixed(12.5 * 1.45),
+        fontSize: fixed(12.48),
+        lineHeight: fixed(12.48 * 1.45),
         color: () => color4f(props.palette().muted),
         maxLines: fixed(1),
         ellipsis: fixed(true),
       }),
       Text(scope, {
         text: () => formatUserStats(props.user()),
-        fontSize: fixed(11.8),
-        lineHeight: fixed(11.8 * 1.5),
+        fontSize: fixed(11.84),
+        lineHeight: fixed(11.84 * 1.5),
         color: () => color4f(props.palette().muted),
         maxLines: fixed(1),
         ellipsis: fixed(true),
@@ -473,24 +506,10 @@ export function SearchPgcCard(scope: Scope, props: SearchPgcCardProps): LimChild
             mediaTitle: () => props.item().title,
           }),
       }),
-      Show({
-        when: () => props.item().badgeLabel || null,
-        children: (badgeScope, badgeText) =>
-          CoverOverlayBadge(badgeScope, {
-            text: badgeText,
-            tone: fixed('accent'),
-            fontSize: fixed(10.5),
-            radius: fixed(5),
-            paddingX: fixed(5),
-            paddingY: fixed(1.5),
-            position: { top: 4, right: 4 },
-            palette: props.palette,
-          }),
-      }),
     ),
     Column(
       scope,
-      { grow: 1, shrink: 1, minWidth: 0, gap: 5.5, visual: fixed({ hit: HitMode.IgnoreSubtree }) },
+      { grow: 1, shrink: 1, minWidth: 0, gap: 5.6, visual: fixed({ hit: HitMode.IgnoreSubtree }) },
       Row(
         scope,
         { width: '100%', align: 'start', gap: 8, visual: fixed({ hit: HitMode.IgnoreSubtree }) },
@@ -555,24 +574,69 @@ export function SearchPgcCard(scope: Scope, props: SearchPgcCardProps): LimChild
           }),
       }),
       Show({
-        when: () => props.item().indexShowText || null,
-        children: (idxScope, idxText) =>
-          Text(idxScope, {
-            text: idxText,
-            fontSize: fixed(12),
-            fontWeight: fixed(500),
-            color: () => color4f(props.palette().secondary),
-            maxLines: fixed(1),
-            ellipsis: fixed(true),
-          }),
+        when: () => props.item().indexShowText.length > 0 || props.item().badgeLabel.length > 0,
+        children: (statusScope) =>
+          Row(
+            statusScope,
+            {
+              width: '100%',
+              align: 'center',
+              gap: 6.4,
+              wrap: true,
+              visual: fixed({ hit: HitMode.IgnoreSubtree }),
+            },
+            Show({
+              when: () => props.item().indexShowText || null,
+              children: (idxScope, idxText) =>
+                Text(idxScope, {
+                  text: idxText,
+                  fontSize: fixed(12),
+                  fontWeight: fixed(500),
+                  lineHeight: fixed(18),
+                  color: () => color4f(props.palette().secondary),
+                  maxLines: fixed(1),
+                  ellipsis: fixed(true),
+                }),
+            }),
+            Show({
+              when: () => props.item().badgeLabel || null,
+              children: (badgeScope, badgeText) =>
+                Row(
+                  badgeScope,
+                  {
+                    align: 'center',
+                    shrink: 0,
+                    minHeight: 19.4,
+                    padding: { top: 1.5, right: 7.4, bottom: 1.5, left: 7.4 },
+                    visual: (): VisualSpec => {
+                      const p = props.palette();
+                      return roundedPanelVisual({
+                        radius: 6,
+                        fillColor: color4f(p.soft),
+                        borderColor: color4f(p.line),
+                        hit: HitMode.IgnoreSubtree,
+                      });
+                    },
+                  },
+                  Text(badgeScope, {
+                    text: badgeText,
+                    fontSize: fixed(11),
+                    fontWeight: fixed(500),
+                    lineHeight: fixed(11 * 1.35),
+                    color: () => color4f(props.palette().muted),
+                    maxLines: fixed(1),
+                  }),
+                ),
+            }),
+          ),
       }),
       Show({
         when: () => props.item().desc.trim() || null,
         children: (descScope, descText) =>
           Text(descScope, {
             text: descText,
-            fontSize: fixed(12.5),
-            lineHeight: fixed(12.5 * 1.5),
+            fontSize: fixed(12.48),
+            lineHeight: fixed(12.48 * 1.5),
             color: () => color4f(props.palette().muted),
             maxLines: () => (isCompact() ? 1 : 2),
             ellipsis: fixed(true),
@@ -735,21 +799,6 @@ export function SearchLiveCard(scope: Scope, props: SearchLiveCardProps): LimChi
             backdrop: () => color4f(props.palette().soft),
           }),
       }),
-      Show({
-        when: () => props.item().isLive,
-        children: (badgeScope) =>
-          CoverOverlayBadge(badgeScope, {
-            text: () => props.item().statusLabel,
-            tone: fixed('dark'),
-            dotColor: () => liveIndicatorHex(props.palette().dark),
-            fontSize: fixed(10.5),
-            radius: fixed(6),
-            paddingX: fixed(6),
-            paddingY: fixed(1.5),
-            position: { top: 6, left: 6 },
-            palette: props.palette,
-          }),
-      }),
     ),
     Column(
       scope,
@@ -795,33 +844,87 @@ export function SearchLiveCard(scope: Scope, props: SearchLiveCardProps): LimChi
           wrap: true,
           visual: fixed({ hit: HitMode.IgnoreSubtree }),
         },
-        Show({
-          when: () => !props.item().isLive,
-          children: (offScope) =>
-            Row(
-              offScope,
-              { align: 'center', gap: 5, visual: fixed({ hit: HitMode.IgnoreSubtree }) },
-              LimNode({
-                style: fixed<TaffyStyle>({
-                  flexShrink: 0,
-                  size: { width: t.Dimension.length(6), height: t.Dimension.length(6) },
-                }),
-                visual: (): VisualSpec => ({
-                  shape: { kind: 'SelfRRect', radius: 3 },
-                  hit: HitMode.IgnoreSubtree,
-                  content: [
-                    {
-                      op: 'shape',
-                      paint: {
-                        color: color4f(props.palette().tertiary, 140 / 255),
-                        antiAlias: true,
-                      },
-                    },
-                  ],
-                }),
+        Row(
+          scope,
+          { align: 'center', gap: 5, visual: fixed({ hit: HitMode.IgnoreSubtree }) },
+          LimNode(
+            {
+              style: fixed<TaffyStyle>({
+                display: t.Display.Flex,
+                alignItems: t.AlignItems.Center,
+                justifyContent: t.JustifyContent.Center,
+                flexShrink: 0,
+                size: { width: t.Dimension.length(10), height: t.Dimension.length(10) },
               }),
-              Text(offScope, {
-                text: () => props.item().statusLabel,
+              visual: (): VisualSpec => {
+                const live = props.item().isLive;
+                const dark = props.palette().dark;
+                return {
+                  shape: { kind: 'SelfRRect', radius: 5 },
+                  hit: HitMode.IgnoreSubtree,
+                  ...(live
+                    ? {
+                        content: [
+                          {
+                            op: 'shape',
+                            paint: {
+                              color: color4f(liveIndicatorHex(dark), (dark ? 36 : 26) / 255),
+                              antiAlias: true,
+                            },
+                          },
+                        ],
+                      }
+                    : {}),
+                };
+              },
+            },
+            LimNode({
+              style: fixed<TaffyStyle>({
+                flexShrink: 0,
+                size: { width: t.Dimension.length(6), height: t.Dimension.length(6) },
+              }),
+              visual: (): VisualSpec => ({
+                shape: { kind: 'SelfRRect', radius: 3 },
+                hit: HitMode.IgnoreSubtree,
+                content: [
+                  {
+                    op: 'shape',
+                    paint: {
+                      color: props.item().isLive
+                        ? color4f(liveIndicatorHex(props.palette().dark))
+                        : color4f(props.palette().tertiary, 140 / 255),
+                      antiAlias: true,
+                    },
+                  },
+                ],
+              }),
+            }),
+          ),
+          Text(scope, {
+            text: () => props.item().statusLabel,
+            fontSize: fixed(TYPOGRAPHY.micro),
+            color: () =>
+              color4f(props.item().isLive ? props.palette().secondary : props.palette().muted),
+            maxLines: fixed(1),
+          }),
+        ),
+        Show({
+          when: () =>
+            props.item().isLive && props.item().onlineLabel.length > 0
+              ? props.item().onlineLabel
+              : null,
+          children: (onlineScope, onlineText) =>
+            Row(
+              onlineScope,
+              { align: 'center', gap: 5, visual: fixed({ hit: HitMode.IgnoreSubtree }) },
+              Text(onlineScope, {
+                text: fixed('·'),
+                fontSize: fixed(TYPOGRAPHY.micro),
+                color: () => color4f(props.palette().muted, 153 / 255),
+                maxLines: fixed(1),
+              }),
+              Text(onlineScope, {
+                text: onlineText,
                 fontSize: fixed(TYPOGRAPHY.micro),
                 color: () => color4f(props.palette().muted),
                 maxLines: fixed(1),
@@ -829,33 +932,16 @@ export function SearchLiveCard(scope: Scope, props: SearchLiveCardProps): LimChi
             ),
         }),
         Show({
-          when: () =>
-            props.item().isLive && props.item().onlineLabel.length > 0
-              ? props.item().onlineLabel
-              : null,
-          children: (onlineScope, onlineText) =>
-            Text(onlineScope, {
-              text: onlineText,
-              fontSize: fixed(TYPOGRAPHY.micro),
-              color: () => color4f(props.palette().muted),
-              maxLines: fixed(1),
-            }),
-        }),
-        Show({
           when: () => props.item().cateName.trim() || null,
           children: (cateScope, cateText) =>
             Row(
               cateScope,
               { align: 'center', gap: 5, visual: fixed({ hit: HitMode.IgnoreSubtree }) },
-              Show({
-                when: () => !props.item().isLive || props.item().onlineLabel.length > 0,
-                children: (sepScope) =>
-                  Text(sepScope, {
-                    text: fixed('·'),
-                    fontSize: fixed(TYPOGRAPHY.micro),
-                    color: () => color4f(props.palette().muted, 153 / 255),
-                    maxLines: fixed(1),
-                  }),
+              Text(cateScope, {
+                text: fixed('·'),
+                fontSize: fixed(TYPOGRAPHY.micro),
+                color: () => color4f(props.palette().muted, 153 / 255),
+                maxLines: fixed(1),
               }),
               Text(cateScope, {
                 text: cateText,

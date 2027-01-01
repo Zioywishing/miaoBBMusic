@@ -160,7 +160,7 @@ function deriveControlView(
       kind: 'like',
       active,
       label: active ? '已赞' : '赞',
-      icon: 'heart',
+      icon: 'thumb-up',
     };
   }
   return {

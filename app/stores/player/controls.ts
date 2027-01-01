@@ -85,11 +85,27 @@ export function createPlayerControlsStore(): PlayerControlsStore {
   const lockedSig = signal(false);
   const scrubMsSig = signal<number | null>(null);
   const gestureHudSig = signal<GestureHudProjection | null>(null);
-  const pauseBadgeActiveSig = signal(false);
   const pauseBadgeSeqSig = signal(0);
   const activeLivePopoverSig = signal<LivePopoverKind>(null);
   const localBoostSig = signal(false);
   const barsAlphaOverrideSig = signal<number | null>(null);
+
+  // Exact parity with `6d8dfca:src/app/overlay_motion.rs:338-345`:
+  // direct state predicate (no playing -> paused edge gate, does NOT exclude `audioOnly`).
+  const pauseBadgeActive = computed<boolean>(() => {
+    const st = stageSig();
+    if (st === null) return false;
+    return (
+      st.active &&
+      !st.live &&
+      st.paused &&
+      !st.ended &&
+      !st.loading &&
+      !lockedSig() &&
+      !st.drawerOpen &&
+      (st.error === null || st.error.length === 0)
+    );
+  });
 
   const controlsVisible = computed<boolean>(() =>
     computeEffectiveControlsVisible(
@@ -123,20 +139,19 @@ export function createPlayerControlsStore(): PlayerControlsStore {
     locked: lockedSig,
     scrubMs: scrubMsSig,
     gestureHud: gestureHudSig,
-    pauseBadgeActive: pauseBadgeActiveSig,
+    pauseBadgeActive,
     pauseBadgeSeq: pauseBadgeSeqSig,
     activeLivePopover: activeLivePopoverSig,
     barsAlpha,
     boostActive,
     sync(projection) {
       batch(() => {
-        const prev = untrack(stageSig);
+        const wasBadgeActive = untrack(pauseBadgeActive);
         if (projection === null) {
           stageSig(null);
           lockedSig(false);
           scrubMsSig(null);
           gestureHudSig(null);
-          pauseBadgeActiveSig(false);
           activeLivePopoverSig(null);
           localBoostSig(false);
           barsAlphaOverrideSig(null);
@@ -167,29 +182,8 @@ export function createPlayerControlsStore(): PlayerControlsStore {
           lockedSig(effectiveHostLocked);
         }
 
-        // Trigger pause center badge ONLY when transitioning from playing -> paused on VOD.
-        const switchedToPaused =
-          prev !== null &&
-          prev.active &&
-          projection.active &&
-          !projection.live &&
-          !prev.paused &&
-          projection.paused &&
-          !projection.ended &&
-          (projection.error === null || projection.error.length === 0) &&
-          !projection.audioOnly;
-        if (switchedToPaused) {
-          pauseBadgeActiveSig(true);
+        if (!wasBadgeActive && untrack(pauseBadgeActive)) {
           pauseBadgeSeqSig(untrack(pauseBadgeSeqSig) + 1);
-        } else if (
-          !projection.paused ||
-          projection.ended ||
-          projection.live ||
-          !projection.active ||
-          projection.audioOnly ||
-          (projection.error !== null && projection.error.length > 0)
-        ) {
-          pauseBadgeActiveSig(false);
         }
 
         // Sync host gesture HUD without clobbering local transient HUD unless host cleared its own.
@@ -236,7 +230,6 @@ export function createPlayerControlsStore(): PlayerControlsStore {
           activeLivePopoverSig(null);
           scrubMsSig(null);
           localBoostSig(false);
-          pauseBadgeActiveSig(false);
           rawVisibleSig(true);
         }
       });
@@ -254,7 +247,6 @@ export function createPlayerControlsStore(): PlayerControlsStore {
           activeLivePopoverSig(null);
           scrubMsSig(null);
           localBoostSig(false);
-          pauseBadgeActiveSig(false);
           rawVisibleSig(true);
         }
       });
@@ -311,7 +303,6 @@ export function createPlayerControlsStore(): PlayerControlsStore {
         lockedSig(false);
         scrubMsSig(null);
         gestureHudSig(null);
-        pauseBadgeActiveSig(false);
         pauseBadgeSeqSig(0);
         activeLivePopoverSig(null);
         localBoostSig(false);

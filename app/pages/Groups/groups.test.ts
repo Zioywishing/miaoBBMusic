@@ -38,7 +38,7 @@ import { UI_INTENT_LIMITS, setTestUiIntentSink, type UiIntent } from '../../nati
 import { createGroupsStore, validateGroupTagName } from '../../stores/groups';
 import { createTsOverlayStore } from '../../stores/overlay';
 import { edgeMargin } from '../../theme/tokens';
-import { GroupsView, mountGroupsPage, type GroupsPageAddress } from './view';
+import { GroupsView, mountGroupsPage, readGroupsFrame, type GroupsPageAddress } from './view';
 
 interface TestGlobals {
   __lim_core?: LimCoreGlobal | undefined;
@@ -706,5 +706,89 @@ describe('GroupsView & mountGroupsPage', () => {
     intents.length = 0;
     h.clickNode(loginBtns[0]!);
     expect(intents).toEqual([{ kind: 'groupsAction', op: 'goLogin' }]);
+  });
+
+  test('stage3b: readGroupsFrame consumes unified safeInsets and members mode uses single grouped card', () => {
+    const h = setupHarness(1024, 800);
+    activeHarness = h;
+    const intents: UiIntent[] = [];
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const store = createGroupsStore({
+      emitIntent: (i) => intents.push(i),
+      overlay,
+    });
+
+    const address: GroupsPageAddress = {
+      route: 'groups',
+      w: 1024,
+      h: 800,
+      viewportHeight: 800,
+      dpr: 2,
+      top: 0,
+      bottom: 0,
+      mini: 0,
+      safeInsets: { top: 24, right: 16, bottom: 20, left: 16 },
+      coarse: true,
+      params: { tagId: -10 },
+      settings: null,
+      systemDark: false,
+      fullscreen: false,
+      reduced: true,
+      loading: false,
+      failed: false,
+      generation: '2',
+      snapshot: {
+        empty: false,
+        hasGrid: false,
+        next: false,
+        pending: false,
+        authenticated: true,
+        userId: '42',
+        groupsData: makeProjection({
+          frame: { x: 0, y: 0, width: 0, height: 0, top: 0, bottom: 0 },
+          mode: 'members',
+          tagId: '-10',
+          groupName: '特别关注',
+          total: 2,
+          members: SAMPLE_MEMBERS,
+        }),
+      },
+    };
+
+    const resolved = readGroupsFrame(address);
+    expect(resolved.y).toBe(24);
+    expect(resolved.bottom).toBe(20);
+    expect(resolved.x).toBe(40); // edgeMargin(1024)=24 + safeInsets.left=16
+
+    const addressSig = signal(address);
+    activeApp = mountLimApp(
+      (scope) =>
+        mountGroupsPage(scope, {
+          address: addressSig,
+          dark: () => false,
+          reduced: () => true,
+          interactions: h.interactions,
+          stores: { groups: store, overlay },
+        }).node,
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    // Both members render interactive identity rows and >= 44 dp assign buttons
+    const assignBtns = h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '设置分组');
+    expect(assignBtns).toHaveLength(2);
+    const minH = (
+      h.mock.getNodeStyle(assignBtns[0]!)?.minSize?.height as
+        | { readonly tag?: string; readonly value?: number }
+        | undefined
+    )?.value;
+    expect(minH).toBeGreaterThanOrEqual(44);
+
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
+    flushDeferredDisposals();
+    expect(h.activeScrolls.size).toBe(0);
+    expect(getPrimaryScrollId()).toBeNull();
   });
 });

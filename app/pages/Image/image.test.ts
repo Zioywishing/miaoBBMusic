@@ -16,10 +16,14 @@ import type {
   GallerySurfaceSlots,
   LimGallerySurfaceGlobal,
 } from '../../native/gallerySurface';
+import type { GlassBackdropSpec, LimLiquidGlassGlobal } from '../../native/glass';
 import type { LimMotionGlobal } from '../../native/motion';
 import type { UiIntent } from '../../native/uiIntents';
+import { createChromeStore } from '../../stores/chrome';
 import { createImageViewerStore } from '../../stores/imageViewer';
 import { createTsOverlayStore } from '../../stores/overlay';
+import { RouteSheets } from '../../layouts/RouteSheets';
+import { createSpaceStore } from '../../stores/space';
 import { mountImagePage, type ImagePageAddress } from './view';
 
 interface TestGlobals {
@@ -28,6 +32,7 @@ interface TestGlobals {
   __lim_a11y?: LimA11yGlobal | undefined;
   __lim_motion?: LimMotionGlobal | undefined;
   __lim_gallery_surface?: LimGallerySurfaceGlobal | undefined;
+  __lim_liquid_glass?: LimLiquidGlassGlobal | undefined;
 }
 
 const g = globalThis as unknown as TestGlobals;
@@ -169,6 +174,7 @@ function setupHarness(width = 1024, height = 768): TestHarness {
   function cleanup(): void {
     interactions.clearAll();
     resetA11yRegistry();
+    g.__lim_liquid_glass = undefined;
     g.__lim_gallery_surface = undefined;
     g.__lim_motion = undefined;
     g.__lim_a11y = undefined;
@@ -529,6 +535,284 @@ describe('Image page & ImageViewerPanel native GallerySurface binding and chrome
     expect(closeBtns).toHaveLength(1);
     expect(harness.interactions.dispatchClick(closeBtns[0]!)).toBeTrue();
     expect(intents).toContainEqual({ kind: 'imageViewerAction', op: 'close' });
+
+    activeApp.unmount();
+    activeApp = null;
+    expect(harness.activeGalleryBindings.size).toBe(0);
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+  });
+
+  test('stage2d: ImageViewerPanel uses unified liquid GlassSurface with dpr, keeps alphaSlot on backdrop-only underlay (never parent of slides), and applies 4-side safe area', () => {
+    const harness = setupHarness(1024, 768);
+    activeHarness = harness;
+
+    const deviceBinds: GlassBackdropSpec[] = [];
+    const balancedBinds: GlassBackdropSpec[] = [];
+    let nextEffectsId = 1;
+    g.__lim_liquid_glass = {
+      GLASS_SHADOW_PAD: 24,
+      compileEffects() {
+        return nextEffectsId++;
+      },
+      destroyEffects() {},
+      bindDeviceBackdrop(_effectsId, spec) {
+        deviceBinds.push(spec);
+        return harness.mock.core.skia.bindBackdropFilter({
+          kind: 'blur',
+          sigmaX: 4,
+          sigmaY: 4,
+          tileMode: 'Clamp',
+        });
+      },
+      bindBackdrop(_effectsId, spec) {
+        balancedBinds.push(spec);
+        return harness.mock.core.skia.bindBackdropFilter({
+          kind: 'blur',
+          sigmaX: 4,
+          sigmaY: 4,
+          tileMode: 'Clamp',
+        });
+      },
+      bindShadow() {
+        return {} as never;
+      },
+    };
+
+    const intents: UiIntent[] = [];
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const store = createImageViewerStore({
+      emitIntent: (i) => intents.push(i),
+      overlay,
+    });
+
+    const proj = makeProjection({ index: 1, count: 3, coarse: false });
+    const addr = signal<ImagePageAddress>(
+      makeAddress(proj, {
+        w: 1024,
+        h: 768,
+        dpr: 2.5,
+        safeInsets: { top: 28, right: 44, bottom: 24, left: 48 },
+        chrome: { glassMode: 'liquid', gpu: true },
+      }),
+    );
+
+    let mountedSync: ((a: ImagePageAddress) => void) | null = null;
+    activeApp = mountLimApp(
+      (scope) => {
+        const page = mountImagePage(scope, {
+          address: addr,
+          dark: signal(true),
+          reduced: signal(true),
+          interactions: harness.interactions,
+          stores: { imageViewer: store },
+        });
+        mountedSync = page.sync;
+        return page.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // 1. Unified GlassSurface binds liquid device backdrop at dpr=2.5 for all 4 buttons (close, more, prev, next)
+    expect(deviceBinds.length).toBe(4);
+    for (const spec of deviceBinds) {
+      expect(spec.tier).toBe('ultra');
+      expect(spec.dpr).toBe(2.5);
+    }
+
+    // 2. alphaSlot opacity is ONLY on the dedicated dark backdrop underlay node, NEVER on canvasNode wrapping slides
+    const binding = Array.from(harness.activeGalleryBindings.values())[0]!;
+    const canvasVisual = harness.mock.getNodeVisual(binding.node);
+    expect(canvasVisual?.hit).toBe(HitMode.SelfOnly);
+    expect(canvasVisual?.layer?.opacity).toBeUndefined();
+
+    const canvasChildren = harness.mock.core.engine.children(binding.node);
+    expect(canvasChildren.length).toBeGreaterThanOrEqual(4);
+    const backdropNode = canvasChildren[0]!;
+    expect(binding.slideNodes).not.toContain(backdropNode);
+    expect(backdropNode).not.toBe(binding.clipNode);
+    const backdropVisual = harness.mock.getNodeVisual(backdropNode);
+    expect(backdropVisual?.hit).toBe(HitMode.IgnoreSubtree);
+    expect(backdropVisual?.layer?.opacity).toBe(binding.slots.alphaSlot);
+    expect(backdropVisual?.content?.length).toBe(1);
+    for (const slideNode of binding.slideNodes) {
+      expect(harness.mock.getNodeVisual(slideNode)?.layer?.opacity).toBeUndefined();
+    }
+
+    // 3. 4-side safe area applied to stageRect and chrome horizontal margins
+    // toolbarBottom = max(14, 28) + 44 + 8 = 80; stageRect = [48, 80, 1024 - 48 - 44 = 932, 768 - 80 - 24 = 664]
+    expect(binding.spec.stageRect).toEqual([48, 80, 932, 664]);
+
+    const findParent = (target: NodeHandle): NodeHandle | null => {
+      const visit = (node: NodeHandle): NodeHandle | null => {
+        for (const child of harness.mock.core.engine.children(node)) {
+          if (child === target) return node;
+          const found = visit(child);
+          if (found !== null) return found;
+        }
+        return null;
+      };
+      return visit(harness.root);
+    };
+
+    const closeBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '关闭',
+    )[0]!;
+    const topBarNode = findParent(closeBtn)!;
+    const topBarStyle = harness.mock.getNodeStyle(topBarNode);
+    expect((topBarStyle?.inset?.left as { readonly value?: number } | undefined)?.value).toBe(
+      48 + 16,
+    );
+    expect((topBarStyle?.inset?.right as { readonly value?: number } | undefined)?.value).toBe(
+      44 + 16,
+    );
+
+    const prevBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '上一张',
+    )[0]!;
+    const prevWrap = findParent(prevBtn)!;
+    expect(
+      (harness.mock.getNodeStyle(prevWrap)?.inset?.left as { readonly value?: number } | undefined)
+        ?.value,
+    ).toBe(48 + 16);
+
+    const nextBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '下一张',
+    )[0]!;
+    const nextWrap = findParent(nextBtn)!;
+    expect(
+      (harness.mock.getNodeStyle(nextWrap)?.inset?.right as { readonly value?: number } | undefined)
+        ?.value,
+    ).toBe(44 + 16);
+
+    // 4. Switching chrome.glassMode to liquidPerformance rebinds via balanced bindBackdrop
+    const perfAddr = makeAddress(proj, {
+      w: 1024,
+      h: 768,
+      dpr: 2.5,
+      safeInsets: { top: 28, right: 44, bottom: 24, left: 48 },
+      chrome: { glassMode: 'liquidPerformance', gpu: true },
+    });
+    addr(perfAddr);
+    mountedSync!(perfAddr);
+    flushAll();
+    expect(balancedBinds.length).toBe(4);
+    for (const spec of balancedBinds) {
+      expect(spec.tier).toBe('balanced');
+      expect(spec.dpr).toBe(2.5);
+    }
+
+    activeApp.unmount();
+    activeApp = null;
+    expect(harness.activeGalleryBindings.size).toBe(0);
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+  });
+
+  test('stage2d: RouteSheets threads chromeStore dpr, glassMode, and 4-side safeArea into ImageViewerPanel', () => {
+    const harness = setupHarness(1000, 600);
+    activeHarness = harness;
+
+    const deviceBinds: GlassBackdropSpec[] = [];
+    let nextEffectsId = 1;
+    g.__lim_liquid_glass = {
+      GLASS_SHADOW_PAD: 24,
+      compileEffects() {
+        return nextEffectsId++;
+      },
+      destroyEffects() {},
+      bindDeviceBackdrop(_effectsId, spec) {
+        deviceBinds.push(spec);
+        return harness.mock.core.skia.bindBackdropFilter({
+          kind: 'blur',
+          sigmaX: 4,
+          sigmaY: 4,
+          tileMode: 'Clamp',
+        });
+      },
+      bindBackdrop() {
+        return harness.mock.core.skia.bindBackdropFilter({
+          kind: 'blur',
+          sigmaX: 4,
+          sigmaY: 4,
+          tileMode: 'Clamp',
+        });
+      },
+      bindShadow() {
+        return {} as never;
+      },
+    };
+
+    const overlay = createTsOverlayStore(() => {});
+    const chrome = createChromeStore();
+    chrome.sync({
+      width: 1000,
+      height: 600,
+      dpr: 3,
+      safeTop: 20,
+      safeRight: 36,
+      safeBottom: 22,
+      safeLeft: 40,
+      dark: true,
+      reduced: true,
+      gpu: true,
+      glassMode: 'liquid',
+      route: 'home',
+      fromRoute: null,
+      fullscreen: false,
+      unread: 0,
+      pageScrollable: false,
+      mini: null,
+      nowMs: 0,
+    });
+    const imageViewer = createImageViewerStore({ emitIntent: () => {}, overlay });
+    const space = createSpaceStore({
+      emitIntent: () => {},
+      overlay,
+      queueVisible: () => false,
+    });
+
+    let sheets!: ReturnType<typeof RouteSheets>;
+    activeApp = mountLimApp(
+      (scope) => {
+        sheets = RouteSheets(scope, {
+          dark: signal(true),
+          reduced: signal(true),
+          safeArea: chrome.safeInsets,
+          interactions: harness.interactions,
+          stores: { chrome, space, imageViewer },
+        });
+        return sheets.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+
+    const proj = makeProjection({ index: 1, count: 3, coarse: false });
+    sheets.present(
+      1000,
+      600,
+      false,
+      [
+        {
+          id: 'lb-1',
+          widget: 'lightbox',
+          own: true,
+          phase: 'current',
+          imageViewerData: proj,
+        },
+      ],
+      0,
+      true,
+      true,
+    );
+    flushAll();
+
+    expect(deviceBinds.length).toBe(4);
+    expect(deviceBinds[0]!.dpr).toBe(3);
+    const binding = Array.from(harness.activeGalleryBindings.values())[0]!;
+    // toolbarBottom = max(14, 20) + 44 + 8 = 72; stageRect = [40, 72, 1000 - 40 - 36 = 924, 600 - 72 - 22 = 506]
+    expect(binding.spec.stageRect).toEqual([40, 72, 924, 506]);
 
     activeApp.unmount();
     activeApp = null;

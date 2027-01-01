@@ -769,7 +769,12 @@ export type WatchActionIntent =
       readonly partIndex: number;
       readonly positionMs: number;
     }
-  | { readonly kind: 'watchAction'; readonly op: 'openDrawer'; readonly section: string }
+  | {
+      readonly kind: 'watchAction';
+      readonly op: 'openDrawer';
+      readonly section: string;
+      readonly anchor?: AnchorBoxTuple | null | undefined;
+    }
   | {
       readonly kind: 'watchAction';
       readonly op: 'selectTab';
@@ -814,7 +819,12 @@ export type PlayerActionIntent =
   | { readonly kind: 'playerAction'; readonly op: 'setLine'; readonly index: number }
   | { readonly kind: 'playerAction'; readonly op: 'setControlsVisible'; readonly visible: boolean }
   | { readonly kind: 'playerAction'; readonly op: 'setAudioFocus'; readonly enabled: boolean }
-  | { readonly kind: 'playerAction'; readonly op: 'openDrawer'; readonly section: string };
+  | {
+      readonly kind: 'playerAction';
+      readonly op: 'openDrawer';
+      readonly section: string;
+      readonly anchor?: AnchorBoxTuple | null | undefined;
+    };
 
 export type DrawerActionIntent =
   | {

@@ -504,8 +504,11 @@ pub(crate) fn drawer_projection(
     out.insert("dockedRight".into(), json!(docked_right));
     out.insert("split".into(), json!(split));
     out.insert("livePopup".into(), json!(live_popup));
+    let clean_anchor = input.anchor_rect.filter(|r| {
+        r.iter().all(|v| v.is_finite()) && r[2] >= 0.0 && r[3] >= 0.0
+    });
     out.insert("stageRect".into(), json!(input.stage_rect));
-    out.insert("anchorRect".into(), json!(input.anchor_rect));
+    out.insert("anchorRect".into(), json!(clean_anchor));
     out.insert("pending".into(), json!(input.pending));
     out.insert("authenticated".into(), json!(authenticated));
     out.insert("coarse".into(), json!(input.coarse));

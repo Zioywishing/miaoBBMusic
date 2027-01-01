@@ -1,8 +1,8 @@
 //! Conversion from native JS `VisualSpec` / `DrawOp` objects to `lim_ui_core::VisualSpec`.
 
 use lim_ui_core::{
-    BoundsPolicy, ClipScope, DrawOp, HitMode, ImageSource, NodeShape, Portal, Prop, Reactive,
-    SaveLayerSpec, VisualSpec, skia_safe as sk,
+    BoundsPolicy, ClipScope, Dependency, DrawOp, HitMode, ImageSource, NodeShape, Portal, Prop,
+    Reactive, SaveLayerSpec, Slot, VisualSpec, skia_safe as sk,
 };
 use rquickjs::{Class, Object, Value};
 
@@ -41,7 +41,7 @@ pub(crate) fn parse_visual_spec(
         match key.as_str() {
             "shape" => {
                 if !prop_val.is_null() {
-                    spec.shape = Reactive::Static(parse_node_shape(&prop_val)?);
+                    spec.shape = parse_node_shape_reactive(engine, &prop_val)?;
                 }
             }
             "clip" => {
@@ -208,6 +208,108 @@ fn parse_self_rrect_from_obj(obj: &Object<'_>) -> Result<NodeShape, BindingError
         parse_non_negative_f32(&ry_val, "selfRRect.ry")?
     };
     Ok(NodeShape::self_rrect_inset([sk::Vector::new(rx, ry); 4], inset))
+}
+
+enum SlotRRectRadius {
+    Capsule,
+    Static(f32),
+    Slot(Slot<f32>),
+}
+
+fn parse_slot_rrect_from_obj(
+    engine: &EngineHandle,
+    obj: &Object<'_>,
+) -> Result<Reactive<NodeShape>, BindingError> {
+    let rect_val: Value<'_> = obj
+        .get("rect")
+        .map_err(|e| BindingError::Js(e.to_string()))?;
+    if rect_val.is_undefined() || rect_val.is_null() {
+        return Err(BindingError::invalid_spec(
+            "SlotRRect requires SlotHandle<'vec4'> 'rect'",
+        ));
+    }
+    let rect_slot = engine.extract_slot_vec4(&rect_val)?;
+
+    let radius_val: Value<'_> = obj
+        .get("radius")
+        .map_err(|e| BindingError::Js(e.to_string()))?;
+    let radius_src = if radius_val.is_undefined() || radius_val.is_null() {
+        SlotRRectRadius::Capsule
+    } else if Class::<JsSlotHandle>::from_value(&radius_val).is_ok() {
+        SlotRRectRadius::Slot(engine.extract_slot_scalar(&radius_val)?)
+    } else {
+        SlotRRectRadius::Static(parse_non_negative_f32(&radius_val, "slotRRect.radius")?)
+    };
+
+    let inset_val: Value<'_> = obj
+        .get("inset")
+        .map_err(|e| BindingError::Js(e.to_string()))?;
+    let inset = if inset_val.is_undefined() || inset_val.is_null() {
+        0.0
+    } else {
+        parse_non_negative_f32(&inset_val, "slotRRect.inset")?
+    };
+
+    let mut deps = Vec::with_capacity(2);
+    deps.push(Dependency::from(rect_slot));
+    if let SlotRRectRadius::Slot(r_slot) = radius_src {
+        deps.push(Dependency::from(r_slot));
+    }
+
+    Ok(Reactive::dynamic(deps, move |ctx| {
+        let [x, y, w, h] = *ctx.read(rect_slot)?;
+        if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+            return Ok(NodeShape::RRect(sk::RRect::new_empty()));
+        }
+        let ix = x + inset;
+        let iy = y + inset;
+        let iw = w - 2.0 * inset;
+        let ih = h - 2.0 * inset;
+        if !ix.is_finite()
+            || !iy.is_finite()
+            || !iw.is_finite()
+            || !ih.is_finite()
+            || iw <= 0.0
+            || ih <= 0.0
+        {
+            return Ok(NodeShape::RRect(sk::RRect::new_empty()));
+        }
+        let raw_r = match radius_src {
+            SlotRRectRadius::Capsule => w.min(h) * 0.5,
+            SlotRRectRadius::Static(r) => r,
+            SlotRRectRadius::Slot(r_slot) => {
+                let v = *ctx.read(r_slot)?;
+                if v.is_finite() { v.max(0.0) } else { 0.0 }
+            }
+        };
+        let r = (raw_r - inset).clamp(0.0, iw.min(ih) * 0.5);
+        Ok(NodeShape::RRect(sk::RRect::new_rect_xy(
+            sk::Rect::from_xywh(ix, iy, iw, ih),
+            r,
+            r,
+        )))
+    }))
+}
+
+fn parse_node_shape_reactive(
+    engine: &EngineHandle,
+    val: &Value<'_>,
+) -> Result<Reactive<NodeShape>, BindingError> {
+    let Some(obj) = val.as_object() else {
+        return Err(BindingError::type_mismatch(
+            "NodeShape object",
+            format!("{:?}", val.type_of()),
+        ));
+    };
+    let kind: String = obj.get("kind").map_err(|_| {
+        BindingError::invalid_spec(
+            "NodeShape requires string 'kind' ('SelfBox'|'SelfRRect'|'Rect'|'RRect'|'Path'|'SlotRRect')",
+        )
+    })?;
+    if kind == "SlotRRect" {
+        return parse_slot_rrect_from_obj(engine, obj);
+    }
+    Ok(Reactive::Static(parse_node_shape(val)?))
 }
 
 fn parse_node_shape(val: &Value<'_>) -> Result<NodeShape, BindingError> {
@@ -471,7 +573,7 @@ fn parse_single_draw_op(engine: &EngineHandle, obj: &Object<'_>) -> Result<DrawO
             let geometry = if geom_val.is_undefined() || geom_val.is_null() {
                 None
             } else {
-                Some(Reactive::Static(parse_node_shape(&geom_val)?))
+                Some(parse_node_shape_reactive(engine, &geom_val)?)
             };
             let paint_val: Value<'_> = obj
                 .get("paint")

@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import type {
-  LimCoreGlobal,
-  NodeHandle,
-  ReactivePictureHandle,
-  TaffyStyleFull,
+import {
+  FilterNodeKind,
+  TileMode,
+  type LimCoreGlobal,
+  type NodeHandle,
+  type ReactivePictureHandle,
+  type TaffyStyleFull,
 } from '@lim/ui-core';
 import { batch, flushAll, flushDeferredDisposals, mountLimApp, signal } from '@lim/signals-runtime';
 import {
@@ -18,7 +20,14 @@ import {
 import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
 import type { DrawerSectionId } from '../../contracts/drawer';
 import type { PlayerStageProjection } from '../../contracts/player';
+import type { LimLiquidGlassGlobal } from '../../native/glass';
+import type {
+  GlassLensMotionSlots,
+  GlassLensMotionSpec,
+  LimGlassMotionGlobal,
+} from '../../native/glassMotion';
 import { createAppInteractions } from '../../native/interactions';
+import { observedLayoutCount } from '../../native/layoutMeasure';
 import type { LimMediaImageGlobal } from '../../native/mediaImage';
 import { resetMockTweens, stepMockTweens } from '../../native/motion';
 import type {
@@ -34,6 +43,7 @@ import { setTestUiIntentSink, type PlayerActionIntent } from '../../native/uiInt
 import { createPlayerControlsStore } from '../../stores/player/controls';
 import { DARK_PALETTE, HIT_TARGET_MIN, type ThemePalette } from '../../theme/tokens';
 import { GestureOverlay } from './GestureOverlay';
+import { computePauseBadgeDiameter } from './PlayerControls';
 import { PlayerStageView } from './PlayerStageView';
 import { PlayerTimeline } from './PlayerTimeline';
 
@@ -43,6 +53,8 @@ interface TestGlobals {
   __lim_a11y?: LimA11yGlobal | undefined;
   __lim_text?: LimTextGlobal | undefined;
   __lim_media_image?: LimMediaImageGlobal | undefined;
+  __lim_liquid_glass?: LimLiquidGlassGlobal | undefined;
+  __lim_glass_motion?: LimGlassMotionGlobal | undefined;
 }
 
 const g = globalThis as unknown as TestGlobals;
@@ -228,6 +240,7 @@ function setupHarness() {
   const assertZeroLeaks = () => {
     expect(stageBinds.size).toBe(0);
     expect(timelineBinds.size).toBe(0);
+    expect(observedLayoutCount()).toBe(0);
     expect(mock.core.engine.slotCount()).toBe(0);
     expect(mock.liveEffectCount()).toBe(0);
     expect(mock.liveReactiveCount()).toBe(0);
@@ -252,6 +265,8 @@ afterEach(() => {
   resetMockTweens();
   resetA11yRegistry();
   g.__lim_stage_surface = undefined;
+  g.__lim_liquid_glass = undefined;
+  g.__lim_glass_motion = undefined;
   g.__lim_a11y = undefined;
   g.__lim_text = undefined;
   g.__lim_media_image = undefined;
@@ -259,22 +274,42 @@ afterEach(() => {
 });
 
 describe('PlayerControlsStore visibility, lock, pause badge, and reset', () => {
-  test('enforces auto-hide, never pops controls on buffering, and triggers pause badge only on playing -> paused', () => {
+  test('enforces auto-hide, never pops controls on buffering, and derives pauseBadgeActive directly from state (0.4.0 parity)', () => {
     const store = createPlayerControlsStore();
-    store.sync(baseStage({ paused: true, controlsVisible: false }));
-    expect(store.controlsVisible()).toBe(true);
-    expect(store.pauseBadgeActive()).toBe(false);
-    expect(store.pauseBadgeSeq()).toBe(0);
-
-    store.sync(baseStage({ paused: false, controlsVisible: false, loading: false }));
-    expect(store.controlsVisible()).toBe(false);
-    store.sync(baseStage({ paused: false, controlsVisible: false, loading: true }));
-    expect(store.controlsVisible()).toBe(false);
-
+    // Initial paused active VOD immediately activates pause badge (no playing -> paused edge gate).
     store.sync(baseStage({ paused: true, controlsVisible: false }));
     expect(store.controlsVisible()).toBe(true);
     expect(store.pauseBadgeActive()).toBe(true);
     expect(store.pauseBadgeSeq()).toBe(1);
+
+    // audioOnly does NOT exclude pauseBadgeActive (PauseCenterBadge renders dark fallback when audioOnly).
+    store.sync(baseStage({ paused: true, audioOnly: true, controlsVisible: false }));
+    expect(store.pauseBadgeActive()).toBe(true);
+
+    // Buffering / drawerOpen / ended / error / live suppress pauseBadgeActive.
+    store.sync(baseStage({ paused: true, loading: true, controlsVisible: false }));
+    expect(store.pauseBadgeActive()).toBe(false);
+    store.sync(baseStage({ paused: true, drawerOpen: true, controlsVisible: false }));
+    expect(store.pauseBadgeActive()).toBe(false);
+    store.sync(baseStage({ paused: true, ended: true, controlsVisible: false }));
+    expect(store.pauseBadgeActive()).toBe(false);
+    store.sync(baseStage({ paused: true, error: 'net', controlsVisible: false }));
+    expect(store.pauseBadgeActive()).toBe(false);
+    store.sync(baseStage({ paused: true, live: true, controlsVisible: false }));
+    expect(store.pauseBadgeActive()).toBe(false);
+
+    // Buffering during playback never forces controls open.
+    store.sync(baseStage({ paused: false, controlsVisible: false, loading: false }));
+    expect(store.controlsVisible()).toBe(false);
+    expect(store.pauseBadgeActive()).toBe(false);
+    store.sync(baseStage({ paused: false, controlsVisible: false, loading: true }));
+    expect(store.controlsVisible()).toBe(false);
+
+    // Re-entering paused increments pauseBadgeSeq.
+    store.sync(baseStage({ paused: true, controlsVisible: false }));
+    expect(store.controlsVisible()).toBe(true);
+    expect(store.pauseBadgeActive()).toBe(true);
+    expect(store.pauseBadgeSeq()).toBe(2);
 
     store.sync(baseStage({ paused: false, controlsVisible: false }));
     expect(store.pauseBadgeActive()).toBe(false);
@@ -292,9 +327,11 @@ describe('PlayerControlsStore visibility, lock, pause badge, and reset', () => {
     store.sync(baseStage({ fullscreen: false }));
     store.toggleLocked();
     expect(store.locked()).toBe(false);
-    store.sync(baseStage({ fullscreen: true, pip: false }));
+    store.sync(baseStage({ fullscreen: true, pip: false, paused: true }));
+    expect(store.pauseBadgeActive()).toBe(true);
     store.toggleLocked();
     expect(store.locked()).toBe(true);
+    expect(store.pauseBadgeActive()).toBe(false);
     store.reset();
     expect(store.stage()).toBeNull();
     expect(store.locked()).toBe(false);
@@ -801,5 +838,213 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     expect(timelineUnbindAttempts).toBeGreaterThanOrEqual(2);
     expect(h.stageBinds.size).toBe(0);
     expect(h.timelineBinds.size).toBe(0);
+  });
+
+  test('PauseCenterBadge sizes strictly by windowWidth, binds universal GlassSurface + glassMotion on video, falls back on audioOnly, and disposes with zero leaks', () => {
+    expect(computePauseBadgeDiameter(1138, 770, 711, false)).toBe(76);
+    expect(computePauseBadgeDiameter(1280, 1280, 800, true)).toBe(88);
+    expect(computePauseBadgeDiameter(390, 390, 219, false)).toBe(60);
+    expect(computePauseBadgeDiameter(390, 390, 844, true)).toBe(72);
+    expect(computePauseBadgeDiameter(1280, 100, 100, false)).toBe(44);
+
+    const h = setupHarness();
+    let compiledEffects = 0;
+    let destroyedEffects = 0;
+    let deviceBackdropBinds = 0;
+    let nextEffectId = 1;
+    const makeMockFilter = () =>
+      h.mock.core.skia.bindBackdropFilter({
+        kind: FilterNodeKind.Blur,
+        sigmaX: 4,
+        sigmaY: 4,
+        tileMode: TileMode.Clamp,
+      });
+    g.__lim_liquid_glass = {
+      GLASS_SHADOW_PAD: 12,
+      compileEffects() {
+        compiledEffects += 1;
+        return nextEffectId++;
+      },
+      destroyEffects() {
+        destroyedEffects += 1;
+      },
+      bindBackdrop() {
+        return makeMockFilter();
+      },
+      bindDeviceBackdrop() {
+        deviceBackdropBinds += 1;
+        return makeMockFilter();
+      },
+      bindShadow() {
+        throw new Error('not used');
+      },
+    };
+
+    const lensBinds = new Map<
+      number,
+      { slots: GlassLensMotionSlots; spec: GlassLensMotionSpec; hasGlassSlots: boolean }
+    >();
+    let nextLensId = 1;
+    g.__lim_glass_motion = {
+      bindLens(slots, spec) {
+        const id = nextLensId++;
+        lensBinds.set(id, { slots, spec, hasGlassSlots: Boolean(slots.glassSlots) });
+        return { id };
+      },
+      updateLens(id, spec, glassSlots) {
+        const cur = lensBinds.get(id);
+        if (cur) {
+          cur.spec = spec;
+          if (glassSlots !== undefined) cur.hasGlassSlots = glassSlots !== null;
+        }
+        return true;
+      },
+      unbindLens(id) {
+        return lensBinds.delete(id);
+      },
+      bindSearchFlight: () => ({ id: 1 }),
+      updateSearchFlight: () => true,
+      unbindSearchFlight: () => true,
+    };
+
+    const stageSig = signal(
+      baseStage({ paused: true, videoReady: true, audioOnly: false, fullscreen: false }),
+    );
+    const controls = createPlayerControlsStore();
+    const palette = signal<ThemePalette>(DARK_PALETTE);
+    const reduced = signal(true);
+    const width = signal(770);
+    const height = signal(711);
+    const windowWidth = signal(1138);
+    const dpr = signal(2);
+
+    const app = mountLimApp(
+      (scope) =>
+        PlayerStageView(scope, {
+          stage: stageSig,
+          controls,
+          palette,
+          interactions: h.interactions.registry,
+          reduced,
+          width,
+          height,
+          windowWidth,
+          dpr,
+          glassMode: () => 'liquid',
+        }),
+      { viewport: 0, root: h.root },
+    );
+    flushAll();
+
+    // Window width 1138 > 750 -> 76dp diameter (even though stage width is 770) + liquid glass backdrop bound!
+    expect(deviceBackdropBinds).toBe(1);
+    expect(lensBinds.size).toBe(1);
+    const bound = Array.from(lensBinds.values())[0]!;
+    expect(bound.spec.diameter).toBe(76);
+    expect(bound.spec.dpr).toBe(2);
+    expect(bound.spec.followStageFlight).toBe(true);
+    expect(bound.hasGlassSlots).toBe(true);
+
+    // Switching to audioOnly switches cleanly to dark circle fallback (detaches glass slots, keeps badge visible).
+    stageSig(baseStage({ paused: true, videoReady: false, audioOnly: true, fullscreen: false }));
+    flushAll();
+    expect(controls.pauseBadgeActive()).toBe(true);
+    expect(bound.hasGlassSlots).toBe(false);
+    expect(h.findByLabel('继续播放')).toBeDefined();
+
+    app.unmount();
+    flushDeferredDisposals();
+    expect(lensBinds.size).toBe(0);
+    expect(destroyedEffects).toBe(compiledEffects);
+    h.assertZeroLeaks();
+  });
+
+  test('PlayerStageView binds all fullscreen-sync slots, honors localSafeArea, forwards drawer anchor, and matches 0.4.0 VOD bar controls', () => {
+    const h = setupHarness();
+    const stageSig = signal(
+      baseStage({
+        fullscreen: false,
+        coarse: true,
+        controlsVisible: true,
+        safeTop: 44,
+        safeBottom: 34,
+        showSubtitles: true,
+      }),
+    );
+    const controls = createPlayerControlsStore();
+    const palette = signal<ThemePalette>(DARK_PALETTE);
+    const reduced = signal(true);
+    const width = signal(864);
+    const height = signal(800);
+    const windowWidth = signal(1280);
+    const localSafeArea = signal({ top: 0, right: 0, bottom: 0, left: 0 });
+    const drawerOpens: Array<{
+      section: DrawerSectionId;
+      anchor: readonly [number, number, number, number] | null | undefined;
+    }> = [];
+
+    const app = mountLimApp(
+      (scope) =>
+        PlayerStageView(scope, {
+          stage: stageSig,
+          controls,
+          palette,
+          interactions: h.interactions.registry,
+          reduced,
+          width,
+          height,
+          windowWidth,
+          localSafeArea,
+          onOpenDrawer: (section, anchor) => drawerOpens.push({ section, anchor }),
+        }),
+      { viewport: 0, root: h.root },
+    );
+    flushAll();
+
+    // All 9 fullscreen-sync slots + timeline trackMatrixSlot must be bound.
+    const stageBind = Array.from(h.stageBinds.values())[0]!;
+    expect(stageBind.slots.flightClipRectSlot).toBeDefined();
+    expect(stageBind.slots.flightClipRadiusSlot).toBeDefined();
+    expect(stageBind.slots.topScrimMatrixSlot).toBeDefined();
+    expect(stageBind.slots.bottomScrimMatrixSlot).toBeDefined();
+    expect(stageBind.slots.topStartShiftSlot).toBeDefined();
+    expect(stageBind.slots.topEndShiftSlot).toBeDefined();
+    expect(stageBind.slots.bottomStartShiftSlot).toBeDefined();
+    expect(stageBind.slots.bottomEndShiftSlot).toBeDefined();
+    expect(stageBind.slots.leftCenterShiftSlot).toBeDefined();
+
+    const tlBind = Array.from(h.timelineBinds.values())[0]!;
+    expect(tlBind.slots.trackMatrixSlot).toBeDefined();
+
+    // 0.4.0 VOD bar parity:
+    // - 72dp volume slider appears at stageW = 864 > 860 even when coarse = true!
+    // - Subtitles button visible at stageW = 864 > 639.
+    // - NO unauthorized `清晰度` capsule, NO inline headphones/camera buttons, NO inline title.
+    // - Settings button forwards measured anchor to onOpenDrawer('hub', anchor).
+    expect(h.findByLabel('音量')).toBeDefined();
+    expect(h.findByLabel('开启字幕')).toBeDefined();
+    expect(h.findByLabel('播放倍速')).toBeDefined();
+    expect(h.findByLabel('清晰度')).toBeUndefined();
+    expect(h.findByLabel('截图')).toBeUndefined();
+    expect(h.findByLabel('切换纯听模式')).toBeUndefined();
+    expect(Array.from(h.textsByNode.values())).not.toContain('MiaoBili Live Session');
+
+    // Subtitle button hides at stageW <= 639 (exact 0.4.0 threshold).
+    width(639);
+    flushAll();
+    expect(h.findByLabel('开启字幕')).toBeUndefined();
+    expect(h.findByLabel('音量')).toBeUndefined();
+
+    // Settings gear click forwards anchor tuple cleanly.
+    const settingsBtn = h.findByLabel('更多设置')!;
+    expect(settingsBtn).toBeDefined();
+    h.interactions.bridge.dispatchNodeClick(settingsBtn, ptr(580, 1.0));
+    expect(drawerOpens.length).toBe(1);
+    expect(drawerOpens[0]!.section).toBe('hub');
+    expect(drawerOpens[0]!.anchor).toHaveLength(4);
+
+    app.unmount();
+    flushDeferredDisposals();
+    h.assertZeroLeaks();
   });
 });

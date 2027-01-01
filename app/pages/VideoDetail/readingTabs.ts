@@ -1,15 +1,19 @@
 /**
  * Multi-tab reading panel (`WatchReadingTabs`) shared by both wide right rail
- * and narrow bottom reading region.
+ * and narrow bottom reading region (`0.4.0` parity: `6d8dfca:src/watch/rail.rs`).
  *
- * Strictly reuses:
- * - `CommentListPanel`, `CommentThreadPanel`, `openCommentComposer` for `comments`
- * - `EpisodesTab` for `queue`
- * - `RelatedTab` for `related`
- * - `SubtitlesSection` for `subtitles`
+ * - Single header `Row` with left-aligned compact `Tabs` (`layout: 'compact'`,
+ *   inline muted `countText` instead of pill badge, ZERO full-width grey Divider)
+ *   and right-aligned contextual control (`最热 ∨`/`最新 ∨` sort menu on `comments`,
+ *   compact `连播` switch on `related`).
+ * - Strictly reuses:
+ *   - `CommentListPanel` (`hideHeader: true`), `CommentThreadPanel`, `openCommentComposer`
+ *   - `EpisodesTab` for `queue`
+ *   - `RelatedTab` for `related`
+ *   - `SubtitlesSection` for `subtitles`
  */
 
-import { HitMode, taffy, type TaffyStyle } from '@lim/ui-core';
+import { HitMode, taffy, type NodeHandle, type TaffyStyle } from '@lim/ui-core';
 import {
   LimNode,
   Show,
@@ -21,24 +25,34 @@ import {
   type LimChild,
   type Scope,
 } from '@lim/signals-runtime';
-import type { InteractionRegistry } from '@lim/signals-widgets';
+import { A11yRole, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
 import {
   Column,
-  Divider,
+  Icon,
+  Row,
   ScrollView,
+  Switch,
   Tabs,
+  Text,
   createTabContentFade,
   type TabItem,
 } from '../../components';
 import type { WatchTabId } from '../../contracts/watch';
 import { openCommentComposer } from '../../features/discussion/CommentComposer';
-import { CommentListPanel } from '../../features/discussion/CommentListPanel';
+import { CommentListPanel, isDiscussionClosed } from '../../features/discussion/CommentListPanel';
 import { CommentThreadPanel } from '../../features/discussion/CommentThreadPanel';
 import { SubtitlesSection } from '../../features/drawer/SubtitlesSection';
+import { measureAnchorBox } from '../../native/measureAnchor';
 import { canonicalCommentDraftKey, type DiscussionStore } from '../../stores/discussion';
 import type { TsOverlayStore } from '../../stores/overlay';
 import type { WatchStore } from '../../stores/watch';
-import { HIT_TARGET_MIN, color4f, type ThemePalette } from '../../theme/tokens';
+import {
+  HIT_TARGET_MIN,
+  SPACING,
+  TYPOGRAPHY,
+  color4f,
+  type ThemePalette,
+} from '../../theme/tokens';
 import { formatCount } from '../../utils/format';
 import { EpisodesTab } from './episodesTab';
 import { RelatedTab } from './relatedTab';
@@ -59,6 +73,8 @@ export interface WatchReadingTabsProps {
   readonly onScrollOffsetChange?: ((offsetY: number) => void) | undefined;
 }
 
+const TAB_BAR_HEIGHT = 48;
+
 const TAB_LABELS: Readonly<Record<WatchTabId, string>> = {
   comments: '评论',
   queue: '选集',
@@ -71,6 +87,8 @@ export function WatchReadingTabs(scope: Scope, props: WatchReadingTabsProps): Li
   const proj = props.store.projection;
   const activeTab = props.store.activeTab;
   const inThread = computed(() => props.discussionStore.data()?.thread !== null);
+  const commentsClosed = computed(() => isDiscussionClosed(props.discussionStore.data()));
+  const commentSort = computed<'hot' | 'time'>(() => props.discussionStore.data()?.sort ?? 'hot');
 
   const tryOpenAutoReply = (): void => {
     const ar = props.discussionStore.consumeAutoReply();
@@ -103,13 +121,13 @@ export function WatchReadingTabs(scope: Scope, props: WatchReadingTabsProps): Li
     return list.map((id) => ({
       id,
       label: TAB_LABELS[id],
-      ...(id === 'comments' && totalComments > 0 ? { badge: formatCount(totalComments) } : {}),
+      ...(id === 'comments' && totalComments > 0 ? { countText: formatCount(totalComments) } : {}),
     }));
   });
 
   const showTabBar = computed(() => !(activeTab() === 'comments' && inThread()));
   const contentHeight = computed(() => {
-    const barH = showTabBar() ? HIT_TARGET_MIN + 1 : 0;
+    const barH = showTabBar() ? TAB_BAR_HEIGHT : 0;
     return Math.max(120, props.height() - barH);
   });
 
@@ -131,21 +149,141 @@ export function WatchReadingTabs(scope: Scope, props: WatchReadingTabsProps): Li
     Show({
       when: showTabBar,
       children: (barScope) =>
-        Column(
+        Row(
           barScope,
-          { width: '100%', shrink: 0, visual: fixed({ hit: HitMode.PassThroughSelf }) },
+          {
+            width: '100%',
+            height: TAB_BAR_HEIGHT,
+            align: 'center',
+            justify: 'between',
+            gap: SPACING.sm,
+            padding: () => ({ left: props.paddingX(), right: props.paddingX() }),
+            shrink: 0,
+            visual: fixed({ hit: HitMode.PassThroughSelf }),
+          },
           Tabs<WatchTabId>(barScope, {
             items: tabItems,
             activeId: activeTab,
-            width: '100%',
-            height: HIT_TARGET_MIN,
+            height: TAB_BAR_HEIGHT,
             variant: 'underline',
+            layout: 'compact',
+            gap: 20,
+            fontSize: 15,
             palette: props.palette,
             interactions: props.interactions,
             reduced: props.reduced,
             onSelect: (tab) => props.store.selectTab(tab),
           }),
-          Divider(barScope, { palette: props.palette }),
+          // Right-aligned contextual control for active tab
+          Show({
+            when: () => activeTab() === 'comments' && !inThread() && !commentsClosed(),
+            children: (sortScope) => {
+              let sortBtnRef: NodeHandle | null = null;
+              const sortTap = useInteractive(sortScope, props.interactions, {
+                onClick: (h, ptr) => {
+                  const current = untrack(commentSort);
+                  const anchor = measureAnchorBox(h ?? sortBtnRef, ptr, {
+                    fallbackWidth: 64,
+                    fallbackHeight: HIT_TARGET_MIN,
+                  });
+                  props.overlay.openMenu({
+                    kind: 'select',
+                    anchor,
+                    items: [
+                      { key: 'hot', label: '最热', selected: current === 'hot' },
+                      { key: 'time', label: '最新', selected: current === 'time' },
+                    ],
+                    onSelect: (idx) => props.discussionStore.setSort(idx === 1 ? 'time' : 'hot'),
+                  });
+                },
+                trackPress: true,
+                trackHover: true,
+                a11y: () => ({
+                  role: A11yRole.Button,
+                  label: commentSort() === 'time' ? '评论排序：最新' : '评论排序：最热',
+                }),
+              });
+              return LimNode(
+                {
+                  style: fixed<TaffyStyle>({
+                    display: t.Display.Flex,
+                    flexDirection: t.FlexDirection.Row,
+                    alignItems: t.AlignItems.Center,
+                    justifyContent: t.JustifyContent.FlexEnd,
+                    flexShrink: 0,
+                    gap: { width: t.LengthPercentage.length(3) },
+                    minSize: {
+                      width: t.Dimension.length(HIT_TARGET_MIN),
+                      height: t.Dimension.length(HIT_TARGET_MIN),
+                    },
+                    padding: {
+                      left: t.LengthPercentage.length(8),
+                      right: t.LengthPercentage.length(2),
+                    },
+                  }),
+                  visual: () => ({
+                    hit: HitMode.Auto,
+                    ...(sortTap.pressed() ? { layer: { opacity: 0.72 } } : {}),
+                  }),
+                  attach: sortTap.attach,
+                  onMountNode: (h) => {
+                    sortBtnRef = h;
+                  },
+                  onUnmountNode: () => {
+                    sortBtnRef = null;
+                  },
+                },
+                Text(sortScope, {
+                  text: () => (commentSort() === 'time' ? '最新' : '最热'),
+                  fontSize: fixed(TYPOGRAPHY.caption),
+                  color: () =>
+                    color4f(
+                      !props.reduced() && sortTap.hovered()
+                        ? props.palette().ink
+                        : props.palette().secondary,
+                    ),
+                  maxLines: fixed(1),
+                }),
+                Icon(sortScope, {
+                  name: fixed('down'),
+                  size: fixed(14),
+                  color: () =>
+                    color4f(
+                      !props.reduced() && sortTap.hovered()
+                        ? props.palette().ink
+                        : props.palette().secondary,
+                    ),
+                }),
+              );
+            },
+          }),
+          Show({
+            when: () => activeTab() === 'related',
+            children: (relCtrlScope) =>
+              Row(
+                relCtrlScope,
+                {
+                  align: 'center',
+                  gap: 6,
+                  shrink: 0,
+                  visual: fixed({ hit: HitMode.PassThroughSelf }),
+                },
+                Text(relCtrlScope, {
+                  text: fixed('连播'),
+                  fontSize: fixed(TYPOGRAPHY.micro),
+                  color: () => color4f(props.palette().muted),
+                  maxLines: fixed(1),
+                }),
+                Switch(relCtrlScope, {
+                  checked: () => proj()?.episodes.autoNext === true,
+                  palette: props.palette,
+                  interactions: props.interactions,
+                  reduced: props.reduced,
+                  a11yLabel: fixed('自动连播'),
+                  onChange: (next) => props.store.toggleAutoNext(next),
+                }),
+              ),
+          }),
         ),
     }),
     LimNode(
@@ -163,7 +301,7 @@ export function WatchReadingTabs(scope: Scope, props: WatchReadingTabsProps): Li
           ...(contentFade.active() ? { layer: { opacity: contentFade.handle } } : {}),
         }),
       },
-      // 1. Comments tab: 100% reuses CommentListPanel + CommentThreadPanel
+      // 1. Comments tab: 100% reuses CommentListPanel (`hideHeader: true`) + CommentThreadPanel
       Show({
         when: () => activeTab() === 'comments',
         children: (_cScope) =>
@@ -182,6 +320,7 @@ export function WatchReadingTabs(scope: Scope, props: WatchReadingTabsProps): Li
                 interactions: props.interactions,
                 embedded: false,
                 primary: props.primary,
+                hideHeader: true,
                 showComposerBar: true,
                 onScrollOffsetChange: (y) => {
                   props.store.setTabScrollOffset('comments', y);

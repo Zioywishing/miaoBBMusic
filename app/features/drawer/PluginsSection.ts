@@ -253,7 +253,9 @@ function ExtensionDetailBody(
       when: () => item().enabled,
       fallback: (s) =>
         Text(s, {
-          text: () => item().description || '启用插件后可在此调节音效参数或打开插件面板。',
+          text: () =>
+            item().description ||
+            '只启用你信任的插件。启用后将加载插件自带的 LIM 界面，关闭界面后音效和任务仍可运行。',
           fontSize: fixed(TYPOGRAPHY.caption),
           color: () => color4f(palette().muted),
           maxLines: fixed(4),
@@ -497,7 +499,7 @@ export function PluginsSection(scope: Scope, props: PluginsSectionProps): LimChi
               text: () =>
                 pl().extensionDetail?.loading
                   ? '正在加载插件详情…'
-                  : '未找到该插件，请确认安装状态',
+                  : '未找到这个插件，请确认安装状态。',
               fontSize: fixed(TYPOGRAPHY.caption),
               color: () => color4f(palette().muted),
               maxLines: fixed(2),
@@ -536,7 +538,7 @@ export function PluginsSection(scope: Scope, props: PluginsSectionProps): LimChi
               mainScope,
               { grow: 1, shrink: 1, minWidth: 0, gap: 2 },
               Text(mainScope, {
-                text: fixed('全局直通（旁路音效插件）'),
+                text: fixed('全部直通'),
                 fontSize: fixed(TYPOGRAPHY.caption),
                 fontWeight: fixed(500),
                 color: () => color4f(palette().ink),
@@ -546,9 +548,9 @@ export function PluginsSection(scope: Scope, props: PluginsSectionProps): LimChi
               Text(mainScope, {
                 text: () =>
                   pl().bypassed
-                    ? '已暂停全部音频处理链'
+                    ? '已全部直通'
                     : pl().activeCount > 0
-                      ? `活跃节点：${pl().activeCount} 项`
+                      ? `已启用 ${pl().activeCount} 个插件节点`
                       : '当前无活跃音频插件',
                 fontSize: fixed(TYPOGRAPHY.micro),
                 color: () => color4f(palette().muted),
@@ -584,7 +586,7 @@ export function PluginsSection(scope: Scope, props: PluginsSectionProps): LimChi
                 }),
               },
               Text(cs, {
-                text: fixed('活跃音频插件链'),
+                text: fixed('调整顺序'),
                 fontSize: fixed(TYPOGRAPHY.micro),
                 fontWeight: fixed(600),
                 color: () => color4f(palette().muted),
@@ -642,6 +644,17 @@ export function PluginsSection(scope: Scope, props: PluginsSectionProps): LimChi
                     ),
                   ),
               }),
+              Text(cs, {
+                text: () =>
+                  `当前处理链：${pl()
+                    .activeNodes.map((n) => n.name)
+                    .join(' → ')}`,
+                fontSize: fixed(TYPOGRAPHY.micro),
+                color: () => color4f(palette().muted),
+                maxLines: fixed(2),
+                ellipsis: fixed(true),
+                style: fixed({ padding: { top: taffy().LengthPercentage.length(4) } }),
+              }),
             ),
         }),
         Card(
@@ -659,7 +672,7 @@ export function PluginsSection(scope: Scope, props: PluginsSectionProps): LimChi
             mainScope,
             { width: '100%', align: 'center', justify: 'between', gap: 8 },
             Text(mainScope, {
-              text: () => `音频场景 (${pl().scenes.length}/${pl().capacity})`,
+              text: () => `声效场景 (${pl().scenes.length}/${pl().capacity})`,
               fontSize: fixed(TYPOGRAPHY.micro),
               fontWeight: fixed(600),
               color: () => color4f(palette().muted),
@@ -687,7 +700,7 @@ export function PluginsSection(scope: Scope, props: PluginsSectionProps): LimChi
               onSubmit: () => {
                 drawer.saveScene();
               },
-              placeholder: fixed('输入场景名称保存当前链…'),
+              placeholder: fixed('保存场景（同名会覆盖）'),
               maxUtf16Len: UI_INTENT_LIMITS.sceneName,
               height: HIT_TARGET_MIN,
               palette,
@@ -731,7 +744,7 @@ export function PluginsSection(scope: Scope, props: PluginsSectionProps): LimChi
                     children: (as) =>
                       Button(as, {
                         variant: 'primary',
-                        label: () => `${sc().name} (${sc().nodeCount})`,
+                        label: () => `${sc().name} (${sc().nodeCount} 个插件)`,
                         minHitHeight: HIT_TARGET_MIN,
                         palette,
                         interactions,
@@ -742,7 +755,7 @@ export function PluginsSection(scope: Scope, props: PluginsSectionProps): LimChi
                     fallback: (is) =>
                       Button(is, {
                         variant: 'secondary',
-                        label: () => `${sc().name} (${sc().nodeCount})`,
+                        label: () => `${sc().name} (${sc().nodeCount} 个插件)`,
                         minHitHeight: HIT_TARGET_MIN,
                         palette,
                         interactions,
@@ -765,8 +778,8 @@ export function PluginsSection(scope: Scope, props: PluginsSectionProps): LimChi
                         interactions,
                         onClick: () =>
                           overlay.openConfirm({
-                            title: '删除音频场景',
-                            message: `确认删除场景「${sc().name}」？`,
+                            title: '删除场景',
+                            message: `删除场景「${sc().name}」？`,
                             danger: true,
                             onConfirm: () => drawer.deleteScene(sc().id),
                           }),
@@ -780,15 +793,15 @@ export function PluginsSection(scope: Scope, props: PluginsSectionProps): LimChi
                       os,
                       { width: '100%', gap: 6, wrap: true },
                       Chip(os, {
-                        label: fixed('覆写'),
+                        label: fixed('用当前设置覆盖'),
                         disabled: () => pl().activeNodes.length === 0,
                         palette,
                         interactions,
                         reduced,
                         onClick: () =>
                           overlay.openConfirm({
-                            title: '覆写音频场景',
-                            message: `用当前活跃插件链覆盖「${sc().name}」？`,
+                            title: '覆盖场景',
+                            message: `用当前音效设置覆盖场景「${sc().name}」？`,
                             onConfirm: () => drawer.overwriteScene(sc().id),
                           }),
                       }),
@@ -807,13 +820,13 @@ export function PluginsSection(scope: Scope, props: PluginsSectionProps): LimChi
                           }),
                       }),
                       Chip(os, {
-                        label: fixed('复制'),
+                        label: fixed('另存为'),
                         palette,
                         interactions,
                         reduced,
                         onClick: () =>
                           overlay.openInput({
-                            title: '另存为新场景',
+                            title: '另存为新场景（同名会覆盖）',
                             label: '输入副本场景名称',
                             initialValue: `${sc().name} 副本`,
                             maxLength: 32,
@@ -835,7 +848,7 @@ export function PluginsSection(scope: Scope, props: PluginsSectionProps): LimChi
                 cs,
                 { width: contentWidth, align: 'center', justify: 'between' },
                 Text(cs, {
-                  text: fixed('已安装插件'),
+                  text: fixed('应用内插件'),
                   fontSize: fixed(TYPOGRAPHY.micro),
                   fontWeight: fixed(600),
                   color: () => color4f(palette().muted),
@@ -853,11 +866,27 @@ export function PluginsSection(scope: Scope, props: PluginsSectionProps): LimChi
                   onClick: () => drawer.extensionRefresh(),
                 }),
               ),
-              For({
-                each: () => pl().catalog?.items ?? [],
-                key: (it) => it.id,
-                children: (ts, it) =>
-                  CatalogTileRow(ts, it, palette, interactions, (id) => drawer.openExtension(id)),
+              Show({
+                when: () => (pl().catalog?.items.length ?? 0) > 0,
+                children: () =>
+                  For({
+                    each: () => pl().catalog?.items ?? [],
+                    key: (it) => it.id,
+                    children: (ts, it) =>
+                      CatalogTileRow(ts, it, palette, interactions, (id) =>
+                        drawer.openExtension(id),
+                      ),
+                  }),
+                fallback: (es) =>
+                  Text(es, {
+                    text: () =>
+                      pl().catalog?.mbx
+                        ? '请在设置的「音效与插件」里导入 .mbx 文件。'
+                        : '当前设备尚未提供插件运行环境。',
+                    fontSize: fixed(TYPOGRAPHY.micro),
+                    color: () => color4f(palette().muted),
+                    maxLines: fixed(3),
+                  }),
               }),
             ),
         }),

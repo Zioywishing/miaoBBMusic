@@ -1,4 +1,5 @@
 import type { sheetKind } from '../router/routes';
+import type { WindowChromeConfig, WindowSafeInsets } from './window';
 
 // A retained page grants one native resource lease. The owner selects the
 // stacking order, one backdrop and the only interactive layer.
@@ -44,10 +45,20 @@ export interface PageInput {
   h: number;
   dpr: number;
   top: number;
+  /**
+   * Composite bottom clearance (chrome + safe inset). Distinct from raw `safeInsets.bottom`,
+   * which holds only the system safe-area bottom inset.
+   */
   bottom: number;
   mini: number;
   safeLeft?: number;
   safeRight?: number;
+  /** Raw window system safe-area insets (unfolded from navigation bar / mini-player chrome). */
+  safeInsets?: WindowSafeInsets | undefined;
+  /** Unified window chrome material configuration (`glassMode`, `gpu`). */
+  chrome?: WindowChromeConfig | null | undefined;
+  /** Whether the host window is currently in Picture-in-Picture mode. */
+  pip?: boolean | undefined;
   preferenceValues?: Readonly<Record<string, unknown>> | undefined;
   inbox?:
     | { counts: Readonly<import('../services/reads').Counts> | null; unsupported: boolean }

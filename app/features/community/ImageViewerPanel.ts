@@ -34,7 +34,16 @@ import {
   useInteractive,
   type InteractionRegistry,
 } from '@lim/signals-widgets';
-import { Column, GlassSurface, Icon, RetryState, Row, Text, type IconName } from '../../components';
+import {
+  Column,
+  GlassSurface,
+  Icon,
+  RetryState,
+  Row,
+  Text,
+  type GlassSurfaceMode,
+  type IconName,
+} from '../../components';
 import type { ImageViewerProjection } from '../../contracts/imageViewer';
 import {
   hostGallerySurface,
@@ -58,8 +67,12 @@ export interface ImageViewerPanelProps {
   readonly store: ImageViewerStore;
   readonly width: Accessor<number>;
   readonly height: Accessor<number>;
+  readonly dpr?: Accessor<number> | undefined;
+  readonly glassMode?: Accessor<GlassSurfaceMode> | undefined;
   readonly safeTop: Accessor<number>;
+  readonly safeRight?: Accessor<number> | undefined;
   readonly safeBottom: Accessor<number>;
+  readonly safeLeft?: Accessor<number> | undefined;
   readonly palette: Accessor<ThemePalette>;
   readonly reduced: Accessor<boolean>;
   readonly interactions: InteractionRegistry;
@@ -251,6 +264,8 @@ function GlassOverlayButton(
   props: {
     readonly icon: IconName;
     readonly label: string;
+    readonly dpr: Accessor<number>;
+    readonly glassMode: Accessor<GlassSurfaceMode>;
     readonly reduced: Accessor<boolean>;
     readonly interactions: InteractionRegistry;
     readonly onClick?: (() => void) | undefined;
@@ -313,7 +328,8 @@ function GlassOverlayButton(
     GlassSurface(
       scope,
       {
-        mode: fixed('blur'),
+        mode: props.glassMode,
+        dpr: props.dpr,
         width: fixed(BUTTON_SIZE),
         height: fixed(BUTTON_SIZE),
         radius: fixed(BUTTON_SIZE * 0.5),
@@ -350,15 +366,23 @@ export function ImageViewerPanel(scope: Scope, props: ImageViewerPanelProps): Li
   const originalFailed = computed(() => props.data()?.originalFailed === true);
   const isCoarse = computed(() => props.data()?.coarse === true);
 
+  const dprAcc: Accessor<number> = props.dpr ?? (() => 1);
+  const glassModeAcc: Accessor<GlassSurfaceMode> = props.glassMode ?? (() => 'liquid');
+  const safeLeftAcc: Accessor<number> = props.safeLeft ?? (() => 0);
+  const safeRightAcc: Accessor<number> = props.safeRight ?? (() => 0);
+
   const topInset = computed(() => Math.max(14, props.safeTop()));
   const bottomInset = computed(() => Math.max(16, props.safeBottom()));
+  const leftInset = computed(() => Math.max(0, safeLeftAcc()));
+  const rightInset = computed(() => Math.max(0, safeRightAcc()));
   const toolbarBottom = computed(() => topInset() + BUTTON_SIZE + 8);
 
   const stageRect = computed<readonly [number, number, number, number]>(() => {
-    const w = Math.max(1, props.width());
+    const sx = leftInset();
+    const w = Math.max(1, props.width() - sx - rightInset());
     const tb = toolbarBottom();
     const h = Math.max(1, props.height() - tb - bottomInset());
-    return [0, tb, w, h];
+    return [sx, tb, w, h];
   });
 
   const surface = bindGallerySurface(
@@ -429,9 +453,15 @@ export function ImageViewerPanel(scope: Scope, props: ImageViewerPanelProps): Li
 
   const canvasVisual = fixed<VisualSpec>({
     // Explicitly block pointer & scroll wheel penetration to underlying pages.
+    // Never attach `surface.alphaSlot` here so anchored flying images stay 100% opaque
+    // while only the dedicated dark backdrop underlay fades in/out (`6d8dfca:src/social_ui.rs:4931-4963`).
     hit: HitMode.SelfOnly,
+  });
+
+  const backdropVisual = fixed<VisualSpec>({
+    hit: HitMode.IgnoreSubtree,
     layer: { opacity: surface.alphaSlot.handle },
-    underlay: [
+    content: [
       {
         op: 'shape',
         paint: { color: color4f(BACKDROP_HEX, 0.92), antiAlias: true },
@@ -465,6 +495,11 @@ export function ImageViewerPanel(scope: Scope, props: ImageViewerPanelProps): Li
         visual: canvasVisual,
         attach: surface.attachCanvas,
       },
+      // Dedicated dark backdrop underlay node carrying `surface.alphaSlot` opacity
+      LimNode({
+        style: fullScreenStyle,
+        visual: backdropVisual,
+      }),
       // Painter order: prev (0), next (2), then clipped curr (1) on top.
       LimNode({
         style: fullScreenStyle,
@@ -549,8 +584,8 @@ export function ImageViewerPanel(scope: Scope, props: ImageViewerPanelProps): Li
         style: computed<TaffyStyle>(() => ({
           position: t.Position.Absolute,
           inset: {
-            left: t.LengthPercentageAuto.length(SPACING.lg),
-            right: t.LengthPercentageAuto.length(SPACING.lg),
+            left: t.LengthPercentageAuto.length(leftInset() + SPACING.lg),
+            right: t.LengthPercentageAuto.length(rightInset() + SPACING.lg),
             top: t.LengthPercentageAuto.length(topInset()),
           },
           display: t.Display.Flex,
@@ -567,6 +602,8 @@ export function ImageViewerPanel(scope: Scope, props: ImageViewerPanelProps): Li
       GlassOverlayButton(scope, {
         icon: 'close',
         label: '关闭',
+        dpr: dprAcc,
+        glassMode: glassModeAcc,
         reduced: props.reduced,
         interactions: props.interactions,
         onClick: triggerClose,
@@ -577,6 +614,8 @@ export function ImageViewerPanel(scope: Scope, props: ImageViewerPanelProps): Li
           GlassOverlayButton(moreScope, {
             icon: 'more',
             label: '更多',
+            dpr: dprAcc,
+            glassMode: glassModeAcc,
             reduced: props.reduced,
             interactions: props.interactions,
             onTrigger: (anchor) => props.store.openMoreMenu(anchor),
@@ -594,7 +633,7 @@ export function ImageViewerPanel(scope: Scope, props: ImageViewerPanelProps): Li
               return {
                 position: t.Position.Absolute,
                 inset: {
-                  left: t.LengthPercentageAuto.length(SPACING.lg),
+                  left: t.LengthPercentageAuto.length(leftInset() + SPACING.lg),
                   top: t.LengthPercentageAuto.length(sy + (sh - BUTTON_SIZE) * 0.5),
                 },
               };
@@ -607,6 +646,8 @@ export function ImageViewerPanel(scope: Scope, props: ImageViewerPanelProps): Li
           GlassOverlayButton(prevScope, {
             icon: 'chevron-left',
             label: '上一张',
+            dpr: dprAcc,
+            glassMode: glassModeAcc,
             reduced: props.reduced,
             interactions: props.interactions,
             onClick: () => props.store.step(-1),
@@ -623,7 +664,7 @@ export function ImageViewerPanel(scope: Scope, props: ImageViewerPanelProps): Li
               return {
                 position: t.Position.Absolute,
                 inset: {
-                  right: t.LengthPercentageAuto.length(SPACING.lg),
+                  right: t.LengthPercentageAuto.length(rightInset() + SPACING.lg),
                   top: t.LengthPercentageAuto.length(sy + (sh - BUTTON_SIZE) * 0.5),
                 },
               };
@@ -636,6 +677,8 @@ export function ImageViewerPanel(scope: Scope, props: ImageViewerPanelProps): Li
           GlassOverlayButton(nextScope, {
             icon: 'chevron',
             label: '下一张',
+            dpr: dprAcc,
+            glassMode: glassModeAcc,
             reduced: props.reduced,
             interactions: props.interactions,
             onClick: () => props.store.step(1),
@@ -648,8 +691,8 @@ export function ImageViewerPanel(scope: Scope, props: ImageViewerPanelProps): Li
         style: computed<TaffyStyle>(() => ({
           position: t.Position.Absolute,
           inset: {
-            left: t.LengthPercentageAuto.length(SPACING.lg),
-            right: t.LengthPercentageAuto.length(SPACING.lg),
+            left: t.LengthPercentageAuto.length(leftInset() + SPACING.lg),
+            right: t.LengthPercentageAuto.length(rightInset() + SPACING.lg),
             bottom: t.LengthPercentageAuto.length(bottomInset()),
           },
           display: t.Display.Flex,
@@ -668,7 +711,11 @@ export function ImageViewerPanel(scope: Scope, props: ImageViewerPanelProps): Li
           RetryState(bannerScope, {
             failure: bannerFailure,
             onRetry: () => props.store.retry(untrack(props.store.loadFailure)?.phase),
-            width: () => Math.min(420, Math.max(200, props.width() - SPACING.lg * 2)),
+            width: () =>
+              Math.min(
+                420,
+                Math.max(200, props.width() - leftInset() - rightInset() - SPACING.lg * 2),
+              ),
             palette: props.palette,
             interactions: props.interactions,
             reduced: props.reduced,

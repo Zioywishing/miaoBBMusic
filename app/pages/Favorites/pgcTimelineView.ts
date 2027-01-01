@@ -9,8 +9,8 @@ import {
   type LimChild,
   type Scope,
 } from '@lim/signals-runtime';
-import { HitMode, taffy, type DrawOp, type TaffyStyle, type VisualSpec } from '@lim/ui-core';
-import { A11yRole, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
+import { HitMode, taffy, type TaffyStyle, type VisualSpec } from '@lim/ui-core';
+import { A11yRole, useInteractive } from '@lim/signals-widgets';
 import {
   Card,
   Column,
@@ -28,19 +28,19 @@ import {
   VirtualList,
   createTabContentFade,
 } from '../../components';
+import { FilterPills } from '../../components/Tabs';
 import type { LoadFailure } from '../../contracts/loadFailure';
 import type { FavoritesTimelineEpisodeItem } from '../../contracts/favorites';
 import { createTactileScale } from '../../native/motion';
 import type { FavoritesPgcTabOption } from '../../stores/favorites';
 import { SCALE } from '../../theme/motion';
-import { RADIUS, TYPOGRAPHY, color4f, type ThemePalette } from '../../theme/tokens';
+import { TYPOGRAPHY, color4f } from '../../theme/tokens';
 import { chunkIntoRows, quantizeDp } from '../../utils/collections';
 import { PGC_COMPACT_BREAKPOINT, PGC_SMALL_BREAKPOINT, type PgcCardMetrics } from './pgcFollowView';
 import {
   PosterFrame,
   activePgcOptionId,
   findPgcOptionById,
-  pgcOptionId,
   pgcOptionsToTabItems,
   type PgcViewProps,
 } from './shared';
@@ -73,110 +73,6 @@ export function computePgcTimelineCardMetrics(viewportWidth: number): PgcCardMet
   };
 }
 
-interface DayPillProps {
-  readonly option: Accessor<FavoritesPgcTabOption>;
-  readonly palette: Accessor<ThemePalette>;
-  readonly interactions: InteractionRegistry;
-  readonly reduced: Accessor<boolean>;
-  readonly onSelect: () => void;
-}
-
-function DayPillButton(scope: Scope, props: DayPillProps): LimChild {
-  const t = taffy();
-  const isActive = computed(() => props.option().active);
-  const isToday = computed(() => props.option().label.startsWith('今天'));
-
-  const interactive = useInteractive(scope, props.interactions, {
-    onClick: () => props.onSelect(),
-    trackPress: true,
-    trackHover: true,
-    pressInScroll: true,
-    a11y: () => ({
-      role: A11yRole.Tab,
-      label: props.option().label,
-      selected: isActive(),
-    }),
-  });
-
-  const style = fixed<TaffyStyle>({
-    display: t.Display.Flex,
-    flexDirection: t.FlexDirection.Row,
-    alignItems: t.AlignItems.Center,
-    justifyContent: t.JustifyContent.Center,
-    flexShrink: 0,
-    gap: { width: t.LengthPercentage.length(5) },
-    minSize: { width: t.Dimension.length(84) },
-    size: { height: t.Dimension.length(TIMELINE_DAY_STRIP_HEIGHT) },
-    padding: {
-      left: t.LengthPercentage.length(16),
-      right: t.LengthPercentage.length(16),
-    },
-  });
-
-  const visual = (): VisualSpec => {
-    const p = props.palette();
-    const active = isActive();
-    const today = isToday();
-    const hovered = !props.reduced() && interactive.hovered();
-    const pressed = interactive.pressed();
-    const bgHex = active ? p.cta : hovered ? p.hover : p.surface;
-    const underlay: DrawOp[] = [{ op: 'shape', paint: { color: color4f(bgHex), antiAlias: true } }];
-    if (!active) {
-      underlay.push({
-        op: 'shape',
-        geometry: { kind: 'SelfRRect', radius: RADIUS.pill, inset: 0.5 },
-        paint: {
-          style: 'Stroke',
-          strokeWidth: 1,
-          color: color4f(today ? p.strong : p.line),
-          antiAlias: true,
-        },
-      });
-    }
-    const spec: VisualSpec = {
-      shape: { kind: 'SelfRRect', radius: RADIUS.pill },
-      hit: HitMode.Auto,
-      underlay,
-    };
-    if (pressed) {
-      spec.layer = { opacity: 0.82 };
-    }
-    return spec;
-  };
-
-  return LimNode(
-    {
-      style,
-      visual,
-      attach: interactive.attach,
-    },
-    Show({
-      when: () => isToday() && !isActive(),
-      children: () =>
-        LimNode({
-          style: fixed({
-            flexShrink: 0,
-            size: { width: t.Dimension.length(6), height: t.Dimension.length(6) },
-          }),
-          visual: () => ({
-            shape: { kind: 'RRect', rect: { x: 0, y: 0, width: 6, height: 6 }, radius: 3 },
-            hit: HitMode.IgnoreSubtree,
-            content: [
-              { op: 'shape', paint: { color: color4f(props.palette().accent), antiAlias: true } },
-            ],
-          }),
-        }),
-    }),
-    Text(scope, {
-      text: () => props.option().label,
-      fontSize: fixed(13),
-      fontWeight: () => (isActive() || isToday() ? 600 : 500),
-      color: () => color4f(isActive() ? props.palette().onCta : props.palette().ink),
-      maxLines: fixed(1),
-    }),
-  );
-}
-
 interface TimelineRowSlice {
   readonly key: string;
   readonly skeleton: boolean;
@@ -207,6 +103,7 @@ export function PgcTimelineView(scope: Scope, props: PgcViewProps): LimChild {
 
   const kindItems = computed(() => pgcOptionsToTabItems(kindOptions()));
   const typeItems = computed(() => pgcOptionsToTabItems(typeOptions()));
+  const dayItems = computed(() => pgcOptionsToTabItems(dayOptions()));
   const activeKindId = computed(() => activePgcOptionId(kindOptions()));
   const activeTypeId = computed(() => activePgcOptionId(typeOptions()));
   const activeDayId = computed(() => activePgcOptionId(dayOptions()));
@@ -513,8 +410,9 @@ export function PgcTimelineView(scope: Scope, props: PgcViewProps): LimChild {
             if (opt !== undefined) props.store.selectPgcTarget(opt);
           },
           variant: 'underline',
+          layout: 'compact',
+          fontSize: 14,
           height: 44,
-          itemWidth: () => 72,
           palette: props.palette,
           interactions: props.interactions,
           reduced: props.reduced,
@@ -564,22 +462,20 @@ export function PgcTimelineView(scope: Scope, props: PgcViewProps): LimChild {
                   }),
                 ),
               children: (daysRowScope) =>
-                Row(
-                  daysRowScope,
-                  { gap: 6, align: 'center', height: TIMELINE_DAY_STRIP_HEIGHT, shrink: 0 },
-                  For({
-                    each: dayOptions,
-                    key: (opt) => pgcOptionId(opt),
-                    children: (dayScope, dayOpt) =>
-                      DayPillButton(dayScope, {
-                        option: dayOpt,
-                        palette: props.palette,
-                        interactions: props.interactions,
-                        reduced: props.reduced,
-                        onSelect: () => props.store.selectPgcTarget(dayOpt()),
-                      }),
-                  }),
-                ),
+                FilterPills(daysRowScope, {
+                  items: dayItems,
+                  activeId: activeDayId,
+                  onSelect: (id) => {
+                    const opt = findPgcOptionById(dayOptions(), id);
+                    if (opt !== undefined) props.store.selectPgcTarget(opt);
+                  },
+                  height: TIMELINE_DAY_STRIP_HEIGHT,
+                  gap: 6,
+                  fontSize: 13,
+                  palette: props.palette,
+                  interactions: props.interactions,
+                  reduced: props.reduced,
+                }),
             }),
           ),
       }),

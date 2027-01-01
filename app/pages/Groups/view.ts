@@ -37,6 +37,7 @@ import type { GroupsMode, GroupsProjection } from '../../contracts/groups';
 import { normalizeLoadFailure, type LoadFailure } from '../../contracts/loadFailure';
 import type { LoadIssue, PageFrame } from '../../contracts/page';
 import type { PageInput } from '../../contracts/sections';
+import { resolveWindowSafeInsets, type WindowSafeInsets } from '../../contracts/window';
 import type { ScrollControllerHandle } from '../../native/scroll';
 import type { DomainStores } from '../../stores/domains';
 import type { GroupsStore } from '../../stores/groups';
@@ -45,10 +46,11 @@ import {
   RADIUS,
   TYPOGRAPHY,
   color4f,
+  edgeMargin,
   resolvePalette,
   type ThemePalette,
 } from '../../theme/tokens';
-import { readPageFrame } from '../../utils/collections';
+import { readPageFrame, sanitizeNonNegative } from '../../utils/collections';
 import { GroupsAssignmentSection } from './assignmentSection';
 import { GroupsMembersSection } from './membersSection';
 import { GroupsTagListSection } from './tagListSection';
@@ -80,6 +82,8 @@ export interface GroupsViewProps {
   readonly height: Accessor<number>;
   readonly viewportHeight: Accessor<number>;
   readonly frame: Accessor<PageFrame>;
+  readonly safeInsets?: Accessor<WindowSafeInsets> | undefined;
+  readonly coarse?: Accessor<boolean> | undefined;
   readonly dark: Accessor<boolean>;
   readonly reduced: Accessor<boolean>;
   readonly store: GroupsStore;
@@ -103,7 +107,24 @@ export function readGroupsFrame(address: GroupsPageAddress): PageFrame {
       bottom: projected.bottom,
     };
   }
-  return readPageFrame(address);
+  const safe = resolveWindowSafeInsets(address);
+  const margin = edgeMargin(address.w);
+  const left = margin + safe.left;
+  const right = margin + safe.right;
+  const top = Math.max(sanitizeNonNegative(address.top), safe.top);
+  const bottom = Math.max(
+    sanitizeNonNegative(address.bottom) + sanitizeNonNegative(address.mini),
+    safe.bottom,
+  );
+  const vpH = address.viewportHeight > 0 ? address.viewportHeight : address.h;
+  return {
+    x: left,
+    y: top,
+    width: Math.max(1, sanitizeNonNegative(address.w) - left - right),
+    height: Math.max(1, sanitizeNonNegative(vpH) - top),
+    top,
+    bottom,
+  };
 }
 
 function parseRouteSignedTag(raw: unknown): string {
@@ -254,12 +275,19 @@ function GroupsIssueBanner(
 export function GroupsView(scope: Scope, props: GroupsViewProps): LimChild {
   const t = taffy();
   const palette = computed(() => resolvePalette(props.dark()));
+  const coarse = computed(() => props.coarse?.() === true || props.store.coarse());
   const narrow = computed(() => props.width() <= GROUPS_NARROW_BREAKPOINT);
   const contentWidth = computed(() => Math.max(1, Math.min(GROUPS_MAX_WIDTH, props.frame().width)));
   const leftPad = computed(() =>
-    Math.max(0, props.frame().x + (props.frame().width - contentWidth()) * 0.5),
+    Math.max(
+      0,
+      props.safeInsets?.().left ?? 0,
+      props.frame().x + (props.frame().width - contentWidth()) * 0.5,
+    ),
   );
-  const rightPad = computed(() => Math.max(0, props.width() - leftPad() - contentWidth()));
+  const rightPad = computed(() =>
+    Math.max(0, props.safeInsets?.().right ?? 0, props.width() - leftPad() - contentWidth()),
+  );
 
   const initialFailure = computed<LoadFailure | null>(() => {
     const f = props.store.loadFailure();
@@ -378,12 +406,15 @@ export function GroupsView(scope: Scope, props: GroupsViewProps): LimChild {
         scrollScope,
         {
           width: props.width,
-          padding: computed(() => ({
-            top: props.frame().y + 12,
-            left: leftPad(),
-            right: rightPad(),
-            bottom: props.frame().bottom + 24,
-          })),
+          padding: computed(() => {
+            const safe = props.safeInsets?.();
+            return {
+              top: Math.max(props.frame().y, safe?.top ?? 0) + 12,
+              left: leftPad(),
+              right: rightPad(),
+              bottom: Math.max(props.frame().bottom, safe?.bottom ?? 0) + 24,
+            };
+          }),
           gap: 16,
           shrink: 0,
           visual: fixed({ hit: HitMode.PassThroughSelf }),
@@ -401,6 +432,7 @@ export function GroupsView(scope: Scope, props: GroupsViewProps): LimChild {
                     GroupsTagListSection(listScope, {
                       store: props.store,
                       contentWidth,
+                      coarse,
                       palette,
                       reduced: props.reduced,
                       interactions: props.interactions,
@@ -409,6 +441,7 @@ export function GroupsView(scope: Scope, props: GroupsViewProps): LimChild {
                     GroupsAssignmentSection(assignScope, {
                       store: props.store,
                       contentWidth,
+                      coarse,
                       palette,
                       reduced: props.reduced,
                       interactions: props.interactions,
@@ -475,6 +508,8 @@ export function GroupsView(scope: Scope, props: GroupsViewProps): LimChild {
           width: props.width,
           viewportHeight: props.viewportHeight,
           frame: props.frame,
+          safeInsets: props.safeInsets,
+          coarse,
           contentWidth,
           leftPad,
           rightPad,
@@ -506,6 +541,8 @@ export function mountGroupsPage(scope: Scope, ctx: GroupsPageContext): MountedGr
     height: () => ctx.address().h,
     viewportHeight: () => ctx.address().viewportHeight,
     frame: () => readGroupsFrame(ctx.address()),
+    safeInsets: () => resolveWindowSafeInsets(ctx.address()),
+    coarse: () => ctx.address().coarse === true || store.coarse(),
     dark: ctx.dark,
     reduced: ctx.reduced,
     store,

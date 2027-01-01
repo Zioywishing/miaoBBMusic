@@ -128,6 +128,17 @@ interface TestHarness {
   readonly scrollConfigs: Map<number, ScrollCreateConfig | undefined>;
   readonly activeElastics: Set<number>;
   readonly activeMediaBindings: Set<number>;
+  readonly mediaBindingRecords: Map<
+    number,
+    {
+      readonly assetKey: string;
+      readonly role: string;
+      readonly mediaKey?: string | undefined;
+      readonly mediaTitle?: string | undefined;
+      readonly mediaInstanceKey?: string | undefined;
+      readonly hasCoverDecor: boolean;
+    }
+  >;
   readonly activeCapabilities: Map<NodeHandle, number>;
   readonly elasticTargets: Array<{
     readonly id: number;
@@ -151,6 +162,17 @@ function setupHarness(width = 390, height = 844): TestHarness {
   const scrollConfigs = new Map<number, ScrollCreateConfig | undefined>();
   const activeElastics = new Set<number>();
   const activeMediaBindings = new Set<number>();
+  const mediaBindingRecords = new Map<
+    number,
+    {
+      readonly assetKey: string;
+      readonly role: string;
+      readonly mediaKey?: string | undefined;
+      readonly mediaTitle?: string | undefined;
+      readonly mediaInstanceKey?: string | undefined;
+      readonly hasCoverDecor: boolean;
+    }
+  >();
   const elasticTargets: Array<{
     readonly id: number;
     readonly sx: number;
@@ -271,16 +293,34 @@ function setupHarness(width = 390, height = 844): TestHarness {
   };
 
   g.__lim_media_image = {
-    bind(_node, _assetKey, _role, _imageSlot, _alphaSlot, _opts) {
+    bind(_node, assetKey, role, _imageSlot, _alphaSlot, opts) {
       const id = nextMediaId++;
       activeMediaBindings.add(id);
+      mediaBindingRecords.set(id, {
+        assetKey,
+        role,
+        mediaKey: opts?.mediaKey,
+        mediaTitle: opts?.mediaTitle,
+        mediaInstanceKey: opts?.mediaInstanceKey,
+        hasCoverDecor: opts?.coverDecor !== undefined && opts?.coverDecor !== null,
+      });
       const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
       return { id, picture };
     },
-    update(id) {
-      return activeMediaBindings.has(id);
+    update(id, assetKey, role, opts) {
+      if (!activeMediaBindings.has(id)) return false;
+      mediaBindingRecords.set(id, {
+        assetKey,
+        role,
+        mediaKey: opts?.mediaKey,
+        mediaTitle: opts?.mediaTitle,
+        mediaInstanceKey: opts?.mediaInstanceKey,
+        hasCoverDecor: opts?.coverDecor !== undefined && opts?.coverDecor !== null,
+      });
+      return true;
     },
     unbind(id) {
+      mediaBindingRecords.delete(id);
       return activeMediaBindings.delete(id);
     },
   };
@@ -325,6 +365,7 @@ function setupHarness(width = 390, height = 844): TestHarness {
     scrollConfigs,
     activeElastics,
     activeMediaBindings,
+    mediaBindingRecords,
     activeCapabilities,
     elasticTargets,
     findA11yNodes,
@@ -820,6 +861,22 @@ describe('MeView pure TS Signals rendering, layout, interaction & lifecycle', ()
     expect(harness.activeScrolls.size).toBe(2); // outer vertical + recent horizontal
     expect(harness.activeElastics.size).toBe(3); // 3 recent CoverCards
     expect(harness.activeMediaBindings.size).toBe(4); // 1 profile avatar + 3 recent covers
+    const recentBindings = Array.from(harness.mediaBindingRecords.values()).filter(
+      (rec) => rec.role === 'cover',
+    );
+    expect(recentBindings).toHaveLength(3);
+    expect(recentBindings[0]).toMatchObject({
+      mediaKey: 'BV1FIXTURE001',
+      mediaTitle: '测试视频一 · 带分P进度',
+      mediaInstanceKey: 'me:recent:0',
+      hasCoverDecor: true,
+    });
+    expect(recentBindings[1]).toMatchObject({
+      mediaKey: undefined,
+      mediaTitle: '测试直播间二',
+      mediaInstanceKey: 'me:recent:1',
+      hasCoverDecor: true,
+    });
 
     const clickByLabel = (label: string): NodeHandle => {
       const nodes = harness.findA11yNodes(

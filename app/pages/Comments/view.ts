@@ -24,6 +24,7 @@ import type { DiscussionProjection } from '../../contracts/discussion';
 import { normalizeLoadFailure, type LoadFailure } from '../../contracts/loadFailure';
 import type { PageFrame } from '../../contracts/page';
 import type { PageInput } from '../../contracts/sections';
+import { resolveWindowSafeInsets, type WindowSafeInsets } from '../../contracts/window';
 import { CommentListPanel } from '../../features/discussion/CommentListPanel';
 import { openCommentComposer } from '../../features/discussion/CommentComposer';
 import { CommentThreadPanel } from '../../features/discussion/CommentThreadPanel';
@@ -64,6 +65,7 @@ export interface CommentsViewProps {
   readonly height: Accessor<number>;
   readonly viewportHeight: Accessor<number>;
   readonly frame: Accessor<PageFrame>;
+  readonly safeInsets?: Accessor<WindowSafeInsets> | undefined;
   readonly coarse: Accessor<boolean>;
   readonly loadFailure: Accessor<LoadFailure | null>;
   readonly dark: Accessor<boolean>;
@@ -83,12 +85,14 @@ export function resolveCommentsFrame(address: CommentsPageAddress): PageFrame {
         ? projected
         : null;
 
-  const top = src !== null ? src.top : address.top;
-  const bottom = src !== null ? src.bottom : address.bottom;
+  const safe = resolveWindowSafeInsets(address);
+  const top = address.safeInsets?.top ?? (src !== null ? src.top : safe.top);
+  const bottom = address.safeInsets?.bottom ?? (src !== null ? src.bottom : safe.bottom);
   const rawW = src !== null ? src.width : address.w;
-  const railW = Math.min(Math.max(1, rawW), COMMENTS_MAX_RAIL_WIDTH);
-  const baseX = src !== null ? src.x : 0;
-  const x = baseX + Math.max(0, (rawW - railW) * 0.5);
+  const availW = Math.max(1, rawW - safe.left - safe.right);
+  const railW = Math.min(availW, COMMENTS_MAX_RAIL_WIDTH);
+  const baseX = src !== null ? src.x : safe.left;
+  const x = baseX + Math.max(0, (availW - railW) * 0.5);
   const y = src !== null ? src.y : top;
   const vpH = address.viewportHeight > 0 ? address.viewportHeight : address.h;
   const height = Math.max(1, vpH - y - bottom);
@@ -198,6 +202,12 @@ export function CommentsView(scope: Scope, props: CommentsViewProps): LimChild {
     {
       style: computed<TaffyStyle>(() => {
         const f = props.frame();
+        const safe = props.safeInsets?.() ?? {
+          top: f.top,
+          right: 0,
+          bottom: f.bottom,
+          left: 0,
+        };
         return {
           display: t.Display.Flex,
           flexDirection: t.FlexDirection.Column,
@@ -208,7 +218,9 @@ export function CommentsView(scope: Scope, props: CommentsViewProps): LimChild {
           },
           padding: {
             top: t.LengthPercentage.length(Math.max(0, f.top)),
+            right: t.LengthPercentage.length(Math.max(0, safe.right)),
             bottom: t.LengthPercentage.length(Math.max(0, f.bottom)),
+            left: t.LengthPercentage.length(Math.max(0, safe.left)),
           },
         };
       }),
@@ -371,6 +383,7 @@ export function mountCommentsPage(scope: Scope, ctx: CommentsPageContext): Mount
     viewportHeight: () =>
       ctx.address().viewportHeight > 0 ? ctx.address().viewportHeight : ctx.address().h,
     frame: () => resolveCommentsFrame(ctx.address()),
+    safeInsets: () => resolveWindowSafeInsets(ctx.address()),
     coarse: () => ctx.address().coarse === true,
     loadFailure: () => normalizeLoadFailure(ctx.address().loadFailure),
     dark: ctx.dark,

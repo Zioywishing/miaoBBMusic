@@ -1,7 +1,7 @@
 /**
  * Pure TS Signals native page entrypoint for `Following` (`mountFollowingPage`).
  *
- * Keeps the followed-creator strip and 3 feed tabs (`视频投稿` / `综合动态` / `图文专栏`)
+ * Keeps the followed-creator strip and 3 feed tabs (`视频` / `全部动态` / `图文`)
  * pinned above the scrollable content viewport, renders video grids via `VirtualGrid` +
  * `VideoCard`, dynamic streams via `VirtualList` + `DynamicPostCard`, unifies `RetryState`
  * across initial/refresh/append phases, and explicitly registers `primaryScroll`.
@@ -26,7 +26,6 @@ import {
   Button,
   Card,
   Column,
-  Divider,
   EmptyState,
   Grid,
   Icon,
@@ -53,6 +52,7 @@ import type { LoadIssue, PageFrame } from '../../contracts/page';
 import type { PageInput } from '../../contracts/sections';
 import {
   DynamicPostCard,
+  estimateDynamicPostCardHeight,
   type DynamicPostCardCallbacks,
 } from '../../features/community/DynamicPostCard';
 import type { ScrollControllerHandle } from '../../native/scroll';
@@ -204,26 +204,7 @@ export function toFollowingProjection(address: FollowingPageAddress): FollowingP
 }
 
 export function estimateDynamicCardHeight(post: DynamicPostProjection, narrow: boolean): number {
-  let height = narrow ? 128 : 136;
-  const textLen = post.text.length + post.title.length;
-  if (textLen > 0) {
-    const charsPerLine = narrow ? 22 : 38;
-    const lines = Math.min(8, Math.max(1, Math.ceil(textLen / charsPerLine)));
-    height += lines * 22;
-  }
-  if (post.images.length === 1) {
-    height += 220;
-  } else if (post.images.length > 1) {
-    const rows = Math.ceil(Math.min(9, post.images.length) / (post.images.length <= 4 ? 2 : 3));
-    height += rows * (narrow ? 104 : 132);
-  }
-  if (post.attachments.length > 0) {
-    height += post.attachments.length * 108;
-  }
-  if (post.orig !== null) {
-    height += post.orig.deleted ? 64 : 128;
-  }
-  return height;
+  return estimateDynamicPostCardHeight(post, narrow);
 }
 
 function FollowingIssueBanner(
@@ -477,13 +458,13 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
   const streamRightPad = computed(() =>
     Math.max(0, props.width() - streamLeftPad() - streamWidth()),
   );
-  const stripSectionGap = computed(() => (narrow() ? 10 : 14));
+  const stripSectionGap = computed(() => (narrow() ? 16 : 18));
   const pinnedHeaderHeight = computed(() => {
     const f = props.frame();
     if (props.store.showLoginGate()) {
       return f.y;
     }
-    return f.y + upStripHeight(narrow()) + stripSectionGap() + FOLLOWING_TABS_HEIGHT + 1;
+    return f.y + upStripHeight(narrow()) + stripSectionGap() + FOLLOWING_TABS_HEIGHT;
   });
   const bodyViewportHeight = computed(() =>
     Math.max(1, props.viewportHeight() - pinnedHeaderHeight()),
@@ -885,6 +866,7 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
           post,
           narrow,
           coarse: props.store.coarse,
+          cardWidth: streamWidth,
           palette,
           reduced: props.reduced,
           interactions: props.interactions,
@@ -1047,15 +1029,16 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
               items: () => FOLLOWING_TAB_ITEMS,
               activeId: props.store.feedType,
               onSelect: (nextType) => props.store.selectFeedType(nextType),
-              width: () => Math.min(contentWidth(), 300),
               height: FOLLOWING_TABS_HEIGHT,
               variant: 'underline',
+              layout: 'compact',
+              gap: 28,
+              fontSize: 16,
               palette,
               interactions: props.interactions,
               reduced: props.reduced,
             }),
           ),
-          Divider(headerScope, { palette }),
         ),
     }),
     Column(

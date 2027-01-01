@@ -5,7 +5,7 @@
  * tag chips, AI summary outline jump, and inline download.
  */
 
-import { HitMode, taffy, type TaffyStyle, type VisualSpec } from '@lim/ui-core';
+import { HitMode, taffy, type NodeHandle, type TaffyStyle, type VisualSpec } from '@lim/ui-core';
 import {
   For,
   LimNode,
@@ -36,6 +36,7 @@ import {
   type MenuItemSpec,
 } from '../../components';
 import type { WatchDetailInfo, WatchStaffItem, WatchTagItem } from '../../contracts/watch';
+import { measureAnchorBox } from '../../native/measureAnchor';
 import type { AnchorBoxTuple } from '../../native/uiIntents';
 import type { TsOverlayStore } from '../../stores/overlay';
 import { INLINE_DOWNLOAD_QUALITIES, type WatchStore } from '../../stores/watch';
@@ -47,21 +48,36 @@ import {
   color4f,
   type ThemePalette,
 } from '../../theme/tokens';
-import {
-  formatCount,
-  formatDurationMs,
-  formatPlayCount,
-  formatPublishDate,
-} from '../../utils/format';
+import { formatCount, formatDurationMs, formatPlayCount } from '../../utils/format';
 
 export interface WatchInfoHeaderProps {
   readonly store: WatchStore;
   readonly overlay: TsOverlayStore;
   readonly width: Accessor<number>;
   readonly paddingX: Accessor<number>;
+  readonly coarse?: Accessor<boolean> | undefined;
   readonly palette: Accessor<ThemePalette>;
   readonly reduced: Accessor<boolean>;
   readonly interactions: InteractionRegistry;
+}
+
+/** Exact `6d8dfca:src/watch.rs:1578` full `YYYY-MM-DD` publish date. */
+export function formatFullPublishDate(timestampMsOrSec: number | null | undefined): string {
+  if (
+    timestampMsOrSec === null ||
+    timestampMsOrSec === undefined ||
+    !Number.isFinite(timestampMsOrSec) ||
+    timestampMsOrSec <= 0
+  ) {
+    return '';
+  }
+  const ms = timestampMsOrSec < 1_000_000_000_000 ? timestampMsOrSec * 1000 : timestampMsOrSec;
+  const date = new Date(ms);
+  const year = date.getFullYear();
+  if (!Number.isFinite(year)) return '';
+  const mm = String(date.getMonth() + 1).padStart(2, '0');
+  const dd = String(date.getDate()).padStart(2, '0');
+  return `${String(year).padStart(4, '0')}-${mm}-${dd}`;
 }
 
 const PGC_SEASON_LABELS: Readonly<Record<number, string>> = {
@@ -413,7 +429,7 @@ export function WatchInfoHeader(scope: Scope, props: WatchInfoHeaderProps): LimC
     return [
       d.viewCount > 0 ? formatPlayCount(d.viewCount, { withUnit: true }) : '',
       d.danmakuCount > 0 ? `${formatCount(d.danmakuCount)}弹幕` : '',
-      formatPublishDate(d.pubdateMs),
+      formatFullPublishDate(d.pubdateMs),
     ]
       .filter((v) => v.length > 0)
       .join(' · ');
@@ -563,6 +579,15 @@ export function WatchInfoHeader(scope: Scope, props: WatchInfoHeaderProps): LimC
         });
       });
     }
+    if (d.canInteract) {
+      items.push({
+        key: 'watchLater',
+        label: d.inWatchLater === true ? '移出稍后再看' : '加入稍后再看',
+        icon: 'later',
+        group: 0,
+      });
+      actions.push(() => props.store.toggleWatchLater());
+    }
     if (p.episodes.queueEnabled) {
       items.push({ key: 'enqueue', label: '加入播放队列', icon: 'list-plus', group: 0 });
       actions.push(() => props.store.enqueueCurrent());
@@ -591,16 +616,131 @@ export function WatchInfoHeader(scope: Scope, props: WatchInfoHeaderProps): LimC
     props.overlay.openMenu({ kind: 'detail', items, anchor, onSelect: (i) => actions[i]?.() });
   };
 
+  const actionRowHeight = computed(() => (props.coarse?.() === true ? HIT_TARGET_MIN : 38));
+
+  const renderBorderlessAction = (
+    actScope: Scope,
+    opts: {
+      readonly icon: 'thumb-up' | 'coins' | 'star' | 'more';
+      readonly label?: Accessor<string> | undefined;
+      readonly a11yLabel: Accessor<string>;
+      readonly active?: Accessor<boolean> | undefined;
+      readonly disabled?: Accessor<boolean> | undefined;
+      readonly grow?: boolean | undefined;
+      readonly onTrigger: (anchor: AnchorBoxTuple) => void;
+    },
+  ): LimChild => {
+    let btnNode: NodeHandle | null = null;
+    const tap = useInteractive(actScope, props.interactions, {
+      onClick: (h, ptr) => {
+        if (opts.disabled?.() === true) return;
+        const fallbackW = opts.grow ? 84 : actionRowHeight();
+        const fallbackH = actionRowHeight();
+        opts.onTrigger(
+          measureAnchorBox(h ?? btnNode, ptr, {
+            fallbackWidth: fallbackW,
+            fallbackHeight: fallbackH,
+          }),
+        );
+      },
+      trackPress: true,
+      trackHover: true,
+      pressInScroll: true,
+      a11y: () => ({
+        role: A11yRole.Button,
+        label: opts.a11yLabel(),
+        disabled: opts.disabled?.() === true,
+      }),
+    });
+
+    return LimNode(
+      {
+        style: computed<TaffyStyle>(() => {
+          const h = actionRowHeight();
+          return {
+            display: t.Display.Flex,
+            flexDirection: t.FlexDirection.Row,
+            alignItems: t.AlignItems.Center,
+            justifyContent: t.JustifyContent.Center,
+            gap: { width: t.LengthPercentage.length(5) },
+            ...(opts.grow
+              ? {
+                  flexGrow: 1,
+                  flexShrink: 1,
+                  minSize: { width: t.Dimension.length(0), height: t.Dimension.length(h) },
+                  padding: {
+                    left: t.LengthPercentage.length(6),
+                    right: t.LengthPercentage.length(6),
+                  },
+                }
+              : {
+                  flexShrink: 0,
+                  size: { width: t.Dimension.length(h), height: t.Dimension.length(h) },
+                  minSize: { width: t.Dimension.length(h), height: t.Dimension.length(h) },
+                }),
+          };
+        }),
+        visual: (): VisualSpec => {
+          const disabled = opts.disabled?.() === true;
+          const pressed = !disabled && tap.pressed();
+          return {
+            hit: HitMode.Auto,
+            ...(disabled
+              ? { layer: { opacity: 0.42 } }
+              : pressed
+                ? { layer: { opacity: 0.72 } }
+                : {}),
+          };
+        },
+        attach: tap.attach,
+        onMountNode: (h) => {
+          btnNode = h;
+        },
+        onUnmountNode: () => {
+          btnNode = null;
+        },
+      },
+      Icon(actScope, {
+        name: fixed(opts.icon),
+        size: fixed(19),
+        color: () => {
+          const p = props.palette();
+          const on = opts.active?.() === true;
+          if (on) return color4f(p.accent);
+          const hovered = !props.reduced() && tap.hovered() && opts.disabled?.() !== true;
+          return color4f(hovered ? p.ink : p.secondary);
+        },
+      }),
+      ...(opts.label !== undefined
+        ? [
+            Text(actScope, {
+              text: opts.label,
+              fontSize: fixed(TYPOGRAPHY.caption),
+              fontWeight: () => (opts.active?.() === true ? 600 : 400),
+              maxLines: fixed(1),
+              ellipsis: fixed(true),
+              color: () => {
+                const p = props.palette();
+                const on = opts.active?.() === true;
+                const hovered = !props.reduced() && tap.hovered() && opts.disabled?.() !== true;
+                return color4f(on || hovered ? p.ink : p.secondary);
+              },
+            }),
+          ]
+        : []),
+    );
+  };
+
   return Column(
     scope,
     {
       width: '100%',
-      gap: SPACING.sm,
+      gap: 8,
       padding: () => ({
         left: props.paddingX(),
         right: props.paddingX(),
-        top: SPACING.md,
-        bottom: SPACING.md,
+        top: 14,
+        bottom: 12,
       }),
       visual: () => ({
         hit: HitMode.PassThroughSelf,
@@ -648,7 +788,7 @@ export function WatchInfoHeader(scope: Scope, props: WatchInfoHeaderProps): LimC
           children: (dScope, dAcc) =>
             Column(
               dScope,
-              { width: '100%', gap: SPACING.sm, visual: fixed({ hit: HitMode.PassThroughSelf }) },
+              { width: '100%', gap: 8, visual: fixed({ hit: HitMode.PassThroughSelf }) },
               LimNode(
                 {
                   style: fixed<TaffyStyle>({
@@ -657,7 +797,6 @@ export function WatchInfoHeader(scope: Scope, props: WatchInfoHeaderProps): LimC
                     alignItems: t.AlignItems.FlexStart,
                     justifyContent: t.JustifyContent.SpaceBetween,
                     gap: { width: t.LengthPercentage.length(SPACING.sm) },
-                    minSize: { height: t.Dimension.length(HIT_TARGET_MIN) },
                     size: { width: t.Dimension.percent(1), height: t.Dimension.auto() },
                   }),
                   visual: fixed({ hit: HitMode.Auto }),
@@ -665,8 +804,9 @@ export function WatchInfoHeader(scope: Scope, props: WatchInfoHeaderProps): LimC
                 },
                 Text(dScope, {
                   text: () => dAcc().title,
-                  fontSize: fixed(TYPOGRAPHY.h2),
+                  fontSize: fixed(17),
                   fontWeight: fixed(700),
+                  lineHeight: fixed(23.5),
                   maxLines: () => (props.store.infoExpanded() ? 8 : 2),
                   ellipsis: fixed(true),
                   color: () => color4f(props.palette().ink),
@@ -682,7 +822,7 @@ export function WatchInfoHeader(scope: Scope, props: WatchInfoHeaderProps): LimC
                   color: () => color4f(props.palette().muted),
                   style: fixed({
                     flexShrink: 0,
-                    margin: { top: t.LengthPercentageAuto.length(4) },
+                    margin: { top: t.LengthPercentageAuto.length(3) },
                   }),
                 }),
               ),
@@ -730,7 +870,7 @@ export function WatchInfoHeader(scope: Scope, props: WatchInfoHeaderProps): LimC
                       flexShrink: 1,
                       minSize: {
                         width: t.Dimension.length(0),
-                        height: t.Dimension.length(HIT_TARGET_MIN),
+                        height: t.Dimension.length(40),
                       },
                       gap: { width: t.LengthPercentage.length(10) },
                     }),
@@ -837,77 +977,41 @@ export function WatchInfoHeader(scope: Scope, props: WatchInfoHeaderProps): LimC
                     ),
                   ),
               }),
+              // Exact 4 borderless action items (`点赞` / `投币` / `收藏` / `...`; watch-later lives in `...`)
               Row(
                 dScope,
-                { width: '100%', align: 'center', justify: 'between', gap: SPACING.xs },
-                PillButton(dScope, {
+                { width: '100%', align: 'center', justify: 'between', gap: 6 },
+                renderBorderlessAction(dScope, {
+                  icon: 'thumb-up',
                   label: () => (dAcc().likeCount > 0 ? formatCount(dAcc().likeCount) : '赞'),
-                  leadingIcon: fixed('thumb-up'),
-                  variant: () => (dAcc().liked ? 'filled' : 'ghost'),
+                  a11yLabel: () => (dAcc().liked ? '取消点赞' : '点赞'),
                   active: () => dAcc().liked,
                   disabled: () => pending() || !dAcc().canInteract,
-                  height: fixed(36),
-                  hitHeight: fixed(HIT_TARGET_MIN),
-                  paddingX: fixed(10),
-                  a11yLabel: () => (dAcc().liked ? '取消点赞' : '点赞'),
-                  palette: props.palette,
-                  reduced: props.reduced,
-                  interactions: props.interactions,
-                  onClick: () => props.store.toggleLike(),
+                  grow: true,
+                  onTrigger: () => props.store.toggleLike(),
                 }),
-                PillButton(dScope, {
+                renderBorderlessAction(dScope, {
+                  icon: 'coins',
                   label: () => (dAcc().coinCount > 0 ? formatCount(dAcc().coinCount) : '投币'),
-                  leadingIcon: fixed('coins'),
-                  variant: () => (dAcc().coined > 0 ? 'filled' : 'ghost'),
+                  a11yLabel: () => '投币',
                   active: () => dAcc().coined > 0,
                   disabled: () => pending() || !dAcc().canInteract || dAcc().coined >= 2,
-                  height: fixed(36),
-                  hitHeight: fixed(HIT_TARGET_MIN),
-                  paddingX: fixed(10),
-                  a11yLabel: fixed('投币'),
-                  palette: props.palette,
-                  reduced: props.reduced,
-                  interactions: props.interactions,
+                  grow: true,
                   onTrigger: openCoinMenu,
                 }),
-                PillButton(dScope, {
+                renderBorderlessAction(dScope, {
+                  icon: 'star',
                   label: () =>
                     dAcc().favoriteCount > 0 ? formatCount(dAcc().favoriteCount) : '收藏',
-                  leadingIcon: fixed('star'),
-                  variant: () => (dAcc().saved ? 'filled' : 'ghost'),
+                  a11yLabel: () => (dAcc().saved ? '已收藏' : '收藏'),
                   active: () => dAcc().saved,
                   disabled: () => pending() || !dAcc().canInteract,
-                  height: fixed(36),
-                  hitHeight: fixed(HIT_TARGET_MIN),
-                  paddingX: fixed(10),
-                  a11yLabel: () => (dAcc().saved ? '已收藏' : '收藏'),
-                  palette: props.palette,
-                  reduced: props.reduced,
-                  interactions: props.interactions,
-                  onClick: () => props.store.openFavoritesPicker(),
+                  grow: true,
+                  onTrigger: () => props.store.openFavoritesPicker(),
                 }),
-                IconActionButton(dScope, {
-                  icon: fixed('later'),
-                  size: fixed(HIT_TARGET_MIN),
-                  visualSize: fixed(36),
-                  tone: () => (dAcc().inWatchLater === true ? 'soft' : 'ghost'),
-                  active: () => dAcc().inWatchLater === true,
-                  disabled: () => pending() || !dAcc().canInteract,
-                  label: () => (dAcc().inWatchLater === true ? '移出稍后再看' : '加入稍后再看'),
-                  palette: props.palette,
-                  reduced: props.reduced,
-                  interactions: props.interactions,
-                  onClick: () => props.store.toggleWatchLater(),
-                }),
-                IconActionButton(dScope, {
-                  icon: fixed('more'),
-                  size: fixed(HIT_TARGET_MIN),
-                  visualSize: fixed(36),
-                  tone: fixed('ghost'),
-                  label: fixed('更多视频操作'),
-                  palette: props.palette,
-                  reduced: props.reduced,
-                  interactions: props.interactions,
+                renderBorderlessAction(dScope, {
+                  icon: 'more',
+                  a11yLabel: () => '更多视频操作',
                   onTrigger: openMoreMenu,
                 }),
               ),

@@ -6,14 +6,16 @@
 
 import { computed, untrack, type Accessor, type LimChild, type Scope } from '@lim/signals-runtime';
 import type { InteractionRegistry } from '@lim/signals-widgets';
+import type { GlassSurfaceMode } from '../../components';
 import type { ImageViewerProjection } from '../../contracts/imageViewer';
 import { normalizeLoadFailure } from '../../contracts/loadFailure';
 import type { PageFrame } from '../../contracts/page';
 import type { PageInput } from '../../contracts/sections';
+import { resolveWindowGlassMode, resolveWindowSafeInsets } from '../../contracts/window';
 import { ImageViewerPanel } from '../../features/community/ImageViewerPanel';
 import type { DomainStores } from '../../stores/domains';
 import type { ImageViewerStore } from '../../stores/imageViewer';
-import { resolvePalette } from '../../theme/tokens';
+import { HIT_TARGET_MIN, resolvePalette } from '../../theme/tokens';
 
 export type ImagePageAddress = PageInput & {
   readonly viewportHeight: number;
@@ -26,7 +28,7 @@ export interface ImagePageContext {
   readonly dark: Accessor<boolean>;
   readonly reduced: Accessor<boolean>;
   readonly interactions: InteractionRegistry;
-  readonly stores: Pick<DomainStores, 'imageViewer'>;
+  readonly stores: Pick<DomainStores, 'imageViewer'> & Partial<Pick<DomainStores, 'chrome'>>;
 }
 
 export interface MountedImagePage {
@@ -37,8 +39,12 @@ export interface MountedImagePage {
 export interface ImageViewProps {
   readonly width: Accessor<number>;
   readonly height: Accessor<number>;
+  readonly dpr?: Accessor<number> | undefined;
+  readonly glassMode?: Accessor<GlassSurfaceMode> | undefined;
   readonly safeTop: Accessor<number>;
+  readonly safeRight?: Accessor<number> | undefined;
   readonly safeBottom: Accessor<number>;
+  readonly safeLeft?: Accessor<number> | undefined;
   readonly dark: Accessor<boolean>;
   readonly reduced: Accessor<boolean>;
   readonly store: ImageViewerStore;
@@ -90,8 +96,12 @@ export function ImageView(scope: Scope, props: ImageViewProps): LimChild {
     store: props.store,
     width: props.width,
     height: props.height,
+    dpr: props.dpr,
+    glassMode: props.glassMode,
     safeTop: props.safeTop,
+    safeRight: props.safeRight,
     safeBottom: props.safeBottom,
+    safeLeft: props.safeLeft,
     palette,
     reduced: props.reduced,
     interactions: props.interactions,
@@ -103,11 +113,44 @@ export function mountImagePage(scope: Scope, ctx: ImagePageContext): MountedImag
   const initial = untrack(ctx.address);
   store.sync(toImageViewerProjection(initial), normalizeLoadFailure(initial.loadFailure));
 
+  const safeInsets = computed(() => {
+    const addr = ctx.address();
+    const raw = resolveWindowSafeInsets(addr);
+    const frame = resolveImageFrame(addr);
+    return {
+      top: addr.safeInsets?.top ?? (raw.top > 0 ? raw.top : frame.top),
+      right: raw.right,
+      bottom: addr.safeInsets?.bottom ?? (raw.bottom > 0 ? raw.bottom : frame.bottom),
+      left: raw.left,
+    };
+  });
+
+  const dpr = computed(() => {
+    const d = ctx.address().dpr;
+    return Number.isFinite(d) && d > 0 ? d : 1;
+  });
+
+  const glassMode = computed<GlassSurfaceMode>(() => {
+    const addr = ctx.address();
+    if (addr.chrome != null) {
+      const btnPx = HIT_TARGET_MIN * dpr();
+      return resolveWindowGlassMode(addr.chrome, btnPx * btnPx);
+    }
+    if (ctx.stores.chrome !== undefined) {
+      return ctx.stores.chrome.glassMode();
+    }
+    return 'liquid';
+  });
+
   const node = ImageView(scope, {
     width: () => ctx.address().w,
     height: () => ctx.address().h,
-    safeTop: () => resolveImageFrame(ctx.address()).top,
-    safeBottom: () => resolveImageFrame(ctx.address()).bottom,
+    dpr,
+    glassMode,
+    safeTop: () => safeInsets().top,
+    safeRight: () => safeInsets().right,
+    safeBottom: () => safeInsets().bottom,
+    safeLeft: () => safeInsets().left,
     dark: ctx.dark,
     reduced: ctx.reduced,
     store,

@@ -1045,10 +1045,11 @@ impl App {
             let id = s(&new.route.params["videoId"]);
             let viewport = self.page_viewport();
             let preferred = self.last_ts_click_node.take();
-            if let Some(hit) = self
+            let hit = self
                 .scene
-                .visible_media_with_preference(engine, id, viewport, preferred)
-            {
+                .visible_media_with_preference(engine, id, viewport, preferred);
+            self.media.clicked_media_instance = hit.as_ref().and_then(|h| h.instance_key.clone());
+            if let Some(hit) = hit {
                 let anchor = hit.anchor;
                 let mut hero = hit.card;
                 hero.action = Action::Play {
@@ -1262,21 +1263,31 @@ impl App {
             on_stage && !stop && self.player.status.video_ready && !self.player.status.paused;
         // A detail page can have a poster before autoplay, with autoplay
         // disabled, or while a different part is playing in the mini bar.
+        // Fall back to `self.media.poster` or live `self.media.frame` BEFORE
+        // `self.stop_media()` clears them so returning while playing never
+        // drops the reverse flight or flashes to a stale static image.
         let cover = if changes_view
             && !id.is_empty()
             && matches!(self.screen.route.name, "detail" | "player")
         {
             let viewport = self.page_viewport();
             let hero = self.scene.visible_media(engine, &id, viewport);
+            let fallback_img = || {
+                self.media
+                    .poster
+                    .clone()
+                    .or_else(|| self.media.frame.clone())
+            };
             let poster = if resume.is_some() {
-                self.media.poster.clone()
+                fallback_img()
             } else {
                 hero.as_ref()
                     .and_then(|hit| hit.image.clone())
-                    .or_else(|| on_stage.then(|| self.media.poster.clone()).flatten())
+                    .or_else(|| on_stage.then(fallback_img).flatten())
+                    .or_else(fallback_img)
             };
             hero.map(|hit| hit.anchor)
-                .or_else(|| self.media.stage.map(CoverAnchor::stage))
+                .or_else(|| self.media.rect.or(self.media.stage).map(CoverAnchor::stage))
                 .zip(poster)
         } else {
             None

@@ -52,11 +52,16 @@ import { Text } from './Text';
 export interface TabItem<T extends string = string> {
   readonly id: T;
   readonly label: string;
+  /** Optional inline muted count text rendered next to label (e.g. `评论 2`), matching 0.4.0 watch rail. */
+  readonly countText?: string | undefined;
   readonly icon?: IconName | undefined;
   readonly badge?: string | number | undefined;
   readonly dot?: boolean | undefined;
   readonly disabled?: boolean | undefined;
 }
+
+export type TabsVariant = 'underline' | 'capsule' | 'soft-pill';
+export type TabsLayout = 'compact' | 'fill';
 
 export interface TabsProps<T extends string = string> {
   readonly items: Accessor<readonly TabItem<T>[]>;
@@ -68,9 +73,31 @@ export interface TabsProps<T extends string = string> {
   readonly width?: MaybeProp<number | '100%' | undefined> | undefined;
   readonly height?: number | undefined;
   readonly itemWidth?: Accessor<number> | undefined;
-  readonly variant?: 'underline' | 'capsule' | undefined;
+  readonly variant?: TabsVariant | undefined;
+  /** `'compact'` left-aligns natural-width tabs with measured per-tab sliding indicator; `'fill'` stretches tabs evenly (default). */
+  readonly layout?: TabsLayout | undefined;
+  /** Optional horizontal gap between tabs in `'compact'` layout (defaults to 20dp for underline, 6dp for pill/capsule). */
+  readonly gap?: number | undefined;
+  /** Optional label font size override. */
+  readonly fontSize?: number | undefined;
   readonly style?: MaybeProp<TaffyStyle | undefined> | undefined;
 }
+
+export interface FilterPillsProps<T extends string = string> {
+  readonly items: Accessor<readonly TabItem<T>[]>;
+  readonly activeId: Accessor<T>;
+  readonly onSelect: (id: T) => void;
+  readonly palette: Accessor<ThemePalette>;
+  readonly interactions: InteractionRegistry;
+  readonly reduced: Accessor<boolean>;
+  readonly width?: MaybeProp<number | '100%' | undefined> | undefined;
+  readonly height?: number | undefined;
+  readonly gap?: number | undefined;
+  readonly fontSize?: number | undefined;
+  readonly style?: MaybeProp<TaffyStyle | undefined> | undefined;
+}
+
+export type FilterPillBarProps<T extends string = string> = FilterPillsProps<T>;
 
 export interface SegmentedControlProps<T extends string = string> {
   readonly items: Accessor<readonly TabItem<T>[]>;
@@ -86,18 +113,43 @@ export interface SegmentedControlProps<T extends string = string> {
 }
 
 const DEFAULT_TABS_HEIGHT = HIT_TARGET_MIN;
+const DEFAULT_COMPACT_UNDERLINE_HEIGHT = 36;
+const DEFAULT_FILTER_PILLS_HEIGHT = 34;
 const DEFAULT_SEGMENTED_HEIGHT = HIT_TARGET_MIN;
 const DEFAULT_TAB_CELL_WIDTH = 80;
 const UNDERLINE_HEIGHT = 2.5;
 const UNDERLINE_RADIUS = 1.25;
+const COMPACT_UNDERLINE_HEIGHT = 3;
+const COMPACT_UNDERLINE_RADIUS = 1.5;
 const UNDERLINE_MAX_WIDTH = 28;
+const COMPACT_UNDERLINE_MAX_WIDTH = 24;
 const UNDERLINE_MIN_WIDTH = 16;
 const CAPSULE_INSET_X = 2;
 const CAPSULE_INSET_Y = 4;
+const COMPACT_UNDERLINE_GAP = 16;
+const COMPACT_PILL_GAP = 6;
+const SOFT_PILL_PAD_X = 14;
+const SOFT_PILL_MIN_WIDTH = 44;
 const SEGMENTED_PADDING = 3;
 const SEGMENTED_OUTER_RADIUS = 12;
 const SEGMENTED_INNER_RADIUS = 9;
 const CONTENT_FADE_START_ALPHA = 0.45;
+
+function estimateCompactTabWidth(item: TabItem<string>, fontSize: number, isPill: boolean): number {
+  let units = 0;
+  for (let i = 0; i < item.label.length; i++) {
+    units += item.label.charCodeAt(i) > 0x7f ? 1.0 : 0.6;
+  }
+  let w = units * fontSize;
+  if (item.icon !== undefined) w += 16 + 5;
+  if (item.countText !== undefined && item.countText.length > 0) {
+    w += item.countText.length * 7.2 + 5;
+  }
+  if (isPill) {
+    return Math.max(SOFT_PILL_MIN_WIDTH, Math.ceil(w + SOFT_PILL_PAD_X * 2));
+  }
+  return Math.max(32, Math.ceil(w));
+}
 
 export interface TabContentFadeHandle extends LimSlotRef<SlotKind.Scalar> {
   /** True only after a non-reduced tab switch triggers a fade; omit `layer` when false to avoid offscreen SaveLayers at rest. */
@@ -147,9 +199,26 @@ export function createTabContentFade(
 
 export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T>): LimChild {
   const t = taffy();
-  const variant = props.variant ?? 'underline';
-  const height = Math.max(1, props.height ?? DEFAULT_TABS_HEIGHT);
+  const variant: TabsVariant = props.variant ?? 'underline';
+  const isSoftPill = variant === 'soft-pill';
+  const layout: TabsLayout = props.layout ?? (isSoftPill ? 'compact' : 'fill');
+  const isCompact = layout === 'compact';
+  const compactGap = Math.max(
+    0,
+    props.gap ?? (variant === 'underline' ? COMPACT_UNDERLINE_GAP : COMPACT_PILL_GAP),
+  );
+  const labelFontSize = props.fontSize ?? (isSoftPill ? TYPOGRAPHY.caption : TYPOGRAPHY.label);
+  const height = Math.max(
+    1,
+    props.height ??
+      (isSoftPill
+        ? DEFAULT_FILTER_PILLS_HEIGHT
+        : isCompact && variant === 'underline'
+          ? DEFAULT_COMPACT_UNDERLINE_HEIGHT
+          : DEFAULT_TABS_HEIGHT),
+  );
   const measuredWidth = signal<number | null>(null);
+  const measuredItemWidths = signal<Readonly<Record<string, number>>>({});
 
   const tabListA11y = useA11y(scope, () => ({ role: A11yRole.TabList }));
 
@@ -159,9 +228,31 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
   });
   const hasActive = computed<boolean>(() => activeIndex() >= 0);
 
+  const compactMetrics = computed<readonly { readonly left: number; readonly width: number }[]>(
+    () => {
+      const list = props.items();
+      const widths = measuredItemWidths();
+      const pillLike = variant !== 'underline';
+      const out: Array<{ readonly left: number; readonly width: number }> = [];
+      let cursor = 0;
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i]!;
+        const w = widths[item.id] ?? estimateCompactTabWidth(item, labelFontSize, pillLike);
+        out.push({ left: cursor, width: w });
+        cursor += w + compactGap;
+      }
+      return out;
+    },
+  );
+
   const cellWidth = computed<number>(() => {
     const count = props.items().length;
     if (count === 0) return 0;
+    if (isCompact) {
+      const idx = activeIndex();
+      if (idx < 0) return 0;
+      return compactMetrics()[idx]?.width ?? 0;
+    }
     if (props.itemWidth !== undefined) {
       return Math.max(1, props.itemWidth());
     }
@@ -179,18 +270,48 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
   const underlineBarWidth = computed<number>(() => {
     const cw = cellWidth();
     if (cw <= 0) return 0;
+    if (isCompact) {
+      const idx = activeIndex();
+      const activeItem = idx >= 0 ? props.items()[idx] : undefined;
+      const countText = activeItem?.countText;
+      const labelSpan =
+        countText !== undefined && countText.length > 0
+          ? Math.max(UNDERLINE_MIN_WIDTH, cw - (countText.length * 7.2 + 5))
+          : cw;
+      return Math.min(
+        labelSpan,
+        Math.min(COMPACT_UNDERLINE_MAX_WIDTH, Math.max(UNDERLINE_MIN_WIDTH, labelSpan - 4)),
+      );
+    }
     return Math.min(cw, Math.min(UNDERLINE_MAX_WIDTH, Math.max(UNDERLINE_MIN_WIDTH, cw * 0.45)));
   });
 
-  const capsuleIndicatorWidth = computed<number>(() =>
-    Math.max(0, cellWidth() - CAPSULE_INSET_X * 2),
-  );
-  const capsuleIndicatorHeight = Math.max(1, height - CAPSULE_INSET_Y * 2);
+  const capsuleIndicatorWidth = computed<number>(() => {
+    if (isSoftPill) {
+      return Math.max(0, cellWidth());
+    }
+    return Math.max(0, cellWidth() - CAPSULE_INSET_X * 2);
+  });
+  const capsuleIndicatorHeight = isSoftPill ? height : Math.max(1, height - CAPSULE_INSET_Y * 2);
 
   const indicatorTx = computed<number>(() => {
     const idx = activeIndex();
     const cw = cellWidth();
     if (idx < 0 || cw <= 0) return 0;
+    if (isCompact) {
+      const slot = compactMetrics()[idx];
+      if (!slot) return 0;
+      if (variant === 'underline') {
+        const activeItem = props.items()[idx];
+        const countText = activeItem?.countText;
+        const labelSpan =
+          countText !== undefined && countText.length > 0
+            ? Math.max(underlineBarWidth(), slot.width - (countText.length * 7.2 + 5))
+            : slot.width;
+        return slot.left + Math.max(0, (labelSpan - underlineBarWidth()) * 0.5);
+      }
+      return slot.left;
+    }
     if (variant === 'underline') {
       return idx * cw + (cw - underlineBarWidth()) * 0.5;
     }
@@ -225,7 +346,9 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
       if (idx < 0 || cw <= 0) return;
       const prevIdx = prev?.[0] ?? -1;
       const prevCw = prev?.[1] ?? 0;
-      if (reduced || prevIdx < 0 || Math.abs(cw - prevCw) > 0.5) {
+      const sameIndexResized = prevIdx === idx && Math.abs(cw - prevCw) > 0.5;
+      const fillCellResized = !isCompact && Math.abs(cw - prevCw) > 0.5;
+      if (reduced || prevIdx < 0 || sameIndexResized || fillCellResized) {
         indicatorCtrl.snap(1, 1, tx, 0);
       } else {
         indicatorCtrl.setTarget(1, 1, tx, 0);
@@ -243,6 +366,10 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
     st.position = t.Position.Relative;
     st.flexDirection = t.FlexDirection.Row;
     st.alignItems = t.AlignItems.Center;
+    if (isCompact) {
+      st.justifyContent = t.JustifyContent.FlexStart;
+      st.gap.width = t.LengthPercentage.length(compactGap);
+    }
     if (extra?.flexShrink === undefined) {
       st.flexShrink = 0;
     }
@@ -255,7 +382,7 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
         st.size.width = t.Dimension.length(Math.max(0, w));
       } else if (w === '100%') {
         st.size.width = t.Dimension.percent(1);
-      } else if (props.itemWidth === undefined) {
+      } else if (!isCompact && props.itemWidth === undefined) {
         st.size.width = t.Dimension.percent(1);
       }
     }
@@ -264,6 +391,7 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
 
   const indicatorStyle = computed<TaffyStyle>(() => {
     if (variant === 'underline') {
+      const barH = isCompact ? COMPACT_UNDERLINE_HEIGHT : UNDERLINE_HEIGHT;
       return {
         position: t.Position.Absolute,
         inset: {
@@ -272,15 +400,15 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
         },
         size: {
           width: t.Dimension.length(underlineBarWidth()),
-          height: t.Dimension.length(UNDERLINE_HEIGHT),
+          height: t.Dimension.length(barH),
         },
       };
     }
     return {
       position: t.Position.Absolute,
       inset: {
-        left: t.LengthPercentageAuto.length(CAPSULE_INSET_X),
-        top: t.LengthPercentageAuto.length(CAPSULE_INSET_Y),
+        left: t.LengthPercentageAuto.length(isSoftPill ? 0 : CAPSULE_INSET_X),
+        top: t.LengthPercentageAuto.length(isSoftPill ? 0 : CAPSULE_INSET_Y),
       },
       size: {
         width: t.Dimension.length(capsuleIndicatorWidth()),
@@ -295,7 +423,10 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
 
     if (variant === 'underline') {
       const bw = underlineBarWidth();
-      const shape: NodeShape = { kind: 'SelfRRect', radius: UNDERLINE_RADIUS };
+      const shape: NodeShape = {
+        kind: 'SelfRRect',
+        radius: isCompact ? COMPACT_UNDERLINE_RADIUS : UNDERLINE_RADIUS,
+      };
       return {
         shape,
         hit: HitMode.IgnoreSubtree,
@@ -313,6 +444,20 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
     const content: DrawOp[] =
       isVisible && cw > 0
         ? [
+            ...(!p.dark && isSoftPill
+              ? [
+                  {
+                    op: 'shape' as const,
+                    geometry: { kind: 'SelfRRect' as const, radius: 9999, inset: 0 },
+                    paint: {
+                      style: 'Stroke' as const,
+                      strokeWidth: 1,
+                      color: color4f('#0f172a', 0.045),
+                      antiAlias: true,
+                    },
+                  },
+                ]
+              : []),
             { op: 'shape', paint: { color: color4f(fillHex), antiAlias: true } },
             {
               op: 'shape',
@@ -378,15 +523,27 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
         st.justifyContent = t.JustifyContent.Center;
         st.gap.width = t.LengthPercentage.length(5);
         st.size.height = t.Dimension.percent(1);
-        st.padding.left = t.LengthPercentage.length(8);
-        st.padding.right = t.LengthPercentage.length(8);
-        if (props.itemWidth !== undefined) {
+        if (isCompact) {
+          st.flexGrow = 0;
           st.flexShrink = 0;
+          if (variant === 'underline') {
+            st.minSize.width = t.Dimension.length(32);
+          } else {
+            st.minSize.width = t.Dimension.length(SOFT_PILL_MIN_WIDTH);
+            st.padding.left = t.LengthPercentage.length(SOFT_PILL_PAD_X);
+            st.padding.right = t.LengthPercentage.length(SOFT_PILL_PAD_X);
+          }
+        } else if (props.itemWidth !== undefined) {
+          st.flexShrink = 0;
+          st.padding.left = t.LengthPercentage.length(8);
+          st.padding.right = t.LengthPercentage.length(8);
           st.size.width = t.Dimension.length(Math.max(1, props.itemWidth()));
         } else {
           st.flexGrow = 1;
           st.flexShrink = 1;
           st.flexBasis = t.Dimension.length(0);
+          st.padding.left = t.LengthPercentage.length(8);
+          st.padding.right = t.LengthPercentage.length(8);
         }
         return st;
       };
@@ -394,8 +551,20 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
       const itemVisual = (): VisualSpec => {
         const disabled = isDisabled();
         const pressed = !disabled && interactive.pressed();
+        const hoveredInactive = isSoftPill && !disabled && !isActive() && interactive.hovered();
         const spec: VisualSpec = {
           hit: HitMode.Auto,
+          ...(isSoftPill ? { shape: { kind: 'SelfRRect', radius: 9999 } } : {}),
+          ...(hoveredInactive
+            ? {
+                underlay: [
+                  {
+                    op: 'shape',
+                    paint: { color: color4f(props.palette().hover), antiAlias: true },
+                  },
+                ],
+              }
+            : {}),
         };
         if (disabled) {
           spec.layer = { opacity: 0.45 };
@@ -405,11 +574,34 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
         return spec;
       };
 
+      let unobserveItem: (() => void) | undefined;
+      const cleanupItemObserver = (): void => {
+        unobserveItem?.();
+        unobserveItem = undefined;
+      };
+      itemScope.onCleanup(cleanupItemObserver);
+
       return LimNode(
         {
           style: itemStyle,
           visual: itemVisual,
           attach: interactive.attach,
+          ...(isCompact
+            ? {
+                onMountNode: (handle: NodeHandle) => {
+                  cleanupItemObserver();
+                  unobserveItem = observeNodeLayout(handle, (box) => {
+                    const id = untrack(item).id;
+                    const cur = untrack(measuredItemWidths);
+                    const prevW = cur[id];
+                    if (prevW === undefined || Math.abs(prevW - box.width) > 0.25) {
+                      measuredItemWidths({ ...cur, [id]: box.width });
+                    }
+                  });
+                },
+                onUnmountNode: cleanupItemObserver,
+              }
+            : {}),
         },
         Show({
           when: () => item().icon ?? null,
@@ -422,10 +614,24 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
         }),
         Text(itemScope, {
           text: () => item().label,
-          fontSize: fixed(TYPOGRAPHY.label),
-          fontWeight: fixed(500),
+          fontSize: fixed(labelFontSize),
+          fontWeight: isSoftPill ? () => (isActive() ? 550 : 500) : () => (isActive() ? 700 : 500),
           color: fgColor,
           maxLines: fixed(1),
+        }),
+        Show({
+          when: () => {
+            const c = item().countText;
+            return c !== undefined && c.length > 0 ? c : null;
+          },
+          children: (countScope, countVal) =>
+            Text(countScope, {
+              text: countVal,
+              fontSize: fixed(TYPOGRAPHY.micro),
+              fontWeight: fixed(400),
+              color: () => color4f(props.palette().tertiary),
+              maxLines: fixed(1),
+            }),
         }),
         Show({
           when: () => {
@@ -442,11 +648,23 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
         Show({
           when: () => item().dot === true,
           children: (dotScope) =>
-            Badge(dotScope, {
-              dot: true,
-              tone: 'danger',
-              palette: props.palette,
-            }),
+            LimNode(
+              {
+                style: fixed<TaffyStyle>({
+                  alignSelf: t.AlignItems.FlexStart,
+                  margin: {
+                    top: t.LengthPercentageAuto.length(4),
+                    left: t.LengthPercentageAuto.length(-3),
+                  },
+                }),
+                visual: fixed({ hit: HitMode.IgnoreSubtree }),
+              },
+              Badge(dotScope, {
+                dot: true,
+                tone: 'danger',
+                palette: props.palette,
+              }),
+            ),
         }),
       );
     },
@@ -454,6 +672,7 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
 
   let unobserveTabs: (() => void) | undefined;
   const onMountNode = (handle: NodeHandle): void => {
+    if (isCompact) return;
     const explicitW = resolveMaybeProp(props.width);
     if (props.itemWidth !== undefined || typeof explicitW === 'number') return;
     unobserveTabs?.();
@@ -477,9 +696,32 @@ export function Tabs<T extends string = string>(scope: Scope, props: TabsProps<T
         measuredWidth(null);
       },
     },
-    ...(variant === 'capsule' ? [indicatorNode, tabItemsList] : [tabItemsList, indicatorNode]),
+    ...(variant === 'capsule' || variant === 'soft-pill'
+      ? [indicatorNode, tabItemsList]
+      : [tabItemsList, indicatorNode]),
   );
 }
+
+/**
+ * 0.4.0 filter capsule strip (`src/tabs.rs::pill_strip`):
+ * White elevated active pill (`surface` / `surfaceElevated` + hairline border, `ink` text,
+ * `fontWeight: 550`, `radius: 9999`) over transparent borderless inactive labels (`muted`).
+ */
+export function FilterPills<T extends string = string>(
+  scope: Scope,
+  props: FilterPillsProps<T>,
+): LimChild {
+  return Tabs(scope, {
+    ...props,
+    variant: 'soft-pill',
+    layout: 'compact',
+    height: props.height ?? DEFAULT_FILTER_PILLS_HEIGHT,
+    gap: props.gap ?? COMPACT_PILL_GAP,
+    fontSize: props.fontSize ?? TYPOGRAPHY.caption,
+  });
+}
+
+export const FilterPillBar = FilterPills;
 
 export function SegmentedControl<T extends string = string>(
   scope: Scope,

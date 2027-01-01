@@ -53,7 +53,14 @@ import { ProgressBar, type ProgressBarTone } from './ProgressBar';
 import { SectionHeader } from './SectionHeader';
 import { Spinner } from './Spinner';
 import { Switch } from './Switch';
-import { SegmentedControl, Tabs, createTabContentFade, type TabItem } from './Tabs';
+import {
+  FilterPillBar,
+  FilterPills,
+  SegmentedControl,
+  Tabs,
+  createTabContentFade,
+  type TabItem,
+} from './Tabs';
 import { Text } from './Text';
 
 interface TestGlobals {
@@ -600,6 +607,144 @@ describe('Tabs, SegmentedControl, and createTabContentFade', () => {
     assertZeroLeaks(mock);
   });
 
+  test('Tabs compact layout left-aligns natural-width tabs with inline countText and slides underline across measured tabs', () => {
+    const { mock, root } = setupMockCore();
+    const { boundSpecs } = installMockText(mock);
+    const motion = installMockMotion(mock);
+    const interactions = createAppInteractions();
+    const t = mock.core.taffy;
+
+    type WatchTab = 'comments' | 'queue' | 'related';
+    const activeSig = signal<WatchTab>('comments');
+    const reducedSig = signal(false);
+
+    const app = mountLimApp(
+      (s) =>
+        Tabs(s, {
+          items: () => [
+            { id: 'comments', label: '评论', countText: '128' },
+            { id: 'queue', label: '选集' },
+            { id: 'related', label: '推荐' },
+          ],
+          activeId: activeSig,
+          onSelect: (id) => activeSig(id),
+          palette: () => LIGHT_PALETTE,
+          interactions: interactions.registry,
+          reduced: reducedSig,
+          layout: 'compact',
+          gap: 20,
+          fontSize: 16,
+        }),
+      { viewport: 0, root },
+    );
+
+    const container = mock.core.engine.children(root)[0]!;
+    const containerStyle = mock.getNodeStyle(container) as TaffyStyleFull;
+    expect(containerStyle.justifyContent).toBe(t.JustifyContent.FlexStart);
+    expect(containerStyle.gap.width).toEqual(t.LengthPercentage.length(20));
+
+    const [tab0, tab1, tab2, indicator] = mock.core.engine.children(container);
+    const tab0Style = mock.getNodeStyle(tab0!) as TaffyStyleFull;
+    expect(tab0Style.flexGrow).toBe(0);
+    expect(tab0Style.flexShrink).toBe(0);
+
+    // Inline muted count text rendered cleanly beside label (not heavy badge pill).
+    expect(boundSpecs.some((s) => s.text === '评论' && s.fontSize === 16)).toBe(true);
+    expect(
+      boundSpecs.some(
+        (s) =>
+          s.text === '128' &&
+          s.fontSize === 12 &&
+          s.color?.[0] === color4f(LIGHT_PALETTE.tertiary)[0],
+      ),
+    ).toBe(true);
+    expect(observedLayoutCount()).toBe(3);
+
+    // Clicking tab1 slides indicator smoothly via setElasticTarget
+    interactions.bridge.dispatchNodeClick(tab1!);
+    expect(activeSig()).toBe('queue');
+    expect(motion.calls.some((c) => c.startsWith('setElasticTarget:1:'))).toBe(true);
+
+    // Clicking tab2 under reducedMotion snaps immediately
+    reducedSig(true);
+    interactions.bridge.dispatchNodeClick(tab2!);
+    expect(activeSig()).toBe('related');
+    expect(motion.calls.some((c) => c.startsWith('snapElastic:1:'))).toBe(true);
+    expect(mock.getNodeVisual(indicator!)?.shape).toEqual({
+      kind: NodeShapeKind.SelfRRect,
+      radius: 1.5,
+    });
+
+    app.unmount();
+    flushDeferredDisposals();
+    expect(observedLayoutCount()).toBe(0);
+    expect(motion.liveElastics.size).toBe(0);
+    assertZeroLeaks(mock);
+  });
+
+  test('FilterPills renders white elevated active pill over transparent borderless inactive labels', () => {
+    const { mock, root } = setupMockCore();
+    const motion = installMockMotion(mock);
+    const interactions = createAppInteractions();
+
+    expect(FilterPillBar).toBe(FilterPills);
+
+    type SortId = 'pubdate' | 'click' | 'stow';
+    const activeSig = signal<SortId>('pubdate');
+    const paletteSig = signal<ThemePalette>(LIGHT_PALETTE);
+
+    const app = mountLimApp(
+      (s) =>
+        FilterPills(s, {
+          items: () => [
+            { id: 'pubdate', label: '最新发布' },
+            { id: 'click', label: '最多播放' },
+            { id: 'stow', label: '最多收藏' },
+          ],
+          activeId: activeSig,
+          onSelect: (id) => activeSig(id),
+          palette: paletteSig,
+          interactions: interactions.registry,
+          reduced: () => false,
+        }),
+      { viewport: 0, root },
+    );
+
+    const container = mock.core.engine.children(root)[0]!;
+    const [indicator, pill0, pill1] = mock.core.engine.children(container);
+
+    // Light mode active pill: white surface fill + subtle border + SelfRRect(9999)
+    const lightIndVis = mock.getNodeVisual(indicator!)!;
+    expect(lightIndVis.shape).toEqual({ kind: NodeShapeKind.SelfRRect, radius: 9999 });
+    const lightFillOp = lightIndVis.content?.find(
+      (op) => op.op === 'shape' && !('style' in (op.paint as PaintSpec)),
+    ) as ShapeDrawOp | undefined;
+    expect((lightFillOp?.paint as PaintSpec | undefined)?.color).toEqual(
+      color4f(LIGHT_PALETTE.surface),
+    );
+
+    // Inactive pill has transparent borderless visual (zero underlay at rest)
+    expect(mock.getNodeVisual(pill1!)?.underlay).toBeUndefined();
+    expect(mock.getNodeVisual(pill0!)?.underlay).toBeUndefined();
+
+    // Dark mode active pill uses surfaceElevated
+    paletteSig(DARK_PALETTE);
+    flushAll();
+    const darkIndVis = mock.getNodeVisual(indicator!)!;
+    expect(firstShapeColor(darkIndVis.content)).toEqual(color4f(DARK_PALETTE.surfaceElevated));
+
+    // Selecting another pill updates activeId and slides indicator
+    interactions.bridge.dispatchNodeClick(pill1!);
+    expect(activeSig()).toBe('click');
+    expect(motion.calls.some((c) => c.startsWith('setElasticTarget:1:'))).toBe(true);
+
+    app.unmount();
+    flushDeferredDisposals();
+    expect(observedLayoutCount()).toBe(0);
+    expect(motion.liveElastics.size).toBe(0);
+    assertZeroLeaks(mock);
+  });
+
   test('SegmentedControl slides surface capsule inside soft track and obeys reducedMotion', () => {
     const { mock, root } = setupMockCore();
     const motion = installMockMotion(mock);
@@ -1035,6 +1180,44 @@ describe('SectionHeader and EmptyState primitives', () => {
     );
     expect(mock.core.engine.children(mock.core.engine.children(root)[0]!)).toHaveLength(1);
     appMinimal.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
+
+    // Compact 0.4.0 library EmptyState with minHeight + subtle unboxed icon
+    const minHSig = signal(320);
+    const appCompact = mountLimApp(
+      (s) =>
+        EmptyState(s, {
+          icon: 'downloads',
+          title: '还没有离线缓存',
+          description: '在视频详情页可将喜欢的视频缓存到本地',
+          minHeight: minHSig,
+          compact: true,
+          iconTone: 'subtle',
+          palette: () => LIGHT_PALETTE,
+          interactions: interactions.registry,
+          reduced: () => false,
+        }),
+      { viewport: 0, root },
+    );
+    const compactContainer = mock.core.engine.children(root)[0]!;
+    const compactStyle = mock.getNodeStyle(compactContainer) as TaffyStyleFull;
+    expect(compactStyle.minSize.height).toEqual(mock.core.taffy.Dimension.length(320));
+    const compactChildren = mock.core.engine.children(compactContainer);
+    // Direct Icon (no circular medallion RRect wrapper), title, description
+    expect(compactChildren).toHaveLength(3);
+    expect(mock.getNodeVisual(compactChildren[0]!)?.underlay).toBeUndefined();
+    expect(
+      boundSpecs.some((s) => s.text === '还没有离线缓存' && s.fontSize === 14 && s.weight === 400),
+    ).toBe(true);
+
+    minHSig(380);
+    flushAll();
+    expect((mock.getNodeStyle(compactContainer) as TaffyStyleFull).minSize.height).toEqual(
+      mock.core.taffy.Dimension.length(380),
+    );
+
+    appCompact.unmount();
     flushDeferredDisposals();
     assertZeroLeaks(mock);
   });

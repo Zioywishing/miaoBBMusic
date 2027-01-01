@@ -6,13 +6,12 @@
 use super::*;
 use crate::{
     app::layout_metrics as chrome,
-    bindings::stage_surface::StageSyncInput,
-    scene::{LivePosterFrame, PosterOverlay, fill},
+    bindings::{glass_motion::SearchFlightSample, stage_surface::StageSyncInput},
+    scene::{LivePosterFrame, PosterOverlay},
 };
 use lim_host::GpuImportContext;
 use lim_ui_core::{
-    BoundsPolicy, DrawOp, HitMode, NativeDraw, NodeShape, Prop, Reactive, SaveLayerSpec, UiEngine,
-    VisualSpec,
+    BoundsPolicy, DrawOp, HitMode, NativeDraw, Prop, Reactive, SaveLayerSpec, UiEngine, VisualSpec,
 };
 use media::{CoverSource, Transition};
 use std::{cell::RefCell, rc::Rc};
@@ -128,113 +127,6 @@ impl Animation {
 }
 pub(super) use crate::motion::RectFlight as SearchFlight;
 
-fn mount_returning_search_pill(
-    scene: &mut Scene,
-    engine: &mut UiEngine,
-    parent: NodeId,
-    b: Rect,
-    light: bool,
-) {
-    let rad = b.width().min(b.height()) * 0.5;
-    let tint = crate::glass::tint(crate::glass::Mode::Tint, light);
-    let rim = sk::Color::WHITE.with_a(if light { 202 } else { 110 });
-    let mut stroke = fill(rim);
-    stroke.set_stroke(true).set_stroke_width(1.);
-    let inner = Rect::from_xywh(
-        0.5,
-        0.5,
-        (b.width() - 1.).max(0.),
-        (b.height() - 1.).max(0.),
-    );
-    let mut ops = vec![DrawOp::Shape {
-        geometry: None,
-        paint: Reactive::Static(fill(tint)),
-        bounds: BoundsPolicy::Auto,
-    }];
-    if b.width() > 1. && b.height() > 1. {
-        ops.push(DrawOp::Shape {
-            geometry: Some(Reactive::Static(NodeShape::RRect(sk::RRect::new_rect_xy(
-                inner,
-                (rad - 0.5).max(0.),
-                (rad - 0.5).max(0.),
-            )))),
-            paint: Reactive::Static(stroke),
-            bounds: BoundsPolicy::Auto,
-        });
-    }
-    scene.add(
-        engine,
-        parent,
-        b,
-        VisualSpec {
-            hit: HitMode::IgnoreSubtree,
-            shape: Reactive::Static(NodeShape::RRect(sk::RRect::new_rect_xy(
-                Rect::from_wh(b.width(), b.height()),
-                rad,
-                rad,
-            ))),
-            transform: Prop::Slot(scene.search_shift),
-            content: ops,
-            ..Default::default()
-        },
-    );
-}
-
-fn mount_leaving_search_close(
-    scene: &mut Scene,
-    engine: &mut UiEngine,
-    parent: NodeId,
-    lr: Rect,
-    dark: bool,
-) {
-    let trailing = Rect::from_xywh(lr.right + 12., lr.top, lr.height(), lr.height());
-    let rad = trailing.width().min(trailing.height()) * 0.5;
-    let tint = crate::glass::tint(crate::glass::Mode::Tint, !dark);
-    let rim = sk::Color::WHITE.with_a(if !dark { 202 } else { 110 });
-    let mut stroke = fill(rim);
-    stroke.set_stroke(true).set_stroke_width(1.);
-    scene.add(
-        engine,
-        parent,
-        trailing,
-        VisualSpec {
-            hit: HitMode::IgnoreSubtree,
-            shape: Reactive::Static(NodeShape::RRect(sk::RRect::new_rect_xy(
-                Rect::from_wh(trailing.width(), trailing.height()),
-                rad,
-                rad,
-            ))),
-            transform: Prop::Slot(scene.search_chrome_shift),
-            layer: Some(SaveLayerSpec {
-                opacity: Prop::Slot(scene.search_chrome_alpha),
-                ..Default::default()
-            }),
-            content: vec![
-                DrawOp::Shape {
-                    geometry: None,
-                    paint: Reactive::Static(fill(tint)),
-                    bounds: BoundsPolicy::Auto,
-                },
-                DrawOp::Shape {
-                    geometry: Some(Reactive::Static(NodeShape::RRect(sk::RRect::new_rect_xy(
-                        Rect::from_xywh(
-                            0.5,
-                            0.5,
-                            (trailing.width() - 1.).max(0.),
-                            (trailing.height() - 1.).max(0.),
-                        ),
-                        (rad - 0.5).max(0.),
-                        (rad - 0.5).max(0.),
-                    )))),
-                    paint: Reactive::Static(stroke),
-                    bounds: BoundsPolicy::Auto,
-                },
-            ],
-            ..Default::default()
-        },
-    );
-}
-
 impl App {
     pub(super) fn page_viewport(&self) -> Rect {
         let (bar_h, bottom) = chrome::metrics(self.w, self.h, &self.screen.route, &self.settings);
@@ -332,7 +224,14 @@ impl App {
             .tracks
             .chapters_list()
             .iter()
-            .map(|ch| json!({"fromMs": ch.from_ms, "toMs": ch.to_ms, "title": ch.title}))
+            .map(|ch| {
+                json!({
+                    "fromMs": ch.from_ms,
+                    "toMs": ch.to_ms,
+                    "title": ch.title,
+                    "imgUrl": ch.img_url,
+                })
+            })
             .collect();
         let chapters: &[Value] = if !chapters_from_tracks.is_empty() {
             &chapters_from_tracks
@@ -340,6 +239,42 @@ impl App {
             page.extra["chapters"]
                 .as_array()
                 .map_or(&[][..], Vec::as_slice)
+        };
+        let matched_scrub_chapter = self.media.scrub.and_then(|ms| {
+            let mut matched: Option<&Value> = None;
+            for ch in chapters {
+                let from_ms = ch["fromMs"]
+                    .as_u64()
+                    .or_else(|| ch["from_ms"].as_u64())
+                    .unwrap_or(0);
+                if from_ms <= ms {
+                    matched = Some(ch);
+                } else {
+                    break;
+                }
+            }
+            matched
+        });
+        let scrub_chapter_title = matched_scrub_chapter
+            .and_then(|ch| ch["title"].as_str())
+            .unwrap_or_default();
+        let scrub_thumb_url = if self.media.scrub.is_some() {
+            self.media.gesture["thumbUrl"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .or_else(|| {
+                    matched_scrub_chapter.and_then(|ch| {
+                        ch["imgUrl"]
+                            .as_str()
+                            .or_else(|| ch["coverResourceId"].as_str())
+                            .or_else(|| ch["coverUrl"].as_str())
+                            .or_else(|| ch["cover"].as_str())
+                            .filter(|v| !v.is_empty())
+                    })
+                })
+                .unwrap_or_default()
+        } else {
+            ""
         };
         let auto_next_title = s(&player_ui["autoNextTarget"]["title"]);
         let auto_next_seconds = player_ui["autoNextSeconds"].as_u64().filter(|&v| v > 0);
@@ -366,8 +301,8 @@ impl App {
             boost_active: self.media.boost,
             gestures_enabled: self.settings["enablePlayerGestures"] != false,
             scrub_ms: self.media.scrub,
-            scrub_thumb_url: "",
-            scrub_chapter_title: "",
+            scrub_thumb_url,
+            scrub_chapter_title,
             can_next: self.queue.can_next(),
             can_prev: self.queue.can_prev(),
             show_danmaku: self.scene.preferences.comments,
@@ -697,7 +632,8 @@ impl App {
             Value::Null
         };
 
-        let ts_scrollable = self.primary_ts_scroll_id(engine).is_some_and(|id| {
+        let primary_scroll_id = self.primary_ts_scroll_id(engine);
+        let ts_scrollable = primary_scroll_id.is_some_and(|id| {
             self.scene
                 .script
                 .scroll_store()
@@ -706,8 +642,7 @@ impl App {
                 .is_some_and(|c| c.state.max_offset()[1] > 0.)
         });
         let page_scrollable = ts_scrollable
-            || (matches!(route.name, "home" | "following")
-                && (!current.page.cards().is_empty() || !current.page.activity.is_empty()));
+            || (route.name == "home" && !current.page.cards().is_empty());
         let mini_payload = if mini {
             let player_ui = &route.params["playerUi"];
             let (title, cover_raw, paused, ended, loading_m, error_m, pos_ms, dur_ms) =
@@ -860,13 +795,13 @@ impl App {
             }
             sheets.push(entry);
         };
-        if drawer_route && backing.is_some() {
-            for parent in self
-                .retained_pages
-                .values()
-                .skip(backing_index.map_or(0, |i| i + 1))
-            {
-                retain(parent, "parent", false);
+        let relations_sheet_only =
+            drawer_route && backing.is_none() && router::sheet_widget(&self.screen.route) == Some("relations");
+        if drawer_route && (backing.is_some() || relations_sheet_only) {
+            if let Some(backing_idx) = backing_index {
+                for parent in self.retained_pages.values().skip(backing_idx + 1) {
+                    retain(parent, "parent", false);
+                }
             }
             retain(
                 &self.screen,
@@ -891,11 +826,44 @@ impl App {
                 .viewer
                 .mount(gallery_stage, idx, cnt, self.reduced);
         }
+        let returning_search = primary
+            && !full
+            && self
+                .previous
+                .as_ref()
+                .is_some_and(|(from, _)| from.name == "search");
+        let returning_search_payload = {
+            let button = dock.search;
+            let light = !dark_resolved && (!dock.phone || !page_scrollable);
+            let query = if returning_search {
+                self.previous
+                    .as_ref()
+                    .map(|(from, _)| s(&from.params["query"]))
+                    .unwrap_or_default()
+            } else {
+                ""
+            };
+            let leaving_rect = returning_search
+                .then(|| {
+                    self.leaving_search_overlay
+                        .as_ref()
+                        .map(|l| [l.rect.left, l.rect.top, l.rect.width(), l.rect.height()])
+                })
+                .flatten();
+            json!({
+                "active": returning_search,
+                "rect": [button.left, button.top, button.width(), button.height()],
+                "leavingRect": leaving_rect,
+                "light": light,
+                "query": query,
+            })
+        };
         let mut state = json!({
             "sheets": sheets,
             "sheetElapsedMs": sheet_elapsed_ms,
             "viewerAnchored": viewer_anchored,
             "chrome": chrome_payload,
+            "returningSearch": returning_search_payload,
             "updateModal": update_modal_payload,
             "actionBanner": action_banner_payload,
             "retryConfirm": retry_confirm_payload,
@@ -1476,8 +1444,25 @@ impl App {
             let view = json!({
                 "loading": ui_loading,
                 "forceDark": self.override_dark,
+                "dpr": self.dpr,
+                "coarse": self.coarse,
+                "fullscreen": full,
+                "pip": self.pip,
+                "reduced": self.reduced,
+                "top": top,
+                "bottom": bottom,
                 "safeLeft": sl,
                 "safeRight": sr,
+                "safeInsets": {
+                    "top": st,
+                    "right": sr,
+                    "bottom": sb,
+                    "left": sl,
+                },
+                "chrome": {
+                    "glassMode": settings["glassMode"],
+                    "gpu": self.renderer_is_gpu,
+                },
                 "generation": self.generation.to_string(),
                 "failed": self.error.is_some() && self.retry.is_some(),
                 "loadFailure": &load_failure,
@@ -1617,9 +1602,6 @@ impl App {
                     &mut self.search_bg_node,
                     &mut self.pending_search_soften,
                 );
-                if let Some(leaving) = &self.leaving_search_overlay {
-                    mount_leaving_search_close(&mut self.scene, engine, fg_layer, leaving.rect, dark);
-                }
             }
             if route.name == "search" {
                 let idle = s(&route.params["query"]).is_empty()
@@ -1693,12 +1675,35 @@ impl App {
                         };
                         let bar_h = chrome::metrics(w, h, &route, &settings).0;
                         let to = if reverse {
+                            if !self.scene.script.scroll_store().borrow().is_empty() {
+                                let _ = engine.spatial_snapshot(self.scene.viewport)?;
+                                let _ = self
+                                    .scene
+                                    .script
+                                    .scroll_store()
+                                    .borrow_mut()
+                                    .sync_all_bounds(engine);
+                                let scroll_events = self
+                                    .scene
+                                    .script
+                                    .scroll_store()
+                                    .borrow_mut()
+                                    .drain_events();
+                                if !scroll_events.is_empty() {
+                                    let _ = self
+                                        .scene
+                                        .script
+                                        .dispatch_scroll_events(engine, &scroll_events);
+                                }
+                            }
                             engine.spatial_snapshot(self.scene.viewport)?;
                             self.scene
-                                .visible_media(
+                                .visible_media_with_instance(
                                     engine,
                                     key,
                                     Rect::new(0., if bar_h > 0. { top } else { 0. }, w, h - bottom),
+                                    None,
+                                    self.media.clicked_media_instance.as_deref(),
                                 )
                                 .map(|hit| {
                                     decor = hit.decor;
@@ -1971,18 +1976,8 @@ impl App {
             self.media.stage = stage;
             self.media.rect = live_source.or(stage);
 
-            let chrome_layer = self.scene.layer(engine, layout.chrome, w, h);
-            let returning_search = primary
-                && !full
-                && self
-                    .previous
-                    .as_ref()
-                    .is_some_and(|(from, _)| from.name == "search");
             if returning_search {
-                let button = dock.search;
-                self.scene.search_rect = Some(button);
-                let light = !dark && (!dock.phone || !page_scrollable);
-                mount_returning_search_pill(&mut self.scene, engine, chrome_layer, button, light);
+                self.scene.search_rect = Some(dock.search);
             }
 
             let has_poster = matches!(self.media.transition, Some(Transition::Cover { .. }));
@@ -2109,12 +2104,20 @@ impl App {
         let idle_search =
             self.screen.route.name == "search" && s(&self.screen.route.params["query"]).is_empty();
         let mut search_bg_alpha = if idle_search { 1. } else { 0. };
+        let mut flight_field = self.scene.search_rect.unwrap_or_else(Rect::new_empty);
+        let mut flight_dest = flight_field;
+        let mut flight_active = false;
+        let mut flight_finished = true;
         let field_motion = if let (Some((_, _start)), Some(flight), Some(dest)) = (
             &self.previous,
             &mut self.search_flight,
             self.scene.search_rect,
         ) {
             let (origin, t) = flight.sample(dest, crate::motion::now());
+            flight_field = flight.current;
+            flight_dest = dest;
+            flight_active = true;
+            flight_finished = flight.finished();
             let p = flight.progress();
             let tp = flight.time_progress();
             if chrome::primary(&self.screen.route) {
@@ -2214,6 +2217,34 @@ impl App {
         engine.set_slot(self.scene.search_chrome_alpha, search_chrome_alpha)?;
         engine.set_slot(self.scene.search_chrome_shift, search_chrome_shift)?;
         engine.set_slot(self.scene.search_body_alpha, search_body_alpha)?;
+        {
+            let returning = chrome::primary(&self.screen.route)
+                && self
+                    .previous
+                    .as_ref()
+                    .is_some_and(|(from, _)| from.name == "search")
+                && flight_active;
+            let active = self.screen.route.name == "search" && flight_active;
+            let search_sample = SearchFlightSample {
+                active,
+                returning,
+                finished: flight_finished,
+                field: flight_field,
+                dest: flight_dest,
+                field_motion,
+                icon_motion,
+                text_motion,
+                body_motion,
+                search_body_alpha,
+                search_chrome_shift,
+                search_chrome_alpha,
+            };
+            self.scene
+                .script
+                .glass_motion()
+                .borrow_mut()
+                .sync_search_flight(engine, &search_sample)?;
+        }
         if !self.scene.script.scroll_store().borrow().is_empty() {
             let _ = engine.spatial_snapshot(self.scene.viewport)?;
             match self
@@ -2272,6 +2303,22 @@ impl App {
         if self.pending_external_video.is_none() {
             self.sync_stage_surface(engine)?;
         }
+        {
+            let stage_origin = self
+                .media
+                .stage
+                .map_or((0.0, 0.0), |[sx, sy, _, _]| (sx, sy));
+            let flight = self
+                .animation
+                .as_ref()
+                .and_then(|a| a.motion.fullscreen_frame());
+            self.scene.script.glass_motion().borrow_mut().sync_lenses(
+                engine,
+                crate::motion::now(),
+                stage_origin,
+                flight,
+            )?;
+        }
         if self.scene.script.mini_visible()
             && self.media.playing()
             && !self.in_stage()
@@ -2299,31 +2346,7 @@ impl App {
         {
             engine.invalidate_node_visual(node, false)?;
         }
-        let poster = if !self.has_active_modal()
-            && let Some(Transition::Cover { img, .. }) = &self.media.transition
-            && let Some(a) = &self.animation
-        {
-            let live = if a.motion.alpha < 1.
-                && self.player.status.video_ready
-                && let Some(frame) = &self.media.frame
-            {
-                Some(LivePosterFrame {
-                    image: frame.clone(),
-                    aspect: s(&self.tray_view["aspectRatio"]).to_owned(),
-                    mirror: self.tray_view["mirrorHorizontal"] == true,
-                })
-            } else {
-                None
-            };
-            Some(PosterOverlay {
-                decor: a.decor.clone(),
-                live,
-                image: img.clone(),
-                motion: a.motion.clone(),
-            })
-        } else {
-            None
-        };
+        let poster = self.build_cover_poster();
         let focus_id = if !is_composite {
             self.focus
                 .filter(|id| self.focusable_nodes(engine).contains(id))
@@ -2343,6 +2366,34 @@ impl App {
         Ok(())
     }
 
+    fn build_cover_poster(&self) -> Option<PosterOverlay> {
+        if self.has_active_modal() {
+            return None;
+        }
+        let Transition::Cover { img, .. } = self.media.transition.as_ref()? else {
+            return None;
+        };
+        let a = self.animation.as_ref()?;
+        let live = if a.motion.alpha < 1.
+            && self.player.status.video_ready
+            && let Some(frame) = &self.media.frame
+        {
+            Some(LivePosterFrame {
+                image: frame.clone(),
+                aspect: s(&self.tray_view["aspectRatio"]).to_owned(),
+                mirror: self.tray_view["mirrorHorizontal"] == true,
+            })
+        } else {
+            None
+        };
+        Some(PosterOverlay {
+            decor: a.decor.clone(),
+            live,
+            image: img.clone(),
+            motion: a.motion.clone(),
+        })
+    }
+
     pub(super) fn run_gpu_import(
         &mut self,
         engine: &mut UiEngine,
@@ -2356,6 +2407,17 @@ impl App {
         if let Some(frame) = self.pending_external_video.take() {
             self.media.frame = Some(frame);
             self.sync_stage_surface(engine)?;
+            if matches!(self.media.transition, Some(Transition::Cover { .. })) {
+                if let Some(a) = self.animation.as_mut()
+                    && a.motion.kind == "cover-in"
+                    && self.player.status.video_ready
+                    && !self.player.status.paused
+                {
+                    a.playback.set_to_live(true);
+                }
+                let poster = self.build_cover_poster();
+                self.scene.update_poster(engine, poster)?;
+            }
         }
         #[cfg(target_os = "android")]
         self.capture_pending_screenshot(gpu.direct_context_mut());

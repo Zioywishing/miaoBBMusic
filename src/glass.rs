@@ -26,6 +26,7 @@ pub(crate) fn mode(pref: Option<&str>, gpu: bool, pixels: f32) -> Mode {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn tint(tier: Mode, light: bool) -> Color {
     match (tier, light) {
         (Mode::Tint, true) => Color::from_argb(212, 255, 255, 255),

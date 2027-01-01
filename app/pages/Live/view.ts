@@ -19,6 +19,7 @@ import type { InteractionRegistry } from '@lim/signals-widgets';
 import {
   Column,
   RetryState,
+  type GlassSurfaceMode,
   type TextInputInstance,
   type VirtualGridController,
   type VirtualListController,
@@ -27,6 +28,11 @@ import type { LiveDirectoryTab, LiveProjection } from '../../contracts/live';
 import { normalizeLoadFailure, type LoadFailure } from '../../contracts/loadFailure';
 import type { PageFrame } from '../../contracts/page';
 import type { PageInput, Snapshot } from '../../contracts/sections';
+import {
+  resolveWindowGlassMode,
+  resolveWindowSafeInsets,
+  type WindowSafeInsets,
+} from '../../contracts/window';
 import type { LiveStore } from '../../stores/live';
 import type { TsOverlayStore } from '../../stores/overlay';
 import type { PlayerControlsStore } from '../../stores/player/controls';
@@ -74,6 +80,10 @@ export interface LiveViewProps {
   readonly safeRight: Accessor<number>;
   readonly safeBottom: Accessor<number>;
   readonly safeLeft: Accessor<number>;
+  readonly safeInsets?: Accessor<WindowSafeInsets> | undefined;
+  readonly dpr?: Accessor<number> | undefined;
+  readonly glassMode?: Accessor<GlassSurfaceMode> | undefined;
+  readonly coarse?: Accessor<boolean> | undefined;
   readonly dark: Accessor<boolean>;
   readonly reduced: Accessor<boolean>;
   readonly interactions: InteractionRegistry;
@@ -123,15 +133,16 @@ export function readLiveFrame(address: LivePageAddress): PageFrame {
   }
   const w = Math.max(1, sanitizeNonNegative(address.w, 1));
   const h = Math.max(1, sanitizeNonNegative(address.h, 1));
+  const safe = resolveWindowSafeInsets(address);
   const edge = edgeMargin(w);
   const rail = w > NARROW_BREAKPOINT && !address.fullscreen ? 60 + edge : 0;
-  const left = Math.min(w * 0.5, edge + rail + sanitizeNonNegative(address.safeLeft));
-  const right = Math.min(w * 0.5, edge + sanitizeNonNegative(address.safeRight));
+  const left = Math.min(w * 0.5, edge + rail + safe.left);
+  const right = Math.min(w * 0.5, edge + safe.right);
   const available = Math.max(1, w - left - right);
   const limit = w < WIDE_BREAKPOINT ? 1032 : 1248;
   const contentWidth = Math.min(available, limit);
   const x = left + (available - contentWidth) * 0.5;
-  const top = sanitizeNonNegative(address.top);
+  const top = safe.top;
   const y = Math.min(h, top + edge);
   return {
     x,
@@ -141,7 +152,8 @@ export function readLiveFrame(address: LivePageAddress): PageFrame {
     top,
     bottom: Math.min(
       Math.max(0, h - y),
-      sanitizeNonNegative(address.bottom) + sanitizeNonNegative(address.mini),
+      Math.max(sanitizeNonNegative(address.bottom), safe.bottom) +
+        sanitizeNonNegative(address.mini),
     ),
   };
 }
@@ -189,6 +201,17 @@ export function toLiveProjection(address: LivePageAddress): LiveProjection {
 
 export function LiveView(scope: Scope, props: LiveViewProps): LimChild {
   const palette = computed(() => resolvePalette(props.dark()));
+  const rawSafeInsets = computed<WindowSafeInsets>(() => {
+    if (props.safeInsets !== undefined) {
+      return props.safeInsets();
+    }
+    return {
+      top: sanitizeNonNegative(props.safeTop()),
+      right: sanitizeNonNegative(props.safeRight()),
+      bottom: sanitizeNonNegative(props.safeBottom()),
+      left: sanitizeNonNegative(props.safeLeft()),
+    };
+  });
   const roomRefreshFailure = computed<LoadFailure | null>(() => {
     if (props.store.mode() !== 'room' || props.store.fullscreen()) return null;
     const failure = props.store.loadFailure();
@@ -229,10 +252,14 @@ export function LiveView(scope: Scope, props: LiveViewProps): LimChild {
         LiveRoomView(roomScope, {
           width: props.width,
           height: props.height,
-          safeTop: props.safeTop,
-          safeRight: props.safeRight,
-          safeBottom: props.safeBottom,
-          safeLeft: props.safeLeft,
+          safeTop: () => rawSafeInsets().top,
+          safeRight: () => rawSafeInsets().right,
+          safeBottom: () => rawSafeInsets().bottom,
+          safeLeft: () => rawSafeInsets().left,
+          safeInsets: rawSafeInsets,
+          ...(props.dpr !== undefined ? { dpr: props.dpr } : {}),
+          ...(props.glassMode !== undefined ? { glassMode: props.glassMode } : {}),
+          ...(props.coarse !== undefined ? { coarse: props.coarse } : {}),
           palette,
           reduced: props.reduced,
           interactions: props.interactions,
@@ -272,15 +299,28 @@ export function mountLivePage(scope: Scope, ctx: LivePageContext): MountedLivePa
 
   syncFromAddress(untrack(ctx.address));
 
+  const safeInsets = computed<WindowSafeInsets>(() => resolveWindowSafeInsets(ctx.address()));
+  const dpr = computed<number>(() => {
+    const raw = ctx.address().dpr;
+    return Number.isFinite(raw) && raw > 0 ? raw : 1;
+  });
+  const glassMode = computed<GlassSurfaceMode>(() => resolveWindowGlassMode(ctx.address().chrome));
+  const coarse = computed<boolean>(() => ctx.address().coarse === true);
+
   const node = LiveView(scope, {
     width: () => ctx.address().w,
-    height: () => ctx.address().h,
-    viewportHeight: () => ctx.address().viewportHeight,
+    height: () => (ctx.address().h > 0 ? ctx.address().h : ctx.address().viewportHeight),
+    viewportHeight: () =>
+      ctx.address().viewportHeight > 0 ? ctx.address().viewportHeight : ctx.address().h,
     frame: () => readLiveFrame(ctx.address()),
-    safeTop: () => sanitizeNonNegative(ctx.address().top),
-    safeRight: () => sanitizeNonNegative(ctx.address().safeRight),
-    safeBottom: () => sanitizeNonNegative(ctx.address().bottom),
-    safeLeft: () => sanitizeNonNegative(ctx.address().safeLeft),
+    safeTop: () => safeInsets().top,
+    safeRight: () => safeInsets().right,
+    safeBottom: () => safeInsets().bottom,
+    safeLeft: () => safeInsets().left,
+    safeInsets,
+    dpr,
+    glassMode,
+    coarse,
     dark: ctx.dark,
     reduced: ctx.reduced,
     interactions: ctx.interactions,

@@ -1,0 +1,1084 @@
+//! Pure-Rust generic slot stepper (`__lim_glass_motion`) driving liquid-glass
+//! lens springs and search-pill flight trajectories directly into TS-owned LIM
+//! `Slot`s with zero per-frame JS re-entry, zero Skia drawing, zero video
+//! sampling, and zero business copy.
+
+#![forbid(unsafe_code)]
+
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+use anyhow::Result;
+use lim_liquid_glass::{
+    GlassBackdropSlots, GlassMaterial, GlassTier, clamp_glass_dpr, glass_optics_vectors,
+};
+use lim_rquickjs::{
+    BindingError, EngineHandle,
+    rquickjs::{self, Ctx, Exception, Function, Object, Value as JsValue, function::Opt},
+};
+use lim_ui_core::{
+    Slot, UiEngine,
+    skia_safe::{Matrix, Rect},
+};
+
+const PAUSE_DURATION: Duration = Duration::from_millis((crate::motion::SPATIAL * 1000.0) as u64);
+
+fn glass_space_transform(space_scale: f32, anchor: (f32, f32), field: (f32, f32)) -> Matrix {
+    let s = if space_scale.is_finite() && space_scale > 0.0 {
+        space_scale
+    } else {
+        1.0
+    };
+    if (s - 1.0).abs() <= 1e-4 {
+        return Matrix::translate((field.0 - anchor.0, field.1 - anchor.1));
+    }
+    let mut m = Matrix::new_identity();
+    m.set_scale_translate(
+        (s.recip(), s.recip()),
+        (
+            (field.0 * s).round() / s - anchor.0,
+            (field.1 * s).round() / s - anchor.1,
+        ),
+    );
+    m
+}
+
+fn lens_scale(a: f32) -> f32 {
+    (0.26 + 0.74 * crate::motion::back(a)).max(0.01)
+}
+
+fn lens_alpha(a: f32) -> f32 {
+    (a * 3.0).clamp(0.0, 1.0)
+}
+
+fn glass_optics(radius: f32, performance: bool) -> ([f32; 4], [f32; 4]) {
+    let tier = if performance {
+        GlassTier::Balanced
+    } else {
+        GlassTier::Ultra
+    };
+    let (mut oa, ob) = glass_optics_vectors(GlassMaterial::Clear, radius, tier, Some(0.0));
+    oa[2] = oa[2].min(0.62);
+    (oa, ob)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LensSlots {
+    translation: Slot<Matrix>,
+    shape_rect: Slot<[f32; 4]>,
+    opacity: Slot<f32>,
+    icon_matrix: Slot<Matrix>,
+    hit_matrix: Slot<Matrix>,
+    glass: Option<GlassBackdropSlots>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LensSpec {
+    stage_width: f32,
+    stage_height: f32,
+    diameter: f32,
+    dpr: f32,
+    space_scale: f32,
+    performance: bool,
+    shown: bool,
+    reduced: bool,
+    follow_stage_flight: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct LensSizeInterp {
+    current: f32,
+    target: f32,
+    mounted: f32,
+    progress: f32,
+}
+
+impl LensSizeInterp {
+    fn mount(&mut self, target: f32, flying: bool) {
+        self.target = target;
+        if !flying || self.current <= 0.0 {
+            self.current = target;
+        }
+        self.mounted = self.current.max(target);
+        if !flying {
+            self.progress = 1.0;
+        }
+    }
+
+    fn sample(&mut self, progress: f32) -> f32 {
+        let p = progress.clamp(0.0, 1.0);
+        if p >= 1.0 {
+            self.current = self.target;
+        } else if p > self.progress {
+            self.current +=
+                (self.target - self.current) * (p - self.progress) / (1.0 - self.progress);
+        }
+        self.progress = p;
+        self.current / self.mounted.max(f32::EPSILON)
+    }
+}
+
+struct GlassLensBinding {
+    slots: LensSlots,
+    spec: LensSpec,
+    shown: bool,
+    start: Option<Instant>,
+    size_interp: LensSizeInterp,
+}
+
+impl GlassLensBinding {
+    fn new(slots: LensSlots, spec: LensSpec, now: Instant) -> Self {
+        let mut size_interp = LensSizeInterp::default();
+        size_interp.mount(spec.diameter, false);
+        let start = if !spec.reduced && spec.shown {
+            Some(now)
+        } else {
+            None
+        };
+        Self {
+            slots,
+            spec,
+            shown: spec.shown,
+            start,
+            size_interp,
+        }
+    }
+
+    fn update(&mut self, spec: LensSpec, now: Instant, flying: bool) {
+        if (self.spec.diameter - spec.diameter).abs() > 1e-3 {
+            self.size_interp.mount(spec.diameter, flying);
+            if flying {
+                self.size_interp.progress = 0.0;
+            }
+        }
+        if spec.reduced {
+            self.shown = spec.shown;
+            self.start = None;
+        } else if self.shown != spec.shown {
+            self.start = Some(self.start.map_or(now, |s| {
+                now - PAUSE_DURATION.saturating_sub(now.saturating_duration_since(s))
+            }));
+            self.shown = spec.shown;
+        }
+        self.spec = spec;
+    }
+
+    fn is_animating(&self) -> bool {
+        self.start.is_some()
+    }
+
+    fn sample(
+        &mut self,
+        engine: &mut UiEngine,
+        now: Instant,
+        stage_origin: (f32, f32),
+        flight: Option<crate::script::FullscreenFrame>,
+    ) -> std::result::Result<(), lim_ui_core::EngineError> {
+        let dpr = clamp_glass_dpr(self.spec.dpr);
+        let s = if self.spec.space_scale.is_finite() && self.spec.space_scale > 0.0 {
+            self.spec.space_scale
+        } else {
+            1.0
+        };
+        let diameter = self.spec.diameter.max(1.0);
+        let edge = (diameter * 1.08 * dpr).ceil() + 8.0;
+        let side = edge / dpr;
+        let half = side * 0.5;
+
+        let t = self.start.map_or(1.0, |start| {
+            (now.saturating_duration_since(start).as_secs_f32() / PAUSE_DURATION.as_secs_f32())
+                .clamp(0.0, 1.0)
+        });
+        let a = if self.shown { t } else { 1.0 - t };
+
+        let rest_cx = self.spec.stage_width * 0.5;
+        let rest_cy = self.spec.stage_height * 0.5;
+        let (cx, cy, size_ratio) = if self.spec.follow_stage_flight
+            && let Some(frame) = flight
+        {
+            let [fx, fy, fw, fh] = frame.rect;
+            let local_cx = fx + fw * 0.5 - stage_origin.0;
+            let local_cy = fy + fh * 0.5 - stage_origin.1;
+            let ratio = self.size_interp.sample(frame.progress);
+            (local_cx, local_cy, ratio)
+        } else {
+            self.size_interp.sample(1.0);
+            (rest_cx, rest_cy, 1.0)
+        };
+
+        let spring_scale = lens_scale(a);
+        let total_scale = (size_ratio * spring_scale).max(0.01);
+        let alpha = lens_alpha(a);
+
+        let anchor = (
+            (self.spec.stage_width - side) * 0.5,
+            (self.spec.stage_height - side) * 0.5,
+        );
+        let field_local = (cx - half, cy - half);
+        let field_win = (stage_origin.0 + field_local.0, stage_origin.1 + field_local.1);
+
+        let translation = if (s - 1.0).abs() <= 1e-4 {
+            Matrix::translate((field_local.0 - anchor.0, field_local.1 - anchor.1))
+        } else {
+            let mut m = Matrix::new_identity();
+            m.set_scale_translate(
+                (s.recip(), s.recip()),
+                (
+                    (field_win.0 * s).round() / s - (stage_origin.0 + anchor.0),
+                    (field_win.1 * s).round() / s - (stage_origin.1 + anchor.1),
+                ),
+            );
+            m
+        };
+
+        let rad = diameter * 0.5 * total_scale;
+        let shape_rect = [
+            (half - rad) * s,
+            (half - rad) * s,
+            2.0 * rad * s,
+            2.0 * rad * s,
+        ];
+
+        let dx = cx - rest_cx;
+        let dy = cy - rest_cy;
+        let d_half = diameter * 0.5;
+        let mut icon_matrix = Matrix::new_identity();
+        icon_matrix.set_scale_translate(
+            (total_scale, total_scale),
+            (
+                d_half * (1.0 - total_scale) + dx,
+                d_half * (1.0 - total_scale) + dy,
+            ),
+        );
+        let mut hit_matrix = Matrix::new_identity();
+        hit_matrix.set_scale_translate(
+            (size_ratio, size_ratio),
+            (
+                d_half * (1.0 - size_ratio) + dx,
+                d_half * (1.0 - size_ratio) + dy,
+            ),
+        );
+
+        engine.set_slot(self.slots.translation, translation)?;
+        engine.set_slot(self.slots.shape_rect, shape_rect)?;
+        engine.set_slot(self.slots.opacity, alpha)?;
+        engine.set_slot(self.slots.icon_matrix, icon_matrix)?;
+        engine.set_slot(self.slots.hit_matrix, hit_matrix)?;
+
+        if let Some(gs) = self.slots.glass {
+            let r = (rad - 0.45).max(0.5);
+            let (oa, ob) = glass_optics(r, self.spec.performance);
+            engine.set_slot(gs.viewport_meta, [field_win.0, field_win.1, 0.0, 0.0])?;
+            engine.set_slot(
+                gs.pointer_light,
+                [field_win.0 + 24.0, field_win.1 + 4.0, 0.36, 0.0],
+            )?;
+            engine.set_slot(gs.track_geom, [half, half, r, r])?;
+            engine.set_slot(gs.optics_a, oa)?;
+            engine.set_slot(gs.optics_b, ob)?;
+        }
+
+        if t >= 1.0 {
+            self.start = None;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SearchFlightRole {
+    Active,
+    Returning,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SearchFlightSlots {
+    search_shift: Option<Slot<Matrix>>,
+    search_icon_shift: Option<Slot<Matrix>>,
+    search_text_shift: Option<Slot<Matrix>>,
+    search_body_shift: Option<Slot<Matrix>>,
+    search_body_alpha: Option<Slot<f32>>,
+    search_chrome_shift: Option<Slot<Matrix>>,
+    search_chrome_alpha: Option<Slot<f32>>,
+    pill_translation: Option<Slot<Matrix>>,
+    pill_shape_rect: Option<Slot<[f32; 4]>>,
+    overlay_hide: Option<Slot<Matrix>>,
+    nav_search_hide: Option<Slot<Matrix>>,
+    glass: Option<GlassBackdropSlots>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SearchFlightSpec {
+    role: SearchFlightRole,
+    dest_rect: [f32; 4],
+    #[allow(dead_code)]
+    dpr: f32,
+    space_scale: f32,
+    light: bool,
+    performance: bool,
+}
+
+struct SearchFlightBinding {
+    slots: SearchFlightSlots,
+    spec: SearchFlightSpec,
+}
+
+/// Sampled frame state of the active or returning search pill flight passed
+/// from `App::sync_slots` into `GlassMotionStore::sync_search_flight`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SearchFlightSample {
+    pub active: bool,
+    pub returning: bool,
+    pub finished: bool,
+    pub field: Rect,
+    pub dest: Rect,
+    pub field_motion: Matrix,
+    pub icon_motion: Matrix,
+    pub text_motion: Matrix,
+    pub body_motion: Matrix,
+    pub search_body_alpha: f32,
+    pub search_chrome_shift: Matrix,
+    pub search_chrome_alpha: f32,
+}
+
+impl SearchFlightBinding {
+    fn apply(&self, engine: &mut UiEngine, sample: &SearchFlightSample) -> Result<()> {
+        let s = if self.spec.space_scale.is_finite() && self.spec.space_scale > 0.0 {
+            self.spec.space_scale
+        } else {
+            1.0
+        };
+        let [dx, dy, dw, dh] = self.spec.dest_rect;
+        let spec_dest = Rect::from_xywh(dx, dy, dw.max(1.0), dh.max(1.0));
+        let in_flight = match self.spec.role {
+            SearchFlightRole::Active => sample.active && !sample.finished,
+            SearchFlightRole::Returning => sample.returning && !sample.finished,
+        };
+
+        let (field, anchor) = if in_flight {
+            let a = if sample.dest.width() > 0.5 && sample.dest.height() > 0.5 {
+                sample.dest
+            } else {
+                spec_dest
+            };
+            let f = if sample.field.width() > 0.5 && sample.field.height() > 0.5 {
+                sample.field
+            } else {
+                a
+            };
+            (f, a)
+        } else {
+            (spec_dest, spec_dest)
+        };
+
+        let set_mat = |engine: &mut UiEngine, slot: Option<Slot<Matrix>>, m: Matrix| -> Result<()> {
+            if let Some(slot) = slot {
+                engine.set_slot(slot, m)?;
+            }
+            Ok(())
+        };
+        let set_f32 = |engine: &mut UiEngine, slot: Option<Slot<f32>>, v: f32| -> Result<()> {
+            if let Some(slot) = slot {
+                engine.set_slot(slot, v)?;
+            }
+            Ok(())
+        };
+
+        if in_flight {
+            set_mat(engine, self.slots.search_shift, sample.field_motion)?;
+            set_mat(engine, self.slots.search_icon_shift, sample.icon_motion)?;
+            set_mat(engine, self.slots.search_text_shift, sample.text_motion)?;
+            set_mat(engine, self.slots.search_body_shift, sample.body_motion)?;
+            set_f32(engine, self.slots.search_body_alpha, sample.search_body_alpha)?;
+            set_mat(engine, self.slots.search_chrome_shift, sample.search_chrome_shift)?;
+            set_f32(engine, self.slots.search_chrome_alpha, sample.search_chrome_alpha)?;
+        } else {
+            let id = Matrix::new_identity();
+            set_mat(engine, self.slots.search_shift, id)?;
+            set_mat(engine, self.slots.search_icon_shift, id)?;
+            set_mat(engine, self.slots.search_text_shift, id)?;
+            set_mat(engine, self.slots.search_body_shift, id)?;
+            set_f32(engine, self.slots.search_body_alpha, 1.0)?;
+            set_mat(engine, self.slots.search_chrome_shift, id)?;
+            set_f32(engine, self.slots.search_chrome_alpha, 1.0)?;
+        }
+
+        let pill_translation =
+            glass_space_transform(s, (anchor.left, anchor.top), (field.left, field.top));
+        set_mat(engine, self.slots.pill_translation, pill_translation)?;
+
+        if let Some(slot) = self.slots.pill_shape_rect {
+            engine.set_slot(slot, [0.0, 0.0, field.width() * s, field.height() * s])?;
+        }
+
+        if let Some(gs) = self.slots.glass {
+            let a = (field.width() * 0.5).max(0.5);
+            let b = (field.height() * 0.5).max(0.5);
+            let r = (a.min(b) - 0.45).max(0.5);
+            let (oa, ob) = glass_optics(r, self.spec.performance);
+            engine.set_slot(
+                gs.track_geom,
+                [a, b, (a - 0.45).max(0.5), (b - 0.45).max(0.5)],
+            )?;
+            engine.set_slot(gs.optics_a, oa)?;
+            engine.set_slot(gs.optics_b, ob)?;
+            engine.set_slot(
+                gs.viewport_meta,
+                [
+                    field.left,
+                    field.top,
+                    0.0,
+                    if self.spec.light { 1.0 } else { 0.0 },
+                ],
+            )?;
+            engine.set_slot(
+                gs.pointer_light,
+                [field.left + 24.0, field.top + 4.0, 0.36, 0.0],
+            )?;
+        }
+
+        if self.spec.role == SearchFlightRole::Returning {
+            if sample.returning && !sample.finished {
+                set_mat(engine, self.slots.overlay_hide, Matrix::new_identity())?;
+                set_mat(engine, self.slots.nav_search_hide, crate::scene::hidden_shift())?;
+            } else {
+                // Atomic single-frame handoff on completion: hide overlay and reveal nav search.
+                set_mat(engine, self.slots.overlay_hide, crate::scene::hidden_shift())?;
+                set_mat(engine, self.slots.nav_search_hide, Matrix::new_identity())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Owner-thread store of pure-Rust glass lens springs and search-flight slot bindings.
+#[derive(Default)]
+pub(crate) struct GlassMotionStore {
+    lenses: HashMap<u32, GlassLensBinding>,
+    search_flights: HashMap<u32, SearchFlightBinding>,
+    next_id: u32,
+}
+
+impl GlassMotionStore {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn clear_bindings(&mut self) {
+        self.lenses.clear();
+        self.search_flights.clear();
+    }
+
+    #[must_use]
+    pub(crate) fn has_active_animations(&self) -> bool {
+        self.lenses.values().any(GlassLensBinding::is_animating)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn lens_len(&self) -> usize {
+        self.lenses.len()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn search_flight_len(&self) -> usize {
+        self.search_flights.len()
+    }
+
+    /// Steps all bound `GlassLensBinding` springs into their TS-owned LIM slots.
+    pub(crate) fn sync_lenses(
+        &mut self,
+        engine: &mut UiEngine,
+        now: Instant,
+        stage_origin: (f32, f32),
+        flight: Option<crate::script::FullscreenFrame>,
+    ) -> Result<()> {
+        if self.lenses.is_empty() {
+            return Ok(());
+        }
+        for binding in self.lenses.values_mut() {
+            binding.sample(engine, now, stage_origin, flight)?;
+        }
+        Ok(())
+    }
+
+    /// Drives all bound `SearchFlightBinding` slots from the sampled `RectFlight`.
+    pub(crate) fn sync_search_flight(
+        &mut self,
+        engine: &mut UiEngine,
+        sample: &SearchFlightSample,
+    ) -> Result<()> {
+        if self.search_flights.is_empty() {
+            return Ok(());
+        }
+        for binding in self.search_flights.values() {
+            binding.apply(engine, sample)?;
+        }
+        Ok(())
+    }
+
+    fn alloc_id(&mut self) -> u32 {
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        while self.lenses.contains_key(&self.next_id)
+            || self.search_flights.contains_key(&self.next_id)
+        {
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+        }
+        self.next_id
+    }
+}
+
+fn throw_js<'js>(ctx: &Ctx<'js>, msg: impl AsRef<str>) -> rquickjs::Error {
+    Exception::throw_message(ctx, msg.as_ref())
+}
+
+fn to_js_binding<'js, T>(ctx: &Ctx<'js>, res: Result<T, BindingError>) -> rquickjs::Result<T> {
+    res.map_err(|e| throw_js(ctx, e.to_string()))
+}
+
+fn parse_f32(val: &JsValue<'_>, field: &str) -> std::result::Result<f32, String> {
+    let raw = if let Some(i) = val.as_int() {
+        i as f64
+    } else if let Some(f) = val.as_float() {
+        f
+    } else {
+        return Err(format!("TypeMismatch: expected number for '{field}'"));
+    };
+    if !raw.is_finite() {
+        return Err(format!("InvalidSpec: '{field}' must be finite"));
+    }
+    Ok(raw as f32)
+}
+
+fn parse_opt_f32(obj: &Object<'_>, field: &str, default: f32) -> std::result::Result<f32, String> {
+    let val: JsValue<'_> = obj.get(field).map_err(|e| format!("JsError: {e}"))?;
+    if val.is_undefined() || val.is_null() {
+        return Ok(default);
+    }
+    parse_f32(&val, field)
+}
+
+fn parse_opt_bool(obj: &Object<'_>, field: &str, default: bool) -> std::result::Result<bool, String> {
+    let val: JsValue<'_> = obj.get(field).map_err(|e| format!("JsError: {e}"))?;
+    if val.is_undefined() || val.is_null() {
+        return Ok(default);
+    }
+    val.as_bool()
+        .ok_or_else(|| format!("TypeMismatch: expected boolean for '{field}'"))
+}
+
+fn parse_u32(val: &JsValue<'_>, field: &str) -> std::result::Result<u32, String> {
+    if let Some(i) = val.as_int()
+        && i >= 0
+    {
+        return Ok(i as u32);
+    }
+    if let Some(f) = val.as_float()
+        && f.is_finite()
+        && f.fract() == 0.0
+        && f >= 0.0
+        && f <= f64::from(u32::MAX)
+    {
+        return Ok(f as u32);
+    }
+    Err(format!(
+        "TypeMismatch: expected non-negative integer for '{field}'"
+    ))
+}
+
+fn parse_rect4(obj: &Object<'_>, field: &str) -> std::result::Result<[f32; 4], String> {
+    let val: JsValue<'_> = obj.get(field).map_err(|e| format!("JsError: {e}"))?;
+    let Some(arr) = val.as_array() else {
+        return Err(format!("TypeMismatch: expected 4-tuple for '{field}'"));
+    };
+    if arr.len() != 4 {
+        return Err(format!("InvalidSpec: '{field}' must have length 4"));
+    }
+    let mut out = [0.0f32; 4];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let item: JsValue<'_> = arr.get(i).map_err(|e| format!("JsError: {e}"))?;
+        *slot = parse_f32(&item, field)?;
+    }
+    out[2] = out[2].max(0.0);
+    out[3] = out[3].max(0.0);
+    Ok(out)
+}
+
+fn parse_glass_slots_val<'js>(
+    ctx: &Ctx<'js>,
+    eng: &EngineHandle,
+    val: &JsValue<'js>,
+) -> rquickjs::Result<Option<GlassBackdropSlots>> {
+    if val.is_undefined() || val.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = val.as_object() else {
+        return Err(throw_js(ctx, "TypeMismatch: expected glassSlots object"));
+    };
+    let get_v4 = |name: &str| -> rquickjs::Result<Slot<[f32; 4]>> {
+        let v: JsValue<'_> = obj.get(name)?;
+        to_js_binding(ctx, eng.extract_slot_vec4(&v))
+    };
+    let lift_val: JsValue<'_> = obj.get("lensLift")?;
+    let lens_lift = to_js_binding(ctx, eng.extract_slot_scalar(&lift_val))?;
+    Ok(Some(GlassBackdropSlots {
+        viewport_meta: get_v4("viewportMeta")?,
+        track_geom: get_v4("trackGeom")?,
+        lens_geom: get_v4("lensGeom")?,
+        lens_state: get_v4("lensState")?,
+        lens_lift,
+        orb_geom: get_v4("orbGeom")?,
+        optics_a: get_v4("opticsA")?,
+        optics_b: get_v4("opticsB")?,
+        pointer_light: get_v4("pointerLight")?,
+        rim_color: get_v4("rimColor")?,
+    }))
+}
+
+fn parse_optional_glass_slots<'js>(
+    ctx: &Ctx<'js>,
+    eng: &EngineHandle,
+    parent: &Object<'js>,
+) -> rquickjs::Result<Option<GlassBackdropSlots>> {
+    let val: JsValue<'js> = parent.get("glassSlots")?;
+    parse_glass_slots_val(ctx, eng, &val)
+}
+
+fn parse_lens_spec(val: &JsValue<'_>) -> std::result::Result<LensSpec, String> {
+    let Some(obj) = val.as_object() else {
+        return Err("TypeMismatch: expected lens spec object".to_owned());
+    };
+    Ok(LensSpec {
+        stage_width: parse_opt_f32(&obj, "stageWidth", 0.0)?.max(0.0),
+        stage_height: parse_opt_f32(&obj, "stageHeight", 0.0)?.max(0.0),
+        diameter: parse_opt_f32(&obj, "diameter", 64.0)?.max(1.0),
+        dpr: clamp_glass_dpr(parse_opt_f32(&obj, "dpr", 1.0)?),
+        space_scale: parse_opt_f32(&obj, "spaceScale", 1.0)?.max(0.01),
+        performance: parse_opt_bool(&obj, "performance", false)?,
+        shown: parse_opt_bool(&obj, "shown", false)?,
+        reduced: parse_opt_bool(&obj, "reduced", false)?,
+        follow_stage_flight: parse_opt_bool(&obj, "followStageFlight", false)?,
+    })
+}
+
+fn parse_search_flight_spec(val: &JsValue<'_>) -> std::result::Result<SearchFlightSpec, String> {
+    let Some(obj) = val.as_object() else {
+        return Err("TypeMismatch: expected search flight spec object".to_owned());
+    };
+    let role_val: JsValue<'_> = obj.get("role").map_err(|e| format!("JsError: {e}"))?;
+    let Some(role_str) = role_val.as_string().and_then(|s| s.to_string().ok()) else {
+        return Err("TypeMismatch: expected string for 'role'".to_owned());
+    };
+    let role = match role_str.as_str() {
+        "active" => SearchFlightRole::Active,
+        "returning" => SearchFlightRole::Returning,
+        other => {
+            return Err(format!(
+                "InvalidSpec: unsupported search flight role '{other}'"
+            ));
+        }
+    };
+    Ok(SearchFlightSpec {
+        role,
+        dest_rect: parse_rect4(&obj, "destRect")?,
+        dpr: clamp_glass_dpr(parse_opt_f32(&obj, "dpr", 1.0)?),
+        space_scale: parse_opt_f32(&obj, "spaceScale", 1.0)?.max(0.01),
+        light: parse_opt_bool(&obj, "light", true)?,
+        performance: parse_opt_bool(&obj, "performance", false)?,
+    })
+}
+
+fn opt_slot_matrix<'js>(
+    ctx: &Ctx<'js>,
+    eng: &EngineHandle,
+    obj: &Object<'js>,
+    name: &str,
+) -> rquickjs::Result<Option<Slot<Matrix>>> {
+    let v: JsValue<'_> = obj.get(name)?;
+    if v.is_undefined() || v.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(to_js_binding(ctx, eng.extract_slot_matrix(&v))?))
+}
+
+fn opt_slot_scalar<'js>(
+    ctx: &Ctx<'js>,
+    eng: &EngineHandle,
+    obj: &Object<'js>,
+    name: &str,
+) -> rquickjs::Result<Option<Slot<f32>>> {
+    let v: JsValue<'_> = obj.get(name)?;
+    if v.is_undefined() || v.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(to_js_binding(ctx, eng.extract_slot_scalar(&v))?))
+}
+
+fn opt_slot_vec4<'js>(
+    ctx: &Ctx<'js>,
+    eng: &EngineHandle,
+    obj: &Object<'js>,
+    name: &str,
+) -> rquickjs::Result<Option<Slot<[f32; 4]>>> {
+    let v: JsValue<'_> = obj.get(name)?;
+    if v.is_undefined() || v.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(to_js_binding(ctx, eng.extract_slot_vec4(&v))?))
+}
+
+/// Installs global `__lim_glass_motion` into the QuickJS context.
+pub(crate) fn install<'js>(
+    ctx: &Ctx<'js>,
+    engine: EngineHandle,
+    store: Rc<RefCell<GlassMotionStore>>,
+) -> rquickjs::Result<()> {
+    let ns = Object::new(ctx.clone())?;
+
+    // bindLens(slots, spec) -> { id }
+    {
+        let eng = engine.clone();
+        let st = Rc::clone(&store);
+        ns.set(
+            "bindLens",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      slots_val: JsValue<'js>,
+                      spec_val: JsValue<'js>|
+                      -> rquickjs::Result<Object<'js>> {
+                    let Some(sobj) = slots_val.as_object() else {
+                        return Err(throw_js(&ctx, "TypeMismatch: expected lens slots object"));
+                    };
+                    let slots = LensSlots {
+                        translation: to_js_binding(
+                            &ctx,
+                            eng.extract_slot_matrix(&sobj.get::<_, JsValue<'_>>("translationSlot")?),
+                        )?,
+                        shape_rect: to_js_binding(
+                            &ctx,
+                            eng.extract_slot_vec4(&sobj.get::<_, JsValue<'_>>("shapeRectSlot")?),
+                        )?,
+                        opacity: to_js_binding(
+                            &ctx,
+                            eng.extract_slot_scalar(&sobj.get::<_, JsValue<'_>>("opacitySlot")?),
+                        )?,
+                        icon_matrix: to_js_binding(
+                            &ctx,
+                            eng.extract_slot_matrix(&sobj.get::<_, JsValue<'_>>("iconMatrixSlot")?),
+                        )?,
+                        hit_matrix: to_js_binding(
+                            &ctx,
+                            eng.extract_slot_matrix(&sobj.get::<_, JsValue<'_>>("hitMatrixSlot")?),
+                        )?,
+                        glass: parse_optional_glass_slots(&ctx, &eng, &sobj)?,
+                    };
+                    let spec = parse_lens_spec(&spec_val).map_err(|e| throw_js(&ctx, e))?;
+                    let now = crate::motion::now();
+                    let mut binding = GlassLensBinding::new(slots, spec, now);
+
+                    to_js_binding(
+                        &ctx,
+                        eng.with_engine(|engine| binding.sample(engine, now, (0.0, 0.0), None)),
+                    )?;
+
+                    let mut guard = st.borrow_mut();
+                    let id = guard.alloc_id();
+                    guard.lenses.insert(id, binding);
+                    let res = Object::new(ctx.clone())?;
+                    res.set("id", id)?;
+                    Ok(res)
+                },
+            )?,
+        )?;
+    }
+
+    // updateLens(id, spec, glassSlots?) -> bool
+    {
+        let eng = engine.clone();
+        let st = Rc::clone(&store);
+        ns.set(
+            "updateLens",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id_val: JsValue<'js>,
+                      spec_val: JsValue<'js>,
+                      glass_slots_val: Opt<JsValue<'js>>|
+                      -> rquickjs::Result<bool> {
+                    let id = parse_u32(&id_val, "id").map_err(|e| throw_js(&ctx, e))?;
+                    let spec = parse_lens_spec(&spec_val).map_err(|e| throw_js(&ctx, e))?;
+                    let next_glass = match glass_slots_val.0 {
+                        Some(val) if !val.is_undefined() => {
+                            Some(parse_glass_slots_val(&ctx, &eng, &val)?)
+                        }
+                        _ => None,
+                    };
+                    let now = crate::motion::now();
+                    let mut guard = st.borrow_mut();
+                    let Some(binding) = guard.lenses.get_mut(&id) else {
+                        return Ok(false);
+                    };
+                    if let Some(glass) = next_glass {
+                        binding.slots.glass = glass;
+                    }
+                    binding.update(spec, now, spec.follow_stage_flight);
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    // unbindLens(id) -> bool
+    {
+        let st = Rc::clone(&store);
+        ns.set(
+            "unbindLens",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id_val: JsValue<'js>| -> rquickjs::Result<bool> {
+                    let id = parse_u32(&id_val, "id").map_err(|e| throw_js(&ctx, e))?;
+                    Ok(st.borrow_mut().lenses.remove(&id).is_some())
+                },
+            )?,
+        )?;
+    }
+
+    // bindSearchFlight(slots, spec) -> { id }
+    {
+        let eng = engine.clone();
+        let st = Rc::clone(&store);
+        ns.set(
+            "bindSearchFlight",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      slots_val: JsValue<'js>,
+                      spec_val: JsValue<'js>|
+                      -> rquickjs::Result<Object<'js>> {
+                    let Some(sobj) = slots_val.as_object() else {
+                        return Err(throw_js(
+                            &ctx,
+                            "TypeMismatch: expected search flight slots object",
+                        ));
+                    };
+                    let slots = SearchFlightSlots {
+                        search_shift: opt_slot_matrix(&ctx, &eng, &sobj, "searchShift")?,
+                        search_icon_shift: opt_slot_matrix(&ctx, &eng, &sobj, "searchIconShift")?,
+                        search_text_shift: opt_slot_matrix(&ctx, &eng, &sobj, "searchTextShift")?,
+                        search_body_shift: opt_slot_matrix(&ctx, &eng, &sobj, "searchBodyShift")?,
+                        search_body_alpha: opt_slot_scalar(&ctx, &eng, &sobj, "searchBodyAlpha")?,
+                        search_chrome_shift: opt_slot_matrix(
+                            &ctx,
+                            &eng,
+                            &sobj,
+                            "searchChromeShift",
+                        )?,
+                        search_chrome_alpha: opt_slot_scalar(
+                            &ctx,
+                            &eng,
+                            &sobj,
+                            "searchChromeAlpha",
+                        )?,
+                        pill_translation: opt_slot_matrix(&ctx, &eng, &sobj, "pillTranslation")?,
+                        pill_shape_rect: opt_slot_vec4(&ctx, &eng, &sobj, "pillShapeRect")?,
+                        overlay_hide: opt_slot_matrix(&ctx, &eng, &sobj, "overlayHide")?,
+                        nav_search_hide: opt_slot_matrix(&ctx, &eng, &sobj, "navSearchHide")?,
+                        glass: parse_optional_glass_slots(&ctx, &eng, &sobj)?,
+                    };
+                    let spec = parse_search_flight_spec(&spec_val).map_err(|e| throw_js(&ctx, e))?;
+                    let mut guard = st.borrow_mut();
+                    let id = guard.alloc_id();
+                    guard
+                        .search_flights
+                        .insert(id, SearchFlightBinding { slots, spec });
+                    let res = Object::new(ctx.clone())?;
+                    res.set("id", id)?;
+                    Ok(res)
+                },
+            )?,
+        )?;
+    }
+
+    // updateSearchFlight(id, spec, glassSlots?) -> bool
+    {
+        let eng = engine;
+        let st = Rc::clone(&store);
+        ns.set(
+            "updateSearchFlight",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id_val: JsValue<'js>,
+                      spec_val: JsValue<'js>,
+                      glass_slots_val: Opt<JsValue<'js>>|
+                      -> rquickjs::Result<bool> {
+                    let id = parse_u32(&id_val, "id").map_err(|e| throw_js(&ctx, e))?;
+                    let spec = parse_search_flight_spec(&spec_val).map_err(|e| throw_js(&ctx, e))?;
+                    let next_glass = match glass_slots_val.0 {
+                        Some(val) if !val.is_undefined() => {
+                            Some(parse_glass_slots_val(&ctx, &eng, &val)?)
+                        }
+                        _ => None,
+                    };
+                    let mut guard = st.borrow_mut();
+                    let Some(binding) = guard.search_flights.get_mut(&id) else {
+                        return Ok(false);
+                    };
+                    if let Some(glass) = next_glass {
+                        binding.slots.glass = glass;
+                    }
+                    binding.spec = spec;
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    // unbindSearchFlight(id) -> bool
+    {
+        let st = store;
+        ns.set(
+            "unbindSearchFlight",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id_val: JsValue<'js>| -> rquickjs::Result<bool> {
+                    let id = parse_u32(&id_val, "id").map_err(|e| throw_js(&ctx, e))?;
+                    Ok(st.borrow_mut().search_flights.remove(&id).is_some())
+                },
+            )?,
+        )?;
+    }
+
+    ctx.globals().set("__lim_glass_motion", ns)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lens_spring_reverses_smoothly_and_settles_idle() -> Result<()> {
+        let mut engine = UiEngine::new();
+        let slots = LensSlots {
+            translation: engine.create_slot(Matrix::new_identity()),
+            shape_rect: engine.create_slot([0.0; 4]),
+            opacity: engine.create_slot(0.0_f32),
+            icon_matrix: engine.create_slot(Matrix::new_identity()),
+            hit_matrix: engine.create_slot(Matrix::new_identity()),
+            glass: None,
+        };
+        let t0 = Instant::now();
+        let spec = LensSpec {
+            stage_width: 640.0,
+            stage_height: 360.0,
+            diameter: 64.0,
+            dpr: 2.0,
+            space_scale: 2.0,
+            performance: false,
+            shown: true,
+            reduced: false,
+            follow_stage_flight: true,
+        };
+        let mut store = GlassMotionStore::new();
+        let id = store.alloc_id();
+        store
+            .lenses
+            .insert(id, GlassLensBinding::new(slots, spec, t0));
+        assert!(store.has_active_animations());
+
+        // Mid-flight at 160ms: alpha saturated, scale approaching 1, still animating.
+        store.sync_lenses(&mut engine, t0 + Duration::from_millis(160), (0.0, 0.0), None)?;
+        assert!(store.has_active_animations());
+        assert!((*engine.get_slot(slots.opacity)? - 1.0).abs() < 1e-4);
+
+        // Reverse mid-flight -> smoothly retracts and settles at 0 after remaining 160ms.
+        let mut hide = spec;
+        hide.shown = false;
+        store
+            .lenses
+            .get_mut(&id)
+            .unwrap()
+            .update(hide, t0 + Duration::from_millis(160), false);
+        store.sync_lenses(&mut engine, t0 + Duration::from_millis(320), (0.0, 0.0), None)?;
+        assert!(!store.has_active_animations());
+        assert!(*engine.get_slot(slots.opacity)? <= 1e-4);
+        assert_eq!(store.lens_len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn returning_search_flight_performs_atomic_single_frame_handoff() -> Result<()> {
+        let mut engine = UiEngine::new();
+        let overlay_hide = engine.create_slot(Matrix::new_identity());
+        let nav_search_hide = engine.create_slot(Matrix::new_identity());
+        let pill_translation = engine.create_slot(Matrix::new_identity());
+        let pill_shape_rect = engine.create_slot([0.0; 4]);
+        let slots = SearchFlightSlots {
+            search_shift: None,
+            search_icon_shift: None,
+            search_text_shift: None,
+            search_body_shift: None,
+            search_body_alpha: None,
+            search_chrome_shift: None,
+            search_chrome_alpha: None,
+            pill_translation: Some(pill_translation),
+            pill_shape_rect: Some(pill_shape_rect),
+            overlay_hide: Some(overlay_hide),
+            nav_search_hide: Some(nav_search_hide),
+            glass: None,
+        };
+        let mut store = GlassMotionStore::new();
+        let id = store.alloc_id();
+        store.search_flights.insert(
+            id,
+            SearchFlightBinding {
+                slots,
+                spec: SearchFlightSpec {
+                    role: SearchFlightRole::Returning,
+                    dest_rect: [314.0, 756.0, 60.0, 60.0],
+                    dpr: 2.0,
+                    space_scale: 2.0,
+                    light: true,
+                    performance: false,
+                },
+            },
+        );
+        let mid_sample = SearchFlightSample {
+            active: false,
+            returning: true,
+            finished: false,
+            field: Rect::from_xywh(100.0, 400.0, 200.0, 56.0),
+            dest: Rect::from_xywh(314.0, 756.0, 60.0, 60.0),
+            field_motion: Matrix::new_identity(),
+            icon_motion: Matrix::new_identity(),
+            text_motion: Matrix::new_identity(),
+            body_motion: Matrix::new_identity(),
+            search_body_alpha: 0.5,
+            search_chrome_shift: Matrix::new_identity(),
+            search_chrome_alpha: 0.5,
+        };
+        store.sync_search_flight(&mut engine, &mid_sample)?;
+        assert_eq!(*engine.get_slot(overlay_hide)?, Matrix::new_identity());
+        assert_eq!(*engine.get_slot(nav_search_hide)?, crate::scene::hidden_shift());
+        assert_eq!(*engine.get_slot(pill_shape_rect)?, [0.0, 0.0, 400.0, 112.0]);
+        assert!((engine.get_slot(pill_translation)?.scale_x() - 0.5).abs() < 1e-5);
+
+        let end_sample = SearchFlightSample {
+            finished: true,
+            ..mid_sample
+        };
+        store.sync_search_flight(&mut engine, &end_sample)?;
+        assert_eq!(*engine.get_slot(overlay_hide)?, crate::scene::hidden_shift());
+        assert_eq!(*engine.get_slot(nav_search_hide)?, Matrix::new_identity());
+        assert_eq!(store.search_flight_len(), 1);
+        Ok(())
+    }
+}

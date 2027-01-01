@@ -1,5 +1,5 @@
 use lim_rquickjs::lim_ui_core::{
-    Background, RepaintRegion, ReplayRequest, UiEngine, ViewportId, skia_safe as sk, taffy,
+    Background, Damage, RepaintRegion, ReplayRequest, UiEngine, ViewportId, skia_safe as sk, taffy,
 };
 use lim_rquickjs::{EngineHandle, LimJsRuntime};
 
@@ -567,5 +567,308 @@ fn test_taffy_enum_abi_and_parse_all_display_and_position_variants() {
             .expect("read node style");
         assert_eq!(actual_display, expected_display, "Display mismatch for {global_name}");
         assert_eq!(actual_position, expected_position, "Position mismatch for {global_name}");
+    }
+}
+
+fn read_all_pixels_premul(surface: &mut sk::Surface) -> Vec<u8> {
+    let w = surface.width();
+    let h = surface.height();
+    let info = sk::ImageInfo::new(
+        (w, h),
+        sk::ColorType::RGBA8888,
+        sk::AlphaType::Premul,
+        None,
+    );
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    assert!(surface.read_pixels(&info, &mut buf, (w * 4) as usize, (0, 0)));
+    buf
+}
+
+#[test]
+fn test_js_slot_rrect_shape_geometry_and_backdrop_partial_repaint() {
+    let engine = EngineHandle::new(UiEngine::new());
+    let rt = LimJsRuntime::new(engine.clone()).expect("init LimJsRuntime");
+
+    let ok: bool = rt
+        .eval(
+            r#"
+            const { engine, taffy, skia } = __lim_core;
+
+            function expectThrows(fn, needle) {
+                let errMsg = null;
+                try {
+                    fn();
+                } catch (e) {
+                    errMsg = String(e.message || e);
+                }
+                if (!errMsg || !errMsg.includes(needle)) {
+                    throw new Error(`expected error containing "${needle}", got: ${errMsg}`);
+                }
+            }
+
+            const root = engine.createViewport(1, { width: 240, height: 140 }, 1.0, {
+                size: { width: taffy.Dimension.length(240), height: taffy.Dimension.length(140) },
+            });
+
+            const capsuleRect = engine.createSlot("vec4", [10, 10, 100, 40]);
+            const staticRadiusRect = engine.createSlot("vec4", [120, 10, 80, 40]);
+            const dynamicRadiusRect = engine.createSlot("vec4", [10, 60, 80, 40]);
+            const dynamicRadius = engine.createSlot("scalar", 0);
+            const badRect = engine.createSlot("vec4", [120, 60, 0, 40]);
+
+            // 1. Omitted radius -> capsule (min(w, h) * 0.5 = 20)
+            const capsuleNode = engine.createNode(1, {
+                position: taffy.Position.Absolute,
+                size: { width: taffy.Dimension.length(240), height: taffy.Dimension.length(140) },
+            }, {
+                shape: { kind: "SlotRRect", rect: capsuleRect },
+                clip: "Content",
+                content: [{ op: "shape", paint: { color: [0.0, 0.85, 0.2, 1.0] } }],
+            });
+            engine.appendChild(root, capsuleNode);
+
+            // 2. Static radius + inset on DrawOp::Shape.geometry
+            const staticNode = engine.createNode(1, {
+                position: taffy.Position.Absolute,
+                size: { width: taffy.Dimension.length(240), height: taffy.Dimension.length(140) },
+            }, {
+                shape: { kind: "SlotRRect", rect: staticRadiusRect, radius: 10 },
+                content: [
+                    { op: "shape", paint: { color: [0.2, 0.3, 1.0, 1.0] } },
+                    {
+                        op: "shape",
+                        geometry: { kind: "SlotRRect", rect: staticRadiusRect, radius: 10, inset: 4 },
+                        paint: { color: [1.0, 0.9, 0.0, 1.0] },
+                    },
+                ],
+            });
+            engine.appendChild(root, staticNode);
+
+            // 3. Scalar slot radius on both shape and DrawOp::Shape.geometry
+            const dynRadiusNode = engine.createNode(1, {
+                position: taffy.Position.Absolute,
+                size: { width: taffy.Dimension.length(240), height: taffy.Dimension.length(140) },
+            }, {
+                shape: { kind: "SlotRRect", rect: dynamicRadiusRect, radius: dynamicRadius },
+                content: [{
+                    op: "shape",
+                    geometry: { kind: "SlotRRect", rect: dynamicRadiusRect, radius: dynamicRadius, inset: 0 },
+                    paint: { color: [1.0, 0.2, 0.2, 1.0] },
+                }],
+            });
+            engine.appendChild(root, dynRadiusNode);
+
+            // 4. Degenerate rect resolves safely to empty RRect (never hits or draws)
+            const emptyNode = engine.createNode(1, {
+                position: taffy.Position.Absolute,
+                size: { width: taffy.Dimension.length(240), height: taffy.Dimension.length(140) },
+            }, {
+                shape: { kind: "SlotRRect", rect: badRect },
+                content: [{ op: "shape", paint: { color: [1.0, 1.0, 1.0, 1.0] } }],
+            });
+            engine.appendChild(root, emptyNode);
+
+            // Validation errors
+            expectThrows(
+                () => engine.createNode(1, {}, { shape: { kind: "SlotRRect" } }),
+                "InvalidSpec",
+            );
+            expectThrows(
+                () => engine.createNode(1, {}, { shape: { kind: "SlotRRect", rect: dynamicRadius } }),
+                "TypeMismatch",
+            );
+            expectThrows(
+                () => engine.createNode(1, {}, { shape: { kind: "SlotRRect", rect: capsuleRect, radius: capsuleRect } }),
+                "TypeMismatch",
+            );
+            expectThrows(
+                () => engine.createNode(1, {}, { shape: { kind: "SlotRRect", rect: capsuleRect, radius: -1 } }),
+                "InvalidSpec",
+            );
+            expectThrows(
+                () => engine.createNode(1, {}, { shape: { kind: "SlotRRect", rect: capsuleRect, inset: -0.5 } }),
+                "InvalidSpec",
+            );
+
+            // Spatial hit tests before mutating dynamicRadius
+            engine.withSpatial(1, (snap) => {
+                if (!engine.sameNode(snap.hitTestTop(60, 30), capsuleNode)) {
+                    throw new Error("expected capsule center to hit");
+                }
+                if (snap.hitTestTop(12, 12) && engine.sameNode(snap.hitTestTop(12, 12), capsuleNode)) {
+                    throw new Error("expected capsule rounded corner to miss");
+                }
+                if (!engine.sameNode(snap.hitTestTop(12, 62), dynRadiusNode)) {
+                    throw new Error("expected sharp corner of dynRadiusNode (radius=0) to hit");
+                }
+                if (snap.hitTestTop(120, 80) && engine.sameNode(snap.hitTestTop(120, 80), emptyNode)) {
+                    throw new Error("expected degenerate SlotRRect not to hit");
+                }
+            });
+
+            globalThis.__dynRadius = dynamicRadius;
+            globalThis.__dynRadiusNode = dynRadiusNode;
+
+            // Viewport 2: 3-frame backdrop clipping partial repaint with SlotRRect
+            const vp2Root = engine.createViewport(2, { width: 220, height: 120 }, 1.0, {
+                size: { width: taffy.Dimension.length(220), height: taffy.Dimension.length(120) },
+            });
+            const bgA = engine.createNode(2, {
+                position: taffy.Position.Absolute,
+                inset: { left: taffy.LengthPercentageAuto.length(0), top: taffy.LengthPercentageAuto.length(0) },
+                size: { width: taffy.Dimension.length(110), height: taffy.Dimension.length(120) },
+            }, {
+                content: [{ op: "shape", paint: { color: [0.9, 0.15, 0.15, 1.0] } }],
+            });
+            const bgB = engine.createNode(2, {
+                position: taffy.Position.Absolute,
+                inset: { left: taffy.LengthPercentageAuto.length(110), top: taffy.LengthPercentageAuto.length(0) },
+                size: { width: taffy.Dimension.length(110), height: taffy.Dimension.length(120) },
+            }, {
+                content: [{ op: "shape", paint: { color: [0.15, 0.25, 0.9, 1.0] } }],
+            });
+            engine.appendChild(vp2Root, bgA);
+            engine.appendChild(vp2Root, bgB);
+
+            const blurFilter = skia.bindBackdropFilter({
+                kind: "blur",
+                sigmaX: 4,
+                sigmaY: 4,
+                tileMode: "Clamp",
+            });
+            const clipRectSlot = engine.createSlot("vec4", [16, 20, 60, 36]);
+            const backdropNode = engine.createNode(2, {
+                position: taffy.Position.Absolute,
+                size: { width: taffy.Dimension.length(220), height: taffy.Dimension.length(120) },
+            }, {
+                shape: { kind: "SlotRRect", rect: clipRectSlot },
+                clip: "Content",
+                underlay: [{ op: "backdrop", filter: blurFilter, tileMode: "Clamp" }],
+                content: [{ op: "shape", paint: { color: [1.0, 1.0, 1.0, 0.2] } }],
+            });
+            engine.appendChild(vp2Root, backdropNode);
+            globalThis.__clipRectSlot = clipRectSlot;
+
+            true;
+            "#,
+        )
+        .expect("eval SlotRRect setup");
+    assert!(ok);
+
+    // Verify rendered pixels on viewport 1 before mutating dynamicRadius.
+    let mut s1 = render_viewport(&engine, ViewportId(1), 240, 140);
+    assert!(read_pixel_unpremul(&mut s1, 60, 30)[1] > 180);
+    assert_eq!(read_pixel_unpremul(&mut s1, 12, 12)[3], 0);
+    // Static radius node: outer blue ring at (122, 30), inner inset yellow at (160, 30)
+    assert!(read_pixel_unpremul(&mut s1, 122, 30)[2] > 200);
+    let inner_px = read_pixel_unpremul(&mut s1, 160, 30);
+    assert!(inner_px[0] > 200 && inner_px[1] > 180);
+    // Dynamic radius = 0 -> sharp corner (12, 62) is red
+    assert!(read_pixel_unpremul(&mut s1, 12, 62)[0] > 200);
+
+    // Mutate scalar radius slot to 20 -> rounded corner (12, 62) becomes transparent & misses hit test!
+    let ok2: bool = rt
+        .eval(
+            r#"
+            (() => {
+                const { engine } = __lim_core;
+                engine.setSlot(globalThis.__dynRadius, 20);
+                engine.withSpatial(1, (snap) => {
+                    if (snap.hitTestTop(12, 62) && engine.sameNode(snap.hitTestTop(12, 62), globalThis.__dynRadiusNode)) {
+                        throw new Error("expected rounded corner (12, 62) to miss after radius slot update");
+                    }
+                });
+                return true;
+            })();
+            "#,
+        )
+        .expect("eval radius slot mutation");
+    assert!(ok2);
+    let mut s1_after = render_viewport(&engine, ViewportId(1), 240, 140);
+    assert_eq!(read_pixel_unpremul(&mut s1_after, 12, 62)[3], 0);
+    assert!(read_pixel_unpremul(&mut s1_after, 50, 80)[0] > 200);
+
+    // Viewport 2: 3-frame backdrop partial repaint verification with Background::Restored
+    let vp2 = ViewportId(2);
+    let vp2_size = sk::Size::new(220.0, 120.0);
+    let mut retained = sk::surfaces::raster_n32_premul((220, 120)).expect("retained surface");
+    let mut reference = sk::surfaces::raster_n32_premul((220, 120)).expect("reference surface");
+
+    // Frame 0: full repaint
+    engine
+        .with_prepare_frame(|e| {
+            let frame = e.prepare_frame(vp2)?;
+            frame.replay_frame(
+                retained.canvas(),
+                ReplayRequest {
+                    repaint: RepaintRegion::Full,
+                    background: Background::Clear(sk::Color4f::new(0.0, 0.0, 0.0, 0.0)),
+                },
+            )?;
+            frame.replay_frame(
+                reference.canvas(),
+                ReplayRequest {
+                    repaint: RepaintRegion::Full,
+                    background: Background::Clear(sk::Color4f::new(0.0, 0.0, 0.0, 0.0)),
+                },
+            )?;
+            frame.commit_frame();
+            Ok(())
+        })
+        .expect("frame 0");
+    assert_eq!(
+        read_all_pixels_premul(&mut retained),
+        read_all_pixels_premul(&mut reference),
+    );
+
+    // Frame 1 & Frame 2: shift SlotRRect over backdrop and partial-repaint with Background::Restored
+    for (idx, js_update) in [
+        "__lim_core.engine.setSlot(globalThis.__clipRectSlot, [90, 28, 72, 40]); true;",
+        "__lim_core.engine.setSlot(globalThis.__clipRectSlot, [44, 44, 48, 32]); true;",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let updated: bool = rt.eval(js_update).expect("update clipRectSlot");
+        assert!(updated);
+        engine
+            .with_prepare_frame(|e| {
+                let frame = e.prepare_frame(vp2)?;
+                let dmg = frame.logical_damage();
+                assert_ne!(dmg, Damage::Empty, "frame {} expected non-empty damage", idx + 1);
+                let dev_r = dmg
+                    .to_device_irect(vp2_size, 1.0)
+                    .expect("non-empty device damage");
+                {
+                    let c = retained.canvas();
+                    c.save();
+                    c.clip_irect(dev_r, sk::ClipOp::Intersect);
+                    c.clear(sk::Color::TRANSPARENT);
+                    c.restore();
+                }
+                frame.replay_frame(
+                    retained.canvas(),
+                    ReplayRequest {
+                        repaint: RepaintRegion::Rect(dev_r),
+                        background: Background::Restored,
+                    },
+                )?;
+                frame.replay_frame(
+                    reference.canvas(),
+                    ReplayRequest {
+                        repaint: RepaintRegion::Full,
+                        background: Background::Clear(sk::Color4f::new(0.0, 0.0, 0.0, 0.0)),
+                    },
+                )?;
+                frame.commit_frame();
+                Ok(())
+            })
+            .expect("partial repaint frame");
+        assert_eq!(
+            read_all_pixels_premul(&mut retained),
+            read_all_pixels_premul(&mut reference),
+            "frame {} partial repaint mismatch (ghost pixels)",
+            idx + 1,
+        );
     }
 }

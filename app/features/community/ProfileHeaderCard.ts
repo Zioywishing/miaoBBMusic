@@ -58,6 +58,9 @@ export interface ProfileHeaderCardProps {
   readonly onToggleFollow?: ((mid: string, following: boolean, name: string) => void) | undefined;
   readonly onOpenGroups?: ((mid: string) => void) | undefined;
   readonly onToggleBlock?: ((mid: string, blocked: boolean, name: string) => void) | undefined;
+  readonly onOpenOverflowMenu?:
+    | ((anchor: readonly [number, number, number, number]) => void)
+    | undefined;
 }
 
 const BIO_EXPAND_CHAR_THRESHOLD = 64;
@@ -95,12 +98,7 @@ function StatItem(
         alignItems: t.AlignItems.Center,
         flexShrink: 0,
         minSize: {
-          width: t.Dimension.length(HIT_TARGET_MIN),
-          height: t.Dimension.length(HIT_TARGET_MIN),
-        },
-        padding: {
-          left: t.LengthPercentage.length(4),
-          right: t.LengthPercentage.length(8),
+          height: t.Dimension.length(28),
         },
         gap: { width: t.LengthPercentage.length(4) },
       }),
@@ -224,12 +222,17 @@ export function ProfileHeaderCard(scope: Scope, props: ProfileHeaderCardProps): 
         return sign.length > BIO_EXPAND_CHAR_THRESHOLD || sign.includes('\n');
       });
 
-      const showActions = computed(
+      const canShowOverflow = computed(
         () =>
           !compact &&
           !props.isSelf() &&
-          (props.onToggleFollow !== undefined ||
-            (props.profileBlocked?.() === false && props.onToggleBlock !== undefined)),
+          props.profileBlocked?.() !== null &&
+          props.profileBlocked?.() !== undefined &&
+          (props.onOpenOverflowMenu !== undefined || props.onToggleBlock !== undefined),
+      );
+
+      const showActions = computed(
+        () => !compact && !props.isSelf() && props.onToggleFollow !== undefined,
       );
 
       const showBlockedBanner = computed(
@@ -240,16 +243,36 @@ export function ProfileHeaderCard(scope: Scope, props: ProfileHeaderCardProps): 
           props.onToggleBlock !== undefined,
       );
 
-      const buildActionsRow = (actionScope: Scope): LimChild =>
+      const buildOverflowTrigger = (menuScope: Scope): LimChild =>
+        IconActionButton(menuScope, {
+          icon: fixed('more'),
+          label: fixed('更多操作'),
+          size: fixed(HIT_TARGET_MIN),
+          visualSize: fixed(34),
+          tone: fixed('ghost'),
+          palette: props.palette,
+          reduced: props.reduced,
+          interactions: props.interactions,
+          onTrigger: (anchor) => {
+            if (props.onOpenOverflowMenu !== undefined) {
+              props.onOpenOverflowMenu(anchor);
+              return;
+            }
+            const cur = untrack(profileAcc);
+            const blocked = props.profileBlocked?.() === true;
+            props.onToggleBlock?.(cur.mid, blocked, cur.name);
+          },
+        });
+
+      const buildActionsRow = (actionScope: Scope, fullWidth: boolean): LimChild =>
         Row(
           actionScope,
           {
             align: 'center',
             gap: SPACING.sm,
-            wrap: true,
-            style: () => ({
+            style: fixed<TaffyStyle>({
               flexShrink: 0,
-              ...(props.narrow() ? { size: { width: t.Dimension.percent(1) } } : {}),
+              ...(fullWidth ? { size: { width: t.Dimension.percent(1) } } : {}),
             }),
             visual: fixed({ hit: HitMode.PassThroughSelf }),
           },
@@ -261,7 +284,17 @@ export function ProfileHeaderCard(scope: Scope, props: ProfileHeaderCardProps): 
                 label: () => (profileAcc().following ? '已关注' : '关注'),
                 icon: () => (profileAcc().following ? 'user-check' : 'user-plus'),
                 minHitHeight: HIT_TARGET_MIN,
-                visualHeight: () => (props.narrow() || props.coarse() ? HIT_TARGET_MIN : 38),
+                ...(fullWidth
+                  ? {
+                      style: fixed<TaffyStyle>({
+                        flexGrow: 1,
+                        flexShrink: 1,
+                        size: { height: t.Dimension.length(HIT_TARGET_MIN) },
+                      }),
+                    }
+                  : {
+                      visualHeight: () => (props.coarse() ? HIT_TARGET_MIN : 38),
+                    }),
                 disabled: () => props.pending?.() === true,
                 palette: props.palette,
                 interactions: props.interactions,
@@ -282,7 +315,16 @@ export function ProfileHeaderCard(scope: Scope, props: ProfileHeaderCardProps): 
                 label: fixed('分组'),
                 icon: fixed('users'),
                 minHitHeight: HIT_TARGET_MIN,
-                visualHeight: () => (props.narrow() || props.coarse() ? HIT_TARGET_MIN : 38),
+                ...(fullWidth
+                  ? {
+                      style: fixed<TaffyStyle>({
+                        flexShrink: 0,
+                        size: { height: t.Dimension.length(HIT_TARGET_MIN) },
+                      }),
+                    }
+                  : {
+                      visualHeight: () => (props.coarse() ? HIT_TARGET_MIN : 38),
+                    }),
                 palette: props.palette,
                 interactions: props.interactions,
                 reduced: props.reduced,
@@ -293,32 +335,45 @@ export function ProfileHeaderCard(scope: Scope, props: ProfileHeaderCardProps): 
               }),
           }),
           Show({
-            when: () => props.profileBlocked?.() === false && props.onToggleBlock !== undefined,
-            children: (blockScope) =>
-              IconActionButton(blockScope, {
-                icon: fixed('ban'),
-                label: fixed('屏蔽此 UP 主'),
-                size: fixed(HIT_TARGET_MIN),
-                visualSize: () => (props.narrow() || props.coarse() ? HIT_TARGET_MIN : 38),
-                tone: fixed('soft'),
-                palette: props.palette,
-                reduced: props.reduced,
-                interactions: props.interactions,
-                onClick: () => {
-                  const cur = untrack(profileAcc);
-                  props.onToggleBlock?.(cur.mid, false, cur.name);
-                },
-              }),
+            when: () => !fullWidth && canShowOverflow(),
+            children: buildOverflowTrigger,
           }),
         );
 
       // Re-mount primary/secondary follow button cleanly when `following` toggles so variant color updates.
-      const reactiveActions = (_actionScope: Scope): LimChild =>
-        Show({
-          when: () => (profileAcc().following ? 'following' : 'not-following'),
-          key: (state) => state,
-          children: (branchScope) => buildActionsRow(branchScope),
-        });
+      const reactiveActions =
+        (fullWidth: boolean) =>
+        (_actionScope: Scope): LimChild =>
+          Show({
+            when: () => (profileAcc().following ? 'following' : 'not-following'),
+            key: (state) => state,
+            children: (branchScope) => buildActionsRow(branchScope, fullWidth),
+          });
+
+      const avatarOverflowInteractive = !canOpenAuthor
+        ? useInteractive(cardScope, props.interactions, {
+            onClick: () => {
+              if (!untrack(canShowOverflow)) return;
+              if (props.onOpenOverflowMenu !== undefined) {
+                const s = untrack(avatarSide);
+                props.onOpenOverflowMenu([24, 24, s, s]);
+                return;
+              }
+              const cur = untrack(profileAcc);
+              const blocked = props.profileBlocked?.() === true;
+              props.onToggleBlock?.(cur.mid, blocked, cur.name);
+            },
+            trackPress: true,
+            trackHover: false,
+            pressInScroll: true,
+            a11y: () => ({
+              role: A11yRole.Button,
+              label: '更多操作',
+            }),
+          })
+        : null;
+
+      const avatarTap = authorInteractive ?? avatarOverflowInteractive;
 
       const avatarNode = LimNode(
         {
@@ -333,18 +388,19 @@ export function ProfileHeaderCard(scope: Scope, props: ProfileHeaderCardProps): 
             },
           }),
           visual: () => ({
-            hit: authorInteractive !== null ? HitMode.Auto : HitMode.PassThroughSelf,
-            ...(authorInteractive !== null && authorInteractive.pressed()
-              ? { layer: { opacity: 0.78 } }
-              : {}),
+            hit:
+              authorInteractive !== null || canShowOverflow()
+                ? HitMode.Auto
+                : HitMode.PassThroughSelf,
+            ...(avatarTap !== null && avatarTap.pressed() ? { layer: { opacity: 0.78 } } : {}),
           }),
-          ...(authorInteractive !== null ? { attach: authorInteractive.attach } : {}),
+          ...(avatarTap !== null ? { attach: avatarTap.attach } : {}),
         },
         Avatar(cardScope, {
           size: avatarSide,
           assetKey: () => profileAcc().avatarAsset,
-          name: () => profileAcc().name,
-          variant: fixed('initial'),
+          name: fixed(''),
+          variant: fixed('creator'),
           palette: props.palette,
         }),
       );
@@ -352,7 +408,7 @@ export function ProfileHeaderCard(scope: Scope, props: ProfileHeaderCardProps): 
       const infoColumn = Column(
         cardScope,
         {
-          gap: 4,
+          gap: 6,
           grow: 1,
           shrink: 1,
           minWidth: 0,
@@ -434,7 +490,7 @@ export function ProfileHeaderCard(scope: Scope, props: ProfileHeaderCardProps): 
           {
             align: 'center',
             wrap: true,
-            gap: 4,
+            gap: () => (props.narrow() ? 10 : 8),
             visual: fixed({ hit: HitMode.PassThroughSelf }),
           },
           StatItem(cardScope, {
@@ -446,6 +502,17 @@ export function ProfileHeaderCard(scope: Scope, props: ProfileHeaderCardProps): 
               ? { onClick: () => props.onOpenRelations?.('followers') }
               : {}),
           }),
+          Show({
+            when: () => !props.narrow(),
+            children: (dotScope) =>
+              Text(dotScope, {
+                text: fixed('·'),
+                fontSize: fixed(TYPOGRAPHY.caption),
+                fontWeight: fixed(400),
+                color: () => color4f(props.palette().muted),
+                maxLines: fixed(1),
+              }),
+          }),
           StatItem(cardScope, {
             label: '关注',
             value: () => formatCount(profileAcc().followingCount) || '0',
@@ -454,6 +521,17 @@ export function ProfileHeaderCard(scope: Scope, props: ProfileHeaderCardProps): 
             ...(props.onOpenRelations !== undefined
               ? { onClick: () => props.onOpenRelations?.('followings') }
               : {}),
+          }),
+          Show({
+            when: () => !props.narrow(),
+            children: (dotScope) =>
+              Text(dotScope, {
+                text: fixed('·'),
+                fontSize: fixed(TYPOGRAPHY.caption),
+                fontWeight: fixed(400),
+                color: () => color4f(props.palette().muted),
+                maxLines: fixed(1),
+              }),
           }),
           StatItem(cardScope, {
             label: '获赞',
@@ -471,15 +549,15 @@ export function ProfileHeaderCard(scope: Scope, props: ProfileHeaderCardProps): 
           radius: RADIUS.card,
           outlined: true,
           padding: () => ({
-            top: props.narrow() ? 16 : 20,
-            bottom: props.narrow() ? 16 : 20,
-            left: props.narrow() ? 16 : 24,
-            right: props.narrow() ? 16 : 24,
+            top: compact ? 14 : props.narrow() ? 19 : 21,
+            bottom: compact ? 6 : props.narrow() ? (showActions() ? 19 : 14) : 21,
+            left: props.narrow() ? 19 : 25,
+            right: props.narrow() ? 19 : 25,
           }),
           style: fixed({
             flexShrink: 0,
             size: { width: t.Dimension.percent(1) },
-            gap: { height: t.LengthPercentage.length(SPACING.md) },
+            gap: { height: t.LengthPercentage.length(14) },
           }),
         },
         Row(
@@ -494,12 +572,12 @@ export function ProfileHeaderCard(scope: Scope, props: ProfileHeaderCardProps): 
           infoColumn,
           Show({
             when: () => !props.narrow() && showActions(),
-            children: reactiveActions,
+            children: reactiveActions(false),
           }),
         ),
         Show({
           when: () => props.narrow() && showActions(),
-          children: reactiveActions,
+          children: reactiveActions(true),
         }),
         Show({
           when: showBlockedBanner,

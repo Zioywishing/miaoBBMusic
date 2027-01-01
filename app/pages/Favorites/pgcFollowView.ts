@@ -349,10 +349,15 @@ export function PgcFollowView(scope: Scope, props: PgcViewProps): LimChild {
         },
         Column(
           cardScope,
-          { width: '100%', gap: 5.6 },
+          { width: '100%', gap: 5.6, style: fixed({ position: t.Position.Relative }) },
           Row(
             cardScope,
-            { width: '100%', align: 'start', justify: 'between', gap: 4 },
+            {
+              width: '100%',
+              minHeight: 40,
+              align: 'start',
+              padding: () => ({ right: menuVisualSize() + 2 }),
+            },
             Text(cardScope, {
               text: () => item().title,
               fontSize: () => (isSmall() ? 14 : 14.72),
@@ -367,20 +372,27 @@ export function PgcFollowView(scope: Scope, props: PgcViewProps): LimChild {
                 minSize: { width: t.Dimension.length(0) },
               }),
             }),
-            IconActionButton(cardScope, {
-              icon: fixed('more'),
-              iconSize: fixed(16),
-              size: fixed(HIT_TARGET_MIN),
-              visualSize: menuVisualSize,
-              tone: fixed('ghost'),
-              label: () => `更多操作 ${item().title}`,
-              palette: props.palette,
-              interactions: props.interactions,
-              reduced: props.reduced,
-              pressInScroll: true,
-              onTrigger: triggerSeasonMenu,
-            }),
           ),
+          IconActionButton(cardScope, {
+            icon: fixed('more'),
+            iconSize: fixed(16),
+            size: fixed(HIT_TARGET_MIN),
+            visualSize: menuVisualSize,
+            tone: fixed('ghost'),
+            label: () => `更多操作 ${item().title}`,
+            palette: props.palette,
+            interactions: props.interactions,
+            reduced: props.reduced,
+            pressInScroll: true,
+            style: fixed({
+              position: t.Position.Absolute,
+              inset: {
+                top: t.LengthPercentageAuto.length(-6),
+                right: t.LengthPercentageAuto.length(-6),
+              },
+            }),
+            onTrigger: triggerSeasonMenu,
+          }),
           Show({
             when: () => item().metaText.length > 0,
             children: (metaScope) =>
@@ -471,11 +483,9 @@ export function PgcFollowView(scope: Scope, props: PgcViewProps): LimChild {
           if (opt !== undefined) props.store.selectPgcTarget(opt);
         },
         variant: 'underline',
+        layout: 'compact',
+        fontSize: 13,
         height: 44,
-        width: () =>
-          isCompact()
-            ? props.contentWidth()
-            : Math.min(248, Math.max(160, props.contentWidth() - segWidth() - 16 - 92)),
         palette: props.palette,
         interactions: props.interactions,
         reduced: props.reduced,

@@ -181,14 +181,16 @@ pub struct Motion {
 pub(crate) struct FullscreenFrame {
     pub rect: [f32; 4],
     pub radius: f32,
+    pub progress: f32,
 }
 
 impl Motion {
     pub(crate) fn fullscreen_frame(&self) -> Option<FullscreenFrame> {
-        let _ = self.fullscreen_progress?;
+        let progress = self.fullscreen_progress?;
         Some(FullscreenFrame {
             rect: self.rect?,
             radius: self.radius,
+            progress,
         })
     }
 
@@ -272,6 +274,7 @@ pub struct Script {
     media_images: Rc<RefCell<crate::bindings::media_image::MediaImageStore>>,
     gallery_surface: Rc<RefCell<crate::bindings::gallery_surface::GallerySurfaceStore>>,
     stage_surface: Rc<RefCell<crate::bindings::stage_surface::StageSurfaceStore>>,
+    glass_motion: Rc<RefCell<crate::bindings::glass_motion::GlassMotionStore>>,
     extension_panel_host:
         Rc<RefCell<crate::bindings::extension_panel_host::ExtensionPanelHostStore>>,
     ui_intents: Rc<RefCell<crate::bindings::ui_intents::UiIntentStore>>,
@@ -336,6 +339,9 @@ impl Script {
         ));
         let stage_surface = Rc::new(RefCell::new(
             crate::bindings::stage_surface::StageSurfaceStore::default(),
+        ));
+        let glass_motion = Rc::new(RefCell::new(
+            crate::bindings::glass_motion::GlassMotionStore::new(),
         ));
         let extension_panel_host = Rc::new(RefCell::new(
             crate::bindings::extension_panel_host::ExtensionPanelHostStore::new(),
@@ -438,6 +444,13 @@ impl Script {
                 )
                 .catch(&ctx)
                 .map_err(|e| anyhow!("install LIM stage surface: {e}"))?;
+                crate::bindings::glass_motion::install(
+                    &ctx,
+                    handle.clone(),
+                    Rc::clone(&glass_motion),
+                )
+                .catch(&ctx)
+                .map_err(|e| anyhow!("install LIM glass motion: {e}"))?;
                 crate::bindings::extension_panel_host::install(
                     &ctx,
                     handle.clone(),
@@ -483,6 +496,7 @@ impl Script {
             media_images,
             gallery_surface,
             stage_surface,
+            glass_motion,
             extension_panel_host,
             ui_intents,
             clock,
@@ -908,6 +922,12 @@ impl Script {
         &self.stage_surface
     }
 
+    pub(crate) fn glass_motion(
+        &self,
+    ) -> &Rc<RefCell<crate::bindings::glass_motion::GlassMotionStore>> {
+        &self.glass_motion
+    }
+
     pub(crate) fn extension_panel_host(
         &self,
     ) -> &Rc<RefCell<crate::bindings::extension_panel_host::ExtensionPanelHostStore>> {
@@ -1015,6 +1035,10 @@ impl Script {
 
     pub(crate) fn take_ui_intents(&self) -> Vec<crate::bindings::ui_intents::UiIntent> {
         self.ui_intents.borrow_mut().take_all()
+    }
+
+    pub(crate) fn take_drawer_anchor(&self, section: &str) -> Option<[f32; 4]> {
+        self.ui_intents.borrow_mut().take_drawer_anchor(section)
     }
 
     #[cfg(test)]
@@ -1431,6 +1455,7 @@ impl Script {
             .retain_lease_scopes(&HashSet::new());
         self.gallery_surface.borrow_mut().clear_bindings();
         self.stage_surface.borrow_mut().clear_bindings();
+        self.glass_motion.borrow_mut().clear_bindings();
         self.extension_panel_host.borrow_mut().clear_pictures();
         self.a11y_store.borrow_mut().tree_mut().set_focus(None);
         self.primary_scroll_id.set(None);

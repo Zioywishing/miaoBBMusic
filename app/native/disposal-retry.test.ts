@@ -10,7 +10,7 @@
  */
 
 import { afterEach, describe, expect, test } from 'bun:test';
-import { SlotKind } from '@lim/ui-core';
+import { ClipScope, DrawOpKind, HitMode, NodeShapeKind, SlotKind } from '@lim/ui-core';
 import type {
   LimCoreGlobal,
   NodeHandle,
@@ -29,15 +29,29 @@ import {
   signal,
 } from '@lim/signals-runtime';
 import { createStrictMockLimCore } from '../../lim/bindings/js/signals-runtime/tests/mockLimCore';
-import { GlassSurface, type GlassSurfaceMode } from '../components/GlassSurface';
+import {
+  GlassSurface,
+  type GlassSurfaceDynamicInfo,
+  type GlassSurfaceMode,
+} from '../components/GlassSurface';
 import { Image } from '../components/Image';
 import { color4f } from '../theme/tokens';
 import {
+  computeGlassSpaceMatrix,
+  computeGlassSpaceScale,
   createGlassEffects,
   type GlassBackdropSlots,
   type GlassBackdropSpec,
   type LimLiquidGlassGlobal,
 } from './glass';
+import {
+  bindGlassLensMotion,
+  bindSearchGlassFlight,
+  hostGlassMotion,
+  type GlassLensMotionSpec,
+  type LimGlassMotionGlobal,
+  type SearchGlassFlightSpec,
+} from './glassMotion';
 import type { LimMediaImageGlobal } from './mediaImage';
 import {
   clearMotionSettledListeners,
@@ -71,6 +85,7 @@ import {
 interface TestGlobals {
   __lim_core?: LimCoreGlobal | undefined;
   __lim_liquid_glass?: LimLiquidGlassGlobal | undefined;
+  __lim_glass_motion?: LimGlassMotionGlobal | undefined;
   __lim_scroll?: LimScrollGlobal | undefined;
   __lim_motion?: LimMotionGlobal | undefined;
   __lim_text_input?: LimTextInputGlobal | undefined;
@@ -99,6 +114,7 @@ afterEach(() => {
   clearPrimaryScrolls();
   clearTextInputHostListeners();
   g.__lim_liquid_glass = undefined;
+  g.__lim_glass_motion = undefined;
   g.__lim_scroll = undefined;
   g.__lim_motion = undefined;
   g.__lim_text_input = undefined;
@@ -935,5 +951,433 @@ describe('P1-07 disposal failure retry & idempotency', () => {
     expect(liveEffects.size).toBe(0);
     assertZeroLeaks(mock);
     expect(color4f('#ffffff')).toEqual([1, 1, 1, 1]);
+  });
+
+  test('glass.ts: computeGlassSpaceScale and computeGlassSpaceMatrix align physical pixels', () => {
+    expect(computeGlassSpaceScale('liquid', 2.5, true)).toBe(2.5);
+    expect(computeGlassSpaceScale('liquid', 2.5, false)).toBe(1);
+    expect(computeGlassSpaceScale('performance', 2.5, true)).toBe(1);
+    expect(computeGlassSpaceScale('blur', 2.5, true)).toBe(1);
+    expect(computeGlassSpaceScale('tint', 2.5, true)).toBe(1);
+
+    expect(computeGlassSpaceMatrix(12.3, 45.7, 1)).toEqual([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    expect(computeGlassSpaceMatrix(0, 0, 2)).toEqual([0.5, 0, 0, 0, 0.5, 0, 0, 0, 1]);
+
+    const m = computeGlassSpaceMatrix(12.3, 45.7, 1.5);
+    expect(m[0]).toBeCloseTo(1 / 1.5, 6);
+    expect(m[4]).toBeCloseTo(1 / 1.5, 6);
+    // (12.3 + tx) * 1.5 = 18.0 (exact integer physical pixel)
+    expect((12.3 + m[2]) * 1.5).toBeCloseTo(18, 6);
+    // (45.7 + ty) * 1.5 = 69.0 (exact integer physical pixel)
+    expect((45.7 + m[5]) * 1.5).toBeCloseTo(69, 6);
+  });
+
+  test('glassMotion.ts: bindGlassLensMotion & bindSearchGlassFlight preserve bindingId on unbind throw, recover on retry, and are idempotent', () => {
+    const { mock } = setupMockCore();
+
+    expect(hostGlassMotion()).toBeNull();
+    const fallbackScope = createScope();
+    const fallbackMat = createSlot(
+      fallbackScope,
+      SlotKind.Matrix,
+      mock.core.skia.Matrix.identity(),
+    );
+    const fallbackVec4 = createSlot(fallbackScope, SlotKind.Vec4, [0, 0, 64, 64]);
+    const fallbackScalar = createSlot(fallbackScope, SlotKind.Scalar, 1);
+
+    const lensSpec: GlassLensMotionSpec = {
+      stageWidth: 400,
+      stageHeight: 225,
+      diameter: 64,
+      dpr: 2,
+      spaceScale: 2,
+      performance: false,
+      shown: true,
+      reduced: false,
+      followStageFlight: true,
+    };
+    const searchSpec: SearchGlassFlightSpec = {
+      role: 'active',
+      destRect: [16, 48, 328, 44],
+      dpr: 2,
+      spaceScale: 2,
+      light: false,
+      performance: false,
+    };
+
+    const noopLens = bindGlassLensMotion(
+      fallbackScope,
+      {
+        translationSlot: fallbackMat.handle,
+        shapeRectSlot: fallbackVec4.handle,
+        opacitySlot: fallbackScalar.handle,
+        iconMatrixSlot: fallbackMat.handle,
+        hitMatrixSlot: fallbackMat.handle,
+      },
+      lensSpec,
+    );
+    expect(noopLens.id).toBeNull();
+    expect(noopLens.update(lensSpec)).toBe(false);
+    noopLens.dispose();
+
+    const noopFlight = bindSearchGlassFlight(
+      fallbackScope,
+      {
+        searchShift: fallbackMat.handle,
+        searchIconShift: fallbackMat.handle,
+        searchTextShift: fallbackMat.handle,
+        searchBodyShift: fallbackMat.handle,
+        searchBodyAlpha: fallbackScalar.handle,
+        searchChromeShift: fallbackMat.handle,
+        searchChromeAlpha: fallbackScalar.handle,
+        pillTranslation: fallbackMat.handle,
+        pillShapeRect: fallbackVec4.handle,
+      },
+      searchSpec,
+    );
+    expect(noopFlight.id).toBeNull();
+    expect(noopFlight.update(searchSpec)).toBe(false);
+    noopFlight.dispose();
+    fallbackScope.dispose();
+
+    const liveLens = new Set<number>();
+    const liveFlight = new Set<number>();
+    let nextId = 1;
+    let failUnbindLens = true;
+    let failUnbindFlight = true;
+    let unbindLensAttempts = 0;
+    let unbindFlightAttempts = 0;
+    const lensUpdates: Array<{ id: number; shown: boolean; hasGlassSlots: boolean }> = [];
+    const flightUpdates: Array<{ id: number; role: string; hasGlassSlots: boolean }> = [];
+
+    g.__lim_glass_motion = {
+      bindLens() {
+        const id = nextId++;
+        liveLens.add(id);
+        return { id };
+      },
+      updateLens(id, spec, glassSlots) {
+        if (!liveLens.has(id)) return false;
+        lensUpdates.push({ id, shown: spec.shown, hasGlassSlots: glassSlots != null });
+        return true;
+      },
+      unbindLens(id) {
+        unbindLensAttempts++;
+        if (failUnbindLens) {
+          throw new Error(`transient unbindLens failure (${id})`);
+        }
+        if (!liveLens.delete(id)) {
+          throw new Error(`double unbindLens (${id})`);
+        }
+        return true;
+      },
+      bindSearchFlight() {
+        const id = nextId++;
+        liveFlight.add(id);
+        return { id };
+      },
+      updateSearchFlight(id, spec, glassSlots) {
+        if (!liveFlight.has(id)) return false;
+        flightUpdates.push({ id, role: spec.role, hasGlassSlots: glassSlots != null });
+        return true;
+      },
+      unbindSearchFlight(id) {
+        unbindFlightAttempts++;
+        if (failUnbindFlight) {
+          throw new Error(`transient unbindSearchFlight failure (${id})`);
+        }
+        if (!liveFlight.delete(id)) {
+          throw new Error(`double unbindSearchFlight (${id})`);
+        }
+        return true;
+      },
+    };
+
+    const s1 = createScope();
+    const mat = createSlot(s1, SlotKind.Matrix, mock.core.skia.Matrix.identity());
+    const rect = createSlot(s1, SlotKind.Vec4, [0, 0, 64, 64]);
+    const alpha = createSlot(s1, SlotKind.Scalar, 1);
+
+    const lens = bindGlassLensMotion(
+      s1,
+      {
+        translationSlot: mat.handle,
+        shapeRectSlot: rect.handle,
+        opacitySlot: alpha.handle,
+        iconMatrixSlot: mat.handle,
+        hitMatrixSlot: mat.handle,
+      },
+      lensSpec,
+    );
+    expect(lens.id).toBe(1);
+    expect(lens.update({ ...lensSpec, shown: false })).toBe(true);
+    expect(lensUpdates).toEqual([{ id: 1, shown: false, hasGlassSlots: false }]);
+
+    // First direct dispose throws -> bindingId preserved
+    expect(() => lens.dispose()).toThrow(/transient unbindLens/);
+    expect(unbindLensAttempts).toBe(1);
+    expect(lens.id).toBe(1);
+    expect(liveLens.has(1)).toBe(true);
+
+    // Retry succeeds -> id nulled & idempotent
+    failUnbindLens = false;
+    lens.dispose();
+    expect(unbindLensAttempts).toBe(2);
+    expect(lens.id).toBeNull();
+    expect(liveLens.size).toBe(0);
+    lens.dispose();
+    expect(unbindLensAttempts).toBe(2);
+
+    // Scope-driven disposal retry for SearchGlassFlight (NativeResourcePhase.Reactive)
+    const flight = bindSearchGlassFlight(
+      s1,
+      {
+        searchShift: mat.handle,
+        searchIconShift: mat.handle,
+        searchTextShift: mat.handle,
+        searchBodyShift: mat.handle,
+        searchBodyAlpha: alpha.handle,
+        searchChromeShift: mat.handle,
+        searchChromeAlpha: alpha.handle,
+        pillTranslation: mat.handle,
+        pillShapeRect: rect.handle,
+      },
+      searchSpec,
+    );
+    expect(flight.id).toBe(2);
+    expect(flight.update({ ...searchSpec, role: 'returning' }, null)).toBe(true);
+    expect(flightUpdates).toEqual([{ id: 2, role: 'returning', hasGlassSlots: false }]);
+
+    expect(() => s1.dispose()).toThrow(/transient unbindSearchFlight/);
+    expect(unbindFlightAttempts).toBe(1);
+    expect(flight.id).toBe(2);
+    expect(s1.disposed).toBe(false);
+    expect(liveFlight.has(2)).toBe(true);
+
+    failUnbindFlight = false;
+    s1.dispose();
+    expect(unbindFlightAttempts).toBe(2);
+    expect(flight.id).toBeNull();
+    expect(s1.disposed).toBe(true);
+    expect(liveFlight.size).toBe(0);
+
+    // Repeated scope.dispose + flight.dispose are idempotent
+    s1.dispose();
+    flight.dispose();
+    expect(unbindFlightAttempts).toBe(2);
+    assertZeroLeaks(mock);
+  });
+
+  test('GlassSurface.ts: dynamic 2-node (opacitySlot) & 1-node (pill) modes wire SlotRRect, onSlotsChange, and retry-safe disposal', () => {
+    const { mock, root } = setupMockCore();
+
+    const liveEffects = new Set<number>();
+    const effByFilter = new Map<ReactiveImageFilterHandle, RuntimeEffectHandle>();
+    let nextEffId = 1;
+    let failDestroyReactive = false;
+    let destroyReactiveAttempts = 0;
+
+    const origDestroyReactive = mock.core.skia.destroyReactive.bind(mock.core.skia);
+    mock.core.skia.destroyReactive = (handle) => {
+      destroyReactiveAttempts++;
+      if (failDestroyReactive) {
+        throw new Error('transient dynamic destroyReactive failure');
+      }
+      origDestroyReactive(handle);
+      const paired = effByFilter.get(handle as ReactiveImageFilterHandle);
+      if (paired !== undefined) {
+        effByFilter.delete(handle as ReactiveImageFilterHandle);
+        mock.core.skia.destroyRuntimeEffect(paired);
+      }
+    };
+
+    const bindTracked = (
+      _spec: GlassBackdropSpec,
+      slots: GlassBackdropSlots,
+    ): ReactiveImageFilterHandle => {
+      const eff = mock.core.skia.compileRuntimeShader('half4 main(float2 p) { return half4(1); }');
+      const filter = mock.core.skia.bindBackdropFilter({
+        kind: 'runtimeShader',
+        effect: eff,
+        sampleRadius: 4,
+        childShaderName: 'u_bg',
+        uniforms: {
+          u_viewport: slots.viewportMeta,
+          u_track: slots.trackGeom,
+          u_optics_a: slots.opticsA,
+          u_optics_b: slots.opticsB,
+          u_lift: slots.lensLift,
+        },
+      });
+      effByFilter.set(filter, eff);
+      return filter;
+    };
+
+    g.__lim_liquid_glass = {
+      GLASS_SHADOW_PAD: 24,
+      compileEffects() {
+        const id = nextEffId++;
+        liveEffects.add(id);
+        return id;
+      },
+      destroyEffects(id) {
+        if (!liveEffects.delete(id)) {
+          throw new Error(`double destroyEffects (${id})`);
+        }
+      },
+      bindBackdrop(_id, spec, slots) {
+        return bindTracked(spec, slots);
+      },
+      bindDeviceBackdrop(_id, spec, slots) {
+        return bindTracked(spec, slots);
+      },
+      bindShadow() {
+        throw new Error('unused');
+      },
+    };
+
+    // 1. Dynamic 2-node mode with opacitySlot (e.g. PauseCenterBadge circular lens)
+    const slotChanges: Array<{ hasSlots: boolean; info: GlassSurfaceDynamicInfo }> = [];
+    const modeSig = signal<GlassSurfaceMode>('liquid');
+    const app1 = mountLimApp(
+      (s) => {
+        const translationSlot = createSlot(s, SlotKind.Matrix, mock.core.skia.Matrix.identity());
+        const shapeRectSlot = createSlot(s, SlotKind.Vec4, [0, 0, 128, 128]);
+        const opacitySlot = createSlot(s, SlotKind.Scalar, 0.85);
+        return GlassSurface(s, {
+          mode: modeSig,
+          material: fixed('clear'),
+          width: fixed(64),
+          height: fixed(64),
+          radius: fixed(32),
+          light: fixed(false),
+          dpr: fixed(2),
+          dynamic: {
+            translationSlot: translationSlot.handle,
+            shapeRectSlot: shapeRectSlot.handle,
+            opacitySlot: opacitySlot.handle,
+            envelopeWidth: fixed(72),
+            envelopeHeight: fixed(72),
+            rimWidthDp: 1.5,
+            onSlotsChange(slots, info) {
+              slotChanges.push({ hasSlots: slots !== null, info });
+            },
+          },
+        });
+      },
+      { viewport: 0, root },
+    );
+
+    const container1 = mock.core.engine.children(root)[0]!;
+    const outerPlate = mock.core.engine.children(container1)[0]!;
+    const innerPlate = mock.core.engine.children(outerPlate)[0]!;
+    const outerVisual = mock.getNodeVisual(outerPlate)!;
+    const innerVisual = mock.getNodeVisual(innerPlate)!;
+
+    expect(outerVisual.clip).toBe(ClipScope.Children);
+    expect(outerVisual.hit).toBe(HitMode.IgnoreSubtree);
+    expect(outerVisual.shape).toMatchObject({ kind: NodeShapeKind.SlotRRect });
+    expect(innerVisual.clip).toBe(ClipScope.Content);
+    expect(innerVisual.shape).toMatchObject({ kind: NodeShapeKind.SlotRRect });
+    expect(innerVisual.layer?.backdrop).toBeDefined();
+    expect(innerVisual.layer?.opacity).toBeDefined();
+    expect(innerVisual.content?.length).toBe(2);
+    const rimOp = innerVisual.content?.[1];
+    expect(rimOp?.op).toBe(DrawOpKind.Shape);
+    if (rimOp?.op === DrawOpKind.Shape) {
+      expect(rimOp.geometry).toMatchObject({ kind: NodeShapeKind.SlotRRect, inset: 1 });
+      expect(rimOp.paint).toMatchObject({ strokeWidth: 3 });
+    }
+    expect(slotChanges[slotChanges.length - 1]).toEqual({
+      hasSlots: true,
+      info: { spaceScale: 2, effectiveMode: 'liquid', dpr: 2 },
+    });
+
+    // Retry-safe disposal on unmount
+    failDestroyReactive = true;
+    expect(() => app1.unmount()).toThrow(/transient dynamic destroyReactive/);
+    expect(destroyReactiveAttempts).toBe(1);
+    expect(mock.liveReactiveCount()).toBe(1);
+    expect(app1.scope.disposed).toBe(false);
+    // onSlotsChange(null, ...) already fired in Phase 1a before Phase 2 reactive teardown
+    expect(slotChanges[slotChanges.length - 1]?.hasSlots).toBe(false);
+
+    failDestroyReactive = false;
+    app1.unmount();
+    expect(destroyReactiveAttempts).toBe(2);
+    expect(app1.scope.disposed).toBe(true);
+    expect(liveEffects.size).toBe(0);
+    assertZeroLeaks(mock);
+
+    app1.unmount();
+    expect(destroyReactiveAttempts).toBe(2);
+
+    // 2. Dynamic 1-node mode without opacitySlot (e.g. Search morphing pill)
+    const pillSlotsLog: Array<{ hasSlots: boolean; info: GlassSurfaceDynamicInfo }> = [];
+    const pillMode = signal<GlassSurfaceMode>('liquid');
+    const app2 = mountLimApp(
+      (s) => {
+        const translationSlot = createSlot(s, SlotKind.Matrix, mock.core.skia.Matrix.identity());
+        const shapeRectSlot = createSlot(s, SlotKind.Vec4, [0, 0, 480, 88]);
+        const radiusSlot = createSlot(s, SlotKind.Scalar, 44);
+        return GlassSurface(s, {
+          mode: pillMode,
+          material: fixed('clear'),
+          width: fixed(240),
+          height: fixed(44),
+          radius: fixed(22),
+          light: fixed(true),
+          dpr: fixed(2),
+          dynamic: {
+            translationSlot: translationSlot.handle,
+            shapeRectSlot: shapeRectSlot.handle,
+            radiusSlot: radiusSlot.handle,
+            envelopeWidth: fixed(320),
+            envelopeHeight: fixed(56),
+            onSlotsChange(slots, info) {
+              pillSlotsLog.push({ hasSlots: slots !== null, info });
+            },
+          },
+        });
+      },
+      { viewport: 0, root },
+    );
+
+    const container2 = mock.core.engine.children(root)[0]!;
+    const singlePlate = mock.core.engine.children(container2)[0]!;
+    expect(mock.core.engine.children(singlePlate).length).toBe(0);
+    const singleVisual = mock.getNodeVisual(singlePlate)!;
+    expect(singleVisual.clip).toBe(ClipScope.Content);
+    expect(singleVisual.shape).toMatchObject({ kind: NodeShapeKind.SlotRRect });
+    expect(singleVisual.underlay?.[0]?.op).toBe(DrawOpKind.Backdrop);
+    expect(singleVisual.content?.length).toBe(2);
+    expect(pillSlotsLog[pillSlotsLog.length - 1]).toEqual({
+      hasSlots: true,
+      info: { spaceScale: 2, effectiveMode: 'liquid', dpr: 2 },
+    });
+
+    // Switch to performance -> spaceScale drops to 1 while liquid slots stay active
+    pillMode('performance');
+    flushAll();
+    flushDeferredDisposals();
+    expect(pillSlotsLog[pillSlotsLog.length - 1]).toEqual({
+      hasSlots: true,
+      info: { spaceScale: 1, effectiveMode: 'performance', dpr: 2 },
+    });
+
+    // Switch to tint -> slots become null
+    pillMode('tint');
+    flushAll();
+    flushDeferredDisposals();
+    expect(pillSlotsLog[pillSlotsLog.length - 1]).toEqual({
+      hasSlots: false,
+      info: { spaceScale: 1, effectiveMode: 'tint', dpr: 2 },
+    });
+
+    app2.unmount();
+    flushAll();
+    flushDeferredDisposals();
+    expect(liveEffects.size).toBe(0);
+    assertZeroLeaks(mock);
   });
 });

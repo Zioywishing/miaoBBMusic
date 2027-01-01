@@ -101,7 +101,10 @@ interface TestHarness {
   readonly activeSlots: Set<SlotHandle>;
   readonly activeScrolls: Set<number>;
   readonly activeMediaBindings: Map<number, MediaBindingRecord>;
-  readonly paragraphNodes: Map<number, { readonly node: NodeHandle; readonly text: string }>;
+  readonly paragraphNodes: Map<
+    number,
+    { readonly node: NodeHandle; readonly text: string; readonly fontSize?: number | undefined }
+  >;
   findA11yNodes(predicate: (spec: LimA11yNodeSpec) => boolean): NodeHandle[];
   clickA11yLabel(label: string): NodeHandle;
   walkSubtree(node: NodeHandle): NodeHandle[];
@@ -171,17 +174,20 @@ function setupHarness(width = 1280, height = 800): TestHarness {
   let nextElasticId = 1;
   let nextMediaId = 1;
   let nextParaId = 1;
-  const paragraphNodes = new Map<number, { readonly node: NodeHandle; readonly text: string }>();
+  const paragraphNodes = new Map<
+    number,
+    { readonly node: NodeHandle; readonly text: string; readonly fontSize?: number | undefined }
+  >();
 
   g.__lim_text = {
     bindParagraph(node, spec) {
       const id = nextParaId++;
-      paragraphNodes.set(id, { node, text: spec.text });
+      paragraphNodes.set(id, { node, text: spec.text, fontSize: spec.fontSize });
       const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
       return { id, picture, width: 120, height: 22 };
     },
     updateParagraph(id, node, spec) {
-      paragraphNodes.set(id, { node, text: spec.text });
+      paragraphNodes.set(id, { node, text: spec.text, fontSize: spec.fontSize });
       const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
       return { picture, width: 120, height: 22 };
     },
@@ -790,6 +796,7 @@ describe('DynamicPostCard shared community component', () => {
           post: postSig,
           narrow: narrowSig,
           coarse: coarseSig,
+          cardWidth: () => (narrowSig() ? 358 : 736),
           palette: paletteSig,
           reduced: reducedSig,
           interactions: harness.interactions,
@@ -851,14 +858,61 @@ describe('DynamicPostCard shared community component', () => {
 
     const likeBtn = harness.clickA11yLabel('点赞');
     const commentBtn = harness.clickA11yLabel('查看评论');
-    const moreBtn = harness.clickA11yLabel('更多操作');
-    for (const btn of [likeBtn, commentBtn, moreBtn]) {
+    // 0.4.0 clean 3-item action bar: NO extra '...' more button on DynamicPostCard
+    expect(harness.findA11yNodes((s) => s.label === '更多操作')).toHaveLength(0);
+    for (const btn of [likeBtn, commentBtn]) {
       const style = harness.mock.getNodeStyle(btn);
       const minH = dimLength(style?.minSize?.height) ?? dimLength(style?.size?.height) ?? 0;
       const minW = dimLength(style?.minSize?.width) ?? dimLength(style?.size?.width) ?? 0;
       expect(minH).toBeGreaterThanOrEqual(HIT_TARGET_MIN);
       expect(minW).toBeGreaterThanOrEqual(HIT_TARGET_MIN);
     }
+
+    // 0.4.0 same-row header: author and `· 2小时前` sit in the same horizontal Row
+    const timePara = Array.from(harness.paragraphNodes.values()).find((p) =>
+      p.text.includes('· 2小时前'),
+    );
+    expect(timePara).toBeDefined();
+    const authorBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '前往 音乐现场 的空间',
+    )[0]!;
+    const headerRow = harness
+      .walkSubtree(harness.root)
+      .find(
+        (node) =>
+          harness.mock.core.engine.children(node).includes(authorBtn) &&
+          harness.mock.core.engine.children(node).includes(timePara!.node),
+      );
+    expect(headerRow).toBeDefined();
+    expect(harness.mock.getNodeStyle(headerRow!)?.flexDirection).toBe(
+      harness.mock.core.taffy.FlexDirection.Row,
+    );
+
+    // P0-4: Video attachment passes mediaKey, mediaTitle, and coverDecor (duration + border) to Image
+    const videoBinding = Array.from(harness.activeMediaBindings.values()).find(
+      (b) => b.assetKey === 'm:vid-cover',
+    );
+    expect(videoBinding).toBeDefined();
+    expect(videoBinding!.opts?.mediaKey).toBe('BV1ATT000001');
+    expect(videoBinding!.opts?.mediaTitle).toBe('附属视频卡片');
+    expect(videoBinding!.opts?.coverDecor?.rightText).toBe('02:05');
+    expect(videoBinding!.opts?.coverDecor?.borderColor).toBeDefined();
+
+    // Narrow mode renders vertical full-width 16:9 video attachment (NOT tiny 136dp thumb)
+    narrowSig(true);
+    flushAll();
+    const narrowVideoAtt = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '附属视频卡片',
+    )[0]!;
+    expect(harness.mock.getNodeStyle(narrowVideoAtt)?.flexDirection).toBe(
+      harness.mock.core.taffy.FlexDirection.Column,
+    );
+    const narrowVideoBinding = Array.from(harness.activeMediaBindings.values()).find(
+      (b) => b.assetKey === 'm:vid-cover',
+    );
+    expect(narrowVideoBinding?.opts?.width).toBe(304);
+    expect(narrowVideoBinding?.opts?.height).toBe(171);
+    expect(narrowVideoBinding?.opts?.mediaKey).toBe('BV1ATT000001');
 
     expect(events).toEqual([
       'author:10001',
@@ -871,7 +925,6 @@ describe('DynamicPostCard shared community component', () => {
       'att:555666777:0:1',
       'like:555666777:1',
       'comments:555666777',
-      'menu:555666777',
     ]);
 
     // Switching to hasFullArticle + deleted orig shows 阅读全文 and hides orig attachments
@@ -1037,7 +1090,7 @@ describe('Dynamic & Article pages (wide grid, narrow flow, thread switch, RetryS
     flushAll();
 
     expect(getPrimaryScrollId()).not.toBeNull();
-    const composerTrigger = harness.clickA11yLabel('发一条友善的评论');
+    const composerTrigger = harness.clickA11yLabel('说点什么…');
     expect(
       dimLength(harness.mock.getNodeStyle(composerTrigger)?.minSize?.height),
     ).toBeGreaterThanOrEqual(HIT_TARGET_MIN);
@@ -1065,7 +1118,7 @@ describe('Dynamic & Article pages (wide grid, narrow flow, thread switch, RetryS
     addrSig(threadAddr);
     pageSync!(threadAddr);
     flushAll();
-    expect(harness.findA11yNodes((s) => s.label === '发一条友善的评论')).toHaveLength(0);
+    expect(harness.findA11yNodes((s) => s.label === '说点什么…')).toHaveLength(0);
     expect(getPrimaryScrollId()).not.toBeNull();
 
     // Initial load failure renders RetryState and emits retry intent
@@ -1132,7 +1185,7 @@ describe('Dynamic & Article pages (wide grid, narrow flow, thread switch, RetryS
     pageSync!(closedAddr);
     flushAll();
     expect(
-      harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '发一条友善的评论'),
+      harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '说点什么…'),
     ).toHaveLength(0);
 
     activeApp.unmount();
@@ -1189,8 +1242,10 @@ describe('Dynamic & Article pages (wide grid, narrow flow, thread switch, RetryS
     harness.clickA11yLabel('排练室机位实拍');
     expect(intents).toEqual([{ kind: 'dynamicAction', op: 'openImage', index: 0 }]);
 
-    // Clicking 已关注 opens unfollow confirm via overlay
-    harness.clickA11yLabel('已关注');
+    // Clicking 已关注 opens unfollow confirm via overlay and renders plain text (no leading icon)
+    const followBtn = harness.clickA11yLabel('已关注');
+    const pillInner = harness.mock.core.engine.children(followBtn)[0]!;
+    expect(harness.mock.core.engine.children(pillInner)).toHaveLength(1);
     expect(overlay.activeKind()).toBe('confirm');
     overlay.confirmActive();
     expect(intents).toContainEqual({
@@ -1198,6 +1253,16 @@ describe('Dynamic & Article pages (wide grid, narrow flow, thread switch, RetryS
       op: 'toggleFollowAuthor',
       follow: false,
     });
+
+    // Verify 0.4.0 article title (19dp) and heading block (16dp) typography hierarchy
+    const titlePara = Array.from(harness.paragraphNodes.values()).find(
+      (p) => p.text === '不插电现场录制全流程记录',
+    );
+    const headingPara = Array.from(harness.paragraphNodes.values()).find(
+      (p) => p.text === '一、现场拾音与摆位',
+    );
+    expect(titlePara?.fontSize).toBe(19);
+    expect(headingPara?.fontSize).toBe(16);
 
     activeApp.unmount();
     activeApp = null;

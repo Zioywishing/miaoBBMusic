@@ -28,6 +28,8 @@ import { createDiscussionStore } from '../../stores/discussion';
 import { createTsOverlayStore } from '../../stores/overlay';
 import { createPlayerControlsStore } from '../../stores/player/controls';
 import { createWatchStore } from '../../stores/watch';
+import { computeLocalStageSafeArea } from '../../features/playback/stageSafeArea';
+import { formatFullPublishDate } from './infoHeader';
 import { mountPlayerPage } from './index';
 import {
   WATCH_RAIL_MEDIUM_WIDTH,
@@ -621,7 +623,17 @@ describe('Watch responsive three-breakpoint geometry', () => {
     expect(narrow.stageHeight).toBeLessThanOrEqual(Math.floor((844 - 44) * 0.52));
     expect(narrow.stageRadius).toBe(0);
     expect(narrow.stageTopInset).toBe(44);
+    expect(narrow.stageRect).toEqual({ x: 0, y: 44, width: 390, height: narrow.stageHeight });
     expect(narrow.readingMounted).toBe(true);
+    // Narrow stage sits below the 44dp black safeTop bar, so localSafeArea.top MUST be 0 (zero double-safeTop!).
+    expect(
+      computeLocalStageSafeArea(narrow.stageRect, 390, 844, {
+        top: 44,
+        right: 0,
+        bottom: 34,
+        left: 0,
+      }),
+    ).toEqual({ top: 0, right: 0, bottom: 0, left: 0 });
 
     // Tall-capped narrow screen hits 52% ceiling
     const shortNarrow = computeWatchLayout({
@@ -635,9 +647,10 @@ describe('Watch responsive three-breakpoint geometry', () => {
     expect(shortNarrow.mode).toBe('narrow');
     expect(shortNarrow.stageHeight).toBe(Math.floor(500 * 0.52));
 
+    // 0.4.0 medium wide (1138x711 -> 770x711 stage, 368dp rail, radius = 0, full-height flush-edge)
     const medium = computeWatchLayout({
-      width: 1024,
-      viewportHeight: 768,
+      width: 1138,
+      viewportHeight: 711,
       safeTop: 24,
       safeBottom: 0,
       fullscreen: false,
@@ -646,19 +659,28 @@ describe('Watch responsive three-breakpoint geometry', () => {
     expect(medium.mode).toBe('medium');
     expect(medium.railWidth).toBe(WATCH_RAIL_MEDIUM_WIDTH);
     expect(medium.readingWidth).toBe(368);
-    expect(medium.stageRadius).toBe(16);
+    expect(medium.stageWidth).toBe(770);
+    expect(medium.stageHeight).toBe(711);
+    expect(medium.stageRadius).toBe(0);
+    expect(medium.stageTopInset).toBe(0);
+    expect(medium.stageRect).toEqual({ x: 0, y: 0, width: 770, height: 711 });
 
+    // 0.4.0 wide (1280x800 -> 864x800 stage, 416dp rail, radius = 0, full-height flush-edge)
     const wide = computeWatchLayout({
-      width: 1440,
-      viewportHeight: 900,
-      safeTop: 0,
-      safeBottom: 0,
+      width: 1280,
+      viewportHeight: 800,
+      safeTop: 24,
+      safeBottom: 16,
       fullscreen: false,
       pip: false,
     });
     expect(wide.mode).toBe('wide');
     expect(wide.railWidth).toBe(WATCH_RAIL_WIDE_WIDTH);
     expect(wide.readingWidth).toBe(416);
+    expect(wide.stageWidth).toBe(864);
+    expect(wide.stageHeight).toBe(800);
+    expect(wide.stageRadius).toBe(0);
+    expect(wide.stageRect).toEqual({ x: 0, y: 0, width: 864, height: 800 });
 
     const fs = computeWatchLayout({
       width: 1280,
@@ -1357,6 +1379,142 @@ describe('VideoDetail & Player mounted view integration', () => {
       flushAll();
       // Fullscreen split drawer occupies 360dp on the right; stage must shrink to 1280 - 360 = 920dp.
       expect(lastStageWidth).toBe(920);
+    } finally {
+      gAny.__lim_stage_surface = undefined;
+      if (app !== null) {
+        app.unmount();
+        app = null;
+      }
+      harness.assertZeroLeaks();
+    }
+  });
+
+  test('maintains UNIQUE STABLE PlayerStageView identity across fullscreen toggle and narrow/wide breakpoint resize, and enforces 0.4.0 infoHeader/readingTabs parity', () => {
+    expect(formatFullPublishDate(1_700_000_000_000)).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+
+    harness = setupHarness(1280, 800);
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((i) => intents.push(i));
+
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const watch = createWatchStore({ emitIntent: (i) => intents.push(i), overlay });
+    const discussion = createDiscussionStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+    const playerControls = createPlayerControlsStore();
+
+    let bindCount = 0;
+    let unbindCount = 0;
+    let lastStageRect: readonly number[] = [];
+    const gAny = globalThis as unknown as { __lim_stage_surface?: unknown };
+    gAny.__lim_stage_surface = {
+      bindStage(_nodes: unknown, _slots: unknown, spec: { stageRect: number[] }) {
+        bindCount += 1;
+        lastStageRect = spec.stageRect;
+        return { id: bindCount };
+      },
+      updateStage(_id: number, spec: { stageRect: number[] }) {
+        lastStageRect = spec.stageRect;
+      },
+      unbindStage() {
+        unbindCount += 1;
+        return true;
+      },
+      bindTimeline() {
+        return { id: 1 };
+      },
+      updateTimeline() {},
+      unbindTimeline() {
+        return true;
+      },
+    };
+
+    try {
+      const base = sampleWatch();
+      const wideAddr: WatchPageAddress = {
+        ...makeAddress(base, 1280, 800),
+        bottom: 92, // composite chrome bottom (should NOT override raw safeInsets.bottom)
+        safeInsets: { top: 24, right: 0, bottom: 16, left: 0 },
+      };
+      const addr = signal<WatchPageAddress>(wideAddr);
+      let mountedRef: ReturnType<typeof mountVideoDetailPage> | null = null;
+
+      app = mountLimApp(
+        (scope) => {
+          mountedRef = mountVideoDetailPage(scope, {
+            address: addr,
+            dark: () => false,
+            reduced: () => true,
+            interactions: harness!.interactions,
+            stores: { watch, discussion, playerControls, overlay },
+          });
+          return mountedRef.node;
+        },
+        { viewport: 1, root: harness.root },
+      );
+      flushAll();
+
+      // Wide 1280x800: full-height flush stage 864x800, single bindStage!
+      expect(bindCount).toBe(1);
+      expect(unbindCount).toBe(0);
+      expect(lastStageRect).toEqual([0, 0, 864, 800]);
+
+      // Exact 4 borderless action items: 点赞 / 投币 / 收藏 / ... (NO standalone 稍后再看 button!)
+      expect(harness.hasLabel('点赞')).toBe(true);
+      expect(harness.hasLabel('投币')).toBe(true);
+      expect(harness.hasLabel('收藏')).toBe(true);
+      expect(harness.hasLabel('更多视频操作')).toBe(true);
+      expect(harness.hasLabel('加入稍后再看')).toBe(false);
+
+      // Watch-later lives inside `...` menu!
+      harness.clickLabel('更多视频操作');
+      const activeMenu = overlay.active();
+      expect(activeMenu?.kind).toBe('menu');
+      const menuItems = activeMenu?.kind === 'menu' ? activeMenu.items : [];
+      expect(menuItems.some((m) => m.label.includes('稍后再看'))).toBe(true);
+      overlay.dismiss();
+      flushAll();
+
+      // Comments tab has right-aligned sort dropdown (`评论排序：最热`) -> switches sort to `time`.
+      harness.clickLabel('评论排序：最热');
+      expect(overlay.activeKind()).toBe('menu');
+      overlay.selectMenu(1);
+      expect(intents).toContainEqual({ kind: 'discussionAction', op: 'setSort', sort: 'time' });
+
+      // Related tab shows `自动连播` switch on tab bar.
+      watch.selectTab('related');
+      flushAll();
+      expect(harness.hasLabel('自动连播')).toBe(true);
+
+      // Toggle fullscreen ON -> OFF -> resize to narrow 390x844 -> resize back to wide 1138x711:
+      // PlayerStageView MUST NEVER unmount/remount (`bindCount === 1`, `unbindCount === 0`)!
+      const fsAddr = makeAddress(sampleWatch({ fullscreen: true }), 1280, 800);
+      addr(fsAddr);
+      mountedRef!.sync(fsAddr);
+      flushAll();
+      expect(bindCount).toBe(1);
+      expect(unbindCount).toBe(0);
+      expect(lastStageRect).toEqual([0, 0, 1280, 800]);
+
+      const narrowAddr = makeAddress(base, 390, 844);
+      addr(narrowAddr);
+      mountedRef!.sync(narrowAddr);
+      flushAll();
+      expect(bindCount).toBe(1);
+      expect(unbindCount).toBe(0);
+      expect(lastStageRect).toEqual([0, 0, 390, Math.floor((390 * 9) / 16)]);
+
+      const medAddr = makeAddress(base, 1138, 711);
+      addr(medAddr);
+      mountedRef!.sync(medAddr);
+      flushAll();
+      expect(bindCount).toBe(1);
+      expect(unbindCount).toBe(0);
+      expect(lastStageRect).toEqual([0, 0, 770, 711]);
     } finally {
       gAny.__lim_stage_surface = undefined;
       if (app !== null) {
