@@ -11454,7 +11454,8 @@ fn wave6_p04_cover_decor_flight_anchors_and_deep_scroll_return() {
             b.draw();
 
             let vp = b.app.page_viewport();
-            let keys = b.app.scene.script.media_images().borrow().media_keys();
+            let mut keys = b.app.scene.script.media_images().borrow().media_keys();
+            keys.sort();
             let (target_key, target_rect) = keys
                 .into_iter()
                 .filter(|k| k.starts_with("BV1FIXTURE"))
@@ -11462,7 +11463,7 @@ fn wave6_p04_cover_decor_flight_anchors_and_deep_scroll_return() {
                     let hit = b.app.scene.visible_media(&mut b.engine, &k, vp)?;
                     let c = hit.anchor.rect.center();
                     (hit.anchor.rect.top >= vp.top + 16.0
-                        && hit.anchor.rect.bottom <= vp.bottom - 16.0
+                        && hit.anchor.rect.bottom <= vp.bottom - 140.0
                         && b.ts_hit_clickable(c.x, c.y).is_some())
                         .then_some((k, hit.anchor.rect))
                 })
