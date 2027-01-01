@@ -1,0 +1,122 @@
+/**
+ * Pure read-only contracts for native StageSurface, PlayerControls, and CommandPalette.
+ * Zero business logic, zero host paths/URLs/credentials.
+ */
+
+export interface GestureHudProjection {
+  readonly mode: 'seek' | 'volume' | 'brightness' | 'doubleTapSeek' | 'doubleTapToggle';
+  readonly targetMs?: number | undefined;
+  readonly deltaMs?: number | undefined;
+  readonly value?: number | undefined;
+}
+
+export interface AutoNextProjection {
+  readonly title: string;
+  readonly seconds: number;
+}
+
+export interface PlayerQualityOption {
+  readonly id: number;
+  readonly label: string;
+}
+
+export interface PlayerStageProjection {
+  readonly active: boolean;
+  readonly live: boolean;
+  readonly videoReady: boolean;
+  readonly paused: boolean;
+  readonly ended: boolean;
+  readonly loading: boolean;
+  readonly error: string | null;
+  readonly audioOnly: boolean;
+  readonly audioFocus: boolean;
+  readonly fullscreen: boolean;
+  readonly pip: boolean;
+  readonly pipSupported: boolean;
+  readonly locked: boolean;
+  readonly controlsVisible: boolean;
+  readonly drawerOpen: boolean;
+  readonly drawerSplit: boolean;
+  readonly boostActive: boolean;
+  readonly gesturesEnabled: boolean;
+  readonly title: string;
+  readonly posterAsset: string;
+  readonly mediaKey?: string | undefined;
+  readonly aspectRatio: 'fit' | 'fill' | '16:9' | '4:3';
+  readonly mirrorHorizontal: boolean;
+  readonly positionMs: number;
+  readonly durationMs: number;
+  readonly bufferedMs: number;
+  readonly scrubMs: number | null;
+  readonly scrubThumbAsset: string;
+  readonly scrubChapterTitle: string;
+  readonly speed: number;
+  readonly volume: number;
+  readonly muted: boolean;
+  readonly canNext: boolean;
+  readonly canPrev: boolean;
+  readonly showDanmaku: boolean;
+  readonly danmakuEnabled: boolean;
+  readonly showSubtitles: boolean;
+  readonly subtitlesEnabled: boolean;
+  readonly sleepLabel?: string | undefined;
+  readonly sleepRemainingMinutes?: number | null | undefined;
+  readonly sleepEndOfTrack: boolean;
+  readonly loopA: number | null;
+  readonly loopB: number | null;
+  readonly loopCount: number;
+  readonly chapters: readonly { readonly fromMs: number; readonly title: string }[];
+  readonly gestureHud: GestureHudProjection | null;
+  readonly autoNext: AutoNextProjection | null;
+  readonly liveOnline: boolean;
+  readonly liveQuality: number;
+  readonly liveQualityLabel: string;
+  readonly liveQualities: readonly PlayerQualityOption[];
+  readonly liveLineIndex: number;
+  readonly liveLines: readonly string[];
+  readonly liveNotice: { readonly text: string; readonly error: boolean } | null;
+  readonly coarse: boolean;
+  readonly reduced: boolean;
+  readonly safeTop: number;
+  readonly safeRight: number;
+  readonly safeBottom: number;
+  readonly safeLeft: number;
+}
+
+export interface CommandPaletteHostFacts {
+  readonly openSeq: number;
+  readonly playing: boolean;
+  readonly stage: boolean;
+  readonly live: boolean;
+  readonly paused: boolean;
+  readonly canNext: boolean;
+  readonly audioStream: boolean;
+  readonly audioFocus: boolean;
+  readonly showDanmaku: boolean;
+  readonly showSubtitles: boolean;
+  readonly liveChatEnabled: boolean;
+  readonly danmakuEnabled: boolean;
+  readonly subtitlesEnabled: boolean;
+  readonly hasTimer: boolean;
+  readonly stopAt: string | null;
+  readonly queueCount: number;
+  readonly hasActivePlugins: boolean;
+}
+
+export interface ActionBannerProjection {
+  readonly ticket: number;
+  readonly text: string;
+  readonly actionLabel: string;
+}
+
+export interface RetryConfirmProjection {
+  readonly seq: number;
+  readonly message: string;
+  readonly kind?: 'retry' | 'confirm' | undefined;
+}
+
+export interface PendingHostInputProjection {
+  readonly seq: number;
+  readonly label: string;
+  readonly initial: string;
+}

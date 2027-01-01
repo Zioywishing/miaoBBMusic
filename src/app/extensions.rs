@@ -266,7 +266,13 @@ impl App {
                     Ok(v) => v["error"].as_str().unwrap_or("无法读取插件状态").to_owned(),
                     Err(e) => e,
                 };
-                self.notify(public_error(&err));
+                let sanitized = public_error(&err);
+                self.notify(sanitized.clone());
+                if matches!(method, "state" | "refresh") {
+                    self.extensions.state["error"] = json!(sanitized);
+                    self.extensions.state["loading"] = json!(false);
+                    self.invalidate();
+                }
                 if matches!(method, "remove" | "rollback") {
                     self.ext_bridge.removal = None;
                 }
@@ -369,7 +375,7 @@ impl App {
             && (was_active != self.extensions.active_audio_count()
                 || (structural
                     && (matches!(self.screen.route.name, "settings" | "plugin" | "plugins")
-                        || matches!(&self.modal, Some(Modal::Drawer(_)))))
+                        || self.active_drawer.is_some()))
                 || self.extensions.items().iter().any(|i| {
                     i["id"] == self.ext_bridge.panel_id
                         && i["enabled"] == true
@@ -391,7 +397,7 @@ impl App {
         } else {
             ""
         };
-        let event = json!({"type":"finishRemoval","page":self.generation,"detail":detail,"open":self.modal.is_some()});
+        let event = json!({"type":"finishRemoval","page":self.generation,"detail":detail,"open":self.has_active_modal() || self.active_drawer.is_some()});
         if self.plugin_decision(&event) == Ok(json!(true)) {
             self.back(engine);
         }
@@ -549,15 +555,7 @@ impl App {
     // Only enter the VM when a navigation or modal input changes. A parent
     // drawer and the outgoing frame retain a mount, but cannot send messages.
     fn sync_plugin_surface(&mut self) {
-        let drawer = match &self.modal {
-            Some(Modal::Drawer(t)) => t.as_str(),
-            _ => "",
-        };
-        let parent = self
-            .drawer_parent
-            .as_ref()
-            .is_some_and(|(t, _)| t == "extension");
-        let closing = matches!(self.popup.closing(),Some(Modal::Drawer(t)) if t=="extension");
+        let drawer = self.active_drawer.as_deref().unwrap_or("");
         let detail = if self.screen.route.name == "plugin"
             && self.screen.route.params["extension"] == true
         {
@@ -565,13 +563,15 @@ impl App {
         } else {
             ""
         };
-        let id = if drawer == "extension" || parent || closing {
+        let id = if drawer == "extension" {
             self.extensions.drawer_id.as_str()
         } else {
             detail
         };
         let page = self.screen.route.name;
-        let blocked = self.modal.is_some();
+        let parent = self.drawer_from_hub;
+        let closing = false;
+        let blocked = self.has_active_modal();
         if self.ext_bridge.surface_key.as_ref().is_some_and(|k| {
             k.0 == self.generation
                 && k.1 == page
@@ -615,7 +615,8 @@ impl App {
                 .as_ref()
                 .is_some_and(|old| old.0 != self.generation)
         {
-            self.extensions.release();
+            self.extensions
+                .clear_panel_host(&mut self.scene.script.extension_panel_host().borrow_mut());
             self.ext_bridge.clear_panel_errors();
         }
         self.ext_bridge.surface_key = Some(key);
@@ -809,7 +810,8 @@ impl App {
             "reload" => {
                 self.controllers.retry_failed(&id);
                 self.ext_bridge.invalidate_plugin(&id);
-                self.extensions.release();
+                self.extensions
+                    .clear_panel_host(&mut self.scene.script.extension_panel_host().borrow_mut());
                 self.sync_controllers();
                 self.invalidate();
                 return;

@@ -3,58 +3,136 @@
 #![forbid(unsafe_code)]
 
 use anyhow::{Result, anyhow, ensure};
+use lim_a11y::ResolvedA11yAction;
+use lim_a11y_rquickjs::A11yAdapterStore;
+use lim_app_interaction::{InteractionIntent, InteractionRegistry};
+use lim_liquid_glass_rquickjs::LiquidGlassAdapterStore;
+use lim_motion_rquickjs::MotionAdapterStore;
 use lim_rquickjs::rquickjs::{self, Array, CatchResultExt, Ctx, Exception, Function, Object};
 use lim_rquickjs::{EngineHandle, EnginePhase, LimJsRuntime};
+use lim_scroll_store::ScrollStore;
+use lim_text_input_rquickjs::TextInputAdapterStore;
 use lim_text_rquickjs::TextAdapterStore;
 use lim_ui_core::{NodeId, Slot, UiEngine, ViewportId, skia_safe::Matrix};
 use serde_json::Value;
 use std::{
     any::Any,
-    cell::RefCell,
+    cell::{Cell, RefCell},
+    collections::HashSet,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     rc::Rc,
     time::Instant,
 };
 
-#[derive(Debug)]
-pub(crate) struct Dialog {
-    pub card: NodeId,
-    pub content: NodeId,
-    pub cancel: NodeId,
-    pub submit: NodeId,
-    pub heading: [f32; 4],
-    pub input: Option<[f32; 3]>,
-    pub placeholder: String,
-    pub transform: lim_ui_core::Slot<skia_safe::Matrix>,
-    pub opacity: lim_ui_core::Slot<f32>,
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub(crate) struct NavInspect {
+    pub tracking: bool,
+    pub selection: usize,
+    pub position: f32,
+    pub lift: f32,
+    pub shown: f32,
 }
-#[derive(Debug)]
-pub(crate) enum EditorPlacement {
-    Comment {
-        sheet: bool,
-    },
-    Inline {
-        placeholder: String,
-        label: String,
-        enabled: bool,
-    },
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TsOverlayKind {
+    Menu,
+    Confirm,
+    Input,
+    Composer,
+    Palette,
+    Help,
 }
-#[derive(Debug)]
-pub(crate) struct Sheet {
-    pub node: NodeId,
-    pub photo: Option<crate::social_ui::PhotoControls>,
-    pub interactive: bool,
-    pub scrim: bool,
-    pub title: String,
-    pub placeholder: String,
+
+impl TsOverlayKind {
+    fn from_str(raw: &str) -> Option<Self> {
+        match raw {
+            "menu" => Some(Self::Menu),
+            "confirm" => Some(Self::Confirm),
+            "input" => Some(Self::Input),
+            "composer" => Some(Self::Composer),
+            "palette" => Some(Self::Palette),
+            "help" => Some(Self::Help),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_text_input(self) -> bool {
+        matches!(self, Self::Input | Self::Composer | Self::Palette)
+    }
 }
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TsResourceStats {
+    pub layout_observers: usize,
+    pub scroll_observers: usize,
+    pub primary_scroll_depth: usize,
+    pub pending_disposals: usize,
+    pub failed_disposals: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ShellMotionSnapshot {
+    nav_inspect: NavInspect,
+    nav_active: bool,
+    mini_visible: bool,
+    update_active: bool,
+    update_closing: bool,
+    ts_overlay_open: bool,
+    ts_overlay_kind: Option<TsOverlayKind>,
+    ts_overlay_active: bool,
+    ts_overlay_closing: bool,
+    ts_overlay_root: Option<NodeId>,
+    drawer_open: bool,
+    drawer_split: bool,
+    drawer_scroll_id: Option<u32>,
+}
+
+impl ShellMotionSnapshot {
+    fn read_from_bridge(bridge: &Object<'_>, handle: &EngineHandle) -> Option<Self> {
+        let obj = bridge
+            .get::<_, Function<'_>>("readShellMotionState")
+            .ok()
+            .and_then(|f| f.call::<_, Option<Object<'_>>>(()).ok().flatten())?;
+        let nav_obj: Object<'_> = obj.get("navInspect").ok()?;
+        let ts_overlay_kind = obj
+            .get::<_, Option<String>>("tsOverlayKind")
+            .ok()
+            .flatten()
+            .and_then(|raw| TsOverlayKind::from_str(&raw));
+        let ts_overlay_root = bridge
+            .get::<_, Function<'_>>("readTsOverlayRoot")
+            .ok()
+            .and_then(|f| f.call::<_, rquickjs::Value<'_>>(()).ok())
+            .filter(|v| !v.is_null() && !v.is_undefined())
+            .and_then(|v| handle.extract_node_id(&v).ok());
+        Some(Self {
+            nav_inspect: NavInspect {
+                tracking: nav_obj.get("tracking").ok()?,
+                selection: nav_obj.get("selection").ok()?,
+                position: nav_obj.get("position").ok()?,
+                lift: nav_obj.get("lift").ok()?,
+                shown: nav_obj.get("shown").ok()?,
+            },
+            nav_active: obj.get("navActive").ok()?,
+            mini_visible: obj.get("miniVisible").ok()?,
+            update_active: obj.get("updateActive").ok()?,
+            update_closing: obj.get("updateClosing").ok()?,
+            ts_overlay_open: obj.get("tsOverlayOpen").unwrap_or(false),
+            ts_overlay_kind,
+            ts_overlay_active: obj.get("tsOverlayActive").unwrap_or(false),
+            ts_overlay_closing: obj.get("tsOverlayClosing").unwrap_or(false),
+            ts_overlay_root,
+            drawer_open: obj.get("drawerOpen").unwrap_or(false),
+            drawer_split: obj.get("drawerSplit").unwrap_or(false),
+            drawer_scroll_id: obj.get::<_, Option<u32>>("drawerScrollId").ok().flatten(),
+        })
+    }
+}
+use crate::app::transition_motion::{PageTransitionSlots, SheetSlots, SheetTransitionState};
+
 #[derive(Debug)]
 pub struct Layout {
-    pub(crate) sheets: Vec<Sheet>,
-    pub underlay: NodeId,
-    pub(crate) editor: Option<EditorPlacement>,
-    pub(crate) banner: Option<[NodeId; 2]>,
-    pub(crate) dialog: Option<Dialog>,
     pub body: NodeId,
     pub chrome: NodeId,
     pub overlay: NodeId,
@@ -78,9 +156,7 @@ pub struct Layout {
 pub struct Motion {
     pub kind: String,
     pub back: bool,
-    #[cfg(test)]
     pub incoming_dx: f32,
-    #[cfg(test)]
     pub outgoing_dx: f32,
     pub outgoing_alpha: f32,
     pub incoming_alpha: f32,
@@ -89,7 +165,7 @@ pub struct Motion {
     /// Round this card using radius. In fullscreen transitions this is
     /// the player surface itself, so use the existing player at this rect.
     pub rect: Option<[f32; 4]>,
-    fullscreen_progress: Option<f32>,
+    pub(crate) fullscreen_progress: Option<f32>,
     /// Draw the poster here, clipped by both the rounded card and clip.
     pub image: Option<[f32; 4]>,
     pub clip: Option<[f32; 4]>,
@@ -105,15 +181,14 @@ pub struct Motion {
 pub(crate) struct FullscreenFrame {
     pub rect: [f32; 4],
     pub radius: f32,
-    pub progress: f32,
 }
 
 impl Motion {
     pub(crate) fn fullscreen_frame(&self) -> Option<FullscreenFrame> {
+        let _ = self.fullscreen_progress?;
         Some(FullscreenFrame {
             rect: self.rect?,
             radius: self.radius,
-            progress: self.fullscreen_progress?,
         })
     }
 
@@ -127,9 +202,7 @@ impl Motion {
         Ok(Self {
             kind: value.get("kind")?,
             back: value.get("back")?,
-            #[cfg(test)]
             incoming_dx: value.get("incomingDx")?,
-            #[cfg(test)]
             outgoing_dx: value.get("outgoingDx")?,
             outgoing_alpha: value.get("outgoingAlpha")?,
             incoming_alpha: value.get("incomingAlpha")?,
@@ -147,14 +220,89 @@ impl Motion {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn install_linux_sans_serif_alias_on(fonts: &mut skia_safe::textlayout::FontCollection) {
+    use skia_safe::{
+        FontMgr, FontStyle,
+        font_style::{Slant, Weight, Width},
+        textlayout::TypefaceFontProvider,
+    };
+    // SkParagraph resolves its default paragraph style ("sans-serif") before
+    // measuring the first run. Linux Fontconfig expands "sans-serif" to
+    // hundreds of faces per weight. Alias it locally to the primary installed
+    // CJK/Latin sans family while keeping system fallback for missing glyphs.
+    let system = FontMgr::new();
+    for name in ["Noto Sans CJK SC", "Noto Sans", "DejaVu Sans"] {
+        let mut family = system.match_family(name);
+        if family.count() == 0 {
+            continue;
+        }
+        let mut alias = TypefaceFontProvider::new();
+        for weight in [400, 500, 600, 700] {
+            let style = FontStyle::new(Weight::from(weight), Width::NORMAL, Slant::Upright);
+            if let Some(face) = family.match_style(style) {
+                alias.register_typeface(face, Some("sans-serif"));
+            }
+        }
+        fonts.set_dynamic_font_manager(Some(alias.into()));
+        break;
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn install_linux_sans_serif_alias_on(_fonts: &mut skia_safe::textlayout::FontCollection) {}
+
+fn install_linux_sans_serif_alias(store: &TextAdapterStore) {
+    let mut fc = store.font_collection().clone();
+    install_linux_sans_serif_alias_on(&mut fc);
+}
+
 pub struct Script {
     vm: Rc<LimJsRuntime>,
     pub(crate) port: crate::bindings::Port,
+    #[cfg_attr(not(test), allow(dead_code))]
+    glass_store: Rc<RefCell<LiquidGlassAdapterStore>>,
+    interaction_registry: Rc<RefCell<InteractionRegistry>>,
+    scroll_store: Rc<RefCell<ScrollStore>>,
+    primary_scroll_id: Rc<Cell<Option<u32>>>,
+    motion_store: Rc<RefCell<MotionAdapterStore>>,
+    a11y_store: Rc<RefCell<A11yAdapterStore>>,
+    text_input_store: Rc<RefCell<TextInputAdapterStore>>,
+    text_input_bridge: Rc<RefCell<crate::bindings::text_input::ActiveTextFieldBridge>>,
+    media_images: Rc<RefCell<crate::bindings::media_image::MediaImageStore>>,
+    gallery_surface: Rc<RefCell<crate::bindings::gallery_surface::GallerySurfaceStore>>,
+    stage_surface: Rc<RefCell<crate::bindings::stage_surface::StageSurfaceStore>>,
+    extension_panel_host:
+        Rc<RefCell<crate::bindings::extension_panel_host::ExtensionPanelHostStore>>,
+    ui_intents: Rc<RefCell<crate::bindings::ui_intents::UiIntentStore>>,
     clock: Instant,
     animating: bool,
-    content_motion: Option<(Slot<Matrix>, Slot<f32>)>,
-    banner_motion: Option<(Slot<Matrix>, Slot<f32>)>,
-    mounted: bool,
+    #[cfg(test)]
+    update_calls: u64,
+    nav_inspect: NavInspect,
+    nav_active: bool,
+    mini_visible: bool,
+    nav_shift_slot: Option<Slot<Matrix>>,
+    mini_shift_slot: Option<Slot<Matrix>>,
+    mini_matrix_slot: Option<Slot<Matrix>>,
+    mini_progress_slot: Option<Slot<Matrix>>,
+    update_active: bool,
+    update_closing: bool,
+    ts_overlay_open: bool,
+    ts_overlay_kind: Option<TsOverlayKind>,
+    ts_overlay_active: bool,
+    ts_overlay_closing: bool,
+    ts_overlay_root: Option<NodeId>,
+    drawer_open: bool,
+    drawer_split: bool,
+    drawer_scroll_id: Option<u32>,
+    action_banner_active: bool,
+    action_banner_closing: bool,
+    page_transition_slots: Option<PageTransitionSlots>,
+    sheet_slots: Option<SheetSlots>,
+    sheet_motion_meta: Option<SheetTransitionState>,
+    transition_direction: f32,
+    transition_clip_top: f32,
 }
 
 impl Script {
@@ -167,13 +315,139 @@ impl Script {
         let handle = EngineHandle::new(UiEngine::new());
         let vm = Rc::new(LimJsRuntime::new(handle.clone())?);
         let port = crate::bindings::install(&vm)?;
+        let glass_store = Rc::new(RefCell::new(LiquidGlassAdapterStore::new()));
+        let interaction_registry = Rc::new(RefCell::new(InteractionRegistry::new()));
+        let scroll_store = Rc::new(RefCell::new(ScrollStore::new()));
+        let primary_scroll_id = Rc::new(Cell::new(None));
+        let motion_store = Rc::new(RefCell::new(MotionAdapterStore::new()));
+        let a11y_store = Rc::new(RefCell::new(A11yAdapterStore::new(
+            ViewportId(0),
+            "MiaoBili",
+        )));
+        let text_input_store = Rc::new(RefCell::new(TextInputAdapterStore::new()));
+        let text_input_bridge = Rc::new(RefCell::new(
+            crate::bindings::text_input::ActiveTextFieldBridge::new(),
+        ));
+        let media_images = Rc::new(RefCell::new(
+            crate::bindings::media_image::MediaImageStore::new(),
+        ));
+        let gallery_surface = Rc::new(RefCell::new(
+            crate::bindings::gallery_surface::GallerySurfaceStore::new(),
+        ));
+        let stage_surface = Rc::new(RefCell::new(
+            crate::bindings::stage_surface::StageSurfaceStore::default(),
+        ));
+        let extension_panel_host = Rc::new(RefCell::new(
+            crate::bindings::extension_panel_host::ExtensionPanelHostStore::new(),
+        ));
+        let ui_intents = Rc::new(RefCell::new(
+            crate::bindings::ui_intents::UiIntentStore::new(),
+        ));
         {
             let _phase = handle.enter_phase(EnginePhase::Script)?;
             vm.with_ctx(|ctx| {
                 let texts = Rc::new(RefCell::new(TextAdapterStore::new()));
+                let texts_for_fonts = Rc::clone(&texts);
+                let fonts_aliased = Rc::new(std::cell::Cell::new(false));
+                let ensure_fonts = Function::new(ctx.clone(), move || {
+                    if !fonts_aliased.replace(true) {
+                        install_linux_sans_serif_alias(&texts_for_fonts.borrow());
+                    }
+                })
+                .catch(&ctx)
+                .map_err(|e| anyhow!("create __limEnsureTextFonts: {e}"))?;
+                ctx.globals()
+                    .set("__limEnsureTextFonts", ensure_fonts)
+                    .catch(&ctx)
+                    .map_err(|e| anyhow!("set __limEnsureTextFonts: {e}"))?;
+                let primary_scroll_slot = Rc::clone(&primary_scroll_id);
+                let set_primary_scroll =
+                    Function::new(ctx.clone(), move |val: rquickjs::Value<'_>| {
+                        let next = if val.is_null() || val.is_undefined() {
+                            None
+                        } else if let Some(i) = val.as_int()
+                            && i >= 0
+                        {
+                            Some(i as u32)
+                        } else if let Some(f) = val.as_float()
+                            && f.is_finite()
+                            && f.fract() == 0.0
+                            && f >= 0.0
+                            && f <= f64::from(u32::MAX)
+                        {
+                            Some(f as u32)
+                        } else {
+                            None
+                        };
+                        primary_scroll_slot.set(next);
+                    })
+                    .catch(&ctx)
+                    .map_err(|e| anyhow!("create __limSetPrimaryScroll: {e}"))?;
+                ctx.globals()
+                    .set("__limSetPrimaryScroll", set_primary_scroll)
+                    .catch(&ctx)
+                    .map_err(|e| anyhow!("set __limSetPrimaryScroll: {e}"))?;
                 lim_text_rquickjs::install(&ctx, handle.clone(), texts)
                     .catch(&ctx)
-                    .map_err(|e| anyhow!("install LIM text: {e}"))
+                    .map_err(|e| anyhow!("install LIM text: {e}"))?;
+                crate::bindings::text_input::install(
+                    &ctx,
+                    handle.clone(),
+                    Rc::clone(&text_input_store),
+                    Rc::clone(&text_input_bridge),
+                )
+                .catch(&ctx)
+                .map_err(|e| anyhow!("install LIM text input: {e}"))?;
+                lim_liquid_glass_rquickjs::install(&ctx, handle.clone(), Rc::clone(&glass_store))
+                    .catch(&ctx)
+                    .map_err(|e| anyhow!("install LIM liquid glass: {e}"))?;
+                lim_app_interaction_rquickjs::install(
+                    &ctx,
+                    handle.clone(),
+                    Rc::clone(&interaction_registry),
+                )
+                .catch(&ctx)
+                .map_err(|e| anyhow!("install LIM interaction: {e}"))?;
+                lim_scroll_rquickjs::install(&ctx, handle.clone(), Rc::clone(&scroll_store))
+                    .catch(&ctx)
+                    .map_err(|e| anyhow!("install LIM scroll: {e}"))?;
+                lim_motion_rquickjs::install(&ctx, handle.clone(), Rc::clone(&motion_store))
+                    .catch(&ctx)
+                    .map_err(|e| anyhow!("install LIM motion: {e}"))?;
+                lim_a11y_rquickjs::install(&ctx, handle.clone(), Rc::clone(&a11y_store))
+                    .catch(&ctx)
+                    .map_err(|e| anyhow!("install LIM a11y: {e}"))?;
+                crate::bindings::media_image::install(
+                    &ctx,
+                    handle.clone(),
+                    Rc::clone(&media_images),
+                )
+                .catch(&ctx)
+                .map_err(|e| anyhow!("install LIM media image: {e}"))?;
+                crate::bindings::gallery_surface::install(
+                    &ctx,
+                    handle.clone(),
+                    Rc::clone(&gallery_surface),
+                )
+                .catch(&ctx)
+                .map_err(|e| anyhow!("install LIM gallery surface: {e}"))?;
+                crate::bindings::stage_surface::install(
+                    &ctx,
+                    handle.clone(),
+                    Rc::clone(&stage_surface),
+                )
+                .catch(&ctx)
+                .map_err(|e| anyhow!("install LIM stage surface: {e}"))?;
+                crate::bindings::extension_panel_host::install(
+                    &ctx,
+                    handle.clone(),
+                    Rc::clone(&extension_panel_host),
+                )
+                .catch(&ctx)
+                .map_err(|e| anyhow!("install LIM extension panel host: {e}"))?;
+                crate::bindings::ui_intents::install(&ctx, Rc::clone(&ui_intents))
+                    .catch(&ctx)
+                    .map_err(|e| anyhow!("install LIM UI intents: {e}"))
             })?;
         }
         {
@@ -198,12 +472,641 @@ impl Script {
         Ok(Self {
             vm,
             port,
+            glass_store,
+            interaction_registry,
+            scroll_store,
+            primary_scroll_id,
+            motion_store,
+            a11y_store,
+            text_input_store,
+            text_input_bridge,
+            media_images,
+            gallery_surface,
+            stage_surface,
+            extension_panel_host,
+            ui_intents,
             clock,
             animating: false,
-            content_motion: None,
-            banner_motion: None,
-            mounted: false,
+            #[cfg(test)]
+            update_calls: 0,
+            nav_inspect: NavInspect::default(),
+            nav_active: false,
+            mini_visible: false,
+            nav_shift_slot: None,
+            mini_shift_slot: None,
+            mini_matrix_slot: None,
+            mini_progress_slot: None,
+            update_active: false,
+            update_closing: false,
+            ts_overlay_open: false,
+            ts_overlay_kind: None,
+            ts_overlay_active: false,
+            ts_overlay_closing: false,
+            ts_overlay_root: None,
+            drawer_open: false,
+            drawer_split: false,
+            drawer_scroll_id: None,
+            action_banner_active: false,
+            action_banner_closing: false,
+            page_transition_slots: None,
+            sheet_slots: None,
+            sheet_motion_meta: None,
+            transition_direction: 1.0,
+            transition_clip_top: 0.0,
         })
+    }
+
+    pub(crate) fn scroll_store(&self) -> &Rc<RefCell<ScrollStore>> {
+        &self.scroll_store
+    }
+
+    pub(crate) fn primary_scroll_id(&self) -> Option<u32> {
+        self.primary_scroll_id.get()
+    }
+
+    pub(crate) fn motion_store(&self) -> &Rc<RefCell<MotionAdapterStore>> {
+        &self.motion_store
+    }
+
+    pub(crate) fn a11y_store(&self) -> &Rc<RefCell<A11yAdapterStore>> {
+        &self.a11y_store
+    }
+
+    #[cfg(test)]
+    pub(crate) fn update_calls(&self) -> u64 {
+        self.update_calls
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resource_stats(&self) -> lim_rquickjs::EngineResourceStats {
+        self.vm
+            .engine()
+            .resource_stats()
+            .expect("read EngineResourceStats")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn eval_ui_intent_status_for_test(
+        &self,
+        engine: &mut UiEngine,
+        ok_keyword: &str,
+        too_long_keyword: &str,
+    ) -> String {
+        let ok_kw = ok_keyword.to_owned();
+        let long_kw = too_long_keyword.to_owned();
+        self.call(engine, |ctx, _| {
+            let bridge: Object<'_> = ctx.globals().get("__lim_ui_intents")?;
+            let emit: Function<'_> = bridge.get("emit")?;
+            let p1 = Object::new(ctx.clone())?;
+            p1.set("kind", "searchAction")?;
+            p1.set("op", "selectKeyword")?;
+            p1.set("keyword", ok_kw)?;
+            let r1: Object<'_> = emit.call((p1,))?;
+            let ok1: bool = r1.get("ok")?;
+            let p2 = Object::new(ctx.clone())?;
+            p2.set("kind", "searchAction")?;
+            p2.set("op", "selectKeyword")?;
+            p2.set("keyword", long_kw)?;
+            let r2: Object<'_> = emit.call((p2,))?;
+            let ok2: bool = r2.get("ok")?;
+            let code2: String = r2.get("code").unwrap_or_default();
+            Ok(format!(
+                "{}:{}",
+                if ok1 { "ok" } else { "err" },
+                if !ok2 { code2 } else { "unexpected_ok".into() }
+            ))
+        })
+        .expect("eval __lim_ui_intents must not throw")
+    }
+
+    fn apply_shell_motion_snapshot(&mut self, snap: ShellMotionSnapshot) {
+        self.nav_inspect = snap.nav_inspect;
+        self.nav_active = snap.nav_active;
+        self.mini_visible = snap.mini_visible;
+        self.update_active = snap.update_active;
+        self.update_closing = snap.update_closing;
+        self.ts_overlay_open = snap.ts_overlay_open;
+        self.ts_overlay_kind = snap.ts_overlay_kind;
+        self.ts_overlay_active = snap.ts_overlay_active;
+        self.ts_overlay_closing = snap.ts_overlay_closing;
+        self.ts_overlay_root = if snap.ts_overlay_open {
+            snap.ts_overlay_root
+        } else {
+            None
+        };
+        self.drawer_open = snap.drawer_open;
+        self.drawer_split = snap.drawer_split;
+        self.drawer_scroll_id = snap.drawer_scroll_id;
+    }
+
+    pub(crate) fn open_command_palette(
+        &mut self,
+        engine: &mut UiEngine,
+        facts: &Value,
+    ) -> Result<bool> {
+        let handle = self.vm.engine();
+        let data = serde_json::to_vec(facts)?;
+        let (opened, shell) = self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok((false, None));
+            };
+            let Ok(handler) = bridge.get::<_, Function<'_>>("openCommandPalette") else {
+                return Ok((false, None));
+            };
+            let opened: bool = handler.call((ctx.json_parse(data)?,))?;
+            let shell = ShellMotionSnapshot::read_from_bridge(&bridge, &handle);
+            Ok((opened, shell))
+        })?;
+        if let Some(snap) = shell {
+            self.apply_shell_motion_snapshot(snap);
+        }
+        Ok(opened)
+    }
+
+    pub(crate) fn open_shortcut_help(&mut self, engine: &mut UiEngine) -> Result<bool> {
+        let handle = self.vm.engine();
+        let (opened, shell) = self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok((false, None));
+            };
+            let Ok(handler) = bridge.get::<_, Function<'_>>("openShortcutHelp") else {
+                return Ok((false, None));
+            };
+            let opened: bool = handler.call(())?;
+            let shell = ShellMotionSnapshot::read_from_bridge(&bridge, &handle);
+            Ok((opened, shell))
+        })?;
+        if let Some(snap) = shell {
+            self.apply_shell_motion_snapshot(snap);
+        }
+        Ok(opened)
+    }
+
+    #[cfg(all(feature = "fixtures", not(target_os = "android")))]
+    pub(crate) fn open_comment_composer_fixture(
+        &mut self,
+        engine: &mut UiEngine,
+        name: &str,
+        payload: &Value,
+    ) -> Result<bool> {
+        let handle = self.vm.engine();
+        let name = name.to_owned();
+        let data = serde_json::to_vec(payload)?;
+        let (opened, shell) = self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok((false, None));
+            };
+            let Ok(handler) = bridge.get::<_, Function<'_>>("openCommentComposerFixture") else {
+                return Ok((false, None));
+            };
+            let opened: bool = handler.call((name, ctx.json_parse(data)?))?;
+            let shell = ShellMotionSnapshot::read_from_bridge(&bridge, &handle);
+            Ok((opened, shell))
+        })?;
+        if let Some(snap) = shell {
+            self.apply_shell_motion_snapshot(snap);
+        }
+        Ok(opened)
+    }
+
+    #[cfg(all(feature = "fixtures", not(target_os = "android")))]
+    pub(crate) fn insert_composer_emote(
+        &mut self,
+        engine: &mut UiEngine,
+        text: &str,
+    ) -> Result<bool> {
+        let text = text.to_owned();
+        self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok(false);
+            };
+            let Ok(handler) = bridge.get::<_, Function<'_>>("insertComposerEmote") else {
+                return Ok(false);
+            };
+            handler.call((text,))
+        })
+    }
+
+    #[cfg(all(feature = "fixtures", not(target_os = "android")))]
+    pub(crate) fn erase_composer_emote(&mut self, engine: &mut UiEngine) -> Result<bool> {
+        self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok(false);
+            };
+            let Ok(handler) = bridge.get::<_, Function<'_>>("eraseComposerEmote") else {
+                return Ok(false);
+            };
+            handler.call(())
+        })
+    }
+
+    pub(crate) fn ts_overlay_open(&self) -> bool {
+        self.ts_overlay_open
+    }
+
+    pub(crate) fn ts_overlay_kind(&self) -> Option<TsOverlayKind> {
+        self.ts_overlay_open
+            .then_some(self.ts_overlay_kind)
+            .flatten()
+    }
+
+    pub(crate) fn ts_overlay_modal_root(&self) -> Option<NodeId> {
+        self.ts_overlay_open
+            .then_some(self.ts_overlay_root)
+            .flatten()
+    }
+
+    /// Re-reads shell/overlay snapshot from QuickJS after `present()` so overlays
+    /// opened synchronously during page sync (e.g. message auto-reply composer)
+    /// are visible to `has_active_modal()` and `ts_overlay_kind()` on the same frame.
+    pub(crate) fn refresh_shell_motion_state(&mut self, engine: &mut UiEngine) {
+        let handle = self.vm.engine();
+        let snap = self
+            .call(engine, |ctx, _| {
+                let bridge: Object<'_> = ctx.globals().get("__lim_interactions")?;
+                Ok(ShellMotionSnapshot::read_from_bridge(&bridge, &handle))
+            })
+            .ok()
+            .flatten();
+        if let Some(snap) = snap {
+            self.apply_shell_motion_snapshot(snap);
+        }
+    }
+
+    pub(crate) fn dismiss_ts_overlay(
+        &mut self,
+        engine: &mut UiEngine,
+        immediate: bool,
+    ) -> Result<bool> {
+        let handle = self.vm.engine();
+        let (dismissed, shell) = self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok((false, None));
+            };
+            let Ok(handler) = bridge.get::<_, Function<'_>>("dismissTsOverlay") else {
+                return Ok((false, None));
+            };
+            let dismissed: bool = handler.call((immediate,))?;
+            let shell = ShellMotionSnapshot::read_from_bridge(&bridge, &handle);
+            Ok((dismissed, shell))
+        })?;
+        if let Some(snap) = shell {
+            self.apply_shell_motion_snapshot(snap);
+        } else if dismissed || immediate {
+            self.ts_overlay_open = false;
+            self.ts_overlay_kind = None;
+            self.ts_overlay_root = None;
+            if immediate {
+                self.ts_overlay_active = false;
+                self.ts_overlay_closing = false;
+            }
+        }
+        Ok(dismissed)
+    }
+
+    pub(crate) fn submit_ts_overlay(&mut self, engine: &mut UiEngine) -> Result<bool> {
+        let handle = self.vm.engine();
+        let (submitted, shell) = self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok((false, None));
+            };
+            let Ok(handler) = bridge.get::<_, Function<'_>>("submitTsOverlay") else {
+                return Ok((false, None));
+            };
+            let submitted: bool = handler.call(())?;
+            let shell = ShellMotionSnapshot::read_from_bridge(&bridge, &handle);
+            Ok((submitted, shell))
+        })?;
+        if let Some(snap) = shell {
+            self.apply_shell_motion_snapshot(snap);
+        }
+        Ok(submitted)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ts_resource_stats(&self, engine: &mut UiEngine) -> TsResourceStats {
+        self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok(TsResourceStats::default());
+            };
+            let Ok(reader) = bridge.get::<_, Function<'_>>("readTsResourceStats") else {
+                return Ok(TsResourceStats::default());
+            };
+            let obj: Object<'_> = reader.call(())?;
+            Ok(TsResourceStats {
+                layout_observers: obj.get("layoutObservers").unwrap_or(0),
+                scroll_observers: obj.get("scrollObservers").unwrap_or(0),
+                primary_scroll_depth: obj.get("primaryScrollDepth").unwrap_or(0),
+                pending_disposals: obj.get("pendingDisposals").unwrap_or(0),
+                failed_disposals: obj.get("failedDisposals").unwrap_or(0),
+            })
+        })
+        .unwrap_or_default()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn read_live_nav_inspect(&self, engine: &mut UiEngine) -> NavInspect {
+        self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok(None);
+            };
+            let nav = bridge
+                .get::<_, Function<'_>>("readNavInspect")
+                .ok()
+                .and_then(|f| f.call::<_, Option<Object<'_>>>(()).ok().flatten())
+                .and_then(|obj| {
+                    Some(NavInspect {
+                        tracking: obj.get("tracking").ok()?,
+                        selection: obj.get("selection").ok()?,
+                        position: obj.get("position").ok()?,
+                        lift: obj.get("lift").ok()?,
+                        shown: obj.get("shown").ok()?,
+                    })
+                });
+            Ok(nav)
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(self.nav_inspect)
+    }
+
+    pub(crate) fn dispatch_motion_settled(&mut self, engine: &mut UiEngine) -> Result<bool> {
+        let events = self.motion_store.borrow_mut().drain_settled();
+        if events.is_empty() {
+            return Ok(false);
+        }
+        let handle = self.vm.engine();
+        let (dispatched, shell) = self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok((false, None));
+            };
+            let dispatched = lim_motion_rquickjs::dispatch_settled_in_ctx(ctx, &bridge, &events)?;
+            let shell = ShellMotionSnapshot::read_from_bridge(&bridge, &handle);
+            Ok((dispatched, shell))
+        })?;
+        if let Some(snap) = shell {
+            self.apply_shell_motion_snapshot(snap);
+        }
+        Ok(dispatched || shell.is_some())
+    }
+
+    pub(crate) fn dispatch_a11y_action(
+        &mut self,
+        engine: &mut UiEngine,
+        resolved: &ResolvedA11yAction,
+    ) -> Result<bool> {
+        let handle = self.vm.engine();
+        let (handled, shell) = self.call(engine, |ctx, _| {
+            let handled =
+                lim_a11y_rquickjs::dispatch_resolved_action_in_ctx(ctx, &handle, resolved)
+                    .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
+            let shell = if handled {
+                ctx.globals()
+                    .get::<_, Object<'_>>("__lim_interactions")
+                    .ok()
+                    .and_then(|bridge| ShellMotionSnapshot::read_from_bridge(&bridge, &handle))
+            } else {
+                None
+            };
+            Ok((handled, shell))
+        })?;
+        if let Some(snap) = shell {
+            self.apply_shell_motion_snapshot(snap);
+        }
+        Ok(handled)
+    }
+
+    pub(crate) fn text_input_store(&self) -> &Rc<RefCell<TextInputAdapterStore>> {
+        &self.text_input_store
+    }
+
+    pub(crate) fn text_input_bridge(
+        &self,
+    ) -> &Rc<RefCell<crate::bindings::text_input::ActiveTextFieldBridge>> {
+        &self.text_input_bridge
+    }
+
+    pub(crate) fn interaction_registry(&self) -> &Rc<RefCell<InteractionRegistry>> {
+        &self.interaction_registry
+    }
+
+    pub(crate) fn media_images(
+        &self,
+    ) -> &Rc<RefCell<crate::bindings::media_image::MediaImageStore>> {
+        &self.media_images
+    }
+
+    pub(crate) fn gallery_surface(
+        &self,
+    ) -> &Rc<RefCell<crate::bindings::gallery_surface::GallerySurfaceStore>> {
+        &self.gallery_surface
+    }
+
+    pub(crate) fn stage_surface(
+        &self,
+    ) -> &Rc<RefCell<crate::bindings::stage_surface::StageSurfaceStore>> {
+        &self.stage_surface
+    }
+
+    pub(crate) fn extension_panel_host(
+        &self,
+    ) -> &Rc<RefCell<crate::bindings::extension_panel_host::ExtensionPanelHostStore>> {
+        &self.extension_panel_host
+    }
+
+    #[cfg(test)]
+    pub(crate) fn glass_store(&self) -> &Rc<RefCell<LiquidGlassAdapterStore>> {
+        &self.glass_store
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nav_inspect(&self) -> NavInspect {
+        self.nav_inspect
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn nav_active(&self) -> bool {
+        self.nav_active
+    }
+
+    pub(crate) fn mini_visible(&self) -> bool {
+        self.mini_visible
+    }
+
+    pub(crate) fn nav_shift_slot(&self) -> Option<Slot<Matrix>> {
+        self.nav_shift_slot
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mini_shift_slot(&self) -> Option<Slot<Matrix>> {
+        self.mini_shift_slot
+    }
+
+    pub(crate) fn mini_matrix_slot(&self) -> Option<Slot<Matrix>> {
+        self.mini_matrix_slot
+    }
+
+    pub(crate) fn mini_progress_slot(&self) -> Option<Slot<Matrix>> {
+        self.mini_progress_slot
+    }
+
+    pub(crate) fn overlay_active(&self) -> bool {
+        self.update_active || self.ts_overlay_active || self.action_banner_active
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overlay_closing(&self) -> bool {
+        self.update_closing || self.ts_overlay_closing || self.action_banner_closing
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drawer_open(&self) -> bool {
+        self.drawer_open
+    }
+
+    pub(crate) fn drawer_split(&self) -> bool {
+        self.drawer_split
+    }
+
+    pub(crate) fn drawer_scroll_id(&self) -> Option<u32> {
+        self.drawer_scroll_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn update_closing(&self) -> bool {
+        self.update_closing
+    }
+
+    pub(crate) fn page_transition_slots(&self) -> Option<PageTransitionSlots> {
+        self.page_transition_slots
+    }
+
+    pub(crate) fn sheet_slots(&self) -> Option<SheetSlots> {
+        self.sheet_slots
+    }
+
+    pub(crate) fn sheet_motion_meta(&self) -> Option<SheetTransitionState> {
+        self.sheet_motion_meta
+    }
+
+    pub(crate) fn transition_direction(&self) -> f32 {
+        self.transition_direction
+    }
+
+    pub(crate) fn transition_clip_top(&self) -> f32 {
+        self.transition_clip_top
+    }
+
+    /// Synchronously clears static cover hole masks and resets page transition slots
+    /// without JSON serialization before `freeze_page` captures an interrupted cover.
+    pub(crate) fn clear_transition_mask(&mut self, engine: &mut UiEngine) -> Result<()> {
+        self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok(());
+            };
+            if let Ok(f) = bridge.get::<_, Function<'_>>("clearTransitionMask") {
+                let _: rquickjs::Value<'_> = f.call(())?;
+            }
+            Ok(())
+        })?;
+        self.animating = false;
+        Ok(())
+    }
+
+    pub(crate) fn take_ui_intents(&self) -> Vec<crate::bindings::ui_intents::UiIntent> {
+        self.ui_intents.borrow_mut().take_all()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_ui_intent_for_test(&self, intent: crate::bindings::ui_intents::UiIntent) {
+        self.ui_intents.borrow_mut().push_for_test(intent);
+    }
+
+    pub(crate) fn dispatch_scroll_events(
+        &self,
+        engine: &mut UiEngine,
+        events: &[lim_scroll_store::ScrollStateEvent],
+    ) -> Result<bool> {
+        if events.is_empty() {
+            return Ok(false);
+        }
+        self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok(false);
+            };
+            lim_scroll_rquickjs::dispatch_scroll_events_in_ctx(ctx, &bridge, events)
+        })
+    }
+
+    pub(crate) fn dispatch_text_input_host_event(
+        &self,
+        engine: &mut UiEngine,
+        kind: &str,
+        controller_id: u32,
+    ) -> Result<bool> {
+        let kind = kind.to_owned();
+        self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok(false);
+            };
+            let Ok(handler) = bridge.get::<_, Function<'_>>("dispatchTextInputHostEvent") else {
+                return Ok(false);
+            };
+            let event = Object::new(ctx.clone())?;
+            event.set("kind", kind)?;
+            event.set("controllerId", controller_id)?;
+            handler.call((event,))
+        })
+    }
+
+    pub(crate) fn dispatch_menu_key(&mut self, engine: &mut UiEngine, key: &str) -> Result<bool> {
+        let handle = self.vm.engine();
+        let (handled, shell) = self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok((false, None));
+            };
+            let Ok(handler) = bridge.get::<_, Function<'_>>("dispatchMenuKey") else {
+                return Ok((false, None));
+            };
+            let handled: bool = handler.call((key,))?;
+            let shell = if handled {
+                ShellMotionSnapshot::read_from_bridge(&bridge, &handle)
+            } else {
+                None
+            };
+            Ok((handled, shell))
+        })?;
+        if let Some(snap) = shell {
+            self.apply_shell_motion_snapshot(snap);
+        }
+        Ok(handled)
+    }
+
+    pub(crate) fn dispatch_interaction(
+        &mut self,
+        engine: &mut UiEngine,
+        intent: &InteractionIntent<'_>,
+    ) -> Result<bool> {
+        let handle = self.vm.engine();
+        let (handled, shell) = self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok((false, None));
+            };
+            let outcome = lim_app_interaction_rquickjs::dispatch_standard_intent_in_ctx(
+                ctx, &bridge, &handle, intent,
+            )?;
+            let handled = outcome.is_some_and(|o| o.handled);
+            let shell = if handled {
+                ShellMotionSnapshot::read_from_bridge(&bridge, &handle)
+            } else {
+                None
+            };
+            Ok((handled, shell))
+        })?;
+        if let Some(snap) = shell {
+            self.apply_shell_motion_snapshot(snap);
+        }
+        Ok(handled)
     }
 
     pub(crate) fn program(&self) -> crate::bindings::Program {
@@ -251,16 +1154,6 @@ impl Script {
         }
     }
 
-    /// The scene drives these two slots on the compositor clock. Expose them
-    /// as typed engine handles only while mounting the translated content.
-    pub(crate) fn bind_content_motion(&mut self, matrix: Slot<Matrix>, alpha: Slot<f32>) {
-        self.content_motion = Some((matrix, alpha));
-    }
-
-    pub(crate) fn bind_banner_motion(&mut self, matrix: Slot<Matrix>, alpha: Slot<f32>) {
-        self.banner_motion = Some((matrix, alpha));
-    }
-
     /// Update the committed tree without serializing any engine handles.
     pub(crate) fn present(
         &self,
@@ -271,37 +1164,14 @@ impl Script {
         let handle = self.vm.engine();
         let data = serde_json::to_vec(input)?;
         self.call(engine, |ctx, app| {
-            let motion = if let Some((matrix, alpha)) = self
-                .content_motion
-                .filter(|_| input["snapshot"]["search"].is_object())
-            {
-                use lim_rquickjs::TypedSlot;
-                let slots = Object::new(ctx.clone())?;
-                slots.set("matrix", handle.wrap_slot(ctx, TypedSlot::Matrix(matrix))?)?;
-                slots.set("alpha", handle.wrap_slot(ctx, TypedSlot::Scalar(alpha))?)?;
-                Some(slots)
-            } else {
-                None
-            };
             let output: Object = app
                 .get::<_, Function>("present")?
-                .call((ctx.json_parse(data)?, motion))?;
+                .call((ctx.json_parse(data)?,))?;
             let read = |value| {
                 handle
                     .extract_node_id(&value)
                     .map_err(|e| Exception::throw_message(ctx, &e.to_string()))
             };
-            let opt = |name: &str| {
-                output
-                    .get::<_, Option<rquickjs::Value>>(name)?
-                    .map(read)
-                    .transpose()
-            };
-            let nodes: Array = output.get("children")?;
-            let children = nodes
-                .iter::<rquickjs::Value>()
-                .map(|v| read(v?))
-                .collect::<rquickjs::Result<Vec<_>>>()?;
             let json = ctx
                 .json_stringify(output.get::<_, Object>("view")?)?
                 .ok_or(rquickjs::Error::Unknown)?
@@ -310,68 +1180,10 @@ impl Script {
                 serde_json::from_str(&json).map_err(|e| {
                     Exception::throw_message(ctx, &format!("invalid widget props: {e}"))
                 })?;
-            if view.rows.len() != children.len() {
-                return Err(Exception::throw_message(ctx, "Widget count mismatch"));
-            }
-            let outlets = output
-                .get::<_, Object>("outlets")?
-                .props::<String, rquickjs::Value>()
-                .map(|pair| {
-                    let (name, value) = pair?;
-                    Ok((name, read(value)?))
-                })
-                .collect::<rquickjs::Result<_>>()?;
-            let positions = output
-                .get::<_, Object>("positions")?
-                .props::<String, rquickjs::Value>()
-                .map(|pair| {
-                    let (name, value) = pair?;
-                    let slot = handle
-                        .extract_slot_matrix(&value)
-                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
-                    Ok((name, slot))
-                })
-                .collect::<rquickjs::Result<_>>()?;
-            let media = output
-                .get::<_, Option<Object>>("media")?
-                .map(|obj| -> rquickjs::Result<_> {
-                    let data = ctx
-                        .json_stringify(obj)?
-                        .ok_or(rquickjs::Error::Unknown)?
-                        .to_string()?;
-                    serde_json::from_str::<crate::watch::Plan>(&data)
-                        .map(std::rc::Rc::new)
-                        .map_err(|e| {
-                            Exception::throw_message(ctx, &format!("watch properties: {e}"))
-                        })
-                })
-                .transpose()?;
             Ok(Mounted {
                 view,
-                media,
-                outlets,
-                positions,
-                children,
                 backdrop: read(output.get("backdrop")?)?,
                 foreground: read(output.get("foreground")?)?,
-                viewport: read(output.get("viewport")?)?,
-                back: opt("back")?,
-                header: opt("header")?,
-                failure: output
-                    .get::<_, Option<Object>>("failure")?
-                    .map(|obj| -> rquickjs::Result<_> {
-                        Ok(crate::bindings::view::Failure {
-                            button: read(obj.get("button")?)?,
-                            message: read(obj.get("message")?)?,
-                            offset: handle
-                                .extract_slot_matrix(&obj.get("offset")?)
-                                .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
-                        })
-                    })
-                    .transpose()?,
-                offset: handle
-                    .extract_slot_vec2(&output.get("offset")?)
-                    .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
             })
         })
     }
@@ -392,27 +1204,42 @@ impl Script {
         let handle = self.vm.engine();
         let json = serde_json::to_vec(state)?;
         let now = crate::motion::elapsed(&self.clock).as_secs_f64() * 1000.0;
-        let (layout, animating) = self.call(engine, |ctx, app| {
+        struct ShellSync {
+            layout: Layout,
+            animating: bool,
+            nav_inspect: NavInspect,
+            nav_active: bool,
+            mini_visible: bool,
+            nav_shift_slot: Slot<Matrix>,
+            mini_shift_slot: Slot<Matrix>,
+            mini_matrix_slot: Slot<Matrix>,
+            mini_progress_slot: Option<Slot<Matrix>>,
+            update_active: bool,
+            update_closing: bool,
+            ts_overlay_open: bool,
+            ts_overlay_kind: Option<TsOverlayKind>,
+            ts_overlay_active: bool,
+            ts_overlay_closing: bool,
+            ts_overlay_root: Option<NodeId>,
+            drawer_open: bool,
+            drawer_split: bool,
+            drawer_scroll_id: Option<u32>,
+            action_banner_active: bool,
+            action_banner_closing: bool,
+            page_transition_slots: PageTransitionSlots,
+            sheet_slots: SheetSlots,
+            sheet_motion_meta: Option<SheetTransitionState>,
+            transition_direction: f32,
+            transition_clip_top: f32,
+        }
+        let sync = self.call(engine, |ctx, app| {
             let update: Function = app.get("update")?;
-            // The banner and its native clock live for the entire shell. Only
-            // bind the slots at mount, never serialize a token to a command.
-            let banner_motion =
-                if let Some((matrix, alpha)) = self.banner_motion.filter(|_| !self.mounted) {
-                    use lim_rquickjs::TypedSlot;
-                    let slots = Object::new(ctx.clone())?;
-                    slots.set("matrix", handle.wrap_slot(ctx, TypedSlot::Matrix(matrix))?)?;
-                    slots.set("alpha", handle.wrap_slot(ctx, TypedSlot::Scalar(alpha))?)?;
-                    Some(slots)
-                } else {
-                    None
-                };
             let result: Object = update.call((
                 viewport.0,
                 handle.wrap_node_id(ctx, root)?,
                 ctx.json_parse(json)?,
                 now,
                 cfg!(target_os = "android"),
-                banner_motion,
             ))?;
             let mount = |name: &str| {
                 handle
@@ -420,124 +1247,87 @@ impl Script {
                     .map_err(|e| Exception::throw_message(ctx, &e.to_string()))
             };
             let rect: Object = result.get("rect")?;
-            let dialog = result
-                .get::<_, Option<Object>>("dialog")?
-                .map(|d| -> rquickjs::Result<Dialog> {
-                    let node = |name: &str| {
-                        handle
-                            .extract_node_id(&d.get(name)?)
-                            .map_err(|e| Exception::throw_message(ctx, &e.to_string()))
-                    };
-                    let heading: Array = d.get("heading")?;
-                    let input = d
-                        .get::<_, Option<Array>>("input")?
-                        .map(|v| -> rquickjs::Result<_> { Ok([v.get(0)?, v.get(1)?, v.get(2)?]) })
-                        .transpose()?;
-                    Ok(Dialog {
-                        card: node("card")?,
-                        content: node("content")?,
-                        cancel: node("cancel")?,
-                        submit: node("submit")?,
-                        heading: [
-                            heading.get(0)?,
-                            heading.get(1)?,
-                            heading.get(2)?,
-                            heading.get(3)?,
-                        ],
-                        input,
-                        placeholder: d.get("placeholder")?,
-                        transform: handle
-                            .extract_slot_matrix(&d.get("matrix")?)
-                            .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
-                        opacity: handle
-                            .extract_slot_scalar(&d.get("opacity")?)
-                            .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
-                    })
-                })
-                .transpose()?;
-            let editor = result
-                .get::<_, Option<Object>>("editor")?
-                .map(|v| -> rquickjs::Result<_> {
-                    match v.get::<_, String>("kind")?.as_str() {
-                        "comment" => Ok(EditorPlacement::Comment {
-                            sheet: v.get("sheet")?,
-                        }),
-                        "inline" => Ok(EditorPlacement::Inline {
-                            placeholder: v.get("placeholder")?,
-                            label: v.get("label")?,
-                            enabled: v.get("enabled")?,
-                        }),
-                        _ => Err(Exception::throw_message(
-                            ctx,
-                            "unsupported editor placement",
-                        )),
-                    }
-                })
-                .transpose()?;
-            let banner = result
-                .get::<_, Option<Object>>("banner")?
-                .map(|v| -> rquickjs::Result<_> {
-                    let get = |name: &str| {
-                        handle
-                            .extract_node_id(&v.get(name)?)
-                            .map_err(|e| Exception::throw_message(ctx, &e.to_string()))
-                    };
-                    Ok([get("login")?, get("dismiss")?])
-                })
-                .transpose()?;
-            let mounts: Array = result.get("sheets")?;
-            let mut sheets = Vec::with_capacity(mounts.len());
-            let resources = state["sheets"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            if mounts.len() != resources.len() {
-                return Err(Exception::throw_message(ctx, "sheet count mismatch"));
-            }
-            for (index, resource) in resources.iter().enumerate() {
-                let item: Object = mounts.get(index)?;
-                let node = handle
-                    .extract_node_id(&item.get("mount")?)
-                    .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
-                let widget: String = item.get("widget")?;
-                let phase: String = item.get("phase")?;
-                let interactive: bool = item.get("interactive")?;
-                if resource["widget"] != widget
-                    || resource["phase"] != phase
-                    || interactive && !matches!(phase.as_str(), "current" | "enter")
-                {
-                    return Err(Exception::throw_message(ctx, "sheet scope mismatch"));
+            let nav_obj: Object = result.get("navInspect")?;
+            let nav_inspect = NavInspect {
+                tracking: nav_obj.get("tracking")?,
+                selection: nav_obj.get("selection")?,
+                position: nav_obj.get("position")?,
+                lift: nav_obj.get("lift")?,
+                shown: nav_obj.get("shown")?,
+            };
+            let nav_shift_slot = handle
+                .extract_slot_matrix(&result.get("navShiftSlot")?)
+                .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
+            let mini_shift_slot = handle
+                .extract_slot_matrix(&result.get("miniShiftSlot")?)
+                .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
+            let mini_matrix_slot = handle
+                .extract_slot_matrix(&result.get("miniMatrixSlot")?)
+                .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
+            let mini_progress_slot = result
+                .get::<_, Option<rquickjs::Value>>("miniProgressSlot")
+                .ok()
+                .flatten()
+                .filter(|v| !v.is_null() && !v.is_undefined())
+                .and_then(|v| handle.extract_slot_matrix(&v).ok());
+            let page_transition_slots = {
+                let p_obj: Object = result.get("pageTransitionSlots")?;
+                PageTransitionSlots {
+                    incoming_frame_opacity: handle
+                        .extract_slot_scalar(&p_obj.get("incomingFrameOpacity")?)
+                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
+                    incoming_opacity: handle
+                        .extract_slot_scalar(&p_obj.get("incomingOpacity")?)
+                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
+                    incoming_translation: handle
+                        .extract_slot_matrix(&p_obj.get("incomingTranslation")?)
+                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
+                    outgoing_frame_opacity: handle
+                        .extract_slot_scalar(&p_obj.get("outgoingFrameOpacity")?)
+                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
+                    outgoing_opacity: handle
+                        .extract_slot_scalar(&p_obj.get("outgoingOpacity")?)
+                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
+                    outgoing_translation: handle
+                        .extract_slot_matrix(&p_obj.get("outgoingTranslation")?)
+                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
                 }
-                let photo = item
-                    .get::<_, Option<Object>>("photo")?
-                    .map(|obj| -> rquickjs::Result<_> {
-                        let data = ctx
-                            .json_stringify(obj)?
-                            .ok_or(rquickjs::Error::Unknown)?
-                            .to_string()?;
-                        serde_json::from_str::<crate::social_ui::PhotoControls>(&data).map_err(
-                            |e| Exception::throw_message(ctx, &format!("image controls: {e}")),
-                        )
-                    })
-                    .transpose()?;
-                if photo.is_some() != (widget == "lightbox") {
-                    return Err(Exception::throw_message(ctx, "incorrect gallery binding"));
+            };
+            let sheet_slots = {
+                let s_obj: Object = result.get("sheetSlots")?;
+                SheetSlots {
+                    enter_matrix: handle
+                        .extract_slot_matrix(&s_obj.get("enterMatrix")?)
+                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
+                    enter_opacity: handle
+                        .extract_slot_scalar(&s_obj.get("enterOpacity")?)
+                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
+                    leave_matrix: handle
+                        .extract_slot_matrix(&s_obj.get("leaveMatrix")?)
+                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
+                    leave_opacity: handle
+                        .extract_slot_scalar(&s_obj.get("leaveOpacity")?)
+                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
                 }
-                sheets.push(Sheet {
-                    node,
-                    photo,
-                    interactive,
-                    scrim: item.get("scrim")?,
-                    title: item.get("title")?,
-                    placeholder: item.get("placeholder")?,
+            };
+            let sheet_motion_meta = result
+                .get::<_, Option<Object>>("sheetMotionMeta")?
+                .and_then(|m| {
+                    let has_enter: bool = m.get("hasEnter").ok()?;
+                    let has_leave: bool = m.get("hasLeave").ok()?;
+                    (has_enter || has_leave).then(|| SheetTransitionState {
+                        has_enter,
+                        enter_gallery: m.get("enterGallery").unwrap_or(false),
+                        has_leave,
+                        leave_gallery: m.get("leaveGallery").unwrap_or(false),
+                        viewer_anchored: m.get("viewerAnchored").unwrap_or(false),
+                        w: m.get("width").unwrap_or(0.0),
+                        h: m.get("height").unwrap_or(0.0),
+                    })
                 });
-            }
+            let transition_direction: f32 = result.get("transitionDirection").unwrap_or(1.0);
+            let transition_clip_top: f32 = result.get("transitionClipTop").unwrap_or(0.0);
             let layout = Layout {
-                underlay: mount("underlay")?,
-                sheets,
-                banner,
-                editor,
-                dialog,
                 body: mount("body")?,
                 outgoing: mount("outgoing")?,
                 motion: Motion::read(result.get("motion")?)?,
@@ -551,11 +1341,78 @@ impl Script {
                 #[cfg(test)]
                 view: result.get("view")?,
             };
-            Ok((layout, result.get::<_, bool>("animating")?))
+            Ok(ShellSync {
+                layout,
+                animating: result.get("animating")?,
+                nav_inspect,
+                nav_active: result.get("navActive")?,
+                mini_visible: result.get("miniVisible")?,
+                nav_shift_slot,
+                mini_shift_slot,
+                mini_matrix_slot,
+                mini_progress_slot,
+                update_active: result.get("updateActive")?,
+                update_closing: result.get("updateClosing")?,
+                ts_overlay_open: result.get("tsOverlayOpen").unwrap_or(false),
+                ts_overlay_kind: result
+                    .get::<_, Option<String>>("tsOverlayKind")
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| TsOverlayKind::from_str(&raw)),
+                ts_overlay_active: result.get("tsOverlayActive").unwrap_or(false),
+                ts_overlay_closing: result.get("tsOverlayClosing").unwrap_or(false),
+                ts_overlay_root: result
+                    .get::<_, Option<rquickjs::Value>>("tsOverlayRoot")
+                    .ok()
+                    .flatten()
+                    .filter(|v| !v.is_null() && !v.is_undefined())
+                    .and_then(|v| handle.extract_node_id(&v).ok()),
+                drawer_open: result.get("drawerOpen").unwrap_or(false),
+                drawer_split: result.get("drawerSplit").unwrap_or(false),
+                drawer_scroll_id: result.get::<_, Option<u32>>("drawerScrollId").ok().flatten(),
+                action_banner_active: result.get("actionBannerActive").unwrap_or(false),
+                action_banner_closing: result.get("actionBannerClosing").unwrap_or(false),
+                page_transition_slots,
+                sheet_slots,
+                sheet_motion_meta,
+                transition_direction,
+                transition_clip_top,
+            })
         })?;
-        self.mounted = true;
-        self.animating = animating;
-        Ok(layout)
+        #[cfg(test)]
+        {
+            self.update_calls = self.update_calls.saturating_add(1);
+        }
+        self.animating = sync.animating || sync.layout.motion.kind != "none";
+        self.nav_inspect = sync.nav_inspect;
+        self.nav_active = sync.nav_active;
+        self.mini_visible = sync.mini_visible;
+        self.nav_shift_slot = Some(sync.nav_shift_slot);
+        self.mini_shift_slot = Some(sync.mini_shift_slot);
+        self.mini_matrix_slot = Some(sync.mini_matrix_slot);
+        self.mini_progress_slot = sync.mini_progress_slot;
+        self.update_active = sync.update_active;
+        self.update_closing = sync.update_closing;
+        self.ts_overlay_open = sync.ts_overlay_open;
+        self.ts_overlay_kind = sync.ts_overlay_kind;
+        self.ts_overlay_active = sync.ts_overlay_active;
+        self.ts_overlay_closing = sync.ts_overlay_closing;
+        self.ts_overlay_root = if sync.ts_overlay_open {
+            sync.ts_overlay_root
+        } else {
+            None
+        };
+        self.drawer_open = sync.drawer_open;
+        self.drawer_split = sync.drawer_split;
+        self.drawer_scroll_id = sync.drawer_scroll_id;
+        self.action_banner_active = sync.action_banner_active;
+        self.action_banner_closing = sync.action_banner_closing;
+        self.page_transition_slots = Some(sync.page_transition_slots);
+        self.sheet_slots = Some(sync.sheet_slots);
+        self.sheet_motion_meta = sync.sheet_motion_meta;
+        self.transition_direction = sync.transition_direction;
+        self.transition_clip_top = sync.transition_clip_top;
+        Ok(sync.layout)
     }
 
     /// Request another frame while the shell is moving or shows activity.
@@ -567,8 +1424,41 @@ impl Script {
         self.call(engine, |_, app| {
             app.get::<_, Function>("unmount")?.call::<_, ()>(())
         })?;
+        self.ui_intents.borrow_mut().clear();
+        self.text_input_bridge.borrow_mut().clear();
+        self.media_images
+            .borrow_mut()
+            .retain_lease_scopes(&HashSet::new());
+        self.gallery_surface.borrow_mut().clear_bindings();
+        self.stage_surface.borrow_mut().clear_bindings();
+        self.extension_panel_host.borrow_mut().clear_pictures();
+        self.a11y_store.borrow_mut().tree_mut().set_focus(None);
+        self.primary_scroll_id.set(None);
         self.animating = false;
-        self.mounted = false;
+        self.nav_inspect = NavInspect::default();
+        self.nav_active = false;
+        self.mini_visible = false;
+        self.nav_shift_slot = None;
+        self.mini_shift_slot = None;
+        self.mini_matrix_slot = None;
+        self.mini_progress_slot = None;
+        self.update_active = false;
+        self.update_closing = false;
+        self.ts_overlay_open = false;
+        self.ts_overlay_kind = None;
+        self.ts_overlay_active = false;
+        self.ts_overlay_closing = false;
+        self.ts_overlay_root = None;
+        self.drawer_open = false;
+        self.drawer_split = false;
+        self.drawer_scroll_id = None;
+        self.action_banner_active = false;
+        self.action_banner_closing = false;
+        self.page_transition_slots = None;
+        self.sheet_slots = None;
+        self.sheet_motion_meta = None;
+        self.transition_direction = 1.0;
+        self.transition_clip_top = 0.0;
         Ok(())
     }
 }
@@ -657,20 +1547,29 @@ mod tests {
         let (mut script, mut engine, root, mut state) = scene()?;
         state["route"] = json!("search");
         script.update(&mut engine, TEST_VP, root, &state)?;
+        let search_data = |idle: bool, suggest: bool| {
+            json!({
+                "idle": idle, "linkPage": false, "fallback": false, "discovery": idle && !suggest,
+                "query": if idle { "" } else { "词" }, "draft": if suggest { "词" } else { "" },
+                "editing": suggest, "composing": false, "activeTab": "video",
+                "tabs": [{"id": "video", "label": "视频", "active": true}],
+                "filtersOpen": false, "hasActiveFilters": false, "filterRows": [],
+                "resetLabel": "重置筛选", "resetEmptyLabel": "重置筛选条件",
+                "statusText": "", "emptyText": "没有找到相关视频",
+                "loading": false, "pending": false, "hasMore": false,
+                "historyEnabled": true, "showDiscovery": true,
+                "history": ["历史词"], "hot": [{"rank": 1, "keyword": "热搜", "showName": "热搜"}],
+                "suggestions": if suggest { json!(["词条"]) } else { json!([]) },
+                "activeSuggestion": null, "showSuggestions": suggest,
+                "directJump": null, "linkFallback": null, "issues": [],
+                "videos": [], "users": [], "pgc": [], "live": [],
+                "imeHeight": 0, "coarse": false, "initialScrollY": 0
+            })
+        };
         let mut p = json!({"w":390,"h":844,"route":"search","viewportHeight":844,"generation":"1","loading":false,
-          "failed":false,"snapshot":{"frame":{"x":16,"y":0,"width":358,"top":0},"search":{"history":true,"hot":true}}});
+          "failed":false,"snapshot":{"frame":{"x":16,"y":0,"width":358,"height":844,"top":0,"bottom":0},"searchData":search_data(true, false)}});
         let history = script.present(&mut engine, &p)?;
-        let bar = history.children[0];
-        let group = engine.parent(bar)?.unwrap();
-        assert_eq!(engine.parent(group)?, Some(history.viewport));
-        assert_eq!(engine.parent(history.outlets["cancelSearch"])?, Some(group));
-        assert_ne!(bar, history.outlets["cancelSearch"]);
-        let entries = history.children[2];
-        assert_eq!(history.children.len(), 5);
-        assert!(history.failure.is_none());
-        let stable = engine.slot_count();
-        p["snapshot"]["search"] = json!({"suggest":true,"editing":true,"draft":true});
-        p["failed"] = true.into();
+        assert_eq!(history.view.surface, crate::bindings::view::Surface::Scroll);
         let owner = script.program();
         let event = |e: Value| -> Result<Value> {
             owner.dispatch_batch::<()>(&e)?;
@@ -681,36 +1580,23 @@ mod tests {
             200
         );
         event(json!({"type":"due","focused":true,"page":1,"text":"词"}))?;
-        let stale = script.present(&mut engine, &p)?;
-        assert_eq!(stale.children.len(), 2);
-        assert_eq!(stale.children[0], bar);
         let suggestions = event(
             json!({"type":"complete","results":[{"id":1,"Ok":{"term":"词","items":["词条"]}}]}),
         )?;
         assert_eq!(suggestions["suggestions"]["items"], json!(["词条"]));
-        let suggest = script.present(&mut engine, &p)?;
-        assert_eq!(suggest.children.len(), 3);
-        assert_eq!(bar, suggest.children[0]);
-        assert!(engine.layout(entries).is_err());
-        let card = suggest.failure.unwrap();
-        let card_parent = engine.parent(card.button)?.unwrap();
-        assert_eq!(engine.parent(card.message)?, Some(card_parent));
-        assert_eq!(engine.parent(card_parent)?, Some(suggest.viewport));
-        assert!(engine.children(card.message)?.is_empty());
-        assert!(!engine.children(card.button)?.is_empty());
-        engine.set_slot(card.offset, skia_safe::Matrix::translate((16., 242.)))?;
-        p["failed"] = false.into();
-        p["snapshot"]["search"] = json!({"results":true});
-        let results = script.present(&mut engine, &p)?;
-        assert_eq!(results.children.len(), 5);
-        assert!(results.failure.is_none());
-        assert!(engine.layout(card_parent).is_err());
-        assert_eq!(engine.slot_count(), stable);
+        p["snapshot"]["searchData"] = search_data(true, true);
+        let _suggest = script.present(&mut engine, &p)?;
+        p["snapshot"]["searchData"] = search_data(false, false);
+        let _results = script.present(&mut engine, &p)?;
+
+        // Live & Detail routes mount purely in TS Signals with zero legacy rows.
+        p["route"] = json!("live");
+        let live = script.present(&mut engine, &p)?;
+        assert_eq!(live.view.surface, crate::bindings::view::Surface::Scroll);
+
         p["route"] = json!("detail");
         let watch = script.present(&mut engine, &p)?;
-        assert!(engine.layout(bar).is_err());
-        assert_eq!(watch.children.len(), 2);
-        assert!(watch.header.is_none());
+        assert_eq!(watch.view.surface, crate::bindings::view::Surface::Stage);
         script.unmount(&mut engine)?;
         assert!(engine.children(root)?.is_empty());
         assert_eq!(engine.slot_count(), 0);
@@ -718,48 +1604,109 @@ mod tests {
     }
 
     #[test]
-    fn sheet_stack_keeps_the_parent_lease_and_retires_the_outgoing_hit_first() -> Result<()> {
+    fn pure_ts_route_sheets_mount_nested_relations_and_lightbox_cleanly() -> Result<()> {
         let (mut script, mut engine, root, mut state) = scene()?;
-        let mut parent =
-            json!({"widget":"relations","id":"18446744073709551611","phase":"current","own":true});
+        state["sheets"] = json!([]);
+        let _warm = script.update(&mut engine, TEST_VP, root, &state)?;
+        let base_stats = script.resource_stats();
+        let mut parent = json!({
+            "widget": "relations",
+            "id": "18446744073709551611",
+            "phase": "current",
+            "own": true,
+            "spaceData": {
+                "mid": 10001,
+                "isSelf": true,
+                "isAuthenticated": true,
+                "activeTab": "following",
+                "profile": {
+                    "mid": 10001,
+                    "name": "Tester",
+                    "sign": "",
+                    "avatarAsset": null,
+                    "bannerAsset": null,
+                    "followingCount": 2,
+                    "followerCount": 1,
+                    "isFollowed": false,
+                    "isBlocked": false,
+                    "isSelf": true
+                },
+                "profileBlocked": false,
+                "profileError": false,
+                "feedError": false,
+                "privacyHidden": false,
+                "limitedByPrivacy": false,
+                "standalone": false,
+                "relationsKind": "following",
+                "searchQuery": "",
+                "clips": [],
+                "dynamics": [],
+                "folders": [],
+                "relations": [{
+                    "mid": 20002,
+                    "name": "Friend",
+                    "sign": "hi",
+                    "avatarAsset": null,
+                    "isFollowed": true,
+                    "isMutual": false
+                }],
+                "hasMore": false,
+                "loading": false,
+                "pending": false,
+                "appending": false,
+                "coarse": false,
+                "initialScrollY": 0,
+                "scrollResetToken": 0,
+                "loadFailure": null
+            }
+        });
         state["sheets"] = json!([parent]);
-        let first = script.update(&mut engine, TEST_VP, root, &state)?;
-        let lease = first.sheets[0].node;
-        assert!(first.sheets[0].interactive && first.sheets[0].scrim);
-        assert_eq!(first.sheets[0].title, "我的关注与粉丝");
-        let child =
-            engine.create_node(TEST_VP, engine.style(lease)?.clone(), Default::default())?;
-        engine.append_child(lease, child)?;
+        let _first = script.update(&mut engine, TEST_VP, root, &state)?;
+        let with_relations = script.resource_stats();
+        assert_eq!(script.scroll_store().borrow().len(), 1);
+        assert!(with_relations.pictures > base_stats.pictures);
+
         parent["phase"] = json!("parent");
-        let mut photo =
-            json!({"widget":"lightbox","id":"18446744073709551612","phase":"enter","own":false});
+        let mut photo = json!({
+            "widget": "lightbox",
+            "id": "18446744073709551612",
+            "phase": "enter",
+            "own": false,
+            "imageViewerData": {
+                "index": 0,
+                "count": 1,
+                "slides": [{
+                    "index": 0,
+                    "assetKey": "k0",
+                    "width": 800,
+                    "height": 600,
+                    "caption": "pic"
+                }],
+                "anchored": false,
+                "originalFailed": false,
+                "hasDownloadUrl": true,
+                "hasPostTarget": false,
+                "coarse": false
+            }
+        });
         state["sheets"] = json!([parent, photo]);
-        let nested = script.update(&mut engine, TEST_VP, root, &state)?;
-        assert_eq!(nested.sheets[0].node, lease);
-        assert_eq!(engine.children(lease)?, &[child]);
-        assert!(nested.sheets[0].scrim && !nested.sheets[0].interactive);
-        let bound = &nested.sheets[1];
-        assert!(bound.interactive && bound.photo.is_some() && !bound.scrim);
+        let _nested = script.update(&mut engine, TEST_VP, root, &state)?;
+        assert_eq!(script.gallery_surface().borrow().len(), 1);
+
         parent["phase"] = json!("current");
         photo["phase"] = json!("leave");
         state["sheets"] = json!([parent, photo]);
-        let back = script.update(&mut engine, TEST_VP, root, &state)?;
-        assert_eq!(back.sheets[1].node, bound.node);
-        assert!(back.sheets[0].interactive && !back.sheets[1].interactive);
+        let _back = script.update(&mut engine, TEST_VP, root, &state)?;
+
         state["sheets"] = json!([parent]);
-        let done = script.update(&mut engine, TEST_VP, root, &state)?;
-        assert_eq!(done.sheets[0].node, lease);
-        assert_eq!(engine.children(lease)?, &[child]);
-        assert!(!engine.contains_node(bound.node));
-        engine.remove_node(child)?;
+        let _done = script.update(&mut engine, TEST_VP, root, &state)?;
+        assert_eq!(script.gallery_surface().borrow().len(), 0);
+
         state["sheets"] = json!([]);
-        assert!(
-            script
-                .update(&mut engine, TEST_VP, root, &state)?
-                .sheets
-                .is_empty()
-        );
-        assert!(!engine.contains_node(lease));
+        let _empty = script.update(&mut engine, TEST_VP, root, &state)?;
+        assert_eq!(script.scroll_store().borrow().len(), 0);
+        assert_eq!(script.resource_stats(), base_stats);
+
         script.unmount(&mut engine)?;
         assert_eq!(engine.slot_count(), 0);
         Ok(())
@@ -995,6 +1942,175 @@ mod tests {
             before.body
         );
         script.unmount(&mut engine)?;
+        Ok(())
+    }
+
+    #[test]
+    fn me_recent_shelf_skeleton_matches_loaded_height_for_zero_jump_and_cleans_up() -> Result<()> {
+        let (mut script, mut engine, root, mut state) = scene()?;
+        state["route"] = json!("me");
+        state["top"] = json!(0);
+        state["bottom"] = json!(0);
+        state["mini"] = json!(0);
+        let mut shell_controllers = None;
+
+        for width in [390.0_f32, 1024.0, 1360.0] {
+            state["w"] = json!(width);
+            state["h"] = json!(844);
+            let layout = script.update(&mut engine, TEST_VP, root, &state)?;
+            let baseline = *shell_controllers
+                .get_or_insert_with(|| script.motion_store().borrow().total_controllers());
+            assert!(baseline >= 2);
+            let frame = json!({
+                "x": layout.x,
+                "y": layout.y,
+                "width": layout.w,
+                "height": layout.h,
+                "top": 0,
+                "bottom": 0
+            });
+            let present_me = |script: &Script,
+                              engine: &mut UiEngine,
+                              loading: bool,
+                              recent: Value|
+             -> Result<f32> {
+                let empty = !recent.as_array().is_some_and(|a| !a.is_empty());
+                let input = json!({
+                    "w": width,
+                    "h": 844,
+                    "dpr": 1,
+                    "top": 0,
+                    "bottom": 0,
+                    "mini": 0,
+                    "route": "me",
+                    "params": null,
+                    "settings": {"themeMode": "light"},
+                    "systemDark": false,
+                    "fullscreen": false,
+                    "reduced": false,
+                    "loading": loading,
+                    "viewportHeight": 844,
+                    "generation": "1",
+                    "failed": false,
+                    "snapshot": {
+                        "bar": false,
+                        "frame": frame,
+                        "me": {
+                            "name": "喵春",
+                            "avatarAsset": "",
+                            "recent": recent
+                        },
+                        "empty": empty,
+                        "hasGrid": false,
+                        "next": false,
+                        "pending": loading,
+                        "authenticated": true,
+                        "userId": "1"
+                    }
+                });
+                let mounted = script.present(engine, &input)?;
+                assert_eq!(mounted.view.surface, crate::bindings::view::Surface::Scroll);
+                let snapshot = engine.spatial_snapshot(TEST_VP)?;
+                // Find the outer vertical TS ScrollView registered in ScrollStore.
+                let hits = snapshot.hit_test(sk::Point::new(width * 0.5, 422.0));
+                let scroll_node = {
+                    let store = script.scroll_store().borrow();
+                    hits.iter()
+                        .rev()
+                        .find_map(|h| {
+                            let id = store.find_by_node(h.node)?;
+                            let b = store.get(id)?;
+                            (b.state.config().axes == lim_scroll::ScrollAxes::Vertical)
+                                .then_some(h.node)
+                        })
+                        .expect("vertical Me ScrollView must be mounted")
+                };
+                let content_node = engine.children(scroll_node)?[0];
+                Ok(engine.layout(content_node)?.size.height)
+            };
+
+            let loading_h = present_me(&script, &mut engine, true, json!([]))?;
+            assert!(loading_h > 300.0);
+            let loaded_h = present_me(
+                &script,
+                &mut engine,
+                false,
+                json!([{
+                    "id": "r1",
+                    "title": "最近观看测试",
+                    "coverAsset": "",
+                    "positionMs": 10000,
+                    "durationMs": 60000,
+                    "target": {"kind": "detail", "videoId": "BV1", "startMs": 0}
+                }]),
+            )?;
+            assert!(
+                (loading_h - loaded_h).abs() < 0.01,
+                "Me hub height jumped at width {width}: loading={loading_h}, loaded={loaded_h}"
+            );
+            assert!(script.scroll_store().borrow().len() >= 2);
+            assert!(script.motion_store().borrow().total_controllers() >= 1);
+            assert!(script.media_images().borrow().len() >= 1);
+            assert!(
+                script
+                    .interaction_registry()
+                    .borrow()
+                    .has_any_node_capabilities()
+            );
+        }
+
+        // Navigate away from Me and verify its Scope disposes every native resource cleanly.
+        let away = json!({
+            "w": 390,
+            "h": 844,
+            "dpr": 1,
+            "top": 0,
+            "bottom": 0,
+            "mini": 0,
+            "route": "settings",
+            "params": null,
+            "settings": {"themeMode": "light"},
+            "systemDark": false,
+            "fullscreen": false,
+            "reduced": false,
+            "loading": false,
+            "viewportHeight": 844,
+            "generation": "2",
+            "failed": false,
+            "snapshot": {
+                "bar": true,
+                "frame": {"x": 16, "y": 68, "width": 358, "height": 776, "top": 0, "bottom": 0},
+                "empty": true,
+                "hasGrid": false,
+                "next": false,
+                "pending": false,
+                "authenticated": true,
+                "userId": "1"
+            }
+        });
+        script.present(&mut engine, &away)?;
+        assert_eq!(script.media_images().borrow().len(), 0);
+        // Settings is also a pure TS Signals native page with its own ScrollView (1 active scroll).
+        assert_eq!(script.scroll_store().borrow().len(), 1);
+        // Navigating to Pure TS Live directory replaces Settings cleanly.
+        let mut live = away.clone();
+        live["route"] = json!("live");
+        live["generation"] = json!("3");
+        script.present(&mut engine, &live)?;
+        assert_eq!(script.glass_store().borrow().live_effects_count(), 0);
+        let _ = shell_controllers;
+
+        script.unmount(&mut engine)?;
+        assert_eq!(script.motion_store().borrow().total_controllers(), 0);
+        assert!(
+            !script
+                .interaction_registry()
+                .borrow()
+                .has_any_node_capabilities()
+        );
+        assert_eq!(script.text_input_store().borrow().len(), 0);
+        assert!(engine.children(root)?.is_empty());
+        assert_eq!(engine.slot_count(), 0);
         Ok(())
     }
 }

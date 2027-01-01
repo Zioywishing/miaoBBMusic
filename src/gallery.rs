@@ -1,16 +1,13 @@
 //! Retained gallery geometry and input. Only the selected index belongs to
 //! the route. One gesture session owns all contacts until the last lift.
-use crate::{
-    image_view::CustomImageGeometry,
-    motion::{self, Curve, SPATIAL, STANDARD, ScalarMotion},
-};
+use crate::motion::{self, Curve, SPATIAL, STANDARD, ScalarMotion};
 use lim_gestures::{
     DoubleTapConfig, DoubleTapEvent, DoubleTapRecognizer, GestureArenaManager, GestureError,
     PointerEventKind as Kind, PointerId, PointerSample, ScaleConfig, ScaleEvent, ScaleRecognizer,
     TapConfig, TapEvent, TapRecognizer,
 };
-use lim_ui_core::{NodeShape, Reactive, Slot, UiEngine};
-use skia_safe::{Image, RRect, Rect};
+use lim_ui_core::{Slot, UiEngine};
+use skia_safe::{Image, Rect};
 
 const IDENTITY: [f32; 4] = [1., 0., 0., 0.]; // zoom, pan x/y, slide
 const SLOP: f32 = 6.;
@@ -40,7 +37,7 @@ impl Frame {
         )
     }
 
-    fn layout(
+    pub(crate) fn layout(
         self,
         image: Option<&Image>,
         pose: [f32; 4],
@@ -82,48 +79,6 @@ impl Frame {
             (clip, full, 12. * (1. - phase))
         } else {
             (dst, dst, 0.)
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct Slide {
-    pub frame: Frame,
-    pub relative: isize,
-    pose: Slot<[f32; 4]>,
-    phase: Slot<f32>,
-    anchor: Option<Rect>,
-}
-
-impl Slide {
-    pub fn geometry(self, image: Slot<Option<Image>>) -> CustomImageGeometry {
-        let deps = [image.into(), self.pose.into(), self.phase.into()];
-        let shape = Reactive::dynamic(deps, move |ctx| {
-            let (clip, _, r) = self.frame.layout(
-                ctx.read(image)?.as_ref(),
-                *ctx.read(self.pose)?,
-                *ctx.read(self.phase)?,
-                self.relative,
-                self.anchor,
-            );
-            Ok(NodeShape::RRect(RRect::new_rect_xy(clip, r, r)))
-        });
-        let dst = Reactive::dynamic(deps, move |ctx| {
-            Ok(self
-                .frame
-                .layout(
-                    ctx.read(image)?.as_ref(),
-                    *ctx.read(self.pose)?,
-                    *ctx.read(self.phase)?,
-                    self.relative,
-                    self.anchor,
-                )
-                .1)
-        });
-        CustomImageGeometry {
-            shape,
-            dst,
-            auto_bounds: true,
         }
     }
 }
@@ -215,20 +170,17 @@ impl Viewer {
         self.index = Some(index);
         self.count = count;
     }
-    pub fn slide(&self, intrinsic: [f32; 2], index: usize) -> Slide {
-        Slide {
-            frame: Frame {
-                stage: self.stage,
-                intrinsic,
-            },
-            relative: index as isize - self.index.unwrap_or(0) as isize,
-            pose: self.pose,
-            phase: self.alpha,
-            anchor: self.anchor,
-        }
-    }
     pub fn zoom(&self) -> f32 {
         self.motion[0].value
+    }
+    pub fn pose_value(&self) -> [f32; 4] {
+        self.motion.map(|m| m.value)
+    }
+    pub fn alpha_value(&self) -> f32 {
+        self.phase.value
+    }
+    pub fn anchor_rect(&self) -> Option<Rect> {
+        self.anchor
     }
     pub fn tracking(&self) -> bool {
         !self.gesture.contacts.is_empty()

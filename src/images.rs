@@ -436,31 +436,21 @@ impl Images {
         if !self.remount.is_empty() {
             return;
         }
-        for item in &scene.images {
-            if item.role.policy().is_qr || !item.stage.has_visual() {
+        for (url, role, tier, stage, image) in
+            scene.script.media_images().borrow().retain_entries(engine)
+        {
+            if role.policy().is_qr || !stage.has_visual() {
                 continue;
             }
-            if let Some(source) = Source::parse(item.url.trim(), false)
-                && let Some(image) = item
-                    .preview
-                    .as_ref()
-                    .and_then(|p| p.original())
-                    .or_else(|| engine.get_slot(item.slot).ok()?.as_ref())
-            {
-                let (asset, _) = self.resolve_asset(item.url.trim(), source);
+            if let Some(source) = Source::parse(url.trim(), false) {
+                let (asset, _) = self.resolve_asset(url.trim(), source);
                 let replace = self
                     .remount
                     .get(&asset)
-                    .is_none_or(|old| (item.tier, item.stage) > (old.tier, old.stage));
+                    .is_none_or(|old| (tier, stage) > (old.tier, old.stage));
                 if replace {
-                    self.remount.insert(
-                        asset,
-                        ResolvedImage {
-                            tier: item.tier,
-                            stage: item.stage,
-                            image: image.clone(),
-                        },
-                    );
+                    self.remount
+                        .insert(asset, ResolvedImage { tier, stage, image });
                 }
             }
         }
@@ -559,12 +549,9 @@ impl Images {
     /// Backwards-compatible single-stage request (used by tests & direct callers).
     #[allow(dead_code)]
     pub fn request(&mut self, url: &str, qr: bool) -> Option<sk::Image> {
-        let role = if qr {
-            ImageRole::Qr
-        } else {
-            ImageRole::Viewer
-        };
-        let resolved = self.request_progressive(url, role, ImageTier::Original, ImageStage::Empty)?;
+        let role = if qr { ImageRole::Qr } else { ImageRole::Viewer };
+        let resolved =
+            self.request_progressive(url, role, ImageTier::Original, ImageStage::Empty)?;
         resolved.stage.is_full().then_some(resolved.image)
     }
 
@@ -736,12 +723,9 @@ impl Images {
             && !has_preview
             && target_tier > ImageTier::Small
             && let Some(canon) = canonical_url.as_deref()
-            && self.resolver.supports_variant(
-                canon,
-                ImageTier::Lqip,
-                ImageFormatPref::Jpeg,
-                false,
-            )
+            && self
+                .resolver
+                .supports_variant(canon, ImageTier::Lqip, ImageFormatPref::Jpeg, false)
         {
             let lqip_key = VariantKey {
                 asset,
@@ -1005,6 +989,7 @@ impl Images {
         })
     }
 
+    #[cfg(test)]
     pub fn failed(&self, url: &str) -> bool {
         let url = url.trim();
         let Some(source) = Source::parse(url, false) else {
@@ -1112,7 +1097,8 @@ async fn fetch_image_bytes(
     }
 
     let request_url = if tier != ImageTier::Original
-        && canonical_url.is_some_and(|c| resolver.supports_variant(c, tier, fmt, preserve_animation))
+        && canonical_url
+            .is_some_and(|c| resolver.supports_variant(c, tier, fmt, preserve_animation))
     {
         let sep = if raw_url.contains('?') { '&' } else { '?' };
         let anim = u8::from(preserve_animation);
@@ -1447,23 +1433,15 @@ mod tests {
         )?;
         let slot = engine.create_slot(Some(original.clone()));
         let alpha = engine.create_slot(1.0_f32);
-        scene.images.push(crate::scene::ImageRef {
-            decor: None,
-            node: scene.root,
-            url: url.into(),
-            role: ImageRole::Cover,
+        scene.script.media_images().borrow_mut().bind_loaded_for_test(
+            scene.root,
+            url,
+            ImageRole::Cover,
             slot,
             alpha,
-            fade: Default::default(),
-            preview: None,
-            w: 1.,
-            h: 1.,
-            radius: 0.,
-            tier: ImageTier::Original,
-            stage: ImageStage::Full,
-            awaiting: false,
-            card: None,
-        });
+            ImageTier::Original,
+            ImageStage::Full,
+        );
         images.insert(
             VariantKey {
                 asset: AssetKey::Local(Source { token: 2, ..source }),
@@ -1485,16 +1463,19 @@ mod tests {
         );
         assert!(images.jobs.is_empty());
         assert_eq!(images.remount.len(), 1);
-        assert!(!images.remount.contains_key(&AssetKey::Local(Source {
-            qr: true,
-            ..source
-        })));
+        assert!(
+            !images
+                .remount
+                .contains_key(&AssetKey::Local(Source { qr: true, ..source }))
+        );
         assert!(!images.remount.contains_key(&AssetKey::Local(Source {
             port: 12346,
             ..source
         })));
         images.finish_remount();
         assert!(images.remount.is_empty());
+        engine.destroy_slot(slot)?;
+        engine.destroy_slot(alpha)?;
         scene.teardown(&mut engine)?;
         Ok(())
     }
@@ -1640,14 +1621,10 @@ mod tests {
             urls.push(url);
         }
         assert!(drain(&mut images).await);
-        assert!(
-            !images
-                .keys
-                .contains_key(&VariantKey {
-                    asset: AssetKey::Local(Source::parse(&urls[0], true).unwrap()),
-                    tier: ImageTier::Original,
-                })
-        );
+        assert!(!images.keys.contains_key(&VariantKey {
+            asset: AssetKey::Local(Source::parse(&urls[0], true).unwrap()),
+            tier: ImageTier::Original,
+        }));
         let qr = images.request(&urls[1], true).unwrap();
         assert_eq!(qr.width(), qr.height());
         assert!(qr.width() >= 320);
@@ -1771,10 +1748,7 @@ mod tests {
 
     #[tokio::test]
     async fn viewer_keeps_preview_through_failure_and_releases_it_after_crossfade() -> Result<()> {
-        use lim_ui_core::{UiEngine, ViewportId};
-        let vp = ViewportId(0);
-        let mut engine = UiEngine::new();
-        let mut scene = crate::scene::Scene::new(&mut engine, vp)?;
+        let mut engine = lim_ui_core::UiEngine::new();
         let mut images = Images::new(Handle::current())?;
         let url = "http://127.0.0.1:18080/media/0123456789abcdef0123456789abcdef";
         let asset = AssetKey::Local(Source::parse(url, false).unwrap());
@@ -1792,52 +1766,46 @@ mod tests {
             low.clone(),
         )?;
         images.failed.insert(original.clone(), 1);
-        engine.set_viewport_size(vp, sk::Size::new(480., 640.), 1.)?;
-        let layer = scene.layer(&mut engine, scene.root, 480., 640.);
-        scene
-            .viewer
-            .mount(sk::Rect::from_wh(480., 640.), 0, 1, false);
-        let slide = scene.viewer.slide([800., 600.], 0);
-        crate::ui::mount_viewer_image(
-            &mut engine,
-            &mut scene,
-            layer,
-            url,
-            480.,
-            640.,
-            ImageRole::Viewer,
-            move |slot| slide.geometry(slot),
-        )
-        .unwrap();
-        let (slot, alpha, underlay) = {
-            let i = &scene.images[0];
-            (i.slot, i.alpha, i.fade.underlay.unwrap())
-        };
-        assert!(scene.visible_images(&mut engine, &mut images, 480., 640., 1.)?);
+
+        // First request while Original has failed returns the Small preview (Lqip stage).
+        let preview = images
+            .request_progressive(url, ImageRole::Viewer, ImageTier::Original, ImageStage::Empty)
+            .expect("viewer preview available during original failure");
         assert!(images.original_failed(url));
-        assert_eq!(
-            engine.get_slot(slot)?.as_ref().unwrap().unique_id(),
-            low.unique_id()
-        );
-        assert_eq!(*engine.get_slot(alpha)?, 1.);
+        assert_eq!(preview.image.unique_id(), low.unique_id());
+        assert_eq!(preview.stage, ImageStage::Lqip);
+
+        let slot = engine.create_slot(Some(preview.image));
+        let alpha = engine.create_slot(1.0_f32);
+        let underlay = engine.create_slot(None::<sk::Image>);
+        let mut fade = crate::image_view::ImageFade::default();
+        fade.underlay = Some(underlay);
+
+        // Retrying and delivering Original upgrades the slot and starts a crossfade from preview.
         images.retry_failed();
         images.insert(original, full.clone())?;
-        assert!(scene.visible_images(&mut engine, &mut images, 480., 640., 1.)?);
+        let upgraded = images
+            .request_progressive(url, ImageRole::Viewer, ImageTier::Original, preview.stage)
+            .expect("viewer upgrades to original");
+        assert_eq!(upgraded.image.unique_id(), full.unique_id());
+        assert_eq!(upgraded.stage, ImageStage::Full);
+
+        engine.set_slot(underlay, Some(low.clone()))?;
+        engine.set_slot(slot, Some(upgraded.image))?;
+        assert!(fade.reveal(&mut engine, alpha, true, false, true, false)?);
+        assert_eq!(*engine.get_slot(alpha)?, 0.);
         assert_eq!(
             engine.get_slot(underlay)?.as_ref().unwrap().unique_id(),
             low.unique_id()
         );
-        assert_eq!(
-            engine.get_slot(slot)?.as_ref().unwrap().unique_id(),
-            full.unique_id()
-        );
-        assert_eq!(*engine.get_slot(alpha)?, 0.);
         let start = crate::motion::now();
         for frame in 0..=12 {
-            scene.animate_images(
+            fade.tick(
                 &mut engine,
+                alpha,
                 start + std::time::Duration::from_millis(16 * frame),
-            );
+                false,
+            )?;
             if frame == 5 {
                 let a = *engine.get_slot(alpha)?;
                 assert!(a > 0. && a < 1.);
@@ -1846,7 +1814,10 @@ mod tests {
         }
         assert_eq!(*engine.get_slot(alpha)?, 1.);
         assert!(engine.get_slot(underlay)?.is_none());
-        scene.teardown(&mut engine)
+        engine.destroy_slot(slot)?;
+        engine.destroy_slot(alpha)?;
+        engine.destroy_slot(underlay)?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -1914,7 +1885,12 @@ mod tests {
 
         // Viewer requesting Original gets the cached Medium frame immediately as an Lqip relay!
         let relayed = images
-            .request_progressive(url, ImageRole::Viewer, ImageTier::Original, ImageStage::Empty)
+            .request_progressive(
+                url,
+                ImageRole::Viewer,
+                ImageTier::Original,
+                ImageStage::Empty,
+            )
             .expect("should relay cached medium tier");
         assert_eq!(relayed.stage, ImageStage::Lqip);
         assert_eq!(relayed.image.unique_id(), medium_id);
@@ -1945,7 +1921,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn network_change_aborts_inflight_jobs_and_clears_failed_without_panicking() -> Result<()> {
+    async fn network_change_aborts_inflight_jobs_and_clears_failed_without_panicking() -> Result<()>
+    {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let port = listener.local_addr()?.port();
         let _server = tokio::spawn(async move {

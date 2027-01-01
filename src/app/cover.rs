@@ -216,3 +216,76 @@ fn weights(m: &Motion) -> (f32, f32) {
         },
     )
 }
+
+/// Retain a softened search backdrop (70% visible, 4 dp blur radius, or flat
+/// themed veil in `tint` mode). Quality mode samples at device pixels.
+pub(crate) fn soften_with_context(
+    mut direct_context: Option<&mut sk::gpu::DirectContext>,
+    source: &sk::Picture,
+    w: f32,
+    h: f32,
+    bg: sk::Color,
+    flat: bool,
+    scale: f32,
+) -> Option<sk::Picture> {
+    let mut recorder = sk::PictureRecorder::new();
+    let dest = recorder.begin_recording(Rect::from_wh(w, h), false);
+    if flat {
+        let mut base = sk::Paint::default();
+        base.set_color(bg);
+        dest.draw_rect(Rect::from_wh(w, h), &base);
+        let mut paint = sk::Paint::default();
+        paint.set_alpha(50);
+        dest.draw_picture(source, None, Some(&paint));
+    } else {
+        let dim = (
+            (w * scale).ceil().max(1.) as i32,
+            (h * scale).ceil().max(1.) as i32,
+        );
+        let info = sk::ImageInfo::new_n32_premul(dim, None);
+        let mut small = alloc_surface(&mut direct_context, &info)?;
+        let c = small.canvas();
+        c.clear(sk::Color::TRANSPARENT);
+        c.scale((scale, scale));
+        c.draw_picture(source, None, None);
+        return soften_image_with_context(direct_context, small.image_snapshot(), bg, scale);
+    }
+    recorder.finish_recording_as_picture(None)
+}
+
+pub(crate) fn soften_image_with_context(
+    mut direct_context: Option<&mut sk::gpu::DirectContext>,
+    source: sk::Image,
+    bg: sk::Color,
+    scale: f32,
+) -> Option<sk::Picture> {
+    let dim = (source.width(), source.height());
+    let info = sk::ImageInfo::new_n32_premul(dim, None);
+    let mut filtered = alloc_surface(&mut direct_context, &info)?;
+    let f = filtered.canvas();
+    f.clear(sk::Color::TRANSPARENT);
+    let mut paint = sk::Paint::default();
+    paint.set_image_filter(sk::image_filters::blur(
+        (4. * scale, 4. * scale),
+        sk::TileMode::Clamp,
+        None,
+        None,
+    )?);
+    f.draw_image(source, (0., 0.), Some(&paint));
+    let bounds = Rect::from_wh(dim.0 as f32 / scale, dim.1 as f32 / scale);
+    let mut recorder = sk::PictureRecorder::new();
+    let dest = recorder.begin_recording(bounds, false);
+    let mut base = sk::Paint::default();
+    base.set_color(bg);
+    dest.draw_rect(bounds, &base);
+    dest.scale((1. / scale, 1. / scale));
+    let mut overlay = sk::Paint::default();
+    overlay.set_alpha_f(0.70);
+    dest.draw_image_with_sampling_options(
+        filtered.image_snapshot(),
+        (0., 0.),
+        sk::SamplingOptions::new(sk::FilterMode::Linear, sk::MipmapMode::None),
+        Some(&overlay),
+    );
+    recorder.finish_recording_as_picture(None)
+}

@@ -88,12 +88,14 @@ impl App {
         route
     }
     pub(super) fn publish_suggestions(&mut self, page: u64, term: &str, items: Value) {
+        let active_text = self.active_input_text();
+        let text_matches = active_text.as_deref() == Some(term)
+            || (!self.search_suggest_query.is_empty() && self.search_suggest_query == term);
         if page == self.generation
             && self.screen.route.name == "search"
-            && self.modal.is_none()
-            && self.editor.active
-            && !self.editor.composing
-            && self.editor.text == term
+            && !self.has_active_modal()
+            && !self.is_composing()
+            && text_matches
         {
             self.suggestions = items;
             self.invalidate();
@@ -109,11 +111,15 @@ impl App {
         self.release_document();
         self.media.downloads = Value::Null;
         self.live_chat.disconnect();
-        self.scene.chat_scroll = None;
+        let _ = &self.live_chat;
         self.following.clear();
         self.discussion.release_account();
-        self.scene.discussion_plan = Default::default();
         self.suggest_at = None;
+        self.search_suggest_query.clear();
+        self.search_suggest_composing = false;
+        self.search_suggest_synced = false;
+        self.search_suggest_direct = false;
+        self.tile_menu_facts = None;
         self.drain_effects();
         self.read_at = crate::motion::now();
     }
@@ -153,7 +159,7 @@ impl App {
         if self.inbox.watch != Some(self.generation)
             || self.screen.route.name != "messages"
             || self.previous.is_some()
-            || self.modal.is_some()
+            || self.has_active_modal()
             || self.pip
             || self.loading
         {

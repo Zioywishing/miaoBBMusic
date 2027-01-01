@@ -71,10 +71,26 @@ public final class LimEditText extends EditText {
     }
 
     public void bind(String initial, Sink listener) {
+        int len = initial != null ? initial.length() : 0;
+        bind(initial, len, len, listener);
+    }
+
+    public void bind(String initial, int selectionBase, int selectionExtent, Sink listener) {
         unbind();
-        setText(initial);
-        setSelection(length());
+        String safe = initial != null ? initial : "";
+        setText(safe);
+        CharSequence text = getText();
+        if (text == null) text = safe;
+        int clampedBase = clampSelectionOffset(text, selectionBase);
+        int clampedExtent = clampSelectionOffset(text, selectionExtent);
+        setSelection(clampedBase, clampedExtent);
         sink = listener;
+    }
+
+    private static int clampSelectionOffset(CharSequence text, int offset) {
+        int pos = Math.max(0, Math.min(offset, text.length()));
+        if (splitsPair(text, pos)) pos--;
+        return pos;
     }
 
     public void unbind() {

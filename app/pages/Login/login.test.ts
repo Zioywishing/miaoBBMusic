@@ -108,38 +108,30 @@ test('登录等待、二维码失效与账号续期', () => {
   });
 });
 
-import { Login } from './index';
-test('login contents replace expired QR, error and account links as a unit', () => {
-  const view = (status: string, pending = false) => {
-    const login = { status, pending, hasQr: true, error: true, sessionExpired: false };
-    return Login(
-      { route: 'login', w: 390, params: {}, loading: false } as Parameters<typeof Login>[0],
-      { login, authenticated: false } as Parameters<typeof Login>[1],
-    ).rows;
+import { createLoginStore } from '../../stores/login';
+test('login store transitions expired QR, waiting and requesting states cleanly', () => {
+  const store = createLoginStore(() => {});
+  const sync = (status: string, pending = false) => {
+    store.sync({
+      status,
+      sessionExpired: false,
+      pending,
+      loading: false,
+      authenticated: false,
+      hasQr: true,
+      qrAsset: status === 'waiting' ? 'm:qr' : '',
+      error: '二维码已失效',
+      user: { name: '', uid: '', mid: '0', avatarAsset: '' },
+    });
   };
-  const expired = view('expired')[0]!;
-  if (expired.kind !== 'qrCard') throw new Error('missing code');
-  expect(expired.parts.map((p) => p.kind)).toEqual([
-    'title',
-    'hint',
-    'code',
-    'error',
-    'refresh',
-    'later',
-  ]);
-  expect(expired.parts[2]).toMatchObject({ image: 'placeholder' });
-  expect(expired.parts[4]).toMatchObject({ action: 'request' });
-  const waiting = view('waiting')[0]!;
-  expect(waiting).toMatchObject({ kind: 'qrCard' });
-  if (waiting.kind === 'qrCard') expect(waiting.parts[4]).toMatchObject({ action: 'poll' });
-  const requesting = view('expired', true)[0]!;
-  if (requesting.kind !== 'qrCard') throw new Error('missing loading state');
-  expect(requesting.parts.map((p) => p.kind)).toEqual([
-    'title',
-    'hint',
-    'code',
-    'refresh',
-    'later',
-  ]);
-  expect(requesting.parts[2]).toMatchObject({ image: 'loading' });
+  sync('expired');
+  expect(store.imageMode()).toBe('placeholder');
+  expect(store.showError()).toBeTrue();
+  expect(store.actionOp()).toBe('startQr');
+  sync('waiting');
+  expect(store.imageMode()).toBe('resource');
+  expect(store.actionOp()).toBe('pollQr');
+  sync('expired', true);
+  expect(store.imageMode()).toBe('loading');
+  expect(store.showError()).toBeFalse();
 });

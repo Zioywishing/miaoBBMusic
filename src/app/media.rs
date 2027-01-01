@@ -1,15 +1,5 @@
 use super::*;
 
-#[derive(serde::Deserialize)]
-struct DrawerOpen {
-    target: String,
-    captions: bool,
-    comments: bool,
-    downloads: bool,
-    queue: bool,
-    scenes: bool,
-    inventory: bool,
-}
 pub(super) enum CoverSource {
     Card {
         decor: Option<std::rc::Rc<crate::scene::CoverDecor>>,
@@ -18,7 +8,7 @@ pub(super) enum CoverSource {
     },
     Stage {
         live: bool,
-        resume: Option<Value>,
+        resume: Option<super::transition_motion::CoverResume>,
     },
 }
 
@@ -61,9 +51,6 @@ pub(super) struct Media {
     pub last_cue: String,
     pub moving_comments: bool,
     pub last_volume: f32,
-    pub surface: super::render::Stage,
-    pub stage_sig: Option<super::render::StageSignature>,
-    pub video_node: Option<lim_ui_core::NodeId>,
     pub frame: Option<sk::Image>,
     pub serial: Option<u64>,
     pub poster: Option<sk::Image>,
@@ -98,9 +85,6 @@ impl Media {
             last_cue: String::new(),
             moving_comments: false,
             last_volume: 1.,
-            surface: Default::default(),
-            stage_sig: None,
-            video_node: None,
             frame: None,
             serial: None,
             poster: None,
@@ -127,11 +111,16 @@ impl Media {
     }
     pub fn ui(&self, queue: &Queue, tracks: &Tracks, coarse: bool) -> Value {
         let mut v = queue.player_ui();
+        let sleep_remaining_minutes = self.timer.map(|end| {
+            end.saturating_duration_since(crate::motion::now())
+                .as_secs()
+                .div_ceil(60)
+        });
         merge(
             &mut v,
             json!({"scrubMs":self.scrub,"gestureHud":self.gesture,"stageBrightness":self.brightness,"boostActive":self.boost,"screenLocked":self.locked,
           "coarsePointer":coarse,"danmakuEnabled":tracks.danmaku_enabled(),"subtitleActive":tracks.subtitles_enabled(),
-          "sleepLabel":self.timer.map(|end|format!("{} 分钟",end.saturating_duration_since(crate::motion::now()).as_secs().div_ceil(60)))}),
+          "sleepRemainingMinutes":sleep_remaining_minutes}),
         );
         v
     }
@@ -219,7 +208,14 @@ impl App {
         };
         let same = plan.same;
         let stage = self.in_stage();
-        self.forget_drawer();
+        if !same {
+            self.scene
+                .script
+                .stage_surface()
+                .borrow_mut()
+                .clear_media_caches();
+        }
+        self.close_drawer();
         self.close_modal(true);
         let route = match &a {
             Action::Play {
@@ -334,10 +330,15 @@ impl App {
         let _ = self.plugin_decision(&json!({"type":"invalidateScenes"}));
         self.tray_view = Value::Null;
         self.player.stop();
+        self.scene
+            .script
+            .stage_surface()
+            .borrow_mut()
+            .clear_media_caches();
         self.finish_extension_update();
         self.tracks.clear();
         let _ = self.queue.handle("queue.close", Value::Null, 0);
-        self.forget_drawer();
+        self.close_drawer();
         self.pip = false;
         self.media.locked = false;
         self.media.current = None;
@@ -360,7 +361,7 @@ impl App {
         if self.fullscreen() == value || !self.in_stage() {
             return;
         }
-        self.forget_drawer();
+        self.close_drawer();
         self.close_modal(true);
         self.media.transition = if self.reduced {
             None
@@ -371,7 +372,6 @@ impl App {
             })
         };
         self.pip = false;
-        self.overlays.begin_fullscreen();
         // A fullscreen flight takes over the current stage, not the previous page.
         self.previous = None;
         self.outgoing = None;
@@ -379,6 +379,7 @@ impl App {
         self.media.fullscreen = value;
         self.media.locked = false;
         self.host_io.request_fullscreen(value);
+        self.media.last = crate::motion::now();
         self.media.visible = self.keep_video_controls();
         self.invalidate()
     }
@@ -455,10 +456,7 @@ impl App {
                         Ok(Some(plan)) => {
                             if self.media.controller_epoch != plan.epoch {
                                 self.tray_view = Value::Null;
-                                self.forget_drawer();
-                                if matches!(self.modal, Some(Modal::Drawer(_))) {
-                                    self.close_modal(false);
-                                }
+                                self.close_drawer();
                             }
                             self.invalidate_downloads();
                             self.finish_extension_update();
@@ -517,7 +515,7 @@ impl App {
                     || status.duration_ms != current.duration_ms
                     || status.quality != current.quality
                     || status.line != current.line
-                    || (self.modal.is_some() && status.stream_info != current.stream_info);
+                    || (self.active_drawer.is_some() && status.stream_info != current.stream_info);
                 if stage {
                     #[cfg(not(target_os = "android"))]
                     if self
@@ -552,18 +550,16 @@ impl App {
                     // Timestamp-dependent watch lists still need their active row updated.
                     visual |= status.position_ms / 1000 != pos / 1000
                         && (matches!(
-                            &self.modal,
-                            Some(Modal::Drawer(s))
-                                if matches!(
-                                    s.as_str(),
-                                    "tracks"
-                                        | "subtitles"
-                                        | "chapters"
-                                        | "lyrics"
-                                        | "queue"
-                                        | "loop"
-                                        | "sleep"
-                                )
+                            self.active_drawer.as_deref(),
+                            Some(
+                                "tracks"
+                                    | "subtitles"
+                                    | "chapters"
+                                    | "lyrics"
+                                    | "queue"
+                                    | "loop"
+                                    | "sleep"
+                            )
                         ) || ["watchSide", "watchMobile", "watchQueue"].iter().any(|k| {
                             matches!(
                                 s(self.screen.param(k)),
@@ -647,11 +643,11 @@ impl App {
                 || (!self.player.status.paused
                     && !self.player.status.loading
                     && !self.player.status.ended))
-            && self.modal.is_none()
+            && !self.has_active_modal()
             && self.pointer.is_none()
     }
 
-    fn keep_video_controls(&self) -> bool {
+    pub(super) fn keep_video_controls(&self) -> bool {
         !self.fullscreen()
             && !self.pip
             && !self.player.status.live
@@ -659,7 +655,7 @@ impl App {
             && matches!(self.screen.route.name, "detail" | "player")
     }
 
-    pub(super) fn media_action(&mut self, engine: &mut UiEngine, key: &'static str, v: Value) {
+    pub(super) fn media_action(&mut self, _engine: &mut UiEngine, key: &'static str, v: Value) {
         let n = v.as_f64().unwrap_or_default();
         let ms = self.player.status.position_ms;
         let mut result = Ok(());
@@ -678,9 +674,12 @@ impl App {
                 }
                 None => return,
             }
-            if matches!(&self.modal, Some(Modal::Drawer(tab)) if crate::drawer::live_selector(true, tab))
+            if self
+                .active_drawer
+                .as_deref()
+                .is_some_and(|tab| crate::projections::drawer::is_live_selector(true, tab))
             {
-                self.dismiss();
+                self.close_drawer();
             }
         }
         self.media.show();
@@ -698,7 +697,7 @@ impl App {
                 if self.fullscreen() && !self.pip && self.w > self.h {
                     self.media.locked = !self.media.locked;
                     if self.media.locked {
-                        self.forget_drawer();
+                        self.close_drawer();
                         self.close_modal(true);
                     }
                 }
@@ -800,48 +799,39 @@ impl App {
             "player.confirmAutoNext" => result = self.queue.handle("queue.confirmAutoNext", v, ms),
             "player.clearLoop" => result = self.queue.handle("queue.loopClear", v, ms),
             "player.more" | "player.queue" | "player.sleep" => {
-                let target = v
+                let raw_target = v
                     .as_str()
                     .filter(|value| {
                         value.len() <= 48 && value.bytes().all(|c| c.is_ascii_alphanumeric())
                     })
                     .unwrap_or_default();
-                let Ok(open) = self
-                    .scene
-                    .script
-                    .program()
-                    .drawer::<DrawerOpen>(&json!({"type":"open","key":key,"target":target}))
-                else {
-                    self.notify("播放器设置加载失败，请重新打开");
-                    return;
+                let target = match key {
+                    "player.queue" => "queue",
+                    "player.sleep" => "sleep",
+                    _ if !raw_target.is_empty() => raw_target,
+                    _ => "hub",
                 };
-                if open.captions {
+                if matches!(target, "subtitles" | "tracks" | "lyrics" | "chapters") {
                     result = self.tracks.handle("tracks.lines", json!({"page":0}));
                 }
-                if open.downloads {
+                if target == "download" {
                     self.download_options();
                 }
-                if open.comments {
+                if target == "danmaku" {
                     result = self
                         .tracks
                         .handle("tracks.showStyle", json!({"enabled":true}));
                 }
-                self.scene.scroll(engine, "drawer", |s| {
-                    s.jump_to([0., 0.])?;
-                    Ok(())
-                });
-                self.forget_drawer();
-                if open.queue {
-                    self.scene.watch.drawer_episode.reset();
-                }
-                self.present_modal(Modal::Drawer(open.target), false);
-                if open.queue {
+                let normalized = match target {
+                    "tracks" | "lyrics" | "chapters" => "subtitles",
+                    other => other,
+                };
+                self.open_drawer(normalized, false, None);
+                if normalized == "queue" {
                     self.page_intent(router::PageIntent::OpenQueue);
                 }
-                if open.scenes {
-                    self.audio_scene("audioScenes.list", json!({}))
-                }
-                if open.inventory {
+                if matches!(normalized, "plugins" | "extension") {
+                    self.audio_scene("audioScenes.list", json!({}));
                     self.extensions_changed();
                 }
             }
@@ -893,7 +883,7 @@ impl App {
             .downloads::<()>(&json!({"op":"invalidate"}));
         self.media.downloads = Value::Null;
     }
-    fn download_options(&mut self) {
+    pub(super) fn download_options(&mut self) {
         let key = if let Some(Action::Play {
             video_id, part_id, ..
         }) = &self.media.current
@@ -923,8 +913,9 @@ impl App {
         let (host, tx) = (self.host.clone(), self.tx.clone());
         self.runtime.spawn(async move {
             let owner = super::navigation::download_controller(&tx);
-            let result = crate::download_batch::candidates(&host, input, &owner).await;
-            let _ = tx.send(Event::DownloadOptions(job, result));
+            let (snapshot, result) =
+                crate::download_batch::candidates_with_snapshot(&host, input, &owner).await;
+            let _ = tx.send(Event::DownloadOptions(job, result, snapshot));
         });
     }
 }

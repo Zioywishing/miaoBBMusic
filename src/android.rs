@@ -360,6 +360,7 @@ fn serialize_commands(commands: Vec<PlatformCommand>) -> (String, Vec<Vec<u8>>) 
                 comment,
                 grid,
                 sending,
+                selection_base,
                 caret,
             } => json!({
                 "op": "editor",
@@ -378,6 +379,7 @@ fn serialize_commands(commands: Vec<PlatformCommand>) -> (String, Vec<Vec<u8>>) 
                 "comment": comment,
                 "grid": grid,
                 "sending": sending,
+                "selectionBase": selection_base,
                 "caret": caret,
             }),
             PlatformCommand::CorrectEditor {

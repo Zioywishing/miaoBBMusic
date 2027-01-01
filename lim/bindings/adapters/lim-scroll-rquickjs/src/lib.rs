@@ -14,11 +14,14 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use lim_rquickjs::lim_ui_core::NodeId;
-use lim_rquickjs::rquickjs::function::Opt;
+use lim_rquickjs::rquickjs::function::{Opt, This};
 use lim_rquickjs::rquickjs::{Array, Ctx, Exception, Function, Object, Value};
 use lim_rquickjs::{BindingError, EngineHandle};
 use lim_scroll::{OverscrollBehavior, ScrollAxes, ScrollConfig, ScrollPhysics};
-pub use lim_scroll_store::{ScrollBinding, ScrollStore, ScrollStoreError};
+pub use lim_scroll_store::{
+    ScrollBinding, ScrollChangeReason, ScrollStateEvent, ScrollStateSnapshot, ScrollStore,
+    ScrollStoreError,
+};
 
 /// Backwards-compatible alias for [`ScrollStore`].
 pub type ScrollAdapterStore = ScrollStore;
@@ -278,6 +281,73 @@ fn parse_create_config(
     })
 }
 
+fn vec2_to_js<'js>(ctx: &Ctx<'js>, v: [f32; 2]) -> lim_rquickjs::rquickjs::Result<Array<'js>> {
+    let arr = Array::new(ctx.clone())?;
+    arr.set(0, f64::from(v[0]))?;
+    arr.set(1, f64::from(v[1]))?;
+    Ok(arr)
+}
+
+/// Converts a [`ScrollStateEvent`] into its standard JS object representation with fields
+/// `id`, `offset`, `targetOffset`, `viewport`, `content`, `maxOffset`, `reason`, `active`,
+/// and `settled`.
+pub fn scroll_event_to_js<'js>(
+    ctx: &Ctx<'js>,
+    event: &ScrollStateEvent,
+) -> lim_rquickjs::rquickjs::Result<Object<'js>> {
+    let obj = Object::new(ctx.clone())?;
+    obj.set("id", event.id)?;
+    obj.set("offset", vec2_to_js(ctx, event.offset)?)?;
+    obj.set("targetOffset", vec2_to_js(ctx, event.target_offset)?)?;
+    obj.set("viewport", vec2_to_js(ctx, event.viewport)?)?;
+    obj.set("content", vec2_to_js(ctx, event.content)?)?;
+    obj.set("maxOffset", vec2_to_js(ctx, event.max_offset)?)?;
+    obj.set("reason", event.reason.as_str())?;
+    obj.set("active", event.active)?;
+    obj.set("settled", event.settled)?;
+    Ok(obj)
+}
+
+fn scroll_snapshot_to_js<'js>(
+    ctx: &Ctx<'js>,
+    snap: &ScrollStateSnapshot,
+) -> lim_rquickjs::rquickjs::Result<Object<'js>> {
+    let obj = Object::new(ctx.clone())?;
+    obj.set("offset", vec2_to_js(ctx, snap.offset)?)?;
+    obj.set("targetOffset", vec2_to_js(ctx, snap.target_offset)?)?;
+    obj.set("viewport", vec2_to_js(ctx, snap.viewport)?)?;
+    obj.set("content", vec2_to_js(ctx, snap.content)?)?;
+    obj.set("maxOffset", vec2_to_js(ctx, snap.max_offset)?)?;
+    obj.set("active", snap.active)?;
+    obj.set("dragging", snap.dragging)?;
+    obj.set("animating", snap.animating)?;
+    Ok(obj)
+}
+
+/// Dispatches `events` to `bridge.dispatchScrollEvents(events)` when `events` is non-empty and
+/// `bridge.dispatchScrollEvents` is a function.
+///
+/// Returns `Ok(true)` if the bridge callback was invoked, or `Ok(false)` when `events` is empty
+/// or `bridge.dispatchScrollEvents` is missing or not a function.
+pub fn dispatch_scroll_events_in_ctx<'js>(
+    ctx: &Ctx<'js>,
+    bridge: &Object<'js>,
+    events: &[ScrollStateEvent],
+) -> lim_rquickjs::rquickjs::Result<bool> {
+    if events.is_empty() {
+        return Ok(false);
+    }
+    let Ok(dispatch_fn) = bridge.get::<_, Function<'js>>("dispatchScrollEvents") else {
+        return Ok(false);
+    };
+    let arr = Array::new(ctx.clone())?;
+    for (idx, event) in events.iter().enumerate() {
+        arr.set(idx, scroll_event_to_js(ctx, event)?)?;
+    }
+    let _: Value<'js> = dispatch_fn.call((This(bridge.clone()), arr))?;
+    Ok(true)
+}
+
 /// Installs the global `__lim_scroll` namespace into `ctx` for explicit static registration.
 pub fn install<'js>(
     ctx: &Ctx<'js>,
@@ -482,9 +552,128 @@ pub fn install<'js>(
                         .try_borrow()
                         .map_err(|_| throw_js(&ctx, "ReentrantBorrow: ScrollStore"))?;
                     let off = guard.offset(id).map_err(|e| throw_js(&ctx, e.to_string()))?;
+                    vec2_to_js(&ctx, off)
+                },
+            )?,
+        )?;
+    }
+
+    // subscribe(id, threshold?) -> void
+    {
+        let st = Rc::clone(&store);
+        ns.set(
+            "subscribe",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id_val: Value<'js>,
+                      threshold_val: Opt<Value<'js>>|
+                      -> lim_rquickjs::rquickjs::Result<()> {
+                    let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
+                    let threshold = match threshold_val.0 {
+                        Some(v) if !v.is_undefined() && !v.is_null() => {
+                            require_f32(&v, "threshold").map_err(|m| throw_js(&ctx, m))?
+                        }
+                        _ => 0.0,
+                    };
+                    let mut guard = st
+                        .try_borrow_mut()
+                        .map_err(|_| throw_js(&ctx, "ReentrantBorrow: ScrollStore"))?;
+                    guard
+                        .subscribe(id, threshold)
+                        .map_err(|e| throw_js(&ctx, e.to_string()))?;
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+
+    // unsubscribe(id) -> void
+    {
+        let st = Rc::clone(&store);
+        ns.set(
+            "unsubscribe",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id_val: Value<'js>| -> lim_rquickjs::rquickjs::Result<()> {
+                    let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
+                    let mut guard = st
+                        .try_borrow_mut()
+                        .map_err(|_| throw_js(&ctx, "ReentrantBorrow: ScrollStore"))?;
+                    guard
+                        .unsubscribe(id)
+                        .map_err(|e| throw_js(&ctx, e.to_string()))?;
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+
+    // setEventThreshold(id, threshold) -> void
+    {
+        let st = Rc::clone(&store);
+        ns.set(
+            "setEventThreshold",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id_val: Value<'js>,
+                      threshold_val: Value<'js>|
+                      -> lim_rquickjs::rquickjs::Result<()> {
+                    let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
+                    let threshold =
+                        require_f32(&threshold_val, "threshold").map_err(|m| throw_js(&ctx, m))?;
+                    let mut guard = st
+                        .try_borrow_mut()
+                        .map_err(|_| throw_js(&ctx, "ReentrantBorrow: ScrollStore"))?;
+                    guard
+                        .set_event_threshold(id, threshold)
+                        .map_err(|e| throw_js(&ctx, e.to_string()))?;
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+
+    // state(id) -> { offset, targetOffset, viewport, content, maxOffset, active, dragging, animating }
+    {
+        let st = Rc::clone(&store);
+        ns.set(
+            "state",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id_val: Value<'js>| -> lim_rquickjs::rquickjs::Result<Object<'js>> {
+                    let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
+                    let guard = st
+                        .try_borrow()
+                        .map_err(|_| throw_js(&ctx, "ReentrantBorrow: ScrollStore"))?;
+                    let snap = guard
+                        .state_snapshot(id)
+                        .map_err(|e| throw_js(&ctx, e.to_string()))?;
+                    scroll_snapshot_to_js(&ctx, &snap)
+                },
+            )?,
+        )?;
+    }
+
+    // drainEvents() -> ScrollStateEvent[]
+    {
+        let st = Rc::clone(&store);
+        ns.set(
+            "drainEvents",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>| -> lim_rquickjs::rquickjs::Result<Array<'js>> {
+                    let events = {
+                        let mut guard = st
+                            .try_borrow_mut()
+                            .map_err(|_| throw_js(&ctx, "ReentrantBorrow: ScrollStore"))?;
+                        guard.drain_events()
+                    };
                     let arr = Array::new(ctx.clone())?;
-                    arr.set(0, f64::from(off[0]))?;
-                    arr.set(1, f64::from(off[1]))?;
+                    for (idx, event) in events.iter().enumerate() {
+                        arr.set(idx, scroll_event_to_js(&ctx, event)?)?;
+                    }
                     Ok(arr)
                 },
             )?,
@@ -514,4 +703,136 @@ pub fn install<'js>(
 
     ctx.globals().set("__lim_scroll", ns)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use lim_rquickjs::lim_ui_core::{UiEngine, ViewportId, skia_safe as sk, taffy};
+    use lim_rquickjs::{EnginePhase, LimJsRuntime, TypedSlot};
+
+    use super::*;
+
+    #[test]
+    fn scroll_rquickjs_subscribe_state_drain_and_dispatch_bridge() {
+        let mut eng = UiEngine::new();
+        let _root = eng
+            .create_viewport(
+                ViewportId(0),
+                sk::Size::new(400.0, 600.0),
+                1.0,
+                taffy::Style::default(),
+            )
+            .expect("vp");
+        let slot = eng.create_slot([0.0f32, 0.0]);
+        let handle = EngineHandle::new(eng);
+        let js = LimJsRuntime::new(handle.clone()).expect("js");
+        let store = Rc::new(RefCell::new(ScrollStore::new()));
+
+        {
+            let _phase = handle.enter_phase(EnginePhase::Script).unwrap();
+            js.with_ctx(|ctx| {
+                install(&ctx, handle.clone(), Rc::clone(&store))?;
+                let slot_h = handle.wrap_slot(&ctx, TypedSlot::Vec2(slot))?;
+                ctx.globals().set("__slot", slot_h)?;
+                Ok::<_, lim_rquickjs::rquickjs::Error>(())
+            })
+            .expect("install");
+        }
+
+        let summary: String = js
+            .eval(
+                r#"
+                const id = __lim_scroll.create(__slot, { axes: 'vertical' });
+                __lim_scroll.setBounds(id, [400, 600], [400, 1800]);
+                __lim_scroll.subscribe(id);
+                const init = __lim_scroll.drainEvents();
+                __lim_scroll.subscribe(id, null);
+                __lim_scroll.drainEvents();
+                __lim_scroll.setEventThreshold(id, 12);
+                __lim_scroll.animateTo(id, [0, 300], 200, 28);
+                const snap = __lim_scroll.state(id);
+                __lim_scroll.scrollTo(id, [0, 5000]);
+                const jumped = __lim_scroll.drainEvents();
+                globalThis.__scrollId = id;
+                globalThis.__emptyBridge = {};
+                globalThis.__bridge = {
+                    received: [],
+                    dispatchScrollEvents(events) {
+                        for (const ev of events) {
+                            this.received.push(
+                                `${ev.id}:${ev.reason}:${ev.offset[1]}:${ev.targetOffset[1]}:${ev.maxOffset[1]}:${ev.active}:${ev.settled}`
+                            );
+                        }
+                    },
+                };
+                JSON.stringify({
+                    initLen: init.length,
+                    initReason: init[0].reason,
+                    initSettled: init[0].settled,
+                    snapOffset: snap.offset[1],
+                    snapTarget: snap.targetOffset[1],
+                    snapMax: snap.maxOffset[1],
+                    snapActive: snap.active,
+                    snapAnimating: snap.animating,
+                    snapDragging: snap.dragging,
+                    jumpOffset: jumped[0].offset[1],
+                    jumpTarget: jumped[0].targetOffset[1],
+                    jumpReason: jumped[0].reason,
+                    jumpSettled: jumped[0].settled,
+                });
+                "#,
+            )
+            .expect("eval");
+
+        assert_eq!(
+            summary,
+            r#"{"initLen":1,"initReason":"bounds","initSettled":true,"snapOffset":0,"snapTarget":300,"snapMax":1200,"snapActive":true,"snapAnimating":true,"snapDragging":false,"jumpOffset":1200,"jumpTarget":5000,"jumpReason":"jump","jumpSettled":true}"#
+        );
+
+        let sample_event = ScrollStateEvent {
+            id: 1,
+            offset: [0.0, 240.0],
+            target_offset: [0.0, 240.0],
+            viewport: [400.0, 600.0],
+            content: [400.0, 1800.0],
+            max_offset: [0.0, 1200.0],
+            reason: ScrollChangeReason::Wheel,
+            active: false,
+            settled: true,
+        };
+
+        {
+            let _phase = handle.enter_phase(EnginePhase::Script).unwrap();
+            js.with_ctx(|ctx| {
+                let empty_bridge: Object<'_> = ctx.globals().get("__emptyBridge")?;
+                let bridge: Object<'_> = ctx.globals().get("__bridge")?;
+                assert!(!dispatch_scroll_events_in_ctx(&ctx, &bridge, &[])?);
+                assert!(!dispatch_scroll_events_in_ctx(
+                    &ctx,
+                    &empty_bridge,
+                    &[sample_event],
+                )?);
+                assert!(dispatch_scroll_events_in_ctx(
+                    &ctx,
+                    &bridge,
+                    &[sample_event],
+                )?);
+                Ok::<_, lim_rquickjs::rquickjs::Error>(())
+            })
+            .expect("dispatch_scroll_events");
+        }
+
+        let delivered: String = js
+            .eval(
+                r#"
+                __lim_scroll.unsubscribe(__scrollId);
+                __lim_scroll.scrollTo(__scrollId, [0, 100]);
+                const afterUnsub = __lim_scroll.drainEvents().length;
+                __lim_scroll.destroy(__scrollId);
+                globalThis.__bridge.received.join('|') + '#' + afterUnsub;
+                "#,
+            )
+            .expect("verify");
+        assert_eq!(delivered, "1:wheel:240:240:1200:false:true#0");
+    }
 }

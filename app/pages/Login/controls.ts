@@ -1,4 +1,16 @@
-import type { LoginInput, LoginForm } from '../../contracts/sections';
+import type { LoginInput } from '../../contracts/sections';
+
+export type LoginForm = {
+  signed: boolean;
+  poll: boolean;
+  requesting: boolean;
+  busy: boolean;
+  label: string;
+  later: string;
+  dest: string;
+  links: { dest: string; label: string; tab?: string }[];
+};
+
 export function login(e: LoginInput): LoginForm {
   const expired = e.status === 'expired';
   const poll = e.hasQr && !expired;

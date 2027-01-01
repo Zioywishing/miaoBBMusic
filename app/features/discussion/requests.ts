@@ -100,7 +100,7 @@ export type DiscussionEvent =
 
 function subject(e: Subject, canonical: boolean): Target | null {
   if (canonical && e.canonical) return { oidStr: e.canonical, replyType: e.canonicalType || 1 };
-  if (e.route === 'dynamic') {
+  if (e.route === 'dynamic' || e.route === 'article') {
     // Album notifications can resolve to an article whose fallback type is 17.
     if (e.oid && e.replyType === 11) return { oidStr: e.oid, replyType: 11 };
     const oidStr = [e.articleOid, e.oid, e.commentId, e.articleId, e.dynamicId].find(

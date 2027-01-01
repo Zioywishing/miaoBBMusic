@@ -186,19 +186,23 @@ impl App {
             // Discard previously rendered content as well as its cache key. A
             // delayed login, menu, or text input must not outlive the owner.
             self.pointer_cancel(engine);
+            self.detach_ts_text_input();
             self.release_ime();
             self.focus = None;
             self.hover = None;
-            self.editor = Editor::from_route(&self.screen.route);
             self.retained_pages.clear();
             self.tab_cache.release();
             self.prepared_page = None;
             self.screen.page = Page::default().into();
             self.screen.offsets = Default::default();
             self.clear_overlays();
+            // Flush pending singleton DomainStore resets & dismiss any open TS overlay
+            // immediately under an active UiEngine lease.
+            let _ = self.scene.script.dismiss_ts_overlay(engine, true);
+            self.pending_ts_overlay_dismiss = false;
             self.reset_account_views();
             self.scene.clear_text();
-            crate::tile_menu::changed(&self.host, "auth.logout", &Value::Null);
+            crate::projections::card_facts::changed(&self.host, "auth.logout", &Value::Null);
             self.screen.fields = Value::Null;
             self.page_event("rebind", false);
         }
@@ -250,7 +254,6 @@ impl App {
         self.settings = values;
         self.scene.preferences.clone_from(display);
         self.scene.composition.invalidate();
-        self.scene.discussion_plan.invalidate();
         self.tracks.apply_display(display);
         if self.screen.page.extra["settings"].is_object() {
             self.screen.edit().extra["settings"] = self.settings.clone();

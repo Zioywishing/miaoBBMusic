@@ -1,4 +1,46 @@
+import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
 import type { TrayIntent } from '../../contracts/controls';
+import {
+  normalizeLoadFailure,
+  sameLoadFailure,
+  type LoadFailure,
+  type LoadFailurePhase,
+} from '../../contracts/loadFailure';
+import type {
+  DownloadErrorKind,
+  DownloadItemProjection,
+  DownloadMode,
+  DownloadStatus,
+  DownloadsProjection,
+  DownloadTabId,
+} from '../../contracts/downloads';
+import { emitUiIntent, type UiIntentEmitter } from '../../native/uiIntents';
+import {
+  clamp01,
+  sameStringList,
+  sanitizeCount,
+  sanitizeNonNegative,
+} from '../../utils/collections';
+import {
+  classifyDownloadError,
+  formatBinaryBytes,
+  formatDownloadMeta,
+  formatQuotaBytes,
+} from '../../utils/format';
+import type { TsOverlayStore } from '../overlay';
+
+export type {
+  DownloadErrorKind,
+  DownloadItemProjection,
+  DownloadMode,
+  DownloadStatus,
+  DownloadsProjection,
+  DownloadTabId,
+};
+
+// ---------------------------------------------------------------------------
+// 1. Download Drawer & Batch Execution Engine (M6 Player Drawer RPC)
+// ---------------------------------------------------------------------------
 
 const limit = 30;
 const unknown = '无法确认缓存状态，请重试';
@@ -79,6 +121,14 @@ type Input =
   | { op: 'open'; same: boolean; ready: boolean; inFlight: boolean }
   | { op: 'action'; mode: string; ready: boolean; pending: boolean; count: number; quality: number }
   | { op: 'busy' };
+
+export type DownloadEvent =
+  | Exclude<Input, Step>
+  | { op: 'options'; video: string; part: string; page: number }
+  | { op: 'received'; id: number; page: number; ok: boolean }
+  | { op: 'reset' | 'invalidate' }
+  | (Omit<Step, 'state'> & { id: number | null });
+
 const invalid = (error: string) => ({ error });
 const valid = (id: string) => !!id && id !== '0' && !id.includes(':');
 
@@ -160,10 +210,13 @@ function candidates(e: Rows) {
 function selection<T>(explicit: readonly T[] | null, current: T | null) {
   return (explicit ?? (current === null ? [] : [current])).slice(0, limit);
 }
-function allSelected(n: number, available: number) {
+
+function allSelectedCount(n: number, available: number) {
   return n > 0 && n === Math.min(available, limit);
 }
+
 export type DownloadDraft = { source: string; items: readonly string[]; limit: boolean };
+
 // The hit brings only eligible IDs in display order. The draft is scoped to
 // the media tray, independently of the longer-lived host write and receipts.
 export function pickDownload(
@@ -178,7 +231,7 @@ export function pickDownload(
   if (key === null)
     return {
       source,
-      items: allSelected(items.length, available) ? [] : first.slice(0, limit),
+      items: allSelectedCount(items.length, available) ? [] : first.slice(0, limit),
       limit: false,
     };
   const at = items.indexOf(key);
@@ -192,11 +245,12 @@ const modes = [
   { mode: 'video', label: '视频', title: '缓存完整视频', primary: true },
   { mode: 'audio', label: '仅音频', title: '仅缓存音频', primary: false },
 ] as const;
+
 function drawer(e: Drawer) {
   const explicit = e.same && e.selected !== null;
   const chosen = selection(explicit ? e.selected : null, e.current);
   const n = chosen.length;
-  const full = allSelected(n, e.available);
+  const full = allSelectedCount(n, e.available);
   const limitHit = explicit && n === limit && e.limitHit;
   return {
     chosen,
@@ -326,27 +380,745 @@ export function downloadsEvent(e: Input) {
   }
 }
 
-// A list read follows the current player and page. A confirmed batch follows
-// the write, independently of drawer visibility. The executor holds the host
-// lock and performs the last preflight atomically with each native start.
-type DownloadEvent =
-  | Exclude<Input, Step>
-  | { op: 'options'; video: string; part: string; page: number }
-  | { op: 'received'; id: number; page: number; ok: boolean }
-  | { op: 'reset' | 'invalidate' }
-  | (Omit<Step, 'state'> & { id: number | null });
-export function createDownloads() {
+// ---------------------------------------------------------------------------
+// 2. Unified Downloads Domain Store (Shared Core State + Page Store + RPC)
+// ---------------------------------------------------------------------------
+
+export const DOWNLOAD_QUOTA_PRESETS = [1, 2, 5, 10, 20] as const;
+export type DownloadQuotaGb = (typeof DOWNLOAD_QUOTA_PRESETS)[number];
+
+export const DOWNLOADS_EMPTY_HINT = '可在视频播放页「···」菜单中选择「缓存到本地」';
+export const DOWNLOADS_WARNING_TEXT = '缓存空间接近上限';
+
+const BYTES_PER_GB = 1024 * 1024 * 1024;
+const DEFAULT_QUOTA_BYTES = 2 * BYTES_PER_GB;
+
+const EMPTY_RAW_ITEMS: readonly DownloadItemProjection[] = Object.freeze([]);
+const EMPTY_VIEW_ITEMS: readonly DownloadItemView[] = Object.freeze([]);
+const EMPTY_IDS: readonly string[] = Object.freeze([]);
+const EMPTY_TASK_MAP: ReadonlyMap<string, DownloadItemProjection> = new Map();
+const EMPTY_STATUS_MAP: ReadonlyMap<string, DownloadKeyStatus> = new Map();
+
+export type DownloadItemOperation = 'play' | 'retry' | 'resume' | 'pause';
+export type DownloadRemoveKind = 'remove' | 'cancel';
+
+export interface DownloadKeyStatus {
+  readonly status: DownloadStatus;
+  readonly mode: DownloadMode;
+}
+
+export interface DownloadItemView extends DownloadItemProjection {
+  readonly rawTitle: string;
+  readonly metaText: string;
+  readonly progress: number;
+  readonly operation: DownloadItemOperation;
+  readonly removeKind: DownloadRemoveKind;
+}
+
+export interface DownloadTabEntry {
+  readonly id: DownloadTabId;
+  readonly label: string;
+}
+
+export type DownloadsPageStoreInput = DownloadsProjection & {
+  readonly loadFailure?: LoadFailure | null | undefined;
+};
+
+export interface DownloadsDomainDeps {
+  readonly emitIntent?: UiIntentEmitter | undefined;
+  readonly queueVisible?: (() => boolean) | undefined;
+  readonly overlay?: TsOverlayStore | undefined;
+}
+
+export interface DownloadsPageStore {
+  readonly known: Accessor<boolean>;
+  readonly loading: Accessor<boolean>;
+  readonly showSkeleton: Accessor<boolean>;
+  readonly tab: Accessor<DownloadTabId>;
+  readonly totalBytes: Accessor<number>;
+  readonly quotaBytes: Accessor<number>;
+  readonly usedLabel: Accessor<string>;
+  readonly quotaLabel: Accessor<string>;
+  readonly usageSummary: Accessor<string>;
+  readonly usageRatio: Accessor<number>;
+  readonly warning: Accessor<boolean>;
+  readonly totalCount: Accessor<number>;
+  readonly doneCount: Accessor<number>;
+  readonly activeCount: Accessor<number>;
+  readonly queueVisible: Accessor<boolean>;
+  readonly coarse: Accessor<boolean>;
+  readonly loadFailure: Accessor<LoadFailure | null>;
+  readonly items: Accessor<readonly DownloadItemView[]>;
+  readonly visibleItems: Accessor<readonly DownloadItemView[]>;
+  readonly tabs: Accessor<readonly DownloadTabEntry[]>;
+  readonly emptyTitle: Accessor<string>;
+  readonly emptyHint: Accessor<string>;
+  readonly canClearAll: Accessor<boolean>;
+  readonly canPlayAll: Accessor<boolean>;
+  readonly canBatchManage: Accessor<boolean>;
+  readonly activeQuotaGb: Accessor<DownloadQuotaGb | null>;
+  readonly quotaExpanded: Accessor<boolean>;
+  readonly batchMode: Accessor<boolean>;
+  readonly selectedIds: Accessor<readonly string[]>;
+  readonly selectedCount: Accessor<number>;
+  readonly allSelected: Accessor<boolean>;
+  isSelected(id: string): boolean;
+  sync(input: DownloadsPageStoreInput, loadFailure?: LoadFailure | null): void;
+  reset(): void;
+  retry(phase?: LoadFailurePhase): void;
+  toggleQuotaExpanded(): void;
+  setQuotaExpanded(open: boolean): void;
+  selectQuota(quotaGb: DownloadQuotaGb): void;
+  clearAll(): void;
+  selectTab(id: DownloadTabId): void;
+  playAll(): void;
+  enterBatchMode(): void;
+  exitBatchMode(): void;
+  toggleBatchMode(): void;
+  toggleSelect(id: string): void;
+  toggleSelectAll(): void;
+  removeSelected(): void;
+  openItem(item: Pick<DownloadItemView, 'id' | 'status'>): void;
+  pauseItem(id: string): void;
+  resumeItem(id: string): void;
+  cancelItem(id: string): void;
+  removeItem(id: string): void;
+  removeOrCancelItem(item: Pick<DownloadItemView, 'id' | 'removeKind'>): void;
+}
+
+export type DownloadsRpc = (e: DownloadEvent) => unknown;
+
+export interface DownloadsDomain {
+  readonly rpc: DownloadsRpc;
+  readonly page: DownloadsPageStore;
+  readonly tasksById: Accessor<ReadonlyMap<string, DownloadItemProjection>>;
+  readonly statusByKey: Accessor<ReadonlyMap<string, DownloadKeyStatus>>;
+  reset(): void;
+}
+
+export const DEFAULT_DOWNLOADS_PROJECTION: DownloadsProjection = Object.freeze({
+  known: false,
+  loading: false,
+  tab: 'all',
+  totalBytes: 0,
+  quotaBytes: DEFAULT_QUOTA_BYTES,
+  coarse: false,
+  items: EMPTY_RAW_ITEMS,
+});
+
+export function normalizeDownloadTab(raw: unknown): DownloadTabId {
+  if (raw === 'completed' || raw === 'active') return raw;
+  return 'all';
+}
+
+export function resolveActiveQuotaGb(
+  quotaBytes: number,
+  quotaLabel: string,
+): DownloadQuotaGb | null {
+  for (let i = 0; i < DOWNLOAD_QUOTA_PRESETS.length; i++) {
+    const gb = DOWNLOAD_QUOTA_PRESETS[i]!;
+    if (quotaBytes === gb * BYTES_PER_GB) {
+      return gb;
+    }
+  }
+  const trimmed = quotaLabel.trim();
+  for (let i = 0; i < DOWNLOAD_QUOTA_PRESETS.length; i++) {
+    const gb = DOWNLOAD_QUOTA_PRESETS[i]!;
+    if (trimmed === `${gb} GB`) {
+      return gb;
+    }
+  }
+  return null;
+}
+
+export function isDownloadItemCompleted(item: Pick<DownloadItemView, 'status'>): boolean {
+  return item.status === 'completed';
+}
+
+export function isDownloadItemFailed(item: Pick<DownloadItemView, 'status'>): boolean {
+  return item.status === 'failed';
+}
+
+export function isDownloadItemPaused(item: Pick<DownloadItemView, 'status'>): boolean {
+  return item.status === 'paused';
+}
+
+export function isDownloadItemTrackable(item: Pick<DownloadItemView, 'status'>): boolean {
+  return item.status !== 'completed' && item.status !== 'failed';
+}
+
+function formatTaskDisplayTitle(title: string, partTitle: string): string {
+  if (partTitle.length === 0 || title.includes(partTitle)) {
+    return title;
+  }
+  if (title.length === 0) {
+    return partTitle;
+  }
+  return `${title} · ${partTitle}`;
+}
+
+function deriveOperation(status: DownloadStatus): DownloadItemOperation {
+  switch (status) {
+    case 'completed':
+      return 'play';
+    case 'failed':
+      return 'retry';
+    case 'paused':
+      return 'resume';
+    default:
+      return 'pause';
+  }
+}
+
+function deriveRemoveKind(status: DownloadStatus): DownloadRemoveKind {
+  return status === 'completed' || status === 'failed' ? 'remove' : 'cancel';
+}
+
+function statusPriority(status: DownloadStatus): number {
+  switch (status) {
+    case 'completed':
+      return 5;
+    case 'downloading':
+      return 4;
+    case 'queued':
+      return 3;
+    case 'paused':
+      return 2;
+    case 'failed':
+      return 1;
+  }
+}
+
+function sameRawDownloadItem(a: DownloadItemProjection, b: DownloadItemProjection): boolean {
+  return (
+    a.id === b.id &&
+    a.videoId === b.videoId &&
+    a.partId === b.partId &&
+    a.title === b.title &&
+    a.partTitle === b.partTitle &&
+    a.coverAsset === b.coverAsset &&
+    a.status === b.status &&
+    a.mode === b.mode &&
+    a.quality === b.quality &&
+    a.qualityLabel === b.qualityLabel &&
+    a.totalBytes === b.totalBytes &&
+    a.downloadedBytes === b.downloadedBytes &&
+    a.speedBytesPerSec === b.speedBytesPerSec &&
+    (a.errorCode ?? null) === (b.errorCode ?? null) &&
+    (a.httpStatus ?? null) === (b.httpStatus ?? null) &&
+    (a.errorMessage ?? null) === (b.errorMessage ?? null)
+  );
+}
+
+function sameTaskMap(
+  idsA: readonly string[],
+  mapA: ReadonlyMap<string, DownloadItemProjection>,
+  nextItems: readonly DownloadItemProjection[],
+): boolean {
+  if (idsA.length !== nextItems.length) return false;
+  for (let i = 0; i < nextItems.length; i++) {
+    const nextItem = nextItems[i]!;
+    if (idsA[i] !== nextItem.id) return false;
+    const prevItem = mapA.get(nextItem.id);
+    if (prevItem === undefined || !sameRawDownloadItem(prevItem, nextItem)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function deriveItemView(raw: DownloadItemProjection): DownloadItemView {
+  const classified =
+    raw.status === 'failed'
+      ? classifyDownloadError(raw.errorCode, raw.httpStatus, raw.errorMessage)
+      : null;
+  const meta = formatDownloadMeta({
+    ...raw,
+    errorKind: classified?.kind,
+    safeErrorMessage: classified?.message ?? null,
+  });
+  return {
+    ...raw,
+    rawTitle: raw.title,
+    title: formatTaskDisplayTitle(raw.title, raw.partTitle),
+    metaText: meta.text,
+    progress: raw.status === 'completed' ? 1 : clamp01(meta.progress),
+    operation: deriveOperation(raw.status),
+    removeKind: deriveRemoveKind(raw.status),
+  };
+}
+
+function matchesDownloadTab(status: DownloadStatus, tab: DownloadTabId): boolean {
+  if (tab === 'completed') return status === 'completed';
+  if (tab === 'active') return status !== 'completed';
+  return true;
+}
+
+function isQuotaWarning(totalBytes: number, quotaBytes: number): boolean {
+  if (quotaBytes <= 0 || !Number.isFinite(quotaBytes) || !Number.isFinite(totalBytes)) {
+    return false;
+  }
+  return BigInt(Math.floor(Math.max(0, totalBytes))) * 10n >= BigInt(Math.floor(quotaBytes)) * 9n;
+}
+
+export function createDownloadsDomain(deps?: DownloadsDomainDeps): DownloadsDomain {
+  const emitIntent: UiIntentEmitter = deps?.emitIntent ?? emitUiIntent;
+  const queueVisibleReader = deps?.queueVisible;
+  const overlay = deps?.overlay;
+
+  // Shared core state across the Downloads page and M6 player download drawer RPC.
+  const orderedIdsSig = signal<readonly string[]>(EMPTY_IDS);
+  const tasksByIdSig = signal<ReadonlyMap<string, DownloadItemProjection>>(EMPTY_TASK_MAP);
+
+  const statusByKey = computed<ReadonlyMap<string, DownloadKeyStatus>>(() => {
+    const map = tasksByIdSig();
+    if (map.size === 0) return EMPTY_STATUS_MAP;
+    const out = new Map<string, DownloadKeyStatus>();
+    for (const item of map.values()) {
+      if (!valid(item.videoId) || !valid(item.partId)) continue;
+      const key = `${item.videoId}::${item.partId}`;
+      const existing = out.get(key);
+      if (existing === undefined || statusPriority(item.status) > statusPriority(existing.status)) {
+        out.set(key, { status: item.status, mode: item.mode });
+      }
+    }
+    return out.size === 0 ? EMPTY_STATUS_MAP : out;
+  });
+
+  // Drawer RPC runtime state.
   let serial = 0;
   let list: { id: number; video: string; part: string; page: number; ready: boolean } | undefined;
-  let batch: { id: number; state: Summary } | undefined;
-  return (e: DownloadEvent) => {
+  let batchState: { id: number; state: Summary } | undefined;
+
+  function invalidateDrawer(): void {
+    list = undefined;
+  }
+
+  function resetDrawer(): void {
+    batchState = undefined;
+    list = undefined;
+  }
+
+  // Page projection & local UI signals.
+  const knownSig = signal(DEFAULT_DOWNLOADS_PROJECTION.known);
+  const loadingSig = signal(DEFAULT_DOWNLOADS_PROJECTION.loading);
+  const tabSig = signal<DownloadTabId>(DEFAULT_DOWNLOADS_PROJECTION.tab);
+  const totalBytesSig = signal(DEFAULT_DOWNLOADS_PROJECTION.totalBytes);
+  const quotaBytesSig = signal(DEFAULT_DOWNLOADS_PROJECTION.quotaBytes);
+  const coarseSig = signal(DEFAULT_DOWNLOADS_PROJECTION.coarse);
+  const loadFailureSig = signal<LoadFailure | null>(null);
+
+  const quotaExpandedSig = signal(false);
+  const batchModeSig = signal(false);
+  const selectedIdsSig = signal<readonly string[]>(EMPTY_IDS);
+
+  const showSkeleton = computed<boolean>(
+    () => loadingSig() && !knownSig() && loadFailureSig()?.phase !== 'initial',
+  );
+
+  const usedLabel = computed<string>(() => formatBinaryBytes(totalBytesSig()));
+  const quotaLabel = computed<string>(() => formatQuotaBytes(quotaBytesSig()));
+  const usageSummary = computed<string>(() => `已用 ${usedLabel()} / ${quotaLabel()}`);
+
+  const usageRatio = computed<number>(() => {
+    const quota = quotaBytesSig();
+    if (quota <= 0) return 0;
+    return clamp01(totalBytesSig() / quota);
+  });
+
+  const warning = computed<boolean>(() => isQuotaWarning(totalBytesSig(), quotaBytesSig()));
+
+  const items = computed<readonly DownloadItemView[]>(() => {
+    const ids = orderedIdsSig();
+    const map = tasksByIdSig();
+    if (ids.length === 0 || map.size === 0) return EMPTY_VIEW_ITEMS;
+    const out: DownloadItemView[] = [];
+    for (let i = 0; i < ids.length; i++) {
+      const rec = map.get(ids[i]!);
+      if (rec !== undefined) {
+        out.push(deriveItemView(rec));
+      }
+    }
+    return out.length === 0 ? EMPTY_VIEW_ITEMS : out;
+  });
+
+  const totalCount = computed<number>(() => items().length);
+
+  const doneCount = computed<number>(() => {
+    const all = items();
+    let count = 0;
+    for (let i = 0; i < all.length; i++) {
+      if (all[i]!.status === 'completed') count += 1;
+    }
+    return count;
+  });
+
+  const activeCount = computed<number>(() => Math.max(0, totalCount() - doneCount()));
+
+  const queueVisible = computed<boolean>(() => queueVisibleReader?.() ?? false);
+
+  const visibleItems = computed<readonly DownloadItemView[]>(() => {
+    const all = items();
+    const activeTab = tabSig();
+    if (activeTab === 'all') return all;
+    const filtered = all.filter((item) => matchesDownloadTab(item.status, activeTab));
+    return filtered.length === 0 ? EMPTY_VIEW_ITEMS : filtered;
+  });
+
+  const tabs = computed<readonly DownloadTabEntry[]>((prev) => {
+    const next: readonly DownloadTabEntry[] = [
+      { id: 'all', label: `全部 ${totalCount()}` },
+      { id: 'completed', label: `已完成 ${doneCount()}` },
+      { id: 'active', label: `下载中 ${activeCount()}` },
+    ];
+    if (
+      prev !== undefined &&
+      prev.length === 3 &&
+      prev[0]!.label === next[0]!.label &&
+      prev[1]!.label === next[1]!.label &&
+      prev[2]!.label === next[2]!.label
+    ) {
+      return prev;
+    }
+    return next;
+  });
+
+  const emptyTitle = computed<string>(() => {
+    const current = tabSig();
+    if (current === 'completed') return '暂无已完成的离线缓存';
+    if (current === 'active') return '当前没有进行中的下载任务';
+    return '暂无离线缓存';
+  });
+
+  const emptyHint: Accessor<string> = () => DOWNLOADS_EMPTY_HINT;
+
+  const canClearAll = computed<boolean>(() => !showSkeleton() && totalCount() > 0);
+
+  const canPlayAll = computed<boolean>(
+    () => !showSkeleton() && queueVisible() && tabSig() !== 'active' && doneCount() >= 2,
+  );
+
+  const canBatchManage = computed<boolean>(() => !showSkeleton() && visibleItems().length > 0);
+
+  const activeQuotaGb = computed<DownloadQuotaGb | null>(() =>
+    resolveActiveQuotaGb(quotaBytesSig(), quotaLabel()),
+  );
+
+  const selectedSet = computed<ReadonlySet<string>>(() => new Set(selectedIdsSig()));
+  const selectedCount = computed<number>(() => selectedIdsSig().length);
+  const allSelected = computed<boolean>(() => {
+    const visible = visibleItems();
+    return visible.length > 0 && selectedIdsSig().length === visible.length;
+  });
+
+  function isSelected(id: string): boolean {
+    return selectedSet().has(id);
+  }
+
+  function clearSelection(): void {
+    if (untrack(selectedIdsSig).length > 0) {
+      selectedIdsSig(EMPTY_IDS);
+    }
+  }
+
+  function exitBatchMode(): void {
+    batch(() => {
+      if (untrack(batchModeSig)) batchModeSig(false);
+      clearSelection();
+    });
+  }
+
+  function enterBatchMode(): void {
+    if (untrack(showSkeleton) || untrack(visibleItems).length === 0) return;
+    if (!untrack(batchModeSig)) {
+      batchModeSig(true);
+    }
+  }
+
+  function toggleBatchMode(): void {
+    if (untrack(batchModeSig)) {
+      exitBatchMode();
+    } else {
+      enterBatchMode();
+    }
+  }
+
+  function toggleSelect(id: string): void {
+    if (!id) return;
+    const visible = untrack(visibleItems);
+    if (!visible.some((item) => item.id === id)) return;
+    const cur = untrack(selectedIdsSig);
+    if (cur.includes(id)) {
+      const next = cur.filter((entry) => entry !== id);
+      selectedIdsSig(next.length === 0 ? EMPTY_IDS : next);
+      return;
+    }
+    const nextSet = new Set(cur);
+    nextSet.add(id);
+    const ordered = visible.filter((item) => nextSet.has(item.id)).map((item) => item.id);
+    selectedIdsSig(ordered.length === 0 ? EMPTY_IDS : ordered);
+  }
+
+  function toggleSelectAll(): void {
+    const visible = untrack(visibleItems);
+    if (visible.length === 0) {
+      clearSelection();
+      return;
+    }
+    if (untrack(allSelected)) {
+      clearSelection();
+    } else {
+      selectedIdsSig(visible.map((item) => item.id));
+    }
+  }
+
+  function confirmOrRun(
+    title: string,
+    message: string,
+    confirmLabel: string,
+    action: () => void,
+    cancelLabel = '取消',
+  ): void {
+    if (overlay !== undefined) {
+      overlay.openConfirm({
+        title,
+        message,
+        confirmLabel,
+        cancelLabel,
+        danger: true,
+        onConfirm: action,
+      });
+      return;
+    }
+    action();
+  }
+
+  function removeSelected(): void {
+    const ids = untrack(selectedIdsSig);
+    if (ids.length === 0) return;
+    const payload = ids.slice();
+    confirmOrRun(
+      '删除所选缓存',
+      `确定删除或取消选中的 ${payload.length} 项离线缓存吗？`,
+      '删除',
+      () => {
+        exitBatchMode();
+        invalidateDrawer();
+        emitIntent({ kind: 'downloadAction', op: 'removeBatch', ids: payload });
+      },
+    );
+  }
+
+  function toggleQuotaExpanded(): void {
+    if (untrack(showSkeleton)) return;
+    quotaExpandedSig(!untrack(quotaExpandedSig));
+  }
+
+  function setQuotaExpanded(open: boolean): void {
+    const next = open && !untrack(showSkeleton);
+    if (untrack(quotaExpandedSig) !== next) {
+      quotaExpandedSig(next);
+    }
+  }
+
+  function selectQuota(quotaGb: DownloadQuotaGb): void {
+    if (untrack(quotaExpandedSig)) {
+      quotaExpandedSig(false);
+    }
+    emitIntent({ kind: 'downloadAction', op: 'setQuota', quotaGb });
+  }
+
+  function clearAll(): void {
+    if (!untrack(canClearAll)) return;
+    confirmOrRun(
+      '清空全部缓存',
+      '确定清空全部离线缓存与下载任务吗？此操作无法撤销。',
+      '清空',
+      () => {
+        if (!untrack(canClearAll)) return;
+        invalidateDrawer();
+        emitIntent({ kind: 'downloadAction', op: 'clearAll' });
+      },
+    );
+  }
+
+  function selectTab(id: DownloadTabId): void {
+    const normalized = normalizeDownloadTab(id);
+    exitBatchMode();
+    if (normalized === 'all') {
+      emitIntent({ kind: 'replace', route: 'downloads' });
+    } else {
+      emitIntent({ kind: 'replace', route: 'downloads', params: { tab: normalized } });
+    }
+  }
+
+  function playAll(): void {
+    if (!untrack(canPlayAll)) return;
+    emitIntent({ kind: 'downloadAction', op: 'playAll' });
+  }
+
+  function openItem(item: Pick<DownloadItemView, 'id' | 'status'>): void {
+    if (untrack(batchModeSig)) {
+      toggleSelect(item.id);
+      return;
+    }
+    if (item.status === 'completed') {
+      emitIntent({ kind: 'downloadAction', op: 'play', id: item.id });
+    } else {
+      emitIntent({ kind: 'downloadAction', op: 'detail', id: item.id });
+    }
+  }
+
+  function pauseItem(id: string): void {
+    if (!id) return;
+    invalidateDrawer();
+    emitIntent({ kind: 'downloadAction', op: 'pause', id });
+  }
+
+  function resumeItem(id: string): void {
+    if (!id) return;
+    invalidateDrawer();
+    emitIntent({ kind: 'downloadAction', op: 'resume', id });
+  }
+
+  function cancelItem(id: string): void {
+    if (!id) return;
+    confirmOrRun(
+      '取消下载',
+      '确定取消该下载任务吗？',
+      '取消任务',
+      () => {
+        invalidateDrawer();
+        emitIntent({ kind: 'downloadAction', op: 'cancel', id });
+      },
+      '返回',
+    );
+  }
+
+  function removeItem(id: string): void {
+    if (!id) return;
+    confirmOrRun('删除缓存', '确定删除该离线缓存文件吗？', '删除', () => {
+      invalidateDrawer();
+      emitIntent({ kind: 'downloadAction', op: 'remove', id });
+    });
+  }
+
+  function removeOrCancelItem(item: Pick<DownloadItemView, 'id' | 'removeKind'>): void {
+    if (!item.id) return;
+    if (item.removeKind === 'remove') {
+      removeItem(item.id);
+    } else {
+      cancelItem(item.id);
+    }
+  }
+
+  function sync(input: DownloadsPageStoreInput, explicitFailure?: LoadFailure | null): void {
+    const nextKnown = Boolean(input.known);
+    const nextLoading = Boolean(input.loading);
+    const nextTab = normalizeDownloadTab(input.tab);
+    const nextTotalBytes = sanitizeNonNegative(input.totalBytes, 0);
+    const rawQuota = sanitizeNonNegative(input.quotaBytes, 0);
+    const nextQuotaBytes = rawQuota > 0 ? rawQuota : DEFAULT_QUOTA_BYTES;
+    const nextCoarse = Boolean(input.coarse);
+    const nextLoadFailure = normalizeLoadFailure(
+      explicitFailure !== undefined ? explicitFailure : input.loadFailure,
+    );
+    const nextRawItems = input.items;
+    const prevTab = untrack(tabSig);
+
+    batch(() => {
+      if (untrack(knownSig) !== nextKnown) knownSig(nextKnown);
+      if (untrack(loadingSig) !== nextLoading) loadingSig(nextLoading);
+      if (prevTab !== nextTab) tabSig(nextTab);
+      if (untrack(totalBytesSig) !== nextTotalBytes) totalBytesSig(nextTotalBytes);
+      if (untrack(quotaBytesSig) !== nextQuotaBytes) quotaBytesSig(nextQuotaBytes);
+      if (untrack(coarseSig) !== nextCoarse) coarseSig(nextCoarse);
+      if (!sameLoadFailure(untrack(loadFailureSig), nextLoadFailure)) {
+        loadFailureSig(nextLoadFailure);
+      }
+
+      if (!sameTaskMap(untrack(orderedIdsSig), untrack(tasksByIdSig), nextRawItems)) {
+        if (nextRawItems.length === 0) {
+          orderedIdsSig(EMPTY_IDS);
+          tasksByIdSig(EMPTY_TASK_MAP);
+        } else {
+          const nextIds: string[] = [];
+          const nextMap = new Map<string, DownloadItemProjection>();
+          for (let i = 0; i < nextRawItems.length; i++) {
+            const item = nextRawItems[i]!;
+            if (!nextMap.has(item.id)) {
+              nextIds.push(item.id);
+            }
+            nextMap.set(item.id, item);
+          }
+          orderedIdsSig(nextIds);
+          tasksByIdSig(nextMap);
+        }
+      }
+
+      const nextSkeleton = nextLoading && !nextKnown && nextLoadFailure?.phase !== 'initial';
+      const nextVisibleIds = nextRawItems
+        .filter((item) => matchesDownloadTab(item.status, nextTab))
+        .map((item) => item.id);
+
+      if (nextSkeleton) {
+        if (untrack(quotaExpandedSig)) quotaExpandedSig(false);
+        if (untrack(batchModeSig)) batchModeSig(false);
+        clearSelection();
+      } else if (prevTab !== nextTab || nextVisibleIds.length === 0) {
+        if (untrack(batchModeSig)) batchModeSig(false);
+        clearSelection();
+      } else {
+        const curSelected = untrack(selectedIdsSig);
+        if (curSelected.length > 0) {
+          const curSet = new Set(curSelected);
+          const pruned = nextVisibleIds.filter((id) => curSet.has(id));
+          if (!sameStringList(curSelected, pruned)) {
+            selectedIdsSig(pruned.length === 0 ? EMPTY_IDS : pruned);
+          }
+        }
+      }
+    });
+  }
+
+  function resetPage(): void {
+    batch(() => {
+      if (untrack(knownSig)) knownSig(false);
+      if (untrack(loadingSig)) loadingSig(false);
+      if (untrack(tabSig) !== 'all') tabSig('all');
+      if (untrack(totalBytesSig) !== 0) totalBytesSig(0);
+      if (untrack(quotaBytesSig) !== DEFAULT_QUOTA_BYTES) quotaBytesSig(DEFAULT_QUOTA_BYTES);
+      if (untrack(coarseSig)) coarseSig(false);
+      if (untrack(loadFailureSig) !== null) loadFailureSig(null);
+      if (untrack(orderedIdsSig).length > 0) orderedIdsSig(EMPTY_IDS);
+      if (untrack(tasksByIdSig).size > 0) tasksByIdSig(EMPTY_TASK_MAP);
+      if (untrack(quotaExpandedSig)) quotaExpandedSig(false);
+      if (untrack(batchModeSig)) batchModeSig(false);
+      clearSelection();
+    });
+  }
+
+  function reset(): void {
+    resetDrawer();
+    resetPage();
+  }
+
+  function retry(phase?: LoadFailurePhase): void {
+    const resolvedPhase = phase ?? untrack(loadFailureSig)?.phase;
+    if (resolvedPhase !== undefined) {
+      emitIntent({ kind: 'retry', phase: resolvedPhase });
+    } else {
+      emitIntent({ kind: 'retry' });
+    }
+  }
+
+  const rpc: DownloadsRpc = (e: DownloadEvent) => {
     switch (e.op) {
       case 'reset':
-        batch = undefined;
-        list = undefined;
+        resetDrawer();
         return null;
       case 'invalidate':
-        list = undefined;
+        invalidateDrawer();
         return null;
       case 'options': {
         const same = !!e.video && list?.video === e.video && list.part === e.part;
@@ -363,19 +1135,132 @@ export function createDownloads() {
         if (e.ok) list.ready = true;
         else list = undefined;
         return true;
+      case 'rows': {
+        const knownStatuses = untrack(statusByKey);
+        if (knownStatuses.size === 0) {
+          return candidates(e);
+        }
+        const mergedRows = e.rows.map((r) => {
+          if (r.raw.length > 0) return r;
+          const authoritative = knownStatuses.get(`${r.video}::${r.part}`);
+          if (authoritative === undefined) return r;
+          return {
+            ...r,
+            raw: authoritative.status,
+            mode: r.mode || authoritative.mode,
+          };
+        });
+        return candidates({ ...e, rows: mergedRows });
+      }
       case 'step': {
-        if (e.id !== null && batch?.id !== e.id) return invalid('缓存操作已取消');
+        if (e.id !== null && batchState?.id !== e.id) return invalid('缓存操作已取消');
         const id = e.id ?? ++serial;
-        const plan = step({ ...e, state: e.id === null ? null : (batch?.state ?? null) });
+        const plan = step({ ...e, state: e.id === null ? null : (batchState?.state ?? null) });
+        if (e.receipt?.kind === 'saved') {
+          invalidateDrawer();
+        }
         if ('state' in plan && plan.state) {
-          batch = { id, state: plan.state };
+          batchState = { id, state: plan.state };
           return { id, delay: plan.delay };
         }
-        batch = undefined;
+        batchState = undefined;
+        invalidateDrawer();
         return plan;
       }
       default:
         return downloadsEvent(e);
     }
   };
+
+  const page: DownloadsPageStore = {
+    known: knownSig,
+    loading: loadingSig,
+    showSkeleton,
+    tab: tabSig,
+    totalBytes: totalBytesSig,
+    quotaBytes: quotaBytesSig,
+    usedLabel,
+    quotaLabel,
+    usageSummary,
+    usageRatio,
+    warning,
+    totalCount,
+    doneCount,
+    activeCount,
+    queueVisible,
+    coarse: coarseSig,
+    loadFailure: loadFailureSig,
+    items,
+    visibleItems,
+    tabs,
+    emptyTitle,
+    emptyHint,
+    canClearAll,
+    canPlayAll,
+    canBatchManage,
+    activeQuotaGb,
+    quotaExpanded: quotaExpandedSig,
+    batchMode: batchModeSig,
+    selectedIds: selectedIdsSig,
+    selectedCount,
+    allSelected,
+    isSelected,
+    sync,
+    reset: resetPage,
+    retry,
+    toggleQuotaExpanded,
+    setQuotaExpanded,
+    selectQuota,
+    clearAll,
+    selectTab,
+    playAll,
+    enterBatchMode,
+    exitBatchMode,
+    toggleBatchMode,
+    toggleSelect,
+    toggleSelectAll,
+    removeSelected,
+    openItem,
+    pauseItem,
+    resumeItem,
+    cancelItem,
+    removeItem,
+    removeOrCancelItem,
+  };
+
+  return {
+    rpc,
+    page,
+    tasksById: tasksByIdSig,
+    statusByKey,
+    reset,
+  };
 }
+
+/**
+ * Legacy RPC-only constructor delegating to `createDownloadsDomain().rpc`.
+ */
+export function createDownloads(): DownloadsRpc {
+  return createDownloadsDomain().rpc;
+}
+
+/**
+ * Test convenience factory delegating to `createDownloadsDomain(deps).page`.
+ */
+export function createDownloadsPageStore(
+  deps?: DownloadsDomainDeps | UiIntentEmitter,
+  initial?: DownloadsPageStoreInput,
+  initialLoadFailure?: LoadFailure | null,
+): DownloadsPageStore {
+  const resolvedDeps: DownloadsDomainDeps =
+    typeof deps === 'function' ? { emitIntent: deps } : (deps ?? {});
+  const domain = createDownloadsDomain(resolvedDeps);
+  if (initial !== undefined) {
+    domain.page.sync(initial, initialLoadFailure);
+  } else if (initialLoadFailure !== undefined) {
+    domain.page.sync(DEFAULT_DOWNLOADS_PROJECTION, initialLoadFailure);
+  }
+  return domain.page;
+}
+
+export { sanitizeCount };

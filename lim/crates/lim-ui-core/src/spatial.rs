@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 use crate::error::{EngineError, SpatialError};
 use crate::node::{
     BindingTarget, ClipScope, ComputedBounds, DrawOp, HitMode, LayoutNode, NodeBindings, NodeShape,
-    OpStage, VisualSpec,
+    OpStage, VisualSpec, resolve_self_rrect,
 };
 use crate::slots::{Prop, Reactive, ResolvedValue, SlotStore};
 use crate::types::{
@@ -346,16 +346,28 @@ pub(crate) fn map_extent_through_filter_world(
     ))
 }
 
-fn shape_raw_rect_for_stroke(shape: &NodeShape, self_size: sk::Size) -> Option<sk::Rect> {
+fn shape_raw_rect_for_stroke(shape: &NodeShape, self_size: sk::Size) -> Extent {
+    let from_finite = |r: sk::Rect| {
+        if r.is_finite() {
+            Extent::Finite(r)
+        } else {
+            Extent::Unbounded
+        }
+    };
     match shape {
-        NodeShape::SelfBox => Some(sk::Rect::from_wh(self_size.width, self_size.height)),
-        NodeShape::Rect(r) => Some(*r),
-        NodeShape::RRect(rr) => Some(*rr.bounds()),
+        NodeShape::SelfBox => from_finite(sk::Rect::from_wh(self_size.width, self_size.height)),
+        NodeShape::SelfRRect { radii, inset } => match resolve_self_rrect(self_size, *radii, *inset)
+        {
+            Some(rr) => from_finite(*rr.bounds()),
+            None => Extent::Empty,
+        },
+        NodeShape::Rect(r) => from_finite(*r),
+        NodeShape::RRect(rr) => from_finite(*rr.bounds()),
         NodeShape::Path(p) => {
             if p.is_inverse_fill_type() {
-                None
+                Extent::Unbounded
             } else {
-                Some(*p.bounds())
+                from_finite(*p.bounds())
             }
         }
     }
@@ -394,10 +406,7 @@ pub(crate) fn compute_op_local_extent(
                     sk_paint.style(),
                     sk::PaintStyle::Stroke | sk::PaintStyle::StrokeAndFill
                 ) {
-                    match shape_raw_rect_for_stroke(shape, self_size) {
-                        Some(r) if r.is_finite() => Extent::Finite(r),
-                        _ => Extent::Unbounded,
-                    }
+                    shape_raw_rect_for_stroke(shape, self_size)
                 } else {
                     shape.local_extent(self_size)
                 };
@@ -1757,6 +1766,9 @@ pub(crate) fn can_omit_static_clip(
         NodeShape::SelfBox => {
             rect_contains_rect(sk::Rect::from_wh(self_size.width, self_size.height), child_r)
         }
+        NodeShape::SelfRRect { radii, inset } => resolve_self_rrect(self_size, *radii, *inset)
+            .and_then(|rr| crate::types::rrect_safe_inner_rect(&rr))
+            .is_some_and(|safe| rect_contains_rect(safe, child_r)),
         NodeShape::Rect(r) => rect_contains_rect(*r, child_r),
         NodeShape::RRect(rr) => {
             if let Some(safe) = crate::types::rrect_safe_inner_rect(rr) {

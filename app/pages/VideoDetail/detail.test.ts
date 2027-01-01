@@ -1,0 +1,1369 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { flushAll, mountLimApp, signal, type MountedLimApp } from '@lim/signals-runtime';
+import type { LimCoreGlobal, NodeHandle, ReactivePictureHandle, SlotHandle } from '@lim/ui-core';
+import {
+  A11yRole,
+  InteractionRegistry,
+  resetA11yRegistry,
+  type LimA11yGlobal,
+  type LimA11yNodeSpec,
+  type LimHostIoGlobal,
+  type PointerDetail,
+} from '@lim/signals-widgets';
+import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
+import type { DiscussionProjection } from '../../contracts/discussion';
+import type { PlayerStageProjection } from '../../contracts/player';
+import type { WatchProjection } from '../../contracts/watch';
+import { observedLayoutCount } from '../../native/layoutMeasure';
+import type { LimMediaImageGlobal } from '../../native/mediaImage';
+import type { LimMotionGlobal } from '../../native/motion';
+import {
+  clearPrimaryScrolls,
+  clearScrollOffsetObservers,
+  getPrimaryScrollId,
+  type LimScrollGlobal,
+} from '../../native/scroll';
+import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
+import { createDiscussionStore } from '../../stores/discussion';
+import { createTsOverlayStore } from '../../stores/overlay';
+import { createPlayerControlsStore } from '../../stores/player/controls';
+import { createWatchStore } from '../../stores/watch';
+import { mountPlayerPage } from './index';
+import {
+  WATCH_RAIL_MEDIUM_WIDTH,
+  WATCH_RAIL_WIDE_WIDTH,
+  computeWatchLayout,
+  mountVideoDetailPage,
+  type WatchPageAddress,
+} from './index';
+
+interface TestGlobals {
+  __lim_core?: LimCoreGlobal | undefined;
+  __lim_host_io?: LimHostIoGlobal | undefined;
+  __lim_a11y?: LimA11yGlobal | undefined;
+  __lim_scroll?: LimScrollGlobal | undefined;
+  __lim_motion?: LimMotionGlobal | undefined;
+  __lim_media_image?: LimMediaImageGlobal | undefined;
+}
+const g = globalThis as unknown as TestGlobals;
+
+function pointerUp(): PointerDetail {
+  return {
+    pointerId: 1,
+    device: 'mouse',
+    phase: 'up',
+    viewportPos: [100, 100],
+    downPos: [100, 100],
+    localPos: [8, 8],
+    timestampSecs: 1,
+    shift: false,
+    secondary: false,
+  };
+}
+
+interface Harness {
+  readonly mock: ReturnType<typeof createStrictMockLimCore>;
+  readonly root: NodeHandle;
+  readonly interactions: InteractionRegistry;
+  readonly a11yNodes: Map<NodeHandle, LimA11yNodeSpec>;
+  readonly activeSlots: Set<SlotHandle>;
+  readonly activeScrolls: Set<number>;
+  readonly activeMedia: Set<number>;
+  clickLabel(substring: string): NodeHandle;
+  hasLabel(substring: string): boolean;
+  assertZeroLeaks(): void;
+  cleanup(): void;
+}
+
+function setupHarness(width = 1280, height = 800): Harness {
+  const mock = createStrictMockLimCore();
+  const activeSlots = new Set<SlotHandle>();
+  const origCreate = mock.core.engine.createSlot.bind(mock.core.engine);
+  const origDestroy = mock.core.engine.destroySlot.bind(mock.core.engine);
+  (
+    mock.core.engine as { createSlot: typeof origCreate; destroySlot: typeof origDestroy }
+  ).createSlot = ((
+    kind: Parameters<typeof origCreate>[0],
+    initial: Parameters<typeof origCreate>[1],
+  ) => {
+    const h = origCreate(kind, initial as never);
+    activeSlots.add(h);
+    return h;
+  }) as typeof origCreate;
+  (
+    mock.core.engine as { createSlot: typeof origCreate; destroySlot: typeof origDestroy }
+  ).destroySlot = ((h: SlotHandle) => {
+    activeSlots.delete(h);
+    return origDestroy(h);
+  }) as typeof origDestroy;
+
+  g.__lim_core = mock.core;
+  const root = mock.core.engine.createViewport(1, { width, height }, 2);
+  const a11yNodes = new Map<NodeHandle, LimA11yNodeSpec>();
+  const activeScrolls = new Set<number>();
+  const activeMedia = new Set<number>();
+  let nextScroll = 1;
+  let nextSpring = 1;
+  let nextElastic = 1;
+  let nextMedia = 1;
+
+  g.__lim_host_io = { setNodeCapabilities() {}, clearNodeCapabilities() {} };
+  g.__lim_a11y = {
+    setNode(node, spec) {
+      a11yNodes.set(node, spec);
+    },
+    removeNode(node) {
+      a11yNodes.delete(node);
+    },
+    setFocus() {},
+    setTitle() {},
+    announce() {},
+    isActive: () => true,
+    nodeCount: () => a11yNodes.size,
+    setActionHandler() {},
+  };
+  g.__lim_scroll = {
+    create() {
+      const id = nextScroll++;
+      activeScrolls.add(id);
+      return id;
+    },
+    setBounds() {},
+    scrollTo() {},
+    animateTo() {},
+    cancel() {},
+    offset: () => [0, 0],
+    destroy(id) {
+      activeScrolls.delete(id);
+    },
+  };
+  g.__lim_motion = {
+    createSpring(slot, params) {
+      mock.core.engine.setSlot(slot, params.initial ?? 0);
+      return nextSpring++;
+    },
+    setSpringTarget() {},
+    snapSpring() {},
+    impulseSpring() {},
+    destroySpring() {},
+    createLiquidLens: () => 0,
+    setLensTarget() {},
+    snapLens() {},
+    impulseLens() {},
+    destroyLiquidLens() {},
+    createHero: () => 0,
+    setHeroState() {},
+    impulseHero() {},
+    destroyHero() {},
+    createElastic: () => nextElastic++,
+    setElasticTarget() {},
+    impulseElastic() {},
+    snapElastic() {},
+    destroyElastic() {},
+    createClock: () => 0,
+    setClockRunning() {},
+    destroyClock() {},
+    isActive: () => false,
+    hasActiveAnimations: () => false,
+  };
+  g.__lim_media_image = {
+    bind() {
+      const id = nextMedia++;
+      activeMedia.add(id);
+      return { id, picture: mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle };
+    },
+    update(id) {
+      return activeMedia.has(id);
+    },
+    unbind(id) {
+      return activeMedia.delete(id);
+    },
+  };
+
+  const interactions = new InteractionRegistry();
+  const findByLabel = (substring: string): NodeHandle | undefined => {
+    let fallback: NodeHandle | undefined;
+    for (const [node, spec] of a11yNodes.entries()) {
+      if (!mock.core.engine.containsNode(node)) continue;
+      const lbl = spec.label ?? '';
+      if (spec.role === A11yRole.Button && lbl === substring) return node;
+      if (spec.role === A11yRole.Button && lbl.includes(substring) && fallback === undefined) {
+        fallback = node;
+      }
+    }
+    if (fallback !== undefined) return fallback;
+    for (const [node, spec] of a11yNodes.entries()) {
+      if (!mock.core.engine.containsNode(node)) continue;
+      if ((spec.label ?? '').includes(substring)) return node;
+    }
+    return undefined;
+  };
+
+  return {
+    mock,
+    root,
+    interactions,
+    a11yNodes,
+    activeSlots,
+    activeScrolls,
+    activeMedia,
+    hasLabel: (sub) => findByLabel(sub) !== undefined,
+    clickLabel(sub) {
+      const node = findByLabel(sub);
+      if (node === undefined) throw new Error(`Missing a11y label matching "${sub}"`);
+      interactions.dispatchClick(node, pointerUp());
+      flushAll();
+      return node;
+    },
+    assertZeroLeaks() {
+      flushAll();
+      expect(mock.liveNodeCount()).toBe(1);
+      expect(mock.core.engine.slotCount()).toBe(0);
+      expect(activeSlots.size).toBe(0);
+      expect(mock.livePictureCount()).toBe(0);
+      expect(mock.liveReactiveCount()).toBe(0);
+      expect(mock.liveEffectCount()).toBe(0);
+      expect(activeScrolls.size).toBe(0);
+      expect(getPrimaryScrollId()).toBeNull();
+      expect(activeMedia.size).toBe(0);
+      expect(observedLayoutCount()).toBe(0);
+    },
+    cleanup() {
+      resetA11yRegistry();
+      clearPrimaryScrolls();
+      clearScrollOffsetObservers();
+      setTestUiIntentSink(null);
+      delete g.__lim_core;
+      delete g.__lim_host_io;
+      delete g.__lim_a11y;
+      delete g.__lim_scroll;
+      delete g.__lim_motion;
+      delete g.__lim_media_image;
+    },
+  };
+}
+
+function sampleStage(overrides: Partial<PlayerStageProjection> = {}): PlayerStageProjection {
+  return {
+    active: true,
+    live: false,
+    videoReady: true,
+    paused: false,
+    ended: false,
+    loading: false,
+    error: null,
+    audioOnly: false,
+    audioFocus: false,
+    fullscreen: false,
+    pip: false,
+    pipSupported: true,
+    locked: false,
+    controlsVisible: true,
+    drawerOpen: false,
+    drawerSplit: false,
+    boostActive: false,
+    gesturesEnabled: true,
+    title: 'Sample Concert',
+    posterAsset: 'm:1',
+    aspectRatio: 'fit',
+    mirrorHorizontal: false,
+    positionMs: 15_000,
+    durationMs: 240_000,
+    bufferedMs: 60_000,
+    scrubMs: null,
+    scrubThumbAsset: '',
+    scrubChapterTitle: '',
+    speed: 1,
+    volume: 1,
+    muted: false,
+    canNext: true,
+    canPrev: false,
+    showDanmaku: true,
+    danmakuEnabled: true,
+    showSubtitles: true,
+    subtitlesEnabled: false,
+    sleepLabel: '',
+    sleepEndOfTrack: false,
+    loopA: null,
+    loopB: null,
+    loopCount: 0,
+    chapters: [],
+    gestureHud: null,
+    autoNext: null,
+    liveOnline: false,
+    liveQuality: 0,
+    liveQualityLabel: '',
+    liveQualities: [],
+    liveLineIndex: 0,
+    liveLines: [],
+    liveNotice: null,
+    coarse: false,
+    reduced: false,
+    safeTop: 0,
+    safeRight: 0,
+    safeBottom: 0,
+    safeLeft: 0,
+    ...overrides,
+  };
+}
+
+function sampleDiscussion(overrides: Partial<DiscussionProjection> = {}): DiscussionProjection {
+  return {
+    frame: { x: 0, y: 0, width: 416, height: 740, top: 0, bottom: 0 },
+    targetKey: '42:1',
+    authenticated: true,
+    showCommentBadges: true,
+    sort: 'hot',
+    total: 2,
+    closed: false,
+    commentsError: null,
+    commentsMoreError: null,
+    pinned: null,
+    items: [
+      {
+        rpid: '9001',
+        memberMid: '20001',
+        memberName: 'Listener A',
+        memberAvatarAsset: 'm:10',
+        message: 'Great acoustic mix!',
+        emotes: [],
+        mentions: {},
+        pictures: [],
+        ctime: 1700000000,
+        location: 'Shanghai',
+        liked: false,
+        likeCount: 12,
+        upLiked: false,
+        pinned: false,
+        replyCount: 1,
+        repliesPreview: [],
+        canDelete: false,
+      },
+    ],
+    loading: false,
+    pending: false,
+    appending: false,
+    hasMore: false,
+    focused: null,
+    thread: null,
+    emotes: { packages: [], recent: [], loading: false, error: false },
+    postStatus: 'idle',
+    postSeq: 0,
+    issues: [],
+    ...overrides,
+  };
+}
+
+function sampleWatch(overrides: Partial<WatchProjection> = {}): WatchProjection {
+  return {
+    frame: { x: 0, y: 0, width: 1280, height: 800, top: 0, bottom: 0 },
+    route: 'detail',
+    authenticated: true,
+    loading: false,
+    pending: false,
+    supplemented: true,
+    attached: true,
+    fullscreen: false,
+    pip: false,
+    coarse: false,
+    loadFailure: null,
+    errorState: null,
+    stage: sampleStage(),
+    detail: {
+      videoId: 'BV1TEST00001',
+      bvid: 'BV1TEST00001',
+      aid: 42,
+      partId: '1001',
+      title: 'Live Acoustic Recording Session',
+      description: 'Recorded live in Studio B.',
+      coverAsset: 'm:1',
+      authorMid: '10001',
+      authorName: 'Studio Lab',
+      authorAvatarAsset: 'm:2',
+      authorFans: 18_500,
+      isOwnVideo: false,
+      isFollowingAuthor: false,
+      isPgc: false,
+      seasonId: '',
+      episodeId: '',
+      seasonType: 0,
+      pgcOptedIn: false,
+      pgcFollowStatus: 0,
+      viewCount: 25_000,
+      danmakuCount: 420,
+      likeCount: 1_200,
+      coinCount: 300,
+      favoriteCount: 450,
+      shareCount: 80,
+      pubdateMs: 1_700_000_000_000,
+      liked: false,
+      coined: 0,
+      saved: false,
+      inWatchLater: false,
+      isOffline: false,
+      isPreview: false,
+      canInteract: true,
+      staff: [
+        { mid: '10001', name: 'Studio Lab', role: 'UP', avatarAsset: 'm:2' },
+        { mid: '10002', name: 'Mix Guest', role: '混音', avatarAsset: 'm:3' },
+      ],
+      tags: [
+        { id: '1', name: '音乐现场' },
+        { id: '2', name: '原声' },
+      ],
+      tagsFailed: false,
+    },
+    activeTab: 'comments',
+    availableTabs: ['comments', 'queue', 'related', 'subtitles'],
+    resumePrompt: {
+      partIndex: 1,
+      partNumber: 2,
+      partCount: 2,
+      positionMs: 65_000,
+      samePart: false,
+      playing: true,
+    },
+    aiSummary: {
+      available: true,
+      loading: false,
+      failed: false,
+      unsupported: false,
+      summary: '整场录音解析',
+      outlines: [
+        {
+          title: '开场调音',
+          timestampSec: 42,
+          points: [{ timestampSec: 75, content: '话筒摆位' }],
+        },
+      ],
+    },
+    discussion: sampleDiscussion(),
+    tracks: {
+      hasVideo: true,
+      settingsStatus: 'ready',
+      settingsError: '',
+      catalogStatus: 'ready',
+      catalogError: '',
+      danmakuStatus: 'ready',
+      danmakuError: '',
+      chaptersStatus: 'ready',
+      chaptersError: '',
+      lyricsStatus: 'idle',
+      lyricsError: '',
+      primaryCueStatus: 'ready',
+      primaryCueError: '',
+      secondaryCueStatus: 'idle',
+      secondaryCueError: '',
+      needLoginForSubtitles: false,
+      danmakuEnabled: true,
+      subtitlesEnabled: true,
+      chaptersEnabled: true,
+      danmakuCount: 10,
+      danmakuStyle: {
+        top: true,
+        bottom: true,
+        scroll: true,
+        preventOverlap: false,
+        opacity: 1,
+        area: 0.5,
+        fontSize: 1,
+        speed: 1,
+      },
+      primaryChoice: null,
+      secondaryChoice: null,
+      choices: [],
+      offsetMs: 0,
+      cues: [],
+      chapters: [],
+      localLyrics: null,
+      editorBusy: false,
+      editorNotice: '',
+      editorError: '',
+      editorRetryOp: null,
+    },
+    episodes: {
+      activeList: 'parts',
+      availableLists: ['chapters', 'season', 'parts', 'queue'],
+      queueEnabled: true,
+      playMode: 'order',
+      autoNext: true,
+      currentPartIndex: 0,
+      currentQueueIndex: 0,
+      parts: [
+        { id: '1001', pageNumber: 1, title: 'Part One', durationMs: 120_000, active: true },
+        { id: '1002', pageNumber: 2, title: 'Part Two', durationMs: 180_000, active: false },
+      ],
+      episodes: [
+        {
+          id: 'ep1',
+          bvid: 'BV1EP1',
+          aid: 11,
+          cid: '1',
+          title: '第一话',
+          longTitle: '',
+          badge: '会员',
+          durationMs: 1400_000,
+          coverAsset: 'm:4',
+          active: true,
+          disabled: false,
+        },
+      ],
+      seasons: [
+        { seasonId: '900', title: '第一季', active: true },
+        { seasonId: '901', title: '第二季', active: false },
+      ],
+      sections: [
+        { index: 0, title: '正片', count: 1, active: true },
+        { index: 1, title: 'PV', count: 1, active: false },
+      ],
+      selectedSectionIndex: 0,
+      chapters: [{ id: 'ch-0', title: 'Intro', fromMs: 10_000, toMs: 40_000, coverAsset: '' }],
+      queueItems: [
+        {
+          index: 0,
+          videoId: 'BV1TEST00001',
+          partId: '1001',
+          title: 'Queue A',
+          authorName: 'Studio Lab',
+          durationMs: 120_000,
+          coverAsset: 'm:1',
+          current: true,
+        },
+        {
+          index: 1,
+          videoId: 'BV1NEXT00002',
+          partId: '2001',
+          title: 'Queue B',
+          authorName: 'Peer',
+          durationMs: 90_000,
+          coverAsset: 'm:5',
+          current: false,
+        },
+      ],
+    },
+    related: {
+      loading: false,
+      failed: false,
+      items: [
+        {
+          index: 0,
+          videoId: 'BV1REL000001',
+          aid: 99,
+          title: 'Recommended Clip',
+          authorName: 'Peer Channel',
+          authorMid: '30003',
+          coverAsset: 'm:6',
+          durationMs: 150_000,
+          viewCount: 9800,
+          pubdateMs: 1_700_000_000_000,
+          isFollowed: false,
+          inWatchLater: false,
+          isAuthorBlocked: false,
+        },
+      ],
+    },
+    showRelated: true,
+    showSubtitles: true,
+    showComments: true,
+    showChapters: true,
+    currentPositionMs: 15_000,
+    initialScrollY: 0,
+    scrollResetToken: 0,
+    ...overrides,
+  };
+}
+
+function makeAddress(proj: WatchProjection, w = 1280, h = 800): WatchPageAddress {
+  return {
+    route: proj.route,
+    w,
+    h,
+    viewportHeight: h,
+    dpr: 2,
+    top: 0,
+    bottom: 0,
+    mini: 0,
+    params: null,
+    settings: null,
+    systemDark: false,
+    fullscreen: proj.fullscreen,
+    reduced: true,
+    loading: proj.loading,
+    failed: false,
+    generation: 'g1',
+    loadFailure: proj.loadFailure,
+    snapshot: {
+      empty: false,
+      hasGrid: false,
+      next: false,
+      pending: proj.pending,
+      authenticated: proj.authenticated,
+      userId: proj.authenticated ? '99999' : '',
+      attached: proj.attached,
+      watchData: proj,
+    },
+  };
+}
+
+describe('Watch responsive three-breakpoint geometry', () => {
+  test('computes narrow (<=750), medium (750..1280 -> 368dp), wide (>=1280 -> 416dp), and fullscreen/pip', () => {
+    const narrow = computeWatchLayout({
+      width: 390,
+      viewportHeight: 844,
+      safeTop: 44,
+      safeBottom: 34,
+      fullscreen: false,
+      pip: false,
+    });
+    expect(narrow.mode).toBe('narrow');
+    expect(narrow.stageWidth).toBe(390);
+    expect(narrow.stageHeight).toBe(Math.floor((390 * 9) / 16));
+    expect(narrow.stageHeight).toBeLessThanOrEqual(Math.floor((844 - 44) * 0.52));
+    expect(narrow.stageRadius).toBe(0);
+    expect(narrow.stageTopInset).toBe(44);
+    expect(narrow.readingMounted).toBe(true);
+
+    // Tall-capped narrow screen hits 52% ceiling
+    const shortNarrow = computeWatchLayout({
+      width: 750,
+      viewportHeight: 500,
+      safeTop: 0,
+      safeBottom: 0,
+      fullscreen: false,
+      pip: false,
+    });
+    expect(shortNarrow.mode).toBe('narrow');
+    expect(shortNarrow.stageHeight).toBe(Math.floor(500 * 0.52));
+
+    const medium = computeWatchLayout({
+      width: 1024,
+      viewportHeight: 768,
+      safeTop: 24,
+      safeBottom: 0,
+      fullscreen: false,
+      pip: false,
+    });
+    expect(medium.mode).toBe('medium');
+    expect(medium.railWidth).toBe(WATCH_RAIL_MEDIUM_WIDTH);
+    expect(medium.readingWidth).toBe(368);
+    expect(medium.stageRadius).toBe(16);
+
+    const wide = computeWatchLayout({
+      width: 1440,
+      viewportHeight: 900,
+      safeTop: 0,
+      safeBottom: 0,
+      fullscreen: false,
+      pip: false,
+    });
+    expect(wide.mode).toBe('wide');
+    expect(wide.railWidth).toBe(WATCH_RAIL_WIDE_WIDTH);
+    expect(wide.readingWidth).toBe(416);
+
+    const fs = computeWatchLayout({
+      width: 1280,
+      viewportHeight: 800,
+      safeTop: 24,
+      safeBottom: 20,
+      fullscreen: true,
+      pip: false,
+    });
+    expect(fs.mode).toBe('fullscreen');
+    expect(fs.readingMounted).toBe(false);
+    expect(fs.stageWidth).toBe(1280);
+    expect(fs.stageHeight).toBe(800);
+    expect(fs.stageRadius).toBe(0);
+
+    const pip = computeWatchLayout({
+      width: 390,
+      viewportHeight: 844,
+      safeTop: 44,
+      safeBottom: 34,
+      fullscreen: false,
+      pip: true,
+    });
+    expect(pip.mode).toBe('fullscreen');
+    expect(pip.readingMounted).toBe(false);
+  });
+});
+
+describe('WatchStore domain logic and reset isolation', () => {
+  test('emits typed watchAction intents, enforces coin cap, resets per-video and on account switch', () => {
+    const intents: UiIntent[] = [];
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const store = createWatchStore({ emitIntent: (i) => intents.push(i), overlay });
+    store.sync(sampleWatch());
+
+    store.toggleLike();
+    store.coin(2, true);
+    store.triple();
+    store.openFavoritesPicker();
+    store.toggleWatchLater();
+    store.followAuthor(true);
+    store.resumePlay(1, 65_000);
+    store.seekChapter(42_000);
+    store.selectPart('1002');
+    store.selectEpisode('ep1');
+    store.selectSeason('901');
+    store.selectSection(1);
+    store.queueMove(sampleWatch().episodes.queueItems[0]!, 1);
+    store.openRelated(0);
+    store.searchTag('原声');
+
+    expect(intents).toContainEqual({ kind: 'watchAction', op: 'interact', action: 'like' });
+    expect(intents).toContainEqual({
+      kind: 'watchAction',
+      op: 'interact',
+      action: 'coin',
+      multiply: 2,
+      selectLike: true,
+    });
+    expect(intents).toContainEqual({
+      kind: 'watchAction',
+      op: 'interact',
+      action: 'triple',
+      multiply: 2,
+      selectLike: true,
+    });
+    expect(intents).toContainEqual({ kind: 'watchAction', op: 'openFavoritesPicker' });
+    expect(intents).toContainEqual({ kind: 'watchAction', op: 'toggleWatchLater' });
+    expect(intents).toContainEqual({ kind: 'watchAction', op: 'followAuthor', follow: true });
+    expect(intents).toContainEqual({
+      kind: 'watchAction',
+      op: 'resumePlay',
+      partIndex: 1,
+      positionMs: 65_000,
+    });
+    expect(intents).toContainEqual({ kind: 'watchAction', op: 'seekChapter', ms: 42_000 });
+    expect(intents).toContainEqual({
+      kind: 'watchAction',
+      op: 'queueMove',
+      index: 0,
+      to: 1,
+      videoId: 'BV1TEST00001',
+      partId: '1001',
+    });
+    expect(intents).toContainEqual({ kind: 'go', route: 'search', params: { query: '原声' } });
+
+    // Related feedMenu emits queryCardFacts + queueNext
+    store.openRelatedCardMenu(sampleWatch().related.items[0]!, [10, 10, 44, 44]);
+    expect(intents).toContainEqual({
+      kind: 'watchAction',
+      op: 'queryCardFacts',
+      videoId: 'BV1REL000001',
+    });
+    overlay.selectMenu(0);
+    expect(intents).toContainEqual({
+      kind: 'watchAction',
+      op: 'queueNext',
+      videoId: 'BV1REL000001',
+    });
+
+    // Reset clears all state cleanly for account switch
+    store.toggleInfoExpanded();
+    store.setInlineDownloadOpen(true);
+    expect(store.infoExpanded()).toBe(true);
+    store.reset();
+    expect(store.projection()).toBeNull();
+    expect(store.infoExpanded()).toBe(false);
+    expect(store.inlineDownloadOpen()).toBe(false);
+    expect(store.inlineDownloadQuality()).toBe(80);
+  });
+});
+
+describe('VideoDetail & Player mounted view integration', () => {
+  let harness: Harness | null = null;
+  let app: MountedLimApp | null = null;
+
+  afterEach(() => {
+    app?.unmount();
+    app = null;
+    harness?.cleanup();
+    harness = null;
+  });
+
+  test('mounts wide layout, reuses CommentListPanel, interacts with AI summary/resume/coin/tabs, unmounts reading in fullscreen, and disposes with zero leaks', () => {
+    harness = setupHarness(1280, 800);
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((i) => intents.push(i));
+
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const watch = createWatchStore({ emitIntent: (i) => intents.push(i), overlay });
+    const discussion = createDiscussionStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+    const playerControls = createPlayerControlsStore();
+    const initial = sampleWatch();
+    const addr = signal<WatchPageAddress>(makeAddress(initial, 1280, 800));
+    let mountedRef: ReturnType<typeof mountVideoDetailPage> | null = null;
+
+    app = mountLimApp(
+      (scope) => {
+        mountedRef = mountVideoDetailPage(scope, {
+          address: addr,
+          dark: () => false,
+          reduced: () => true,
+          interactions: harness!.interactions,
+          stores: { watch, discussion, playerControls, overlay },
+        });
+        return mountedRef.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // Comments tab is active by default and binds primaryScroll
+    expect(getPrimaryScrollId()).not.toBeNull();
+    expect(harness.hasLabel('点赞')).toBe(true);
+    expect(harness.hasLabel('投币')).toBe(true);
+
+    // Expand title -> AI summary -> click outline timestamp (42s -> 42000ms)
+    harness.clickLabel('展开视频详情');
+    expect(watch.infoExpanded()).toBe(true);
+    harness.clickLabel('展开 AI 视频总结');
+    harness.clickLabel('00:42');
+    expect(intents).toContainEqual({ kind: 'watchAction', op: 'seekChapter', ms: 42_000 });
+
+    // Coin popover opens confirm -> emits coin intent
+    harness.clickLabel('投币');
+    expect(overlay.activeKind()).toBe('menu');
+    overlay.selectMenu(0);
+    expect(overlay.activeKind()).toBe('confirm');
+    overlay.confirmActive();
+    expect(intents).toContainEqual({
+      kind: 'watchAction',
+      op: 'interact',
+      action: 'coin',
+      multiply: 1,
+      selectLike: false,
+    });
+
+    // Resume banner Continue click
+    harness.clickLabel('继续播放');
+    expect(intents).toContainEqual({
+      kind: 'watchAction',
+      op: 'resumePlay',
+      partIndex: 1,
+      positionMs: 65_000,
+    });
+
+    // Switch into nested comment thread via DiscussionStore reuse
+    const threadProj = sampleWatch({
+      discussion: sampleDiscussion({
+        thread: {
+          rootRpid: '9001',
+          root: sampleDiscussion().items[0]!,
+          items: [],
+          total: 1,
+          loading: false,
+          hasMore: false,
+          error: null,
+          highlightRpid: '',
+        },
+      }),
+    });
+    const threadAddr = makeAddress(threadProj, 1280, 800);
+    addr(threadAddr);
+    mountedRef!.sync(threadAddr);
+    flushAll();
+    harness.clickLabel('返回评论列表');
+    expect(intents).toContainEqual({ kind: 'discussionAction', op: 'closeThread' });
+
+    const mainAddr = makeAddress(initial, 1280, 800);
+    addr(mainAddr);
+    mountedRef!.sync(mainAddr);
+    flushAll();
+
+    // Switch tabs: queue (parts + queue reorder) -> related -> subtitles
+    watch.selectTab('queue');
+    flushAll();
+    expect(getPrimaryScrollId()).not.toBeNull();
+    harness.clickLabel('P2 Part Two');
+    expect(intents).toContainEqual({ kind: 'watchAction', op: 'selectPart', partId: '1002' });
+
+    watch.selectEpisodeListTab('queue');
+    flushAll();
+    harness.clickLabel('排序');
+    harness.clickLabel('下移队列项');
+    expect(intents).toContainEqual({
+      kind: 'watchAction',
+      op: 'queueMove',
+      index: 0,
+      to: 1,
+      videoId: 'BV1TEST00001',
+      partId: '1001',
+    });
+
+    watch.selectTab('related');
+    flushAll();
+    expect(getPrimaryScrollId()).not.toBeNull();
+
+    watch.selectTab('subtitles');
+    flushAll();
+    expect(getPrimaryScrollId()).not.toBeNull();
+
+    // Enter fullscreen: reading panel unmounts completely and primaryScroll clears
+    const fsProj = sampleWatch({ fullscreen: true });
+    const fsAddr = makeAddress(fsProj, 1280, 800);
+    addr(fsAddr);
+    mountedRef!.sync(fsAddr);
+    flushAll();
+    expect(harness.hasLabel('点赞')).toBe(false);
+    expect(getPrimaryScrollId()).toBeNull();
+
+    // Unmount checks: zero leaks across nodes, slots, pictures, reactives, effects, scrolls, media, layout observers
+    app.unmount();
+    app = null;
+    harness.assertZeroLeaks();
+  });
+
+  test('mountPlayerPage delegates cleanly and renders classroom/region/network error states', () => {
+    harness = setupHarness(390, 844);
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((i) => intents.push(i));
+
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const watch = createWatchStore({ emitIntent: (i) => intents.push(i), overlay });
+    const discussion = createDiscussionStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+    const playerControls = createPlayerControlsStore();
+    const errProj = sampleWatch({
+      route: 'player',
+      detail: null,
+      errorState: { kind: 'classroom', retryable: false },
+      loadFailure: { phase: 'initial', message: 'PLAYBACK_CHEESE_UNSUPPORTED', retryable: false },
+    });
+    const addr = signal<WatchPageAddress>(makeAddress(errProj, 390, 844));
+    let mountedRef: ReturnType<typeof mountPlayerPage> | null = null;
+
+    app = mountLimApp(
+      (scope) => {
+        mountedRef = mountPlayerPage(scope, {
+          address: addr,
+          dark: () => true,
+          reduced: () => true,
+          interactions: harness!.interactions,
+          stores: { watch, discussion, playerControls, overlay },
+        });
+        return mountedRef.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    harness.clickLabel('返回上一页');
+    expect(intents).toContainEqual({ kind: 'back' });
+
+    // Switch to retryable network error
+    const netProj = sampleWatch({
+      route: 'player',
+      detail: null,
+      errorState: { kind: 'network', retryable: true },
+      loadFailure: { phase: 'initial', message: 'timeout', retryable: true },
+    });
+    const netAddr = makeAddress(netProj, 390, 844);
+    addr(netAddr);
+    mountedRef!.sync(netAddr);
+    flushAll();
+
+    harness.clickLabel('重试');
+    expect(intents).toContainEqual({ kind: 'watchAction', op: 'retryDetail' });
+
+    // Narrow related failure renders RetryState and emits retryRelated
+    const relFailProj = sampleWatch({
+      activeTab: 'related',
+      related: { loading: false, failed: true, items: [] },
+    });
+    const relFailAddr = makeAddress(relFailProj, 390, 844);
+    addr(relFailAddr);
+    mountedRef!.sync(relFailAddr);
+    flushAll();
+    harness.clickLabel('重试');
+    expect(intents).toContainEqual({ kind: 'watchAction', op: 'retryRelated' });
+
+    app.unmount();
+    app = null;
+    harness.assertZeroLeaks();
+  });
+
+  test('w5fix_b09_wide_independent_scroll_and_narrow_collapsible_header', () => {
+    // 1. Wide layout (1280x800): stage must stay fixed outside the info ScrollView so scrolling
+    //    WatchInfoHeader never scrolls the video stage off-screen.
+    harness = setupHarness(1280, 800);
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((i) => intents.push(i));
+
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const watch = createWatchStore({ emitIntent: (i) => intents.push(i), overlay });
+    const discussion = createDiscussionStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+    const playerControls = createPlayerControlsStore();
+
+    const wideScrollNodes: NodeHandle[] = [];
+    const origScroll = g.__lim_scroll!;
+    g.__lim_scroll = {
+      ...origScroll,
+      create(slot, cfg) {
+        if (cfg?.node) wideScrollNodes.push(cfg.node);
+        return origScroll.create(slot, cfg);
+      },
+    };
+    let boundClipNode: NodeHandle | null = null;
+    const gAny = globalThis as unknown as { __lim_stage_surface?: unknown };
+    gAny.__lim_stage_surface = {
+      bindStage(nodes: { clipNode: NodeHandle }) {
+        boundClipNode = nodes.clipNode;
+        return { id: 1 };
+      },
+      updateStage() {},
+      unbindStage() {},
+      bindTimeline() {
+        return { id: 1 };
+      },
+      updateTimeline() {},
+      unbindTimeline() {},
+    };
+
+    try {
+      const addr = signal<WatchPageAddress>(makeAddress(sampleWatch(), 1280, 800));
+      app = mountLimApp(
+        (scope) =>
+          mountVideoDetailPage(scope, {
+            address: addr,
+            dark: () => false,
+            reduced: () => true,
+            interactions: harness!.interactions,
+            stores: { watch, discussion, playerControls, overlay },
+          }).node,
+        { viewport: 1, root: harness.root },
+      );
+      flushAll();
+      expect(boundClipNode).not.toBeNull();
+      // Walk ancestors of stage clipNode: it must NOT be a descendant of any ScrollView node!
+      const isDescendant = (parent: NodeHandle, target: NodeHandle): boolean => {
+        const children = harness!.mock.core.engine.children(parent);
+        for (const ch of children) {
+          if (ch === target || isDescendant(ch, target)) return true;
+        }
+        return false;
+      };
+      const stageInsideScroll = wideScrollNodes.some((sn) => isDescendant(sn, boundClipNode!));
+      expect(stageInsideScroll).toBe(false);
+    } finally {
+      gAny.__lim_stage_surface = undefined;
+      if (app !== null) {
+        app.unmount();
+        app = null;
+      }
+    }
+
+    // 2. Narrow layout (390x844): scrolling the active reading tab must collapse the header
+    //    above the sticky tab bar (header height shrinks toward 0).
+    harness.cleanup();
+    harness = setupHarness(390, 844);
+    const scrollOffsets = new Map<number, readonly [number, number]>();
+    const origScroll2 = g.__lim_scroll!;
+    g.__lim_scroll = {
+      ...origScroll2,
+      scrollTo(id, off) {
+        scrollOffsets.set(id, off);
+      },
+      offset: (id) => scrollOffsets.get(id) ?? [0, 0],
+    };
+    const narrowAddr = signal<WatchPageAddress>(makeAddress(sampleWatch(), 390, 844));
+    app = mountLimApp(
+      (scope) =>
+        mountVideoDetailPage(scope, {
+          address: narrowAddr,
+          dark: () => false,
+          reduced: () => true,
+          interactions: harness!.interactions,
+          stores: { watch, discussion, playerControls, overlay },
+        }).node,
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    const primaryId = getPrimaryScrollId();
+    expect(primaryId).not.toBeNull();
+    // Initially info header container (containing title / author) has positive collapse height.
+    // Simulate scrolling reading tab down by 240 dp via native scroll event dispatch.
+    const { dispatchScrollStateEvents } =
+      require('../../native/scroll') as typeof import('../../native/scroll');
+    const snapshotStyles = (): string =>
+      JSON.stringify(
+        Array.from(harness!.mock.setStyleCalls.keys()).map((n) => harness!.mock.getNodeStyle(n)),
+      );
+    const beforeStyles = snapshotStyles();
+    dispatchScrollStateEvents([
+      {
+        id: primaryId!,
+        offset: [0, 240],
+        targetOffset: [0, 240],
+        viewport: [390, 500],
+        content: [390, 1800],
+        maxOffset: [0, 1300],
+        reason: 'drag',
+        active: false,
+        settled: true,
+      },
+    ]);
+    flushAll();
+    const afterStyles = snapshotStyles();
+    // Collapse progress must shrink the header container height when reading tab scrolls.
+    expect(afterStyles).not.toBe(beforeStyles);
+
+    app.unmount();
+    app = null;
+    harness.assertZeroLeaks();
+  });
+
+  test('w5fix_b10_reading_tab_preserves_scroll_offset_per_video', () => {
+    harness = setupHarness(1280, 800);
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((i) => intents.push(i));
+
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const watch = createWatchStore({ emitIntent: (i) => intents.push(i), overlay });
+    const discussion = createDiscussionStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+    const playerControls = createPlayerControlsStore();
+
+    const createdInitialOffsets: Array<readonly [number, number]> = [];
+    const scrollToCalls: Array<readonly [number, number]> = [];
+    const origScroll = g.__lim_scroll!;
+    g.__lim_scroll = {
+      ...origScroll,
+      create(slot, cfg) {
+        createdInitialOffsets.push(cfg?.initialOffset ?? [0, 0]);
+        return origScroll.create(slot, cfg);
+      },
+      scrollTo(_id, off) {
+        scrollToCalls.push(off);
+      },
+    };
+
+    const manyRelated = Array.from({ length: 24 }, (_, idx) => ({
+      index: idx,
+      videoId: `BV1REL000${String(idx).padStart(3, '0')}`,
+      aid: 100 + idx,
+      title: `Related Clip ${idx}`,
+      authorName: 'Peer Channel',
+      authorMid: '30003',
+      coverAsset: 'm:6',
+      durationMs: 150_000,
+      viewCount: 9800,
+      pubdateMs: 1_700_000_000_000,
+      isFollowed: false,
+      inWatchLater: false,
+      isAuthorBlocked: false,
+    }));
+
+    const proj = sampleWatch({
+      activeTab: 'related',
+      related: { loading: false, failed: false, items: manyRelated },
+    });
+    const addr = signal<WatchPageAddress>(makeAddress(proj, 1280, 800));
+    let mountedRef: ReturnType<typeof mountVideoDetailPage> | null = null;
+
+    app = mountLimApp(
+      (scope) => {
+        mountedRef = mountVideoDetailPage(scope, {
+          address: addr,
+          dark: () => false,
+          reduced: () => true,
+          interactions: harness!.interactions,
+          stores: { watch, discussion, playerControls, overlay },
+        });
+        return mountedRef.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    const relScrollId = getPrimaryScrollId();
+    expect(relScrollId).not.toBeNull();
+    const { dispatchScrollStateEvents } =
+      require('../../native/scroll') as typeof import('../../native/scroll');
+    dispatchScrollStateEvents([
+      {
+        id: relScrollId!,
+        offset: [0, 320],
+        targetOffset: [0, 320],
+        viewport: [416, 700],
+        content: [416, 2400],
+        maxOffset: [0, 1700],
+        reason: 'wheel',
+        active: false,
+        settled: true,
+      },
+    ]);
+    flushAll();
+
+    // Switch away to queue and back to related: scroll offset 320 must be restored.
+    watch.selectTab('queue');
+    flushAll();
+    const beforeReturnCreateCount = createdInitialOffsets.length;
+    const beforeReturnScrollCount = scrollToCalls.length;
+    watch.selectTab('related');
+    flushAll();
+
+    const restoredByCreate = createdInitialOffsets
+      .slice(beforeReturnCreateCount)
+      .some((o) => Math.abs(o[1] - 320) < 1);
+    const restoredByScrollTo = scrollToCalls
+      .slice(beforeReturnScrollCount)
+      .some((o) => Math.abs(o[1] - 320) < 1);
+    expect(restoredByCreate || restoredByScrollTo).toBe(true);
+
+    app.unmount();
+    app = null;
+    harness.assertZeroLeaks();
+  });
+
+  test('w5fix_b11_leaving_video_silently_clears_comment_draft', () => {
+    harness = setupHarness(1280, 800);
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((i) => intents.push(i));
+
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const watch = createWatchStore({ emitIntent: (i) => intents.push(i), overlay });
+    const discussion = createDiscussionStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+    const playerControls = createPlayerControlsStore();
+
+    const projA = sampleWatch({
+      detail: { ...sampleWatch().detail!, videoId: 'BV1VIDEO_A' },
+      discussion: sampleDiscussion({ targetKey: 'video:BV1VIDEO_A' }),
+    });
+    const addr = signal<WatchPageAddress>(makeAddress(projA, 1280, 800));
+    let mountedRef: ReturnType<typeof mountVideoDetailPage> | null = null;
+
+    app = mountLimApp(
+      (scope) => {
+        mountedRef = mountVideoDetailPage(scope, {
+          address: addr,
+          dark: () => false,
+          reduced: () => true,
+          interactions: harness!.interactions,
+          stores: { watch, discussion, playerControls, overlay },
+        });
+        return mountedRef.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    discussion.setDraft('video:BV1VIDEO_A', 'unsent top draft');
+    discussion.setDraft('video:BV1VIDEO_A:r:9001', 'unsent reply draft');
+    expect(discussion.getDraft('video:BV1VIDEO_A')).toBe('unsent top draft');
+
+    // Switching to another video must silently clear the previous video's drafts.
+    const projB = sampleWatch({
+      detail: { ...sampleWatch().detail!, videoId: 'BV1VIDEO_B' },
+      discussion: sampleDiscussion({ targetKey: 'video:BV1VIDEO_B' }),
+    });
+    const addrB = makeAddress(projB, 1280, 800);
+    addr(addrB);
+    mountedRef!.sync(addrB);
+    flushAll();
+
+    expect(discussion.getDraft('video:BV1VIDEO_A')).toBe('');
+    expect(discussion.getDraft('video:BV1VIDEO_A:r:9001')).toBe('');
+
+    // Leaving VideoDetail (unmount) must also silently clear current video's draft.
+    discussion.setDraft('video:BV1VIDEO_B', 'leaving page draft');
+    app.unmount();
+    app = null;
+    expect(discussion.getDraft('video:BV1VIDEO_B')).toBe('');
+    harness.assertZeroLeaks();
+  });
+
+  test('w5fix_b12_fullscreen_split_drawer_shrinks_stage_width', () => {
+    harness = setupHarness(1280, 800);
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((i) => intents.push(i));
+
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const watch = createWatchStore({ emitIntent: (i) => intents.push(i), overlay });
+    const discussion = createDiscussionStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+    const playerControls = createPlayerControlsStore();
+
+    let lastStageWidth = 0;
+    const gAny = globalThis as unknown as { __lim_stage_surface?: unknown };
+    gAny.__lim_stage_surface = {
+      bindStage(_nodes: unknown, _slots: unknown, spec: { stageRect: number[] }) {
+        lastStageWidth = spec.stageRect[2] ?? 0;
+        return { id: 1 };
+      },
+      updateStage(_id: number, spec: { stageRect: number[] }) {
+        lastStageWidth = spec.stageRect[2] ?? 0;
+      },
+      unbindStage() {},
+      bindTimeline() {
+        return { id: 1 };
+      },
+      updateTimeline() {},
+      unbindTimeline() {},
+    };
+
+    try {
+      const splitFs = sampleWatch({
+        fullscreen: true,
+        stage: { ...sampleStage(), fullscreen: true, drawerOpen: true, drawerSplit: true },
+      });
+      const addr = signal<WatchPageAddress>(makeAddress(splitFs, 1280, 800));
+      app = mountLimApp(
+        (scope) =>
+          mountVideoDetailPage(scope, {
+            address: addr,
+            dark: () => false,
+            reduced: () => true,
+            interactions: harness!.interactions,
+            stores: { watch, discussion, playerControls, overlay },
+          }).node,
+        { viewport: 1, root: harness.root },
+      );
+      flushAll();
+      // Fullscreen split drawer occupies 360dp on the right; stage must shrink to 1280 - 360 = 920dp.
+      expect(lastStageWidth).toBe(920);
+    } finally {
+      gAny.__lim_stage_surface = undefined;
+      if (app !== null) {
+        app.unmount();
+        app = null;
+      }
+      harness.assertZeroLeaks();
+    }
+  });
+});

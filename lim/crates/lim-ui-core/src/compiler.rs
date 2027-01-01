@@ -1,7 +1,7 @@
 use skia_safe as sk;
 use slotmap::SecondaryMap;
 
-use crate::node::{ClipScope, DrawOp, NodeShape, OpStage, VisualSpec};
+use crate::node::{ClipScope, DrawOp, NodeShape, OpStage, VisualSpec, resolve_self_rrect};
 use crate::slots::{Prop, Reactive, Slot};
 use crate::spatial::{SpatialPlan, can_omit_static_clip};
 use crate::types::{ChainIndex, LayerIndex, NodeId};
@@ -537,6 +537,27 @@ fn decide_direct_clip_level(
                 chain_idx,
                 rect: sk::Rect::from_wh(self_size.width, self_size.height),
             },
+            NodeShape::SelfRRect { radii, inset } => {
+                match resolve_self_rrect(self_size, *radii, *inset) {
+                    Some(rr) => {
+                        if rr.is_rect() {
+                            ClipDecision::Rect {
+                                chain_idx,
+                                rect: *rr.rect(),
+                            }
+                        } else {
+                            ClipDecision::RRect {
+                                chain_idx,
+                                rrect: rr,
+                            }
+                        }
+                    }
+                    None => ClipDecision::Rect {
+                        chain_idx,
+                        rect: sk::Rect::new_empty(),
+                    },
+                }
+            }
             NodeShape::Rect(r) => ClipDecision::Rect { chain_idx, rect: *r },
             NodeShape::RRect(rr) => {
                 if rr.is_rect() {

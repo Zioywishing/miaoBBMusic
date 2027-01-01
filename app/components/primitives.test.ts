@@ -1,0 +1,1066 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { ClipScope, DrawOpKind, HitMode, NodeShapeKind, SlotKind } from '@lim/ui-core';
+import type {
+  Color4f,
+  LimCoreGlobal,
+  ReactiveImageFilterHandle,
+  ReactivePictureHandle,
+  SlotHandle,
+  SlotKindValue,
+  TaffyStyleFull,
+} from '@lim/ui-core';
+import {
+  batch,
+  createScope,
+  createSlot,
+  fixed,
+  flushAll,
+  flushDeferredDisposals,
+  mountLimApp,
+  signal,
+} from '@lim/signals-runtime';
+import { TextAlign } from '@lim/signals-widgets';
+import type { LimTextGlobal, ParagraphSpec, StandardInteractionBridge } from '@lim/signals-widgets';
+import { createStrictMockLimCore } from '../../lim/bindings/js/signals-runtime/tests/mockLimCore';
+import { DARK_PALETTE, LIGHT_PALETTE, color4f } from '../theme/tokens';
+import type { ThemePalette } from '../theme/tokens';
+import { createGlassEffects } from '../native/glass';
+import type { GlassBackdropSlots, GlassBackdropSpec, LimLiquidGlassGlobal } from '../native/glass';
+import { createAppInteractions } from '../native/interactions';
+import { observedLayoutCount } from '../native/layoutMeasure';
+import type {
+  LimMediaImageGlobal,
+  MediaImageBindOptions,
+  MediaImageRole,
+} from '../native/mediaImage';
+import {
+  createElasticController,
+  createSpringController,
+  createTactileScale,
+} from '../native/motion';
+import type { ElasticCreateParams, LimMotionGlobal, SpringCreateParams } from '../native/motion';
+import { createScrollController } from '../native/scroll';
+import type { LimScrollGlobal, ScrollControllerHandle, ScrollCreateConfig } from '../native/scroll';
+import { emitUiIntent, setTestUiIntentSink } from '../native/uiIntents';
+import type { LimUiIntentsGlobal, UiIntent } from '../native/uiIntents';
+import { Avatar } from './Avatar';
+import { Button } from './Button';
+import { Card } from './Card';
+import { Column, Flex, Row, Spacer } from './Flex';
+import { GlassSurface } from './GlassSurface';
+import type { GlassSurfaceMode } from './GlassSurface';
+import { Grid } from './Grid';
+import { Image } from './Image';
+import { ScrollView } from './ScrollView';
+import { Skeleton } from './Skeleton';
+import { Text } from './Text';
+import { VideoCard } from './VideoCard';
+
+interface TestGlobals {
+  __lim_core?: LimCoreGlobal | undefined;
+  __lim_scroll?: LimScrollGlobal | undefined;
+  __lim_motion?: LimMotionGlobal | undefined;
+  __lim_liquid_glass?: LimLiquidGlassGlobal | undefined;
+  __lim_media_image?: LimMediaImageGlobal | undefined;
+  __lim_ui_intents?: LimUiIntentsGlobal | undefined;
+  __lim_interactions?: StandardInteractionBridge | undefined;
+  __lim_text?: LimTextGlobal | undefined;
+}
+
+const g = globalThis as unknown as TestGlobals;
+
+function setupMockCore() {
+  const mock = createStrictMockLimCore();
+  g.__lim_core = mock.core;
+  const root = mock.core.engine.createViewport(0, { width: 800, height: 600 }, 2.0);
+  return { mock, root };
+}
+
+function assertZeroLeaks(mock: ReturnType<typeof createStrictMockLimCore>) {
+  expect(mock.core.engine.slotCount()).toBe(0);
+  expect(mock.liveEffectCount()).toBe(0);
+  expect(mock.liveReactiveCount()).toBe(0);
+  expect(mock.livePictureCount()).toBe(0);
+}
+
+afterEach(() => {
+  setTestUiIntentSink(null);
+  g.__lim_scroll = undefined;
+  g.__lim_motion = undefined;
+  g.__lim_liquid_glass = undefined;
+  g.__lim_media_image = undefined;
+  g.__lim_ui_intents = undefined;
+  g.__lim_interactions = undefined;
+  g.__lim_text = undefined;
+  g.__lim_core = undefined;
+});
+
+describe('native adapters', () => {
+  test('scroll adapter binds __lim_scroll, supports idempotent destroy, and falls back in-memory', () => {
+    const { mock } = setupMockCore();
+
+    // 1. Native __lim_scroll path
+    const events: string[] = [];
+    const liveIds = new Set<number>();
+    let nextId = 1;
+    let storedOffset: readonly [number, number] = [0, 0];
+
+    g.__lim_scroll = {
+      create(_slot, cfg) {
+        const id = nextId++;
+        liveIds.add(id);
+        storedOffset = cfg?.initialOffset ?? [0, 0];
+        events.push(`create:${id}:${cfg?.axes ?? 'vertical'}:${String(cfg?.autoBounds ?? false)}`);
+        return id;
+      },
+      setBounds(id, vp, content) {
+        events.push(`setBounds:${id}:${vp[0]}x${vp[1]}->${content[0]}x${content[1]}`);
+      },
+      scrollTo(id, offset) {
+        storedOffset = offset;
+        events.push(`scrollTo:${id}:${offset[0]},${offset[1]}`);
+      },
+      animateTo(id, target, stiffness, damping) {
+        storedOffset = target;
+        events.push(`animateTo:${id}:${target[0]},${target[1]}:${stiffness}:${damping}`);
+      },
+      cancel(id) {
+        events.push(`cancel:${id}`);
+      },
+      offset() {
+        return storedOffset;
+      },
+      destroy(id) {
+        if (!liveIds.delete(id)) throw new Error(`double destroy ${id}`);
+        events.push(`destroy:${id}`);
+      },
+    };
+
+    const s1 = createScope();
+    const slot1 = createSlot(s1, SlotKind.Vec2, [0, 0]);
+    const ctrl1 = createScrollController(s1, slot1.handle, {
+      axes: 'vertical',
+      autoBounds: true,
+      initialOffset: [0, 24],
+    });
+    expect(ctrl1.id).toBe(1);
+    ctrl1.setBounds([400, 600], [400, 1800]);
+    ctrl1.scrollTo([0, 120]);
+    expect(ctrl1.offset()).toEqual([0, 120]);
+    ctrl1.animateTo([0, 300], 320, 30);
+    ctrl1.cancel();
+    // Idempotent destroy + scope cleanup must only call native destroy once.
+    ctrl1.destroy();
+    ctrl1.destroy();
+    expect(ctrl1.id).toBeNull();
+    s1.dispose();
+    expect(liveIds.size).toBe(0);
+    expect(events.filter((e) => e.startsWith('destroy:'))).toHaveLength(1);
+
+    // 2. Fallback path when __lim_scroll is absent
+    g.__lim_scroll = undefined;
+    const s2 = createScope();
+    const slot2 = createSlot(s2, SlotKind.Vec2, [0, 0]);
+    const ctrl2 = createScrollController(s2, slot2.handle, { axes: 'vertical' });
+    expect(ctrl2.id).toBeNull();
+    ctrl2.setBounds([360, 500], [360, 1200]);
+    ctrl2.scrollTo([99, 900]);
+    expect(ctrl2.offset()).toEqual([0, 700]);
+    expect(slot2.get()).toEqual([0, 700]);
+    s2.dispose();
+
+    assertZeroLeaks(mock);
+  });
+
+  test('motion adapter drives springs, elastics, and createTactileScale with reducedMotion snap', () => {
+    const { mock } = setupMockCore();
+
+    const calls: string[] = [];
+    const liveSprings = new Set<number>();
+    const liveElastics = new Set<number>();
+    let nextId = 1;
+
+    g.__lim_motion = {
+      createSpring(_slot, params: SpringCreateParams) {
+        const id = nextId++;
+        liveSprings.add(id);
+        calls.push(`createSpring:${id}:${params.stiffness}`);
+        return id;
+      },
+      setSpringTarget(id, target) {
+        calls.push(`setSpringTarget:${id}:${target}`);
+      },
+      snapSpring(id, value) {
+        calls.push(`snapSpring:${id}:${value}`);
+      },
+      impulseSpring(id, dv) {
+        calls.push(`impulseSpring:${id}:${dv}`);
+      },
+      destroySpring(id) {
+        if (!liveSprings.delete(id)) throw new Error(`double destroy spring ${id}`);
+        calls.push(`destroySpring:${id}`);
+      },
+      createLiquidLens() {
+        return nextId++;
+      },
+      setLensTarget() {},
+      snapLens() {},
+      impulseLens() {},
+      destroyLiquidLens() {},
+      createHero() {
+        return nextId++;
+      },
+      setHeroState() {},
+      impulseHero() {},
+      destroyHero() {},
+      createElastic(_mat, _energy, params: ElasticCreateParams) {
+        const id = nextId++;
+        liveElastics.add(id);
+        calls.push(`createElastic:${id}:${params.pivotX ?? 0},${params.pivotY ?? 0}`);
+        return id;
+      },
+      setElasticTarget(id, sx, sy, tx, ty) {
+        calls.push(`setElasticTarget:${id}:${sx},${sy},${tx},${ty}`);
+      },
+      impulseElastic(id, dsx, dsy, dtx, dty) {
+        calls.push(`impulseElastic:${id}:${dsx},${dsy},${dtx},${dty}`);
+      },
+      snapElastic(id, sx, sy, tx, ty) {
+        calls.push(`snapElastic:${id}:${sx},${sy},${tx},${ty}`);
+      },
+      destroyElastic(id) {
+        if (!liveElastics.delete(id)) throw new Error(`double destroy elastic ${id}`);
+        calls.push(`destroyElastic:${id}`);
+      },
+      createClock() {
+        return nextId++;
+      },
+      setClockRunning() {},
+      destroyClock() {},
+      isActive() {
+        return false;
+      },
+      hasActiveAnimations() {
+        return false;
+      },
+    };
+
+    const s1 = createScope();
+    const scalarSlot = createSlot(s1, SlotKind.Scalar, 0);
+    const spring = createSpringController(s1, scalarSlot.handle, {
+      stiffness: 360,
+      damping: 32,
+    });
+    spring.setTarget(1);
+    spring.impulse(2);
+    spring.snap(0.5);
+
+    const w = signal(200);
+    const h = signal(100);
+    const pressed = signal(false);
+    const hovered = signal(false);
+    const reduced = signal(false);
+    const tactileSlot = createTactileScale(s1, {
+      width: w,
+      height: h,
+      pressed,
+      hovered,
+      reduced,
+    });
+    expect(tactileSlot.kind).toBe(SlotKind.Matrix);
+    expect(calls).toContain('createElastic:2:100,50');
+
+    hovered(true);
+    expect(calls).toContain('setElasticTarget:2:1.009,1.009,0,0');
+
+    pressed(true);
+    expect(calls).toContain('setElasticTarget:2:0.984,0.984,0,0');
+
+    // When reducedMotion is true, transitions snap immediately via snapElastic.
+    reduced(true);
+    expect(calls).toContain('snapElastic:2:0.984,0.984,0,0');
+    pressed(false);
+    expect(calls).toContain('snapElastic:2:1.009,1.009,0,0');
+
+    // Resize destroys previous elastic controller and recreates around new center pivot.
+    w(300);
+    expect(calls).toContain('destroyElastic:2');
+    expect(calls).toContain('createElastic:3:150,50');
+
+    s1.dispose();
+    expect(liveSprings.size).toBe(0);
+    expect(liveElastics.size).toBe(0);
+
+    // Fallback mode (no __lim_motion): writes skia Matrix directly to matrixSlot!
+    g.__lim_motion = undefined;
+    const s2 = createScope();
+    const matSlot = createSlot(s2, SlotKind.Matrix, mock.core.skia.Matrix.identity());
+    const energySlot = createSlot(s2, SlotKind.Scalar, 0);
+    const elastic = createElasticController(
+      s2,
+      matSlot.handle,
+      { pivotX: 100, pivotY: 50, stiffnessX: 500, dampingX: 35 },
+      energySlot.handle,
+    );
+    expect(elastic.id).toBeNull();
+    elastic.setTarget(0.5, 0.5, 0, 0);
+    expect(matSlot.get()).toEqual([0.5, 0, 50, 0, 0.5, 25, 0, 0, 1]);
+    expect(energySlot.get()).toBeGreaterThan(0);
+    s2.dispose();
+
+    assertZeroLeaks(mock);
+  });
+
+  test('uiIntents and interactions adapters wire globals cleanly and restore on cleanup', () => {
+    const { mock, root } = setupMockCore();
+
+    const captured: UiIntent[] = [];
+    const hostCaptured: UiIntent[] = [];
+    setTestUiIntentSink((intent) => captured.push(intent));
+    g.__lim_ui_intents = {
+      emit(intent) {
+        hostCaptured.push(intent);
+      },
+    };
+
+    emitUiIntent({ kind: 'go', route: 'settings', params: { section: 'appearance' } });
+    emitUiIntent({ kind: 'back' });
+    emitUiIntent({ kind: 'run', command: 'history.articleNotice' });
+
+    expect(captured).toHaveLength(3);
+    expect(hostCaptured).toEqual(captured);
+    setTestUiIntentSink(null);
+
+    const interactions = createAppInteractions();
+    const uninstall = interactions.installGlobal();
+    expect(g.__lim_interactions).toBe(interactions.bridge);
+
+    const node = mock.core.engine.createNode(0, {}, {});
+    mock.core.engine.appendChild(root, node);
+    let clicked = 0;
+    const unreg = interactions.registry.registerScoped(node, {
+      onClick: () => {
+        clicked++;
+      },
+    });
+    expect(interactions.bridge.dispatchNodeClick(node)).toBe(true);
+    expect(clicked).toBe(1);
+
+    unreg();
+    uninstall();
+    expect(g.__lim_interactions).toBeUndefined();
+    mock.core.engine.removeNode(node);
+
+    assertZeroLeaks(mock);
+  });
+});
+
+describe('layout and surface UI primitives', () => {
+  test('Flex, Row, Column, Spacer, Grid, and Skeleton map Taffy styles and update reactively', () => {
+    const { mock, root } = setupMockCore();
+    const t = mock.core.taffy;
+
+    const gapSig = signal(8);
+    const colsSig = signal(2);
+    const skelColor = signal<Color4f>(color4f('#e9e9e2'));
+
+    const app = mountLimApp(
+      (s) =>
+        Column(
+          s,
+          {
+            gap: gapSig,
+            padding: { top: 12, right: 16, bottom: 12, left: 16 },
+            align: 'stretch',
+            justify: 'between',
+            width: '100%',
+            height: 600,
+          },
+          Row(
+            s,
+            { gap: 10, align: 'center', wrap: true },
+            Flex(s, { direction: 'row-reverse', grow: 1, shrink: 0, minWidth: 100, maxWidth: 400 }),
+            Spacer(),
+            Spacer({ width: 12 }),
+          ),
+          Grid(
+            s,
+            { columns: colsSig, rows: 2, columnGap: 16, rowGap: 12, padding: 8, width: '100%' },
+            Skeleton(s, {
+              width: fixed(160),
+              height: fixed(90),
+              radius: fixed(12),
+              color: skelColor,
+            }),
+            Skeleton(s, {
+              width: fixed('100%'),
+              height: fixed(16),
+              color: skelColor,
+            }),
+          ),
+        ),
+      { viewport: 0, root },
+    );
+
+    const colNode = mock.core.engine.children(root)[0]!;
+    const colStyle = mock.getNodeStyle(colNode) as TaffyStyleFull;
+    expect(colStyle.display).toBe(t.Display.Flex);
+    expect(colStyle.flexDirection).toBe(t.FlexDirection.Column);
+    expect(colStyle.alignItems).toBe(t.AlignItems.Stretch);
+    expect(colStyle.justifyContent).toBe(t.JustifyContent.SpaceBetween);
+    expect(colStyle.gap.height).toEqual(t.LengthPercentage.length(8));
+    expect(colStyle.padding.left).toEqual(t.LengthPercentage.length(16));
+
+    const [rowNode, gridNode] = mock.core.engine.children(colNode);
+    const rowStyle = mock.getNodeStyle(rowNode!) as TaffyStyleFull;
+    expect(rowStyle.flexDirection).toBe(t.FlexDirection.Row);
+    expect(rowStyle.flexWrap).toBe(t.FlexWrap.Wrap);
+
+    const gridStyle = mock.getNodeStyle(gridNode!) as TaffyStyleFull;
+    expect(gridStyle.display).toBe(t.Display.Grid);
+    expect(gridStyle.gridTemplateColumns).toHaveLength(2);
+    expect(gridStyle.gridTemplateRows).toHaveLength(2);
+    expect(gridStyle.gap.width).toEqual(t.LengthPercentage.length(16));
+    expect(gridStyle.gap.height).toEqual(t.LengthPercentage.length(12));
+
+    const [fixedSkel, fullSkel] = mock.core.engine.children(gridNode!);
+    expect(mock.getNodeVisual(fixedSkel!)?.hit).toBe(HitMode.IgnoreSubtree);
+    expect(mock.getNodeVisual(fixedSkel!)?.shape?.kind).toBe(NodeShapeKind.RRect);
+    expect(mock.getNodeVisual(fullSkel!)?.shape?.kind).toBe(NodeShapeKind.SelfBox);
+
+    // Reactive updates
+    gapSig(20);
+    colsSig(4);
+    skelColor(color4f('#1f2128'));
+    flushAll();
+
+    expect((mock.getNodeStyle(colNode) as TaffyStyleFull).gap.height).toEqual(
+      t.LengthPercentage.length(20),
+    );
+    expect((mock.getNodeStyle(gridNode!) as TaffyStyleFull).gridTemplateColumns).toHaveLength(4);
+
+    app.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
+  });
+
+  test('Text wraps LimText with 1.45 lineHeight ratio and zero leaks with/without __lim_text', () => {
+    const { mock, root } = setupMockCore();
+
+    const boundSpecs: ParagraphSpec[] = [];
+    const updatedSpecs: ParagraphSpec[] = [];
+    const destroyedIds: number[] = [];
+    let nextParagraphId = 1;
+
+    g.__lim_text = {
+      bindParagraph(_node, spec) {
+        const id = nextParagraphId++;
+        boundSpecs.push(spec);
+        const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
+        return { id, picture, width: 100, height: 20 };
+      },
+      updateParagraph(_id, _node, spec) {
+        updatedSpecs.push(spec);
+        const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
+        return { picture, width: 120, height: 20 };
+      },
+      destroyParagraph(id) {
+        destroyedIds.push(id);
+      },
+    };
+
+    const label = signal('我的');
+    const alignSig = signal<'left' | 'center' | 'right'>('center');
+
+    const app = mountLimApp(
+      (s) =>
+        Text(s, {
+          text: label,
+          color: color4f('#14161a'),
+          align: alignSig,
+        }),
+      { viewport: 0, root },
+    );
+
+    expect(boundSpecs).toHaveLength(1);
+    expect(boundSpecs[0]!.fontSize).toBe(14);
+    expect(boundSpecs[0]!.weight).toBe(400);
+    expect(boundSpecs[0]!.lineHeight).toBeCloseTo(1.45, 4);
+    expect(boundSpecs[0]!.align).toBe(TextAlign.Center);
+
+    batch(() => {
+      label('离线缓存');
+      alignSig('right');
+    });
+    expect(updatedSpecs).toHaveLength(1);
+    expect(updatedSpecs[0]!.text).toBe('离线缓存');
+    expect(updatedSpecs[0]!.align).toBe(TextAlign.Right);
+
+    app.unmount();
+    flushDeferredDisposals();
+    expect(destroyedIds).toEqual([1]);
+    assertZeroLeaks(mock);
+
+    // Fallback mode without __lim_text
+    g.__lim_text = undefined;
+    const appFallback = mountLimApp(
+      (s) => Text(s, { text: 'Fallback', color: color4f('#eeeeee'), fontSize: 16 }),
+      { viewport: 0, root },
+    );
+    appFallback.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
+  });
+
+  test('Image binds __lim_media_image, updates reactively, and releases picture before slots', () => {
+    const { mock, root } = setupMockCore();
+
+    const bound: Array<{
+      id: number;
+      key: string;
+      role: MediaImageRole;
+      opts?: MediaImageBindOptions | undefined;
+    }> = [];
+    const updated: Array<{
+      id: number;
+      key: string;
+      role: MediaImageRole;
+      opts?: MediaImageBindOptions | undefined;
+    }> = [];
+    const unbound: number[] = [];
+    let nextId = 1;
+
+    g.__lim_media_image = {
+      bind(_node, assetKey, role, _imageSlot, _alphaSlot, opts) {
+        const id = nextId++;
+        bound.push({ id, key: assetKey, role, opts });
+        const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
+        return { id, picture };
+      },
+      update(id, assetKey, role, opts) {
+        updated.push({ id, key: assetKey, role, opts });
+        return true;
+      },
+      unbind(id) {
+        unbound.push(id);
+        return true;
+      },
+    };
+
+    const keySig = signal('cover:bv1');
+    const fitSig = signal<'cover' | 'contain'>('cover');
+    const radiusSig = signal(16);
+
+    const app = mountLimApp(
+      (s) =>
+        Image(s, {
+          assetKey: keySig,
+          role: fixed('cover'),
+          width: fixed(320),
+          height: fixed(180),
+          radius: radiusSig,
+          fit: fitSig,
+          backdrop: fixed(color4f('#e9e9e2')),
+        }),
+      { viewport: 0, root },
+    );
+
+    expect(bound).toHaveLength(1);
+    expect(bound[0]).toMatchObject({ id: 1, key: 'cover:bv1', role: 'cover' });
+    expect(mock.core.engine.slotCount()).toBe(2);
+
+    const imgNode = mock.core.engine.children(root)[0]!;
+    const vis = mock.getNodeVisual(imgNode)!;
+    expect(vis.shape?.kind).toBe(NodeShapeKind.RRect);
+    expect(vis.clip).toBe(ClipScope.Content);
+    expect(vis.hit).toBe(HitMode.IgnoreSubtree);
+    expect(vis.underlay).toHaveLength(1);
+    expect(vis.content).toHaveLength(1);
+    expect(vis.content![0]!.op).toBe(DrawOpKind.Picture);
+
+    batch(() => {
+      keySig('cover:bv2');
+      fitSig('contain');
+      radiusSig(0);
+    });
+
+    expect(updated).toHaveLength(1);
+    expect(updated[0]).toMatchObject({ id: 1, key: 'cover:bv2', role: 'cover' });
+    expect(updated[0]!.opts?.fit).toBe('contain');
+    expect(mock.getNodeVisual(imgNode)?.shape?.kind).toBe(NodeShapeKind.SelfBox);
+
+    app.unmount();
+    flushDeferredDisposals();
+    expect(unbound).toEqual([1]);
+    assertZeroLeaks(mock);
+
+    // Safe backdrop-only render when __lim_media_image is absent
+    g.__lim_media_image = undefined;
+    const appNoMedia = mountLimApp(
+      (s) =>
+        Image(s, {
+          assetKey: fixed('cover:missing'),
+          width: fixed(120),
+          height: fixed(80),
+          radius: fixed(12),
+          backdrop: fixed(color4f('#e9e9e2')),
+        }),
+      { viewport: 0, root },
+    );
+    const fallbackNode = mock.core.engine.children(root)[0]!;
+    expect(mock.getNodeVisual(fallbackNode)?.underlay).toHaveLength(1);
+    expect(mock.getNodeVisual(fallbackNode)?.content).toBeUndefined();
+    appNoMedia.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
+  });
+
+  test('Avatar renders profile and initial/creator variants with zero leaked resources', () => {
+    const { mock, root } = setupMockCore();
+
+    const boundAssets: string[] = [];
+    const unboundIds: number[] = [];
+    let nextId = 1;
+    g.__lim_media_image = {
+      bind(_node, key) {
+        const id = nextId++;
+        boundAssets.push(key);
+        const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
+        return { id, picture };
+      },
+      update() {
+        return true;
+      },
+      unbind(id) {
+        unboundIds.push(id);
+        return true;
+      },
+    };
+
+    const paletteSig = signal<ThemePalette>(LIGHT_PALETTE);
+    const variantSig = signal<'profile' | 'initial' | 'creator'>('profile');
+    const assetSig = signal<string | undefined>('avatar:user1');
+    const nameSig = signal<string | undefined>('Miao');
+
+    const app = mountLimApp(
+      (s) =>
+        Avatar(s, {
+          size: fixed(64),
+          assetKey: assetSig,
+          variant: variantSig,
+          name: nameSig,
+          palette: paletteSig,
+        }),
+      { viewport: 0, root },
+    );
+
+    const avatarNode = mock.core.engine.children(root)[0]!;
+    // Profile variant: surface bg, NO outer border overlay.
+    expect(mock.getNodeVisual(avatarNode)?.overlay).toBeUndefined();
+    expect(boundAssets).toEqual(['avatar:user1']);
+
+    // Switch to initial variant + dark palette -> gains 1dp outer stroke in palette.line.
+    variantSig('initial');
+    paletteSig(DARK_PALETTE);
+    flushAll();
+    expect(mock.getNodeVisual(avatarNode)?.overlay).toHaveLength(1);
+
+    // Clearing assetKey unmounts the Image overlay and frees its binding & slots.
+    assetSig('');
+    flushAll();
+    expect(unboundIds).toEqual([1]);
+    expect(mock.core.engine.slotCount()).toBe(0);
+
+    // Creator with empty name switches fallback to login icon.
+    variantSig('creator');
+    nameSig('');
+    flushAll();
+
+    app.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
+  });
+
+  test('ScrollView configures vertical/horizontal flexShrink:0 content and destroys scroll controller cleanly', () => {
+    const { mock, root } = setupMockCore();
+    const t = mock.core.taffy;
+
+    const createdConfigs: ScrollCreateConfig[] = [];
+    const destroyedIds: number[] = [];
+    let nextId = 1;
+
+    g.__lim_scroll = {
+      create(_slot, cfg) {
+        const id = nextId++;
+        if (cfg) createdConfigs.push(cfg);
+        return id;
+      },
+      setBounds() {},
+      scrollTo() {},
+      animateTo() {},
+      cancel() {},
+      offset() {
+        return [0, 0];
+      },
+      destroy(id) {
+        destroyedIds.push(id);
+      },
+    };
+
+    const capturedCtrls: ScrollControllerHandle[] = [];
+
+    const app = mountLimApp(
+      (s) =>
+        Column(
+          s,
+          { width: 400, height: 600 },
+          ScrollView(
+            s,
+            {
+              axes: 'vertical',
+              width: fixed('100%'),
+              height: fixed(500),
+              initialOffset: [0, 40],
+              onScrollController: (c) => capturedCtrls.push(c),
+            },
+            Skeleton(s, {
+              width: fixed('100%'),
+              height: fixed(1200),
+              color: fixed(color4f('#e9e9e2')),
+            }),
+          ),
+          ScrollView(
+            s,
+            {
+              axes: 'horizontal',
+              width: fixed('100%'),
+              height: fixed(80),
+              onScrollController: (c) => capturedCtrls.push(c),
+            },
+            Skeleton(s, { width: fixed(600), height: fixed(60), color: fixed(color4f('#e9e9e2')) }),
+          ),
+        ),
+      { viewport: 0, root },
+    );
+
+    const wrapper = mock.core.engine.children(root)[0]!;
+    const [vScroll, hScroll] = mock.core.engine.children(wrapper);
+    expect(createdConfigs).toHaveLength(2);
+    expect(createdConfigs[0]).toMatchObject({ axes: 'vertical', autoBounds: true, node: vScroll });
+    expect(createdConfigs[1]).toMatchObject({
+      axes: 'horizontal',
+      autoBounds: true,
+      node: hScroll,
+    });
+    expect(capturedCtrls).toHaveLength(2);
+
+    // Outer scroll nodes own scroll slot + ClipScope.Children + HitMode.Auto.
+    expect(mock.getNodeVisual(vScroll!)?.clip).toBe(ClipScope.Children);
+    expect(mock.getNodeVisual(vScroll!)?.hit).toBe(HitMode.Auto);
+    expect(mock.getNodeVisual(vScroll!)?.scroll).toBeDefined();
+
+    // Inner content nodes MUST have flexShrink: 0 so Taffy never compresses overflowing content.
+    const vContent = mock.core.engine.children(vScroll!)[0]!;
+    const vContentStyle = mock.getNodeStyle(vContent) as TaffyStyleFull;
+    expect(vContentStyle.flexDirection).toBe(t.FlexDirection.Column);
+    expect(vContentStyle.flexShrink).toBe(0);
+    expect(vContentStyle.size.width).toEqual(t.Dimension.percent(1));
+    expect(vContentStyle.size.height).toEqual(t.Dimension.auto());
+
+    const hContent = mock.core.engine.children(hScroll!)[0]!;
+    const hContentStyle = mock.getNodeStyle(hContent) as TaffyStyleFull;
+    expect(hContentStyle.flexDirection).toBe(t.FlexDirection.Row);
+    expect(hContentStyle.flexShrink).toBe(0);
+    expect(hContentStyle.alignItems).toBe(t.AlignItems.FlexStart);
+    expect(hContentStyle.size.width).toEqual(t.Dimension.auto());
+    expect(hContentStyle.minSize.width).toEqual(t.Dimension.percent(1));
+
+    app.unmount();
+    flushDeferredDisposals();
+    expect(destroyedIds).toEqual([2, 1]);
+    assertZeroLeaks(mock);
+  });
+
+  test('GlassSurface supports liquid, performance, blur, tint modes and enforces destroyReactive -> destroyEffects -> destroySlot order', () => {
+    const { mock, root } = setupMockCore();
+
+    const disposalOrder: string[] = [];
+    let liveEffects = 0;
+    let nextEffId = 1;
+    const boundModes: string[] = [];
+
+    mock.setOnDestroyReactiveHook(() => {
+      disposalOrder.push('destroyReactive');
+    });
+
+    const originalDestroySlot = mock.core.engine.destroySlot.bind(mock.core.engine);
+    mock.core.engine.destroySlot = <K extends SlotKindValue>(slot: SlotHandle<K>) => {
+      disposalOrder.push('destroySlot');
+      originalDestroySlot(slot);
+    };
+
+    const bindTrackedFilter = (
+      kind: 'device' | 'logical',
+      spec: GlassBackdropSpec,
+      slots: GlassBackdropSlots,
+    ): ReactiveImageFilterHandle => {
+      boundModes.push(`${kind}:${spec.tier}:${spec.material}:${spec.dpr ?? 1}`);
+      // Reference a slot inside a mock matrixTransform blur filter so strict mock enforces
+      // `destroyReactive` strictly BEFORE `destroySlot`!
+      const eff = mock.core.skia.compileRuntimeShader('half4 main(float2 p) { return half4(1); }');
+      const filter = mock.core.skia.bindBackdropFilter({
+        kind: 'runtimeShader',
+        effect: eff,
+        sampleRadius: 4,
+        childShaderName: 'u_bg',
+        uniforms: {
+          u_viewport: slots.viewportMeta,
+          u_track: slots.trackGeom,
+          u_optics_a: slots.opticsA,
+          u_optics_b: slots.opticsB,
+          u_lift: slots.lensLift,
+        },
+      });
+      // Track effect cleanup when filter is destroyed.
+      const prevDestroy = mock.core.skia.destroyReactive.bind(mock.core.skia);
+      const handleMap = g as unknown as { __effByFilter?: Map<object, typeof eff> };
+      handleMap.__effByFilter ??= new Map();
+      handleMap.__effByFilter.set(filter, eff);
+      if (!(mock.core.skia as unknown as { __wrapped?: boolean }).__wrapped) {
+        (mock.core.skia as unknown as { __wrapped?: boolean }).__wrapped = true;
+        mock.core.skia.destroyReactive = (h) => {
+          prevDestroy(h);
+          const paired = handleMap.__effByFilter?.get(h);
+          if (paired) {
+            handleMap.__effByFilter?.delete(h);
+            mock.core.skia.destroyRuntimeEffect(paired);
+          }
+        };
+      }
+      return filter;
+    };
+
+    g.__lim_liquid_glass = {
+      GLASS_SHADOW_PAD: 24,
+      compileEffects() {
+        liveEffects++;
+        return nextEffId++;
+      },
+      destroyEffects() {
+        liveEffects--;
+        disposalOrder.push('destroyEffects');
+      },
+      bindBackdrop(_id, spec, slots) {
+        return bindTrackedFilter('logical', spec, slots);
+      },
+      bindDeviceBackdrop(_id, spec, slots) {
+        return bindTrackedFilter('device', spec, slots);
+      },
+      bindShadow() {
+        throw new Error('not used');
+      },
+    };
+
+    const modeSig = signal<GlassSurfaceMode>('liquid');
+    const lightSig = signal(false);
+    const dprSig = signal(2.0);
+
+    const app = mountLimApp(
+      (s) =>
+        GlassSurface(
+          s,
+          {
+            mode: modeSig,
+            material: fixed('clear'),
+            width: fixed(240),
+            height: fixed(60),
+            radius: fixed(30),
+            light: lightSig,
+            dpr: dprSig,
+          },
+          Text(s, { text: 'Nav', color: color4f('#ffffff') }),
+        ),
+      { viewport: 0, root },
+    );
+
+    const surfaceNode = mock.core.engine.children(root)[0]!;
+    const plateNode = mock.core.engine.children(surfaceNode)[0]!;
+
+    // Liquid quality mode uses bindDeviceBackdrop + physical pixel transform (1 / dpr).
+    expect(boundModes).toEqual(['device:ultra:clear:2']);
+    expect(mock.getNodeVisual(plateNode)?.transform).toEqual([0.5, 0, 0, 0, 0.5, 0, 0, 0, 1]);
+    expect(mock.getNodeVisual(plateNode)?.underlay?.[0]?.op).toBe(DrawOpKind.Backdrop);
+    expect(liveEffects).toBe(1);
+    expect(mock.core.engine.slotCount()).toBe(10);
+
+    // Switch to performance mode -> bindBackdrop with tier 'balanced', logical 1x transform.
+    modeSig('performance');
+    flushAll();
+    expect(boundModes).toContain('logical:balanced:clear:2');
+    expect(mock.getNodeVisual(plateNode)?.transform).toBeUndefined();
+
+    // Switch to blur mode -> uses createBackdropFilter Gaussian blur + ~32% dark tint.
+    modeSig('blur');
+    flushAll();
+    expect(mock.getNodeVisual(plateNode)?.underlay?.[0]?.op).toBe(DrawOpKind.Backdrop);
+
+    // Switch to tint mode -> no backdrop filter, ~67% dark tint.
+    modeSig('tint');
+    flushAll();
+    expect(mock.getNodeVisual(plateNode)?.underlay).toBeUndefined();
+
+    // Switch back to liquid before unmount to assert full ordered disposal!
+    modeSig('liquid');
+    flushAll();
+    disposalOrder.length = 0;
+
+    app.unmount();
+    flushDeferredDisposals();
+
+    expect(liveEffects).toBe(0);
+    assertZeroLeaks(mock);
+
+    const firstReactive = disposalOrder.indexOf('destroyReactive');
+    const firstEffects = disposalOrder.indexOf('destroyEffects');
+    const firstSlot = disposalOrder.indexOf('destroySlot');
+    expect(firstReactive).toBeGreaterThanOrEqual(0);
+    expect(firstEffects).toBeGreaterThan(firstReactive);
+    expect(firstSlot).toBeGreaterThan(firstEffects);
+
+    // Also test createGlassEffects graceful null fallback when __lim_liquid_glass is missing.
+    g.__lim_liquid_glass = undefined;
+    const emptyScope = createScope();
+    const emptyFx = createGlassEffects(emptyScope);
+    expect(emptyFx.id).toBeNull();
+    emptyFx.dispose();
+    emptyScope.dispose();
+  });
+
+  test('Button, Card, and VideoCard badges use native SelfRRect with zero observeNodeLayout observers', () => {
+    const { mock, root } = setupMockCore();
+    const interactions = createAppInteractions();
+    const paletteSig = signal<ThemePalette>(LIGHT_PALETTE);
+    const reducedSig = signal(false);
+    const cardRadius = signal(20);
+    const contextAnchors: Array<{ x: number; y: number; width: number; height: number }> = [];
+
+    const app = mountLimApp(
+      (s) =>
+        Column(
+          s,
+          { gap: 12 },
+          Button(s, {
+            variant: 'primary',
+            label: '立即登录',
+            palette: paletteSig,
+            interactions: interactions.registry,
+            reduced: reducedSig,
+            onClick: () => {},
+          }),
+          Button(s, {
+            variant: 'secondary',
+            label: '设置',
+            radius: 12,
+            palette: paletteSig,
+            interactions: interactions.registry,
+            reduced: reducedSig,
+            onClick: () => {},
+          }),
+          Button(s, {
+            variant: 'ghost',
+            label: '更多',
+            palette: paletteSig,
+            interactions: interactions.registry,
+            reduced: reducedSig,
+            onClick: () => {},
+          }),
+          Card(s, {
+            palette: paletteSig,
+            radius: cardRadius,
+            outlined: true,
+          }),
+          VideoCard(s, {
+            width: () => 240,
+            coverAsset: () => 'cover:1',
+            title: () => '测试视频',
+            author: () => '测试UP主',
+            playCount: () => 12345,
+            duration: () => 185,
+            badgeText: () => '合集',
+            palette: paletteSig,
+            interactions: interactions.registry,
+            reduced: reducedSig,
+            onClick: () => {},
+            onContextMenu: (anchor) => contextAnchors.push(anchor),
+          }),
+        ),
+      { viewport: 0, root },
+    );
+
+    expect(observedLayoutCount()).toBe(0);
+
+    const col = mock.core.engine.children(root)[0]!;
+    const [primaryBtn, secondaryBtn, ghostBtn, cardNode, videoCardNode] =
+      mock.core.engine.children(col);
+
+    expect(mock.getNodeVisual(primaryBtn!)?.shape).toEqual({
+      kind: NodeShapeKind.SelfRRect,
+      radius: 9999,
+    });
+    expect(mock.getNodeVisual(secondaryBtn!)?.shape).toEqual({
+      kind: NodeShapeKind.SelfRRect,
+      radius: 12,
+    });
+    expect(mock.getNodeVisual(ghostBtn!)?.shape).toEqual({
+      kind: NodeShapeKind.SelfBox,
+    });
+
+    const cardVis = mock.getNodeVisual(cardNode!)!;
+    expect(cardVis.shape).toEqual({ kind: NodeShapeKind.SelfRRect, radius: 20 });
+    expect(cardVis.underlay?.[1]).toMatchObject({
+      op: 'shape',
+      geometry: { kind: NodeShapeKind.SelfRRect, radius: 20, inset: 0.5 },
+    });
+
+    // Card radius = 0 uses SelfBox body + SelfRRect(radius: 0, inset: 0.5) stroke
+    cardRadius(0);
+    flushAll();
+    const zeroCardVis = mock.getNodeVisual(cardNode!)!;
+    expect(zeroCardVis.shape).toEqual({ kind: NodeShapeKind.SelfBox });
+    expect(zeroCardVis.underlay?.[1]).toMatchObject({
+      op: 'shape',
+      geometry: { kind: NodeShapeKind.SelfRRect, radius: 0, inset: 0.5 },
+    });
+
+    // VideoCard cover badges all use SelfRRect(6) with zero observeNodeLayout
+    const coverContainer = mock.core.engine.children(videoCardNode!)[0]!;
+    const coverChildren = mock.core.engine.children(coverContainer);
+    const badgeNodes = coverChildren.filter((n) => {
+      const s = mock.getNodeVisual(n)?.shape;
+      return s?.kind === NodeShapeKind.SelfRRect && 'radius' in s && s.radius === 6;
+    });
+    expect(badgeNodes).toHaveLength(3);
+
+    // VideoCard context menu resolves anchor via shared measureAnchorRect
+    expect(
+      interactions.bridge.dispatchNodeClick(videoCardNode!, {
+        pointerId: 1,
+        device: 'mouse',
+        phase: 'up',
+        viewportPos: [120, 80],
+        downPos: [120, 80],
+        localPos: [10, 10],
+        timestampSecs: 1,
+        shift: false,
+        secondary: true,
+      }),
+    ).toBe(true);
+    expect(contextAnchors).toHaveLength(1);
+    expect(contextAnchors[0]).toEqual({ x: 0, y: 0, width: 100, height: 100 });
+
+    app.unmount();
+    flushDeferredDisposals();
+    expect(observedLayoutCount()).toBe(0);
+    assertZeroLeaks(mock);
+  });
+});

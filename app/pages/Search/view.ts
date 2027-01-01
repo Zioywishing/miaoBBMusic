@@ -1,0 +1,837 @@
+/**
+ * Pure TS Signals Search page shell (`SearchView` + `mountSearchPage`) for MiaoBili 0.4.1.
+ *
+ * Orchestrates the centered liquid-glass search bar, idle discovery stream, animated filter
+ * disclosure header (`createDisclosureMotion`), and virtualized 5-tab results (`VirtualGrid`
+ * for videos + `VirtualList` for UP/PGC/Live). Receives the singleton `SearchStore` strictly
+ * via `ctx.stores.search` (zero local store instantiation).
+ */
+
+import {
+  For,
+  Show,
+  computed,
+  createSlot,
+  fixed,
+  shallowArrayEqual,
+  untrack,
+  watch,
+  type Accessor,
+  type LimChild,
+  type LimSlotRef,
+  type Scope,
+} from '@lim/signals-runtime';
+import { HitMode, SlotKind, skia, taffy, type VisualSpec } from '@lim/ui-core';
+import type { InteractionRegistry } from '@lim/signals-widgets';
+import {
+  Column,
+  EmptyState,
+  Grid,
+  RetryState,
+  ScrollView,
+  VideoCard,
+  VirtualGrid,
+  VirtualList,
+  createDisclosureMotion,
+  createTabContentFade,
+  type GlassSurfaceMode,
+  type TextInputInstance,
+  type VirtualGridController,
+  type VirtualListController,
+} from '../../components';
+import {
+  normalizeLoadFailure,
+  type LoadFailure,
+  type LoadFailurePhase,
+} from '../../contracts/loadFailure';
+import type { PageFrame } from '../../contracts/page';
+import type { SearchProjection } from '../../contracts/search';
+import type { PageInput } from '../../contracts/sections';
+import { createElasticController, createSpringController } from '../../native/motion';
+import type { DomainStores } from '../../stores/domains';
+import {
+  DEFAULT_SEARCH_PROJECTION,
+  DEFAULT_SEARCH_TABS,
+  computeSearchIdlePadding,
+  normalizeSearchTab,
+  type SearchLiveItemView,
+  type SearchPgcItemView,
+  type SearchStore,
+  type SearchUserItemView,
+} from '../../stores/search';
+import { SPRING_PRESETS } from '../../theme/motion';
+import {
+  NARROW_BREAKPOINT,
+  color4f,
+  edgeMargin,
+  resolvePalette,
+  type ThemePalette,
+} from '../../theme/tokens';
+import { chunkIntoRows, readPageFrame, sanitizeNonNegative } from '../../utils/collections';
+import { formatDurationMs } from '../../utils/format';
+import {
+  IdleDiscoveryBody,
+  SEARCH_HISTORY_CLEAR,
+  SEARCH_HISTORY_HEADING,
+  SEARCH_HOT_HEADING,
+} from './discoveryView';
+import {
+  SEARCH_STATUS_ROW_HEIGHT,
+  SEARCH_TABS_HEIGHT,
+  SearchResultsHeader,
+  estimateFilterPanelHeight,
+} from './filterPanel';
+import {
+  SearchLiveCard,
+  SearchPgcCard,
+  SearchUserCard,
+  computeSearchResultGridMetrics,
+  computeSearchVideoGridMetrics,
+  estimateSearchLiveRowHeight,
+  estimateSearchPgcRowHeight,
+  estimateSearchUserRowHeight,
+  type SearchGridMetrics,
+} from './resultCards';
+import {
+  SEARCH_BAR_BACK_WIDTH,
+  SEARCH_BAR_IDLE_GAP,
+  SEARCH_BAR_IDLE_HEIGHT,
+  SEARCH_BAR_MAX_WIDTH,
+  SEARCH_BAR_RESULTS_HEIGHT,
+  SEARCH_PLACEHOLDER,
+  SEARCH_SUGGESTIONS_MAX_HEIGHT,
+  SEARCH_SUGGESTIONS_MIN_HEIGHT,
+  SearchBarSection,
+} from './searchBar';
+import { SEARCH_END_TEXT, SearchResultsFooter, SearchSkeletonGrid } from './skeletons';
+
+export {
+  SEARCH_BAR_BACK_WIDTH,
+  SEARCH_BAR_IDLE_GAP,
+  SEARCH_BAR_IDLE_HEIGHT,
+  SEARCH_BAR_MAX_WIDTH,
+  SEARCH_BAR_RESULTS_HEIGHT,
+  SEARCH_END_TEXT,
+  SEARCH_HISTORY_CLEAR,
+  SEARCH_HISTORY_HEADING,
+  SEARCH_HOT_HEADING,
+  SEARCH_PLACEHOLDER,
+  SEARCH_STATUS_ROW_HEIGHT,
+  SEARCH_SUGGESTIONS_MAX_HEIGHT,
+  SEARCH_SUGGESTIONS_MIN_HEIGHT,
+  SEARCH_TABS_HEIGHT,
+};
+
+export const SEARCH_ENTRANCE_SHIFT_DP = 8;
+
+export type SearchPageAddress = PageInput & {
+  readonly viewportHeight: number;
+  readonly failed: boolean;
+  readonly generation: string;
+  readonly chrome?:
+    | {
+        readonly glassMode?: string | null | undefined;
+        readonly gpu?: boolean | undefined;
+      }
+    | null
+    | undefined;
+};
+
+export interface SearchPageContext {
+  readonly address: Accessor<SearchPageAddress>;
+  readonly dark: Accessor<boolean>;
+  readonly reduced: Accessor<boolean>;
+  readonly interactions: InteractionRegistry;
+  readonly stores: Pick<DomainStores, 'search'>;
+}
+
+export interface MountedSearchPage {
+  readonly node: LimChild;
+  readonly sync: (address: SearchPageAddress) => void;
+}
+
+export interface SearchViewProps {
+  readonly width: Accessor<number>;
+  readonly height: Accessor<number>;
+  readonly viewportHeight: Accessor<number>;
+  readonly dpr?: Accessor<number> | undefined;
+  readonly glassMode?: Accessor<GlassSurfaceMode> | undefined;
+  readonly frame: Accessor<PageFrame>;
+  readonly dark: Accessor<boolean>;
+  readonly reduced: Accessor<boolean>;
+  readonly store: SearchStore;
+  readonly interactions: InteractionRegistry;
+  readonly loadFailure?: Accessor<LoadFailure | null> | undefined;
+  readonly onRetry?: ((phase: LoadFailurePhase) => void) | undefined;
+  readonly onTextInputController?: ((handle: TextInputInstance) => void) | undefined;
+  readonly onVideoGridController?: ((ctrl: VirtualGridController) => void) | undefined;
+  readonly onResultsListController?: ((ctrl: VirtualListController) => void) | undefined;
+}
+
+interface RowSlice<T> {
+  readonly rowIndex: number;
+  readonly key: string;
+  readonly items: readonly T[];
+}
+
+interface EntranceSlots {
+  readonly opacitySlot: LimSlotRef<SlotKind.Scalar>;
+  readonly matrixSlot: LimSlotRef<SlotKind.Matrix>;
+}
+
+type ResultsViewMode =
+  | 'retry'
+  | 'empty'
+  | 'skeleton'
+  | 'video'
+  | 'bangumi'
+  | 'ft'
+  | 'live'
+  | 'user';
+
+function toRowSlices<T>(
+  items: readonly T[],
+  columns: number,
+  prefix: string,
+): readonly RowSlice<T>[] {
+  return chunkIntoRows(items, columns).map((rowItems, rowIndex) => ({
+    rowIndex,
+    key: `${prefix}:row:${rowIndex}`,
+    items: rowItems,
+  }));
+}
+
+function resolveGlassModeFromAddress(address: SearchPageAddress): GlassSurfaceMode {
+  switch (address.chrome?.glassMode) {
+    case 'liquid':
+      return 'liquid';
+    case 'liquidPerformance':
+      return 'performance';
+    case 'blur':
+      return 'blur';
+    case 'tint':
+      return 'tint';
+    default:
+      return address.chrome?.gpu === false ? 'blur' : 'liquid';
+  }
+}
+
+function createPageEntranceSlots(
+  scope: Scope,
+  idle: Accessor<boolean>,
+  reduced: Accessor<boolean>,
+): EntranceSlots {
+  const initialReduced = untrack(reduced);
+  const startAlpha = initialReduced ? 1 : 0;
+  const startShift = initialReduced ? 0 : SEARCH_ENTRANCE_SHIFT_DP;
+
+  const opacitySlot = createSlot(scope, SlotKind.Scalar, startAlpha);
+  const matrixSlot = createSlot(
+    scope,
+    SlotKind.Matrix,
+    startShift === 0 ? skia().Matrix.identity() : skia().Matrix.translate(0, startShift),
+  );
+  const { stiffness, damping, mass } = SPRING_PRESETS.standard;
+  const opacityCtrl = createSpringController(scope, opacitySlot.handle, {
+    stiffness,
+    damping,
+    mass,
+    initial: startAlpha,
+  });
+  const shiftCtrl = createElasticController(scope, matrixSlot.handle, {
+    pivotX: 0,
+    pivotY: 0,
+    stiffnessX: stiffness,
+    dampingX: damping,
+    stiffnessY: stiffness,
+    dampingY: damping,
+    stiffnessPos: stiffness,
+    dampingPos: damping,
+    mass,
+  });
+
+  if (initialReduced) {
+    opacityCtrl.snap(1);
+    shiftCtrl.snap(1, 1, 0, 0);
+  } else {
+    opacityCtrl.snap(0);
+    shiftCtrl.snap(1, 1, 0, SEARCH_ENTRANCE_SHIFT_DP);
+    opacityCtrl.setTarget(1);
+    shiftCtrl.setTarget(1, 1, 0, 0);
+  }
+
+  watch(
+    scope,
+    () => [idle(), reduced()] as const,
+    ([isIdle, isReduced], prev) => {
+      if (isReduced) {
+        opacityCtrl.snap(1);
+        shiftCtrl.snap(1, 1, 0, 0);
+        return;
+      }
+      if (prev?.[0] !== undefined && prev[0] !== isIdle) {
+        opacityCtrl.snap(0);
+        shiftCtrl.snap(1, 1, 0, isIdle ? -SEARCH_ENTRANCE_SHIFT_DP : SEARCH_ENTRANCE_SHIFT_DP);
+        opacityCtrl.setTarget(1);
+        shiftCtrl.setTarget(1, 1, 0, 0);
+      }
+    },
+    { equals: shallowArrayEqual },
+  );
+
+  return { opacitySlot, matrixSlot };
+}
+
+export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
+  const t = taffy();
+  const palette = computed<ThemePalette>(() => resolvePalette(props.dark()));
+  const dpr: Accessor<number> = props.dpr ?? (() => 1);
+  const glassMode: Accessor<GlassSurfaceMode> = props.glassMode ?? (() => 'liquid');
+  const activeLoadFailure = computed<LoadFailure | null>(() =>
+    props.loadFailure !== undefined ? props.loadFailure() : props.store.loadFailure(),
+  );
+  const initialFailure = computed<LoadFailure | null>(() => {
+    const f = activeLoadFailure();
+    return f !== null && f.phase === 'initial' ? f : null;
+  });
+  const refreshFailure = computed<LoadFailure | null>(() => {
+    const f = activeLoadFailure();
+    return f !== null && f.phase === 'refresh' ? f : null;
+  });
+  const appendFailure = computed<LoadFailure | null>(() => {
+    const f = activeLoadFailure();
+    return f !== null && f.phase === 'append' ? f : null;
+  });
+  const triggerRetry = (phase: LoadFailurePhase): void => {
+    if (props.onRetry !== undefined) props.onRetry(phase);
+    else props.store.retry(phase);
+  };
+
+  const effectiveViewportHeight = computed<number>(() => {
+    const vpH = Math.max(1, props.viewportHeight());
+    const ime = props.store.imeHeight();
+    if (ime <= 0) return vpH;
+    const fullH = props.height();
+    return Number.isFinite(fullH) && fullH > 0
+      ? Math.max(1, Math.min(vpH, Math.max(1, fullH - ime)))
+      : vpH;
+  });
+
+  const leftPad = computed<number>(() => Math.max(0, props.frame().x));
+  const contentWidth = computed<number>(() => Math.max(1, props.frame().width));
+  const rightPad = computed<number>(() => Math.max(0, props.width() - leftPad() - contentWidth()));
+  const bottomPad = computed<number>(() => Math.max(16, props.frame().bottom));
+  const barWidth = computed<number>(() => Math.min(contentWidth(), SEARCH_BAR_MAX_WIDTH));
+  const idleTopPadding = computed<number>(() => {
+    const frameY = Math.max(0, props.frame().y);
+    return props.store.idle()
+      ? frameY + computeSearchIdlePadding(effectiveViewportHeight(), frameY)
+      : frameY;
+  });
+
+  const entranceSlots = createPageEntranceSlots(scope, props.store.idle, props.reduced);
+  const filterDisclosure = createDisclosureMotion(scope, {
+    open: props.store.filtersOpen,
+    reduced: props.reduced,
+  });
+  const tabContentFadeSlot = createTabContentFade(scope, props.store.activeTab, props.reduced);
+
+  const resultsViewportHeight = computed<number>(() => {
+    const filtersH = estimateFilterPanelHeight(
+      filterDisclosure.mounted(),
+      props.store.filterRows().length,
+      props.store.hasActiveFilters(),
+      props.width(),
+      props.store.coarse(),
+    );
+    const used =
+      Math.max(0, props.frame().y) +
+      SEARCH_BAR_RESULTS_HEIGHT +
+      (props.store.directJump() !== null ? 56 : 0) +
+      (SEARCH_TABS_HEIGHT + 16) +
+      filtersH +
+      (refreshFailure() !== null ? 76 : 0) +
+      (props.store.showStatusRow() ? SEARCH_STATUS_ROW_HEIGHT + 8 : 0);
+    return Math.max(120, effectiveViewportHeight() - used);
+  });
+
+  const idleBodyHeight = computed<number>(() =>
+    Math.max(120, effectiveViewportHeight() - (idleTopPadding() + SEARCH_BAR_IDLE_HEIGHT)),
+  );
+  const suggestionsMaxHeight = computed<number>(() =>
+    Math.max(
+      SEARCH_SUGGESTIONS_MIN_HEIGHT,
+      Math.min(
+        SEARCH_SUGGESTIONS_MAX_HEIGHT,
+        effectiveViewportHeight() - (idleTopPadding() + SEARCH_BAR_IDLE_HEIGHT + 12) - 20,
+      ),
+    ),
+  );
+
+  const videoMetrics = computed(() => computeSearchVideoGridMetrics(props.width(), contentWidth()));
+  const userMetrics = computed(() =>
+    computeSearchResultGridMetrics('user', props.width(), contentWidth()),
+  );
+  const pgcMetrics = computed(() =>
+    computeSearchResultGridMetrics(
+      props.store.activeTab() === 'ft' ? 'ft' : 'bangumi',
+      props.width(),
+      contentWidth(),
+    ),
+  );
+  const liveMetrics = computed(() =>
+    computeSearchResultGridMetrics('live', props.width(), contentWidth()),
+  );
+
+  const userRows = computed<readonly RowSlice<SearchUserItemView>[]>(() =>
+    toRowSlices(props.store.users(), userMetrics().columns, 'user'),
+  );
+  const pgcRows = computed<readonly RowSlice<SearchPgcItemView>[]>(() =>
+    toRowSlices(props.store.pgc(), pgcMetrics().columns, props.store.activeTab()),
+  );
+  const liveRows = computed<readonly RowSlice<SearchLiveItemView>[]>(() =>
+    toRowSlices(props.store.live(), liveMetrics().columns, 'live'),
+  );
+
+  const resultsMode = computed<ResultsViewMode>(() => {
+    if (initialFailure() !== null) return 'retry';
+    if (props.store.isEmpty()) return 'empty';
+    if (!props.store.hasResults() && props.store.loading()) return 'skeleton';
+    return props.store.activeTab();
+  });
+
+  const resultsPadding = computed(() => ({
+    left: leftPad(),
+    right: rightPad(),
+    bottom: bottomPad(),
+  }));
+
+  const resultsBody = (resScope: Scope): LimChild => {
+    const handleResultsEndReached = (): void => {
+      if (untrack(activeLoadFailure)?.phase === 'append') return;
+      props.store.loadMore();
+    };
+
+    const renderFooter = (footerScope: Scope): LimChild =>
+      SearchResultsFooter(footerScope, {
+        store: props.store,
+        appendFailure,
+        onRetryAppend: () => triggerRetry('append'),
+        palette,
+        interactions: props.interactions,
+        reduced: props.reduced,
+      });
+
+    const renderGridRowsList = <T>(
+      modeScope: Scope,
+      opts: {
+        readonly rows: Accessor<readonly RowSlice<T>[]>;
+        readonly metrics: Accessor<SearchGridMetrics>;
+        readonly itemHeight: (row: RowSlice<T>) => number;
+        readonly itemKey: (item: T) => string;
+        readonly renderCard: (itemScope: Scope, item: Accessor<T>) => LimChild;
+      },
+    ): LimChild =>
+      VirtualList(modeScope, {
+        items: opts.rows,
+        keyOf: (row) => row.key,
+        itemHeight: opts.itemHeight,
+        gap: () => opts.metrics().rowGap,
+        primary: true,
+        width: props.width,
+        viewportHeight: resultsViewportHeight,
+        padding: resultsPadding,
+        initialOffset: untrack(props.store.initialScrollY),
+        onEndReached: handleResultsEndReached,
+        onController: props.onResultsListController,
+        footer: renderFooter,
+        renderItem: (rowScope, row) =>
+          Grid(
+            rowScope,
+            {
+              columns: () => opts.metrics().columns,
+              columnGap: () => opts.metrics().columnGap,
+              width: '100%',
+              style: fixed({ flexShrink: 0 }),
+              visual: fixed({ hit: HitMode.PassThroughSelf }),
+            },
+            For({ each: () => row().items, key: opts.itemKey, children: opts.renderCard }),
+          ),
+      });
+
+    const renderResultsList = (modeScope: Scope, mode: ResultsViewMode): LimChild => {
+      if (mode === 'retry' || mode === 'empty') {
+        return Column(
+          modeScope,
+          {
+            width: props.width,
+            height: resultsViewportHeight,
+            align: 'center',
+            justify: 'center',
+            padding: resultsPadding,
+            visual: fixed({ hit: HitMode.PassThroughSelf }),
+          },
+          mode === 'retry'
+            ? RetryState(modeScope, {
+                failure: initialFailure,
+                onRetry: () => triggerRetry('initial'),
+                busy: props.store.loading,
+                width: contentWidth,
+                palette,
+                interactions: props.interactions,
+                reduced: props.reduced,
+                pressInScroll: false,
+              })
+            : EmptyState(modeScope, {
+                icon: fixed('search'),
+                title: props.store.emptyText,
+                actionLabel: () =>
+                  props.store.hasActiveFilters() ? props.store.resetEmptyLabel() : undefined,
+                onAction: () => props.store.resetFilters(),
+                palette,
+                interactions: props.interactions,
+                reduced: props.reduced,
+              }),
+        );
+      }
+
+      if (mode === 'skeleton') {
+        return ScrollView(
+          modeScope,
+          {
+            axes: 'vertical',
+            primary: true,
+            width: props.width,
+            height: resultsViewportHeight,
+            contentStyle: computed(() => ({
+              padding: {
+                left: t.LengthPercentage.length(leftPad()),
+                right: t.LengthPercentage.length(rightPad()),
+                bottom: t.LengthPercentage.length(bottomPad()),
+              },
+            })),
+          },
+          SearchSkeletonGrid(modeScope, {
+            tab: props.store.activeTab,
+            viewportWidth: props.width,
+            contentWidth,
+            palette,
+          }),
+        );
+      }
+
+      if (mode === 'video') {
+        return VirtualGrid(modeScope, {
+          items: props.store.videos,
+          keyOf: (card, idx) =>
+            card.mediaKey.length > 0 ? card.mediaKey : `vid:${card.index}:${idx}`,
+          columns: () => videoMetrics().columns,
+          rowHeight: () => videoMetrics().rowHeight,
+          columnGap: () => videoMetrics().columnGap,
+          rowGap: () => videoMetrics().rowGap,
+          primary: true,
+          width: props.width,
+          viewportHeight: resultsViewportHeight,
+          padding: resultsPadding,
+          initialOffset: untrack(props.store.initialScrollY),
+          onEndReached: handleResultsEndReached,
+          onController: props.onVideoGridController,
+          footer: renderFooter,
+          renderItem: (itemScope, card) => {
+            const cardData = untrack(card);
+            return VideoCard(itemScope, {
+              width: () => videoMetrics().cardWidth,
+              coverAsset: () => card().coverAsset,
+              title: () => card().title,
+              author: () => card().author,
+              mediaKey: () => card().mediaKey,
+              playCount: () => card().playCount,
+              duration: () => {
+                const ms = card().durationMs;
+                return ms > 0 ? formatDurationMs(ms, { compactHour: true }) : null;
+              },
+              publishDate: () => card().publishTs,
+              progress: () => card().progress,
+              coarse: props.store.coarse,
+              palette,
+              interactions: props.interactions,
+              reduced: props.reduced,
+              onClick: () => props.store.openResult(card().index),
+              onAuthorClick: () => {
+                const mid = card().authorId.trim();
+                if (mid.length > 0 && mid !== '0') props.store.openResultAuthor(mid);
+              },
+              ...(cardData.canOpenMenu
+                ? {
+                    onContextMenu: (anchor) => {
+                      const c = untrack(card);
+                      if (c.canOpenMenu) {
+                        props.store.openResultMenu(c.index, [
+                          anchor.x,
+                          anchor.y,
+                          anchor.width,
+                          anchor.height,
+                        ]);
+                      }
+                    },
+                  }
+                : {}),
+            });
+          },
+        });
+      }
+
+      if (mode === 'user') {
+        return renderGridRowsList(modeScope, {
+          rows: userRows,
+          metrics: userMetrics,
+          itemHeight: () => estimateSearchUserRowHeight(props.width()),
+          itemKey: (user) => user.mid || `u:${user.index}`,
+          renderCard: (itemScope, user) =>
+            SearchUserCard(itemScope, {
+              user,
+              viewportWidth: props.width,
+              coarse: props.store.coarse,
+              palette,
+              interactions: props.interactions,
+              reduced: props.reduced,
+              onOpen: () => props.store.openResult(user().index),
+              onToggleFollow: () => {
+                const u = user();
+                props.store.toggleFollowUser(u.index, u.mid);
+              },
+            }),
+        });
+      }
+
+      if (mode === 'live') {
+        return renderGridRowsList(modeScope, {
+          rows: liveRows,
+          metrics: liveMetrics,
+          itemHeight: () => estimateSearchLiveRowHeight(liveMetrics().cardWidth, props.width()),
+          itemKey: (liveItem) => liveItem.roomId || `l:${liveItem.index}`,
+          renderCard: (itemScope, liveItem) =>
+            SearchLiveCard(itemScope, {
+              item: liveItem,
+              cardWidth: () => liveMetrics().cardWidth,
+              viewportWidth: props.width,
+              palette,
+              interactions: props.interactions,
+              reduced: props.reduced,
+              onOpen: () => props.store.openResult(liveItem().index),
+              onOpenAuthor: (mid) => props.store.openResultAuthor(mid),
+            }),
+        });
+      }
+
+      return renderGridRowsList(modeScope, {
+        rows: pgcRows,
+        metrics: pgcMetrics,
+        itemHeight: (row) =>
+          estimateSearchPgcRowHeight(row.items, pgcMetrics().cardWidth, props.width()),
+        itemKey: (pgcItem) => pgcItem.seasonId || pgcItem.mediaKey || `p:${pgcItem.index}`,
+        renderCard: (itemScope, pgcItem) =>
+          SearchPgcCard(itemScope, {
+            item: pgcItem,
+            viewportWidth: props.width,
+            palette,
+            interactions: props.interactions,
+            reduced: props.reduced,
+            onOpen: () => props.store.openResult(pgcItem().index),
+          }),
+      });
+    };
+
+    return Column(
+      resScope,
+      {
+        width: props.width,
+        grow: 1,
+        shrink: 1,
+        minHeight: 0,
+        visual: fixed({ hit: HitMode.PassThroughSelf }),
+      },
+      SearchResultsHeader(resScope, {
+        store: props.store,
+        width: props.width,
+        contentWidth,
+        barWidth,
+        leftPad,
+        rightPad,
+        disclosure: filterDisclosure,
+        initialFailure,
+        refreshFailure,
+        onRetryRefresh: () => triggerRetry('refresh'),
+        palette,
+        interactions: props.interactions,
+        reduced: props.reduced,
+      }),
+      Column(
+        resScope,
+        {
+          width: props.width,
+          height: resultsViewportHeight,
+          shrink: 0,
+          visual: () => ({
+            hit: HitMode.PassThroughSelf,
+            ...(tabContentFadeSlot.active()
+              ? { layer: { opacity: tabContentFadeSlot.handle } }
+              : {}),
+          }),
+        },
+        Show({
+          when: resultsMode,
+          keyed: true,
+          children: (modeScope, modeAccessor) =>
+            renderResultsList(modeScope, untrack(modeAccessor)),
+        }),
+      ),
+    );
+  };
+
+  return Column(
+    scope,
+    {
+      width: props.width,
+      height: effectiveViewportHeight,
+      style: fixed({
+        position: t.Position.Absolute,
+        inset: { left: t.LengthPercentageAuto.length(0), top: t.LengthPercentageAuto.length(0) },
+      }),
+      visual: (): VisualSpec =>
+        props.store.idle()
+          ? { hit: HitMode.PassThroughSelf }
+          : {
+              hit: HitMode.PassThroughSelf,
+              underlay: [{ op: 'shape', paint: { color: color4f(palette().bg) } }],
+            },
+    },
+    Column(
+      scope,
+      {
+        width: props.width,
+        align: 'center',
+        shrink: 0,
+        padding: computed(() => ({ top: idleTopPadding(), left: leftPad(), right: rightPad() })),
+        visual: fixed({ hit: HitMode.PassThroughSelf }),
+      },
+      SearchBarSection(scope, {
+        store: props.store,
+        barWidth,
+        dark: props.dark,
+        dpr,
+        glassMode,
+        palette,
+        interactions: props.interactions,
+        reduced: props.reduced,
+        onTextInputController: props.onTextInputController,
+      }),
+    ),
+    Column(
+      scope,
+      {
+        width: props.width,
+        grow: 1,
+        shrink: 1,
+        minHeight: 0,
+        visual: fixed({
+          hit: HitMode.PassThroughSelf,
+          transform: entranceSlots.matrixSlot.handle,
+          layer: { opacity: entranceSlots.opacitySlot.handle },
+        }),
+      },
+      Show({
+        when: props.store.idle,
+        fallback: resultsBody,
+        children: (idleScope) =>
+          IdleDiscoveryBody(idleScope, {
+            store: props.store,
+            width: props.width,
+            height: idleBodyHeight,
+            barWidth,
+            leftPad,
+            rightPad,
+            bottomPad,
+            suggestionsMaxHeight,
+            initialFailure,
+            refreshFailure,
+            onRetry: triggerRetry,
+            palette,
+            interactions: props.interactions,
+            reduced: props.reduced,
+          }),
+      }),
+    ),
+  );
+}
+
+function toSearchStoreInput(address: SearchPageAddress): SearchProjection {
+  const projected = address.snapshot?.searchData;
+  if (projected !== null && projected !== undefined) return projected;
+  const params = address.params ?? {};
+  const query = typeof params.query === 'string' ? params.query : '';
+  const activeTab = normalizeSearchTab(params.tab);
+  return {
+    ...DEFAULT_SEARCH_PROJECTION,
+    literal: params.literal === true,
+    query,
+    draft: query,
+    activeTab,
+    tabs: DEFAULT_SEARCH_TABS.map((tab) => ({ ...tab, active: tab.id === activeTab })),
+    loading: address.snapshot?.pending ?? address.loading,
+    hasMore: address.snapshot?.next === true,
+    coarse: address.coarse === true,
+  };
+}
+
+function readSearchFrame(address: SearchPageAddress): PageFrame {
+  if (address.snapshot?.frame !== undefined) return readPageFrame(address);
+  const margin = edgeMargin(address.w);
+  const rail = address.w > NARROW_BREAKPOINT ? 60 + margin : 0;
+  const left = margin + rail + sanitizeNonNegative(address.safeLeft);
+  const right = margin + sanitizeNonNegative(address.safeRight);
+  const width = Math.max(1, sanitizeNonNegative(address.w) - left - right);
+  const y = sanitizeNonNegative(address.top) + margin;
+  return {
+    x: left,
+    y,
+    width,
+    height: Math.max(1, sanitizeNonNegative(address.h) - y),
+    top: sanitizeNonNegative(address.top),
+    bottom: sanitizeNonNegative(address.bottom) + sanitizeNonNegative(address.mini),
+  };
+}
+
+export function mountSearchPage(scope: Scope, ctx: SearchPageContext): MountedSearchPage {
+  const store = ctx.stores.search;
+  const initial = untrack(ctx.address);
+  store.sync(
+    toSearchStoreInput(initial),
+    normalizeLoadFailure(initial.loadFailure),
+    initial.generation,
+  );
+  const node = SearchView(scope, {
+    width: () => ctx.address().w,
+    height: () => ctx.address().h,
+    viewportHeight: () => ctx.address().viewportHeight,
+    dpr: () => ctx.address().dpr,
+    glassMode: () => resolveGlassModeFromAddress(ctx.address()),
+    frame: () => readSearchFrame(ctx.address()),
+    dark: ctx.dark,
+    reduced: ctx.reduced,
+    store,
+    loadFailure: store.loadFailure,
+    onRetry: (phase) => store.retry(phase),
+    interactions: ctx.interactions,
+  });
+  return {
+    node,
+    sync(address: SearchPageAddress) {
+      store.sync(
+        toSearchStoreInput(address),
+        normalizeLoadFailure(address.loadFailure),
+        address.generation,
+      );
+    },
+  };
+}

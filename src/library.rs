@@ -11,7 +11,16 @@ use crate::bindings::Controller;
 use controller::{BATCH, decide, project};
 mod account;
 mod activity;
-pub(crate) use activity::{ActivityBinding, activity_rows, recent_cards};
+pub(crate) use activity::{ActivityBinding, activity_rows, me_recent_items};
+#[cfg(test)]
+pub(crate) fn present_activity_for_test(
+    vm: &Program,
+    params: &Value,
+    plan: &Value,
+    data: Value,
+) -> Result<Page> {
+    activity::present(vm, params, plan, data)
+}
 mod messages;
 pub(crate) use messages::MessageBinding;
 mod favorites;
@@ -115,6 +124,28 @@ pub(crate) async fn run(
         }
         "library.importJson" | "library.exportJson" | "library.exportM3u8" => {
             return preferences::backup(host, method, payload).await;
+        }
+        "downloads.remove" if payload["batch"].is_array() => {
+            let entries = list(&payload["batch"]);
+            let mut removed = 0usize;
+            for entry in entries {
+                let id = s(&entry["id"]);
+                if id.is_empty() {
+                    continue;
+                }
+                let rpc = if s(&entry["method"]) == "downloads.cancel" {
+                    "downloads.cancel"
+                } else {
+                    "downloads.remove"
+                };
+                call(host, rpc, json!({"id": id})).await?;
+                removed += 1;
+            }
+            return Ok(if removed > 0 {
+                format!("已删除 {removed} 项离线任务")
+            } else {
+                String::new()
+            });
         }
         _ => {}
     }

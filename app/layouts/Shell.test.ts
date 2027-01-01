@@ -1,6 +1,71 @@
-import { describe, expect, test } from 'bun:test';
-import { createScope, effect } from '@lim/signals-runtime';
+import { afterEach, describe, expect, test } from 'bun:test';
+import {
+  HitMode,
+  SlotKind,
+  type LimCoreGlobal,
+  type Matrix3,
+  type ReactivePictureHandle,
+  type SlotHandle,
+  type TaffyStyleFull,
+} from '@lim/ui-core';
+import {
+  createScope,
+  effect,
+  flushAll,
+  flushDeferredDisposals,
+  mountLimApp,
+  signal,
+} from '@lim/signals-runtime';
+import type { LimTextGlobal, ParagraphSpec } from '@lim/signals-widgets';
+import { createStrictMockLimCore } from '../../lim/bindings/js/signals-runtime/tests/mockLimCore';
+import { createAppInteractions } from '../native/interactions';
+import {
+  clearMotionSettledListeners,
+  createMatrixTweenController,
+  createScalarTweenController,
+  createVec4TweenController,
+  resetMockTweens,
+  stepMockTweens,
+  type LimMotionGlobal,
+  type MatrixTweenStartOptions,
+  type ScalarTweenStartOptions,
+  type Vec4TweenStartOptions,
+} from '../native/motion';
+import { easeCurve } from '../theme/motion';
+import { ActivityBar } from './ActivityBar';
+import { RouteSheets } from './RouteSheets';
 import { createShell, motion, type ShellState, type Transition } from './Shell';
+import { ToastLayer } from './ToastLayer';
+
+interface TestGlobals {
+  __lim_core?: LimCoreGlobal | undefined;
+  __lim_motion?: LimMotionGlobal | undefined;
+  __lim_text?: LimTextGlobal | undefined;
+}
+
+const g = globalThis as unknown as TestGlobals;
+
+function setupMockCore(width = 1280, height = 800) {
+  const mock = createStrictMockLimCore();
+  g.__lim_core = mock.core;
+  const root = mock.core.engine.createViewport(0, { width, height }, 2);
+  return { mock, root };
+}
+
+function assertZeroLeaks(mock: ReturnType<typeof createStrictMockLimCore>) {
+  expect(mock.core.engine.slotCount()).toBe(0);
+  expect(mock.liveEffectCount()).toBe(0);
+  expect(mock.liveReactiveCount()).toBe(0);
+  expect(mock.livePictureCount()).toBe(0);
+}
+
+afterEach(() => {
+  resetMockTweens();
+  clearMotionSettledListeners();
+  g.__lim_motion = undefined;
+  g.__lim_text = undefined;
+  g.__lim_core = undefined;
+});
 
 function state(overrides: Partial<ShellState> = {}): ShellState {
   return {
@@ -118,72 +183,498 @@ describe('PageFrame', () => {
     expect(createShell(state({ route: 'settings' }), true).frame().limit).toBe(832);
   });
 
-  test('unrelated updates leave Taffy styles stable and animate toast and debounced loading bar', () => {
+  test('unrelated loading and toast updates keep Taffy styles stable with zero JS shell clock', () => {
     const ui = createShell(state(), false);
     const frame = ui.frame();
-    // Loading starts at t=240: debounced for 120 ms, toast starts 120 ms enter.
-    ui.update(state({ loading: true, toast: '下载中' }), 240);
+    ui.update(state({ loading: true, toast: '  下载中  ' }), 240);
     expect(ui.frame()).toBe(frame);
-    expect(ui.toast()).toBe('下载中');
-    expect(ui.toastDisplay()).toBe('下载中');
-    expect(ui.toastAlpha()).toBe(0);
-    expect(ui.toastDy()).toBe(8);
-    expect(ui.loadingVisible()).toBeFalse();
-    expect(ui.loadingPhase()).toBe(0);
-    expect(ui.animating()).toBeTrue();
-    // At t=300 (60 ms): toast mid-enter; loading still within 120 ms debounce.
-    ui.update(state({ loading: true, toast: '下载中' }), 300);
-    expect(ui.toastAlpha()).toBeGreaterThan(0);
-    expect(ui.toastAlpha()).toBeLessThan(1);
-    expect(ui.toastDy()).toBeGreaterThan(0);
-    expect(ui.loadingVisible()).toBeFalse();
-    // At t=360 (120 ms): toast settled; loading bar appears at phase 0 and starts fading in.
-    ui.update(state({ loading: true, toast: '下载中' }), 360);
-    expect(ui.toastAlpha()).toBe(1);
-    expect(ui.toastDy()).toBe(0);
-    expect(ui.loadingVisible()).toBeTrue();
-    expect(ui.loadingPhase()).toBe(0);
-    expect(ui.loadingAlpha()).toBe(0);
-    // At t=600 (240 ms after bar origin 360): phase anchored to bar start = 240 / 960 = 0.25.
-    ui.update(state({ loading: true, toast: '下载中' }), 600);
-    expect(ui.loadingPhase()).toBe(0.25);
-    expect(ui.loadingAlpha()).toBe(1);
-    // Clearing loading & toast fades both out over 120 ms.
-    ui.update(state({ loading: false }), 600);
-    expect(ui.loadingVisible()).toBeTrue();
-    expect(ui.toastDisplay()).toBe('下载中');
-    expect(ui.animating()).toBeTrue();
-    ui.update(state({ loading: false }), 660);
-    expect(ui.loadingAlpha()).toBeGreaterThan(0);
-    expect(ui.loadingAlpha()).toBeLessThan(1);
-    expect(ui.toastAlpha()).toBeGreaterThan(0);
-    expect(ui.toastAlpha()).toBeLessThan(1);
-    ui.update(state({ loading: false }), 720);
-    expect(ui.loadingVisible()).toBeFalse();
-    expect(ui.toastDisplay()).toBeFalse();
-    expect(ui.animating()).toBeFalse();
-    // Reduced motion settles immediately.
-    ui.update(state({ loading: true, reduced: true }), 750);
     expect(ui.loading()).toBeTrue();
-    expect(ui.loadingVisible()).toBeTrue();
-    expect(ui.loadingAlpha()).toBe(1);
+    expect(ui.toast()).toBe('下载中');
+    // ActivityBar & ToastLayer run purely on native lim-motion slots; Shell never drives a JS clock for them.
     expect(ui.animating()).toBeFalse();
-    expect(ui.toast()).toBeFalse();
-    ui.update(state({ fullscreen: true, loading: true, reduced: true }), 760);
+    expect('loadingVisible' in ui).toBeFalse();
+    expect('toastDisplay' in ui).toBeFalse();
+
+    ui.update(state({ fullscreen: true, loading: true, toast: '   ' }), 300);
     expect(ui.loading()).toBeFalse();
-    expect(ui.loadingVisible()).toBeFalse();
+    expect(ui.toast()).toBeFalse();
+    expect(ui.animating()).toBeFalse();
   });
 
-  test('short local loads under 120 ms never flash the loading bar', () => {
-    const ui = createShell(state(), false);
-    ui.update(state({ loading: true }), 100);
-    expect(ui.loadingVisible()).toBeFalse();
-    ui.update(state({ loading: true }), 200);
-    expect(ui.loadingVisible()).toBeFalse();
-    ui.update(state({ loading: false }), 210);
-    expect(ui.loadingVisible()).toBeFalse();
-    expect(ui.loadingAlpha()).toBe(0);
+  test('clearTransition resets active cover masks/animation synchronously and exposes direction/clipTop', () => {
+    const ui = createShell(state({ route: 'home', top: 49 }), false);
+    const detail = state({ route: 'detail', top: 61, params: { videoId: 'BV1' } });
+    const card = [47, 421.3125, 283, 159.1875] as const;
+    const entry = [32, 113, 816, 432] as const;
+    ui.update(
+      {
+        ...detail,
+        compositeCover: true,
+        transition: {
+          kind: 'cover-in',
+          key: 'BV1',
+          from: card,
+          to: entry,
+          fromRadius: 16,
+          toRadius: 0,
+          image: [640, 360],
+          elapsedMs: 40,
+        },
+      },
+      40,
+    );
+    expect(ui.animating()).toBeTrue();
+    expect(ui.compositeCover()).toBeTrue();
+    expect(ui.hiddenSource()).toEqual({ rect: card, radius: 16 });
+    expect(ui.hiddenTarget()).toEqual({ rect: entry, radius: 0 });
+    expect(ui.transitionDirection()).toBe(1);
+    expect(ui.transitionClipTop()).toBe(49);
+
+    ui.clearTransition();
     expect(ui.animating()).toBeFalse();
+    expect(ui.compositeCover()).toBeFalse();
+    expect(ui.animation().kind).toBe('none');
+    expect(ui.animation().incomingAlpha).toBe(1);
+    expect(ui.animation().outgoingAlpha).toBe(0);
+    expect(ui.hiddenSource()).toBeNull();
+    expect(ui.hiddenTarget()).toBeNull();
+
+    // Reverse tab transition (me -> home) stays foreground (back=false) with direction = -1.
+    const tabUi = createShell(state({ route: 'me' }), false);
+    tabUi.update(state({ route: 'home', transition: { kind: 'page', elapsedMs: 0 } }), 10);
+    expect(tabUi.animation().back).toBeFalse();
+    expect(tabUi.transitionDirection()).toBe(-1);
+  });
+});
+
+describe('ActivityBar (native lim-motion)', () => {
+  test('enforces 120ms debounce, 120ms ease fade, 960ms linear loop, fade interruption, width re-anchor, and reducedMotion snap', () => {
+    const { mock, root } = setupMockCore(1000, 800);
+    const loading = signal(false);
+    const width = signal(1000);
+    const top = signal(61);
+    const dark = signal(false);
+    const reduced = signal(false);
+
+    let bar!: ReturnType<typeof ActivityBar>;
+    const app = mountLimApp(
+      (s) => {
+        bar = ActivityBar(s, { loading, width, top, dark, reduced });
+        return bar.node;
+      },
+      { viewport: 0, root },
+    );
+    flushAll();
+
+    expect(mock.core.engine.children(root)).toHaveLength(0);
+    expect(bar.active()).toBeFalse();
+
+    // Short load (< 120 ms) cancels silently inside debounce window with zero flash.
+    loading(true);
+    flushAll();
+    expect(bar.active()).toBeTrue();
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+    const barNode0 = mock.core.engine.children(root)[0]!;
+    const alphaSlot0 = mock.getNodeVisual(barNode0)?.layer?.opacity as SlotHandle<'scalar'>;
+    expect(mock.core.engine.getSlot(alphaSlot0)).toBe(0);
+    stepMockTweens(0.11);
+    expect(mock.core.engine.getSlot(alphaSlot0)).toBe(0);
+    loading(false);
+    flushAll();
+    expect(bar.active()).toBeFalse();
+    expect(mock.core.engine.children(root)).toHaveLength(0);
+
+    // Full cycle: 120 ms debounce -> 120 ms ease fade-in -> 960 ms continuous linear sweep.
+    loading(true);
+    flushAll();
+    const barNode = mock.core.engine.children(root)[0]!;
+    const alphaSlot = mock.getNodeVisual(barNode)?.layer?.opacity as SlotHandle<'scalar'>;
+    const offsetSlot = mock.getNodeVisual(barNode)?.transform as SlotHandle<'matrix'>;
+
+    // During 120 ms debounce: alpha stays 0, tx stays -0.3 * w = -300.
+    stepMockTweens(0.06);
+    expect(mock.core.engine.getSlot(alphaSlot)).toBe(0);
+    expect((mock.core.engine.getSlot(offsetSlot) as Matrix3)[2]).toBeCloseTo(-300, 4);
+
+    // At 120 ms exact: debounce ends, fade starts from 0, slide starts at phase 0.
+    stepMockTweens(0.06);
+    expect(mock.core.engine.getSlot(alphaSlot)).toBe(0);
+    expect((mock.core.engine.getSlot(offsetSlot) as Matrix3)[2]).toBeCloseTo(-300, 4);
+
+    // At 180 ms (60 ms into fade): alpha mid-ease, slide moving linearly.
+    stepMockTweens(0.06);
+    const alphaMid = mock.core.engine.getSlot(alphaSlot) as number;
+    expect(alphaMid).toBeCloseTo(easeCurve(0.5), 5);
+    expect((mock.core.engine.getSlot(offsetSlot) as Matrix3)[2]).toBeCloseTo(
+      1000 * (1.3 * (0.06 / 0.96) - 0.3),
+      4,
+    );
+
+    // At 360 ms (240 ms after debounce): alpha settled at 1, phase = 240 / 960 = 0.25 -> tx = 25.
+    stepMockTweens(0.18);
+    expect(mock.core.engine.getSlot(alphaSlot)).toBe(1);
+    expect((mock.core.engine.getSlot(offsetSlot) as Matrix3)[2]).toBeCloseTo(25, 4);
+
+    // Width changes while visible: smoothly preserves fractional progress without jumping back to -0.3*w.
+    width(500);
+    flushAll();
+    expect((mock.core.engine.getSlot(offsetSlot) as Matrix3)[2]).toBeCloseTo(12.5, 4);
+    // Finish remaining 75% of 960 ms cycle (720 ms) -> wraps cleanly into full 500 dp loop.
+    stepMockTweens(0.72);
+    expect((mock.core.engine.getSlot(offsetSlot) as Matrix3)[2]).toBeCloseTo(-150, 4);
+    stepMockTweens(0.48);
+    expect((mock.core.engine.getSlot(offsetSlot) as Matrix3)[2]).toBeCloseTo(175, 4);
+
+    // Fade-out interrupted mid-flight resumes alpha -> 1 immediately with delaySecs: 0.
+    loading(false);
+    flushAll();
+    stepMockTweens(0.06);
+    const fadeOutMid = mock.core.engine.getSlot(alphaSlot) as number;
+    expect(fadeOutMid).toBeGreaterThan(0);
+    expect(fadeOutMid).toBeLessThan(1);
+    const txBeforeResume = (mock.core.engine.getSlot(offsetSlot) as Matrix3)[2];
+
+    loading(true);
+    flushAll();
+    stepMockTweens(0.06);
+    expect(mock.core.engine.getSlot(alphaSlot) as number).toBeGreaterThan(fadeOutMid);
+    expect((mock.core.engine.getSlot(offsetSlot) as Matrix3)[2]).not.toBeCloseTo(txBeforeResume, 1);
+    stepMockTweens(0.06);
+    expect(mock.core.engine.getSlot(alphaSlot)).toBe(1);
+
+    // Normal fade-out settles via onSettled and unmounts node + cancels slide loop.
+    loading(false);
+    flushAll();
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+    stepMockTweens(0.12);
+    flushAll();
+    expect(mock.core.engine.children(root)).toHaveLength(0);
+    expect(bar.active()).toBeFalse();
+
+    // Reduced motion snaps straight to alpha=1, tx=0, width=100% with 0 active controllers.
+    reduced(true);
+    loading(true);
+    flushAll();
+    expect(bar.active()).toBeFalse();
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+    const reducedNode = mock.core.engine.children(root)[0]!;
+    const reducedStyle = mock.getNodeStyle(reducedNode) as TaffyStyleFull;
+    expect(reducedStyle.size.width).toMatchObject({ tag: 'percent', value: 1 });
+    expect(mock.core.engine.getSlot(alphaSlot)).toBe(1);
+    expect((mock.core.engine.getSlot(offsetSlot) as Matrix3)[2]).toBe(0);
+
+    loading(false);
+    flushAll();
+    expect(bar.active()).toBeFalse();
+    expect(mock.core.engine.children(root)).toHaveLength(0);
+
+    app.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
+  });
+
+  test('motion.ts passes delaySecs and repeat through to native __lim_motion', () => {
+    const { mock } = setupMockCore(1280, 800);
+    const scalarCalls: (ScalarTweenStartOptions | undefined)[] = [];
+    const vec4Calls: (Vec4TweenStartOptions | undefined)[] = [];
+    const matrixCalls: (MatrixTweenStartOptions | undefined)[] = [];
+    let nextId = 1;
+    let nextRunId = 1;
+
+    g.__lim_motion = {
+      createSpring: () => nextId++,
+      setSpringTarget: () => {},
+      snapSpring: () => {},
+      impulseSpring: () => {},
+      destroySpring: () => {},
+      createLiquidLens: () => nextId++,
+      setLensTarget: () => {},
+      snapLens: () => {},
+      impulseLens: () => {},
+      destroyLiquidLens: () => {},
+      createHero: () => nextId++,
+      setHeroState: () => {},
+      impulseHero: () => {},
+      destroyHero: () => {},
+      createElastic: () => nextId++,
+      setElasticTarget: () => {},
+      impulseElastic: () => {},
+      snapElastic: () => {},
+      destroyElastic: () => {},
+      createClock: () => nextId++,
+      setClockRunning: () => {},
+      destroyClock: () => {},
+      createScalarTween: () => nextId++,
+      createVec4Tween: () => nextId++,
+      createMatrixTween: () => nextId++,
+      startScalarTween: (_id, _target, opts) => {
+        scalarCalls.push(opts);
+        return nextRunId++;
+      },
+      startVec4Tween: (_id, _target, opts) => {
+        vec4Calls.push(opts);
+        return nextRunId++;
+      },
+      startMatrixTween: (_id, _target, opts) => {
+        matrixCalls.push(opts);
+        return nextRunId++;
+      },
+      snapScalarTween: () => {},
+      snapVec4Tween: () => {},
+      snapMatrixTween: () => {},
+      setMatrixTweenPivot: () => {},
+      cancelTween: () => {},
+      destroyTween: () => {},
+      isActive: () => true,
+      hasActiveAnimations: () => true,
+    };
+
+    const scope = createScope();
+    const sSlot = mock.core.engine.createSlot(SlotKind.Scalar, 0);
+    const vSlot = mock.core.engine.createSlot(SlotKind.Vec4, [0, 0, 0, 0]);
+    const mSlot = mock.core.engine.createSlot(SlotKind.Matrix, mock.core.skia.Matrix.identity());
+
+    const sCtrl = createScalarTweenController(scope, sSlot);
+    const vCtrl = createVec4TweenController(scope, vSlot);
+    const mCtrl = createMatrixTweenController(scope, mSlot);
+
+    sCtrl.start(1, { from: 0, delaySecs: 0.12, durationSecs: 0.12, curve: 'ease', repeat: 'none' });
+    vCtrl.start([1, 2, 3, 4], { delaySecs: 0.05, durationSecs: 0.5, repeat: 'loop' });
+    mCtrl.start([1, 1, 1000, 0], {
+      from: [1, 1, -300, 0],
+      delaySecs: 0.12,
+      durationSecs: 0.96,
+      curve: 'linear',
+      repeat: 'loop',
+    });
+
+    expect(scalarCalls[0]).toMatchObject({ delaySecs: 0.12, repeat: 'none' });
+    expect(vec4Calls[0]).toMatchObject({ delaySecs: 0.05, repeat: 'loop' });
+    expect(matrixCalls[0]).toMatchObject({ delaySecs: 0.12, repeat: 'loop' });
+
+    scope.dispose();
+    mock.core.engine.destroySlot(sSlot);
+    mock.core.engine.destroySlot(vSlot);
+    mock.core.engine.destroySlot(mSlot);
+    assertZeroLeaks(mock);
+  });
+});
+
+describe('ToastLayer (native lim-motion)', () => {
+  test('animates 120ms ease fade + 8dp shift, freezes exit text until onSettled, and honors reducedMotion', () => {
+    const { mock, root } = setupMockCore(1280, 800);
+    const specs: ParagraphSpec[] = [];
+    let paraId = 1;
+    g.__lim_text = {
+      bindParagraph(_node, spec) {
+        specs.push(spec);
+        return {
+          id: paraId++,
+          picture: mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle,
+          width: 80,
+          height: 21,
+        };
+      },
+      updateParagraph(_id, _node, spec) {
+        specs.push(spec);
+        return {
+          picture: mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle,
+          width: 80,
+          height: 21,
+        };
+      },
+      destroyParagraph() {},
+    };
+
+    const text = signal<string | false>(false);
+    const width = signal(1280);
+    const bottom = signal(24);
+    const dark = signal(false);
+    const reduced = signal(false);
+
+    let toast!: ReturnType<typeof ToastLayer>;
+    const app = mountLimApp(
+      (s) => {
+        toast = ToastLayer(s, { text, width, bottom, dark, reduced });
+        return toast.node;
+      },
+      { viewport: 0, root },
+    );
+    flushAll();
+
+    expect(mock.core.engine.children(root)).toHaveLength(0);
+    expect(toast.active()).toBeFalse();
+    expect(toast.isClosing()).toBeFalse();
+
+    // Show toast -> mounts with exact visual tokens and starts 120 ms enter.
+    text('下载中');
+    flushAll();
+    expect(toast.active()).toBeTrue();
+    expect(toast.isClosing()).toBeFalse();
+    const wrapper = mock.core.engine.children(root)[0]!;
+    const card = mock.core.engine.children(wrapper)[0]!;
+    const cardVisual = mock.getNodeVisual(card)!;
+    const cardStyle = mock.getNodeStyle(card) as TaffyStyleFull;
+    expect(cardVisual.shape).toEqual({ kind: 'SelfRRect', radius: 10 });
+    expect(cardVisual.hit).toBe(HitMode.IgnoreSubtree);
+    expect(cardStyle.padding.left).toMatchObject({ value: 16 });
+    expect(cardStyle.padding.top).toMatchObject({ value: 10 });
+    expect(specs[0]).toMatchObject({
+      text: '下载中',
+      fontSize: 14,
+      lineHeight: 1.5,
+      weight: 500,
+      maxWidth: 440,
+      maxLines: 3,
+      align: 'center',
+    });
+
+    const alphaSlot = cardVisual.layer?.opacity as SlotHandle<'scalar'>;
+    const shiftSlot = cardVisual.transform as SlotHandle<'matrix'>;
+    expect(mock.core.engine.getSlot(alphaSlot)).toBe(0);
+    expect((mock.core.engine.getSlot(shiftSlot) as Matrix3)[5]).toBe(8);
+
+    // Mid-enter (60 ms): alpha = ease(0.5), dy = 8 * (1 - ease(0.5)).
+    stepMockTweens(0.06);
+    const pMid = easeCurve(0.5);
+    expect(mock.core.engine.getSlot(alphaSlot) as number).toBeCloseTo(pMid, 5);
+    expect((mock.core.engine.getSlot(shiftSlot) as Matrix3)[5]).toBeCloseTo(8 * (1 - pMid), 5);
+
+    // Settled (120 ms): alpha = 1, dy = 0, inactive.
+    stepMockTweens(0.06);
+    expect(mock.core.engine.getSlot(alphaSlot)).toBe(1);
+    expect((mock.core.engine.getSlot(shiftSlot) as Matrix3)[5]).toBe(0);
+    expect(toast.active()).toBeFalse();
+
+    // Clear text -> freezes displayText during 120 ms exit.
+    text(false);
+    flushAll();
+    expect(toast.isClosing()).toBeTrue();
+    expect(toast.active()).toBeTrue();
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+
+    stepMockTweens(0.06);
+    expect(mock.core.engine.getSlot(alphaSlot) as number).toBeCloseTo(1 - pMid, 5);
+    expect((mock.core.engine.getSlot(shiftSlot) as Matrix3)[5]).toBeCloseTo(8 * pMid, 5);
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+
+    // Re-show mid-exit -> resumes smoothly and cancels unmount.
+    text('已恢复');
+    flushAll();
+    expect(toast.isClosing()).toBeFalse();
+    expect(toast.active()).toBeTrue();
+    stepMockTweens(0.12);
+    flushAll();
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+    expect(mock.core.engine.getSlot(alphaSlot)).toBe(1);
+
+    // Complete exit -> unmounts once via onSettled.
+    text(false);
+    flushAll();
+    stepMockTweens(0.12);
+    flushAll();
+    expect(toast.isClosing()).toBeFalse();
+    expect(toast.active()).toBeFalse();
+    expect(mock.core.engine.children(root)).toHaveLength(0);
+
+    // Same-frame t=0 open + immediate clear still runs exit freeze cleanly via onSettled.
+    text('闪现测试');
+    flushAll();
+    text(false);
+    flushAll();
+    expect(toast.isClosing()).toBeTrue();
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+    stepMockTweens(0.12);
+    flushAll();
+    expect(toast.isClosing()).toBeFalse();
+    expect(toast.active()).toBeFalse();
+    expect(mock.core.engine.children(root)).toHaveLength(0);
+
+    // Reduced motion snaps synchronously with 0 active controllers.
+    reduced(true);
+    text('瞬间提示');
+    flushAll();
+    expect(toast.active()).toBeFalse();
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+    expect(mock.core.engine.getSlot(alphaSlot)).toBe(1);
+    expect((mock.core.engine.getSlot(shiftSlot) as Matrix3)[5]).toBe(0);
+
+    text(false);
+    flushAll();
+    expect(toast.active()).toBeFalse();
+    expect(toast.isClosing()).toBeFalse();
+    expect(mock.core.engine.children(root)).toHaveLength(0);
+
+    app.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
+  });
+});
+
+describe('RouteSheets sheetMotionMeta', () => {
+  test('reports active enter/leave gallery flags and viewport dimensions for native Rust slot driving', () => {
+    const { mock, root } = setupMockCore(390, 844);
+    const interactions = createAppInteractions();
+    let sheets!: ReturnType<typeof RouteSheets>;
+    const app = mountLimApp(
+      (s) => {
+        sheets = RouteSheets(s, { dark: () => false, interactions: interactions.registry });
+        return sheets.node;
+      },
+      { viewport: 0, root },
+    );
+    flushAll();
+
+    expect(sheets.sheetMotionMeta()).toEqual({
+      hasEnter: false,
+      enterGallery: false,
+      hasLeave: false,
+      leaveGallery: false,
+      viewerAnchored: false,
+      width: 0,
+      height: 0,
+    });
+
+    sheets.present(
+      390,
+      844,
+      true,
+      [
+        { id: '1', widget: 'relations', own: true, phase: 'parent' },
+        { id: '2', widget: 'lightbox', own: false, phase: 'enter' },
+        { id: '3', widget: 'relations', own: false, phase: 'leave' },
+      ],
+      0,
+      true,
+      false,
+    );
+    flushAll();
+
+    expect(sheets.sheetMotionMeta()).toEqual({
+      hasEnter: true,
+      enterGallery: true,
+      hasLeave: true,
+      leaveGallery: false,
+      viewerAnchored: true,
+      width: 390,
+      height: 844,
+    });
+
+    sheets.present(390, 844, true, [], 0, false, false);
+    flushAll();
+    expect(sheets.sheetMotionMeta()).toEqual({
+      hasEnter: false,
+      enterGallery: false,
+      hasLeave: false,
+      leaveGallery: false,
+      viewerAnchored: false,
+      width: 390,
+      height: 844,
+    });
+
+    app.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
   });
 });
 

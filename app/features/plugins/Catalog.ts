@@ -1,4 +1,18 @@
-import type { CatalogFacts, CatalogPart } from '../../contracts/sections';
+import type { CatalogFacts } from '../../contracts/sections';
+
+export type CatalogPart =
+  | { kind: 'import'; label: string; hint: string; disabled: boolean }
+  | {
+      kind: 'preview';
+      label: string;
+      cancel: string;
+      deferred: string | null;
+      defer: string | null;
+    }
+  | { kind: 'heading'; label: string }
+  | { kind: 'failure' | 'skeleton' | 'installed' }
+  | { kind: 'empty'; label: string };
+
 export function catalogSections(f: CatalogFacts, drawer: boolean) {
   const parts: CatalogPart[] = [];
   if (f.mbx && !drawer) {

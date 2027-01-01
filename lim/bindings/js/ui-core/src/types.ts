@@ -161,6 +161,21 @@ export interface ComplexRRect {
 
 export type RRect = UniformRRect | ComplexRRect;
 
+export interface UniformSelfRRect {
+  rx?: number | undefined;
+  ry?: number | undefined;
+  radius?: number | undefined;
+  inset?: number | undefined;
+}
+
+export interface ComplexSelfRRect {
+  /** Corner radii in Skia order: `[tlx, tly, trx, try, brx, bry, blx, bly]`. */
+  radii: RRectRadii;
+  inset?: number | undefined;
+}
+
+export type SelfRRect = UniformSelfRRect | ComplexSelfRRect;
+
 export interface ViewportStats {
   totalLayoutPasses: number;
   totalPlanCompiles: number;
@@ -207,15 +222,17 @@ export interface SpatialSnapshot {
 // 3. Native Taffy 0.16 Types (Zero CSS Strings!)
 // ---------------------------------------------------------------------------
 
-export type DisplayValue = 0 | 1 | 2 | 3;
-export type PositionValue = 0 | 1;
+export type DisplayValue = 0 | 1 | 2 | 3 | 4;
+export type PositionValue = 0 | 1 | 2 | 3 | 4;
 export type BoxSizingValue = 0 | 1;
+export type DirectionValue = 0 | 1;
 export type OverflowValue = 0 | 1 | 2 | 3;
 export type FlexDirectionValue = 0 | 1 | 2 | 3;
-export type FlexWrapValue = 0 | 1 | 2;
-export type AlignItemsValue = 0 | 1 | 2 | 3 | 4 | 5 | 6;
-export type AlignContentValue = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
-export type JustifyContentValue = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
+export type FlexWrapValue = 0 | 1 | 2 | 3 | 4;
+export type AlignItemsValue = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+export type AlignContentValue = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+export type JustifyContentValue = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+export type GridAutoFlowValue = 0 | 1 | 2 | 3;
 
 /** Branded Taffy Dimension created via `taffy.Dimension.*`. */
 export interface Dim {
@@ -274,6 +291,7 @@ export interface TaffyStyleFull {
   display: DisplayValue;
   boxSizing: BoxSizingValue;
   position: PositionValue;
+  direction: DirectionValue;
   overflow: TaffyPoint<OverflowValue>;
   scrollbarWidth: number;
   inset: TaffyRect<LPA>;
@@ -296,6 +314,7 @@ export interface TaffyStyleFull {
   flexBasis: Dim;
   flexGrow: number;
   flexShrink: number;
+  gridAutoFlow: GridAutoFlowValue;
   gridTemplateRows: Track[];
   gridTemplateColumns: Track[];
   gridAutoRows: Track[];
@@ -312,6 +331,7 @@ export interface TaffyStyle {
   display?: DisplayValue | undefined;
   boxSizing?: BoxSizingValue | undefined;
   position?: PositionValue | undefined;
+  direction?: DirectionValue | undefined;
   overflow?: Partial<TaffyPoint<OverflowValue>> | undefined;
   scrollbarWidth?: number | undefined;
   inset?: Partial<TaffyRect<LPA>> | undefined;
@@ -334,6 +354,7 @@ export interface TaffyStyle {
   flexBasis?: Dim | undefined;
   flexGrow?: number | undefined;
   flexShrink?: number | undefined;
+  gridAutoFlow?: GridAutoFlowValue | undefined;
   gridTemplateRows?: readonly Track[] | undefined;
   gridTemplateColumns?: readonly Track[] | undefined;
   gridAutoRows?: readonly Track[] | undefined;
@@ -378,13 +399,23 @@ export type PathCommand =
   | { op: 'addOval'; rect: RectInput }
   | ({ op: 'addRRect' } & RRect);
 
-export interface PathSpec {
-  fillType?: PathFillTypeValue;
+export interface CommandPathSpec {
+  fillType?: PathFillTypeValue | undefined;
   commands: readonly PathCommand[];
+  matrix?: Matrix3 | undefined;
 }
+
+export interface SvgPathSpec {
+  svg: string;
+  fillType?: PathFillTypeValue | undefined;
+  matrix?: Matrix3 | undefined;
+}
+
+export type PathSpec = CommandPathSpec | SvgPathSpec;
 
 export enum NodeShapeKind {
   SelfBox = 'SelfBox',
+  SelfRRect = 'SelfRRect',
   Rect = 'Rect',
   RRect = 'RRect',
   Path = 'Path',
@@ -392,9 +423,10 @@ export enum NodeShapeKind {
 
 export type NodeShape =
   | { kind: 'SelfBox' }
+  | ({ kind: 'SelfRRect' } & SelfRRect)
   | { kind: 'Rect'; rect: RectInput }
   | ({ kind: 'RRect' } & RRect)
-  | { kind: 'Path'; fillType?: PathFillTypeValue; commands: readonly PathCommand[] }
+  | ({ kind: 'Path' } & PathSpec)
   | { kind: 'Path'; path: PathSpec };
 
 export enum ClipScope {
@@ -564,6 +596,15 @@ export type SamplingOptions =
   | 'Cubic'
   | { filter?: FilterModeValue; mipmap?: MipmapModeValue };
 
+export interface LinearGradientSpec {
+  readonly kind: 'linear';
+  readonly start: Vec2;
+  readonly end: Vec2;
+  readonly colors: readonly Color4fInput[];
+  readonly positions?: readonly number[] | undefined;
+  readonly tileMode?: TileModeValue | undefined;
+}
+
 export interface PaintSpec {
   color?: Color4fInput;
   style?: PaintStyleValue;
@@ -573,6 +614,7 @@ export interface PaintSpec {
   strokeJoin?: StrokeJoinValue;
   antiAlias?: boolean;
   blendMode?: BlendModeValue;
+  gradient?: LinearGradientSpec | undefined;
 }
 
 export type PaintInput = PaintSpec | ReactivePaintHandle;
@@ -822,9 +864,22 @@ export interface LimCoreEngine {
 }
 
 export interface LimCoreTaffy {
-  Display: { readonly Flex: 0; readonly Grid: 1; readonly Block: 2; readonly None: 3 };
-  Position: { readonly Relative: 0; readonly Absolute: 1 };
+  Display: {
+    readonly Block: 0;
+    readonly FlowRoot: 1;
+    readonly Flex: 2;
+    readonly Grid: 3;
+    readonly None: 4;
+  };
+  Position: {
+    readonly Static: 0;
+    readonly Relative: 1;
+    readonly Absolute: 2;
+    readonly Fixed: 3;
+    readonly Sticky: 4;
+  };
   BoxSizing: { readonly BorderBox: 0; readonly ContentBox: 1 };
+  Direction: { readonly Ltr: 0; readonly Rtl: 1 };
   Overflow: { readonly Visible: 0; readonly Clip: 1; readonly Hidden: 2; readonly Scroll: 3 };
   FlexDirection: {
     readonly Row: 0;
@@ -832,59 +887,92 @@ export interface LimCoreTaffy {
     readonly RowReverse: 2;
     readonly ColumnReverse: 3;
   };
-  FlexWrap: { readonly NoWrap: 0; readonly Wrap: 1; readonly WrapReverse: 2 };
+  FlexWrap: {
+    readonly NoWrap: 0;
+    readonly Wrap: 1;
+    readonly WrapReverse: 2;
+    readonly Balance: 3;
+    readonly BalanceReverse: 4;
+  };
   AlignItems: {
-    readonly Start: 0;
-    readonly End: 1;
-    readonly FlexStart: 2;
-    readonly FlexEnd: 3;
-    readonly Center: 4;
-    readonly Baseline: 5;
-    readonly Stretch: 6;
+    readonly Normal: 0;
+    readonly Start: 1;
+    readonly End: 2;
+    readonly FlexStart: 3;
+    readonly FlexEnd: 4;
+    readonly SelfStart: 5;
+    readonly SelfEnd: 6;
+    readonly Center: 7;
+    readonly Baseline: 8;
+    readonly Stretch: 9;
   };
   AlignContent: {
-    readonly Start: 0;
-    readonly End: 1;
-    readonly FlexStart: 2;
-    readonly FlexEnd: 3;
-    readonly Center: 4;
-    readonly Stretch: 5;
-    readonly SpaceBetween: 6;
-    readonly SpaceEvenly: 7;
-    readonly SpaceAround: 8;
+    readonly Normal: 0;
+    readonly Start: 1;
+    readonly End: 2;
+    readonly FlexStart: 3;
+    readonly FlexEnd: 4;
+    readonly Center: 5;
+    readonly Stretch: 6;
+    readonly SpaceBetween: 7;
+    readonly SpaceEvenly: 8;
+    readonly SpaceAround: 9;
   };
   JustifyContent: {
-    readonly Start: 0;
-    readonly End: 1;
-    readonly FlexStart: 2;
-    readonly FlexEnd: 3;
-    readonly Center: 4;
-    readonly Stretch: 5;
-    readonly SpaceBetween: 6;
-    readonly SpaceEvenly: 7;
-    readonly SpaceAround: 8;
+    readonly Normal: 0;
+    readonly Start: 1;
+    readonly End: 2;
+    readonly FlexStart: 3;
+    readonly FlexEnd: 4;
+    readonly Center: 5;
+    readonly Stretch: 6;
+    readonly SpaceBetween: 7;
+    readonly SpaceEvenly: 8;
+    readonly SpaceAround: 9;
+  };
+  GridAutoFlow: {
+    readonly Row: 0;
+    readonly Column: 1;
+    readonly RowDense: 2;
+    readonly ColumnDense: 3;
   };
   Dimension: {
     length(v: number): Dim;
     percent(v: number): Dim;
     auto(): Dim;
+    readonly ZERO: Dim;
+    readonly AUTO: Dim;
   };
   LengthPercentage: {
     length(v: number): LP;
     percent(v: number): LP;
+    readonly ZERO: LP;
   };
   LengthPercentageAuto: {
     length(v: number): LPA;
     percent(v: number): LPA;
     auto(): LPA;
+    readonly ZERO: LPA;
+    readonly AUTO: LPA;
   };
   TrackSizing: {
+    readonly AutoFill: -1;
+    readonly AutoFit: -2;
     length(v: number): Track;
     percent(v: number): Track;
     fr(v: number): Track;
     auto(): Track;
     minContent(): Track;
     maxContent(): Track;
+    fitContentLength(v: number): Track;
+    fitContentPercent(v: number): Track;
+    minmax(min: Track, max: Track): Track;
+    repeat(count: number, tracks: readonly Track[]): Track;
+  };
+  GridPlacement: {
+    auto(): GridPlacement;
+    line(v: number): GridPlacement;
+    span(v: number): GridPlacement;
   };
   Style: {
     default(): TaffyStyleFull;

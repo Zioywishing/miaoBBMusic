@@ -1,46 +1,10 @@
 use super::*;
-use crate::{bindings::Program, search_ui::search_projection};
+use crate::{bindings::Program, projections::search::search_projection};
 use miaobb_native_core::infrastructure::bilibili::{
     classify_bilibili_url, validate_short_link_entry,
 };
 use reqwest::Url;
 use serde::Deserialize;
-#[cfg(test)]
-use serde::de::DeserializeOwned;
-#[cfg(test)]
-use std::rc::Rc;
-
-// Exercise each standalone projection without mounting the entire root.
-#[cfg(test)]
-pub(crate) struct DiscoveryCache<T>(Option<(Value, bool, Result<Rc<T>>)>);
-
-#[cfg(test)]
-impl<T> Default for DiscoveryCache<T> {
-    fn default() -> Self {
-        Self(None)
-    }
-}
-
-#[cfg(test)]
-impl<T: DeserializeOwned> DiscoveryCache<T> {
-    pub(crate) fn get(&mut self, program: &Program, input: Value, loading: bool) -> Result<Rc<T>> {
-        if let Some((key, was_loading, result)) = &self.0
-            && key == &input
-            && (result.is_ok() || *was_loading == loading)
-        {
-            return result.clone();
-        }
-        let result = if input["type"] == "feed" {
-            program.feed::<T>(&input)
-        } else {
-            program.discovery::<T>(&input)
-        }
-        .map(Rc::new)
-        .map_err(|_| "页面控件加载失败，点按重试".to_owned());
-        self.0 = Some((input, loading, result.clone()));
-        result
-    }
-}
 
 // Plans are owned by the request. No JS value or callable crosses into Tokio.
 #[derive(Default)]
@@ -118,6 +82,7 @@ struct Tab {
 pub(crate) struct Picker {
     selected: Option<u32>,
     params: Value,
+    #[allow(dead_code)]
     pub(crate) title: String,
 }
 
@@ -291,7 +256,7 @@ pub(super) async fn load(
         }
         ("groups", Plan::Groups(mode)) => groups::load(host, route, mode, owner).await,
         ("comments", Plan::Comments(query)) => comments::list(host, route, query, owner).await,
-        ("dynamic", Plan::Other) => social::article(host, route, owner).await,
+        ("dynamic" | "article", Plan::Other) => social::article(host, route, owner).await,
         ("live", Plan::Live(plan)) => live(host, route, plan, owner, resources.areas).await,
         _ => Err("页面与请求不匹配，请重试".into()),
     }

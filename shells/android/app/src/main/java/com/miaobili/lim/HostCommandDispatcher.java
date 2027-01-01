@@ -323,7 +323,8 @@ final class HostCommandDispatcher {
         boolean comment = cmd.optBoolean("comment", false);
         boolean grid = cmd.optBoolean("grid", false);
         boolean sending = cmd.optBoolean("sending", false);
-        int caret = cmd.optInt("caret", 0);
+        int caret = cmd.optInt("caret", -1);
+        int selectionBase = cmd.optInt("selectionBase", caret);
 
         boolean wasGrid = commentGrid;
         commentGrid = grid;
@@ -351,11 +352,16 @@ final class HostCommandDispatcher {
         boolean created = editor == null;
         if (created) {
             editorRevision = 0L;
-            editor = createEditor(id, initial == null ? "" : initial, hint, search, multiline);
-            if (comment) {
+            editor = createEditor(
+                    id,
+                    initial == null ? "" : initial,
+                    hint,
+                    search,
+                    multiline,
+                    selectionBase,
+                    caret);
+            if (multiline || comment) {
                 editor.setGravity(Gravity.START | Gravity.TOP);
-                int clampedCaret = Math.max(0, Math.min(caret, editor.length()));
-                editor.setSelection(clampedCaret);
                 editor.setOnTouchListener((v, event) -> {
                     if (commentGrid && event.getActionMasked() == MotionEvent.ACTION_DOWN) {
                         glView.sendEditorFocus(id, true);
@@ -372,11 +378,11 @@ final class HostCommandDispatcher {
             field.setVisibility(View.VISIBLE);
         }
         field.setShowSoftInputOnFocus(!grid);
+        if (grid && (!wasGrid || keyboardInsetPx > 0) && keyboard != null) {
+            keyboard.hideSoftInputFromWindow(editorOverlay.getWindowToken(), 0);
+        }
         if (comment) {
             field.setCursorVisible(!sending);
-            if (grid && (!wasGrid || keyboardInsetPx > 0) && keyboard != null) {
-                keyboard.hideSoftInputFromWindow(editorOverlay.getWindowToken(), 0);
-            }
         }
         FrameLayout.LayoutParams layout = (FrameLayout.LayoutParams) field.getLayoutParams();
         if (layout.width != width || layout.height != height) {
@@ -420,7 +426,14 @@ final class HostCommandDispatcher {
         }
     }
 
-    private LimEditText createEditor(long id, String initial, String hint, boolean search, boolean multiline) {
+    private LimEditText createEditor(
+            long id,
+            String initial,
+            String hint,
+            boolean search,
+            boolean multiline,
+            int selectionBase,
+            int caret) {
         LimEditText field = new LimEditText(activity, id);
         field.setBackground(null);
         field.setPadding(0, 0, 0, 0);
@@ -442,7 +455,10 @@ final class HostCommandDispatcher {
             }
             return true;
         });
-        field.bind(initial, edits);
+        int len = initial.length();
+        int clampedExtent = caret < 0 ? len : Math.max(0, Math.min(caret, len));
+        int clampedBase = selectionBase < 0 ? clampedExtent : Math.max(0, Math.min(selectionBase, len));
+        field.bind(initial, clampedBase, clampedExtent, edits);
         return field;
     }
 

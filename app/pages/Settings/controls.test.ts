@@ -1,8 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { appearance, controlRows, preferenceControls, type PreferenceEvent } from './controls';
 import { preferenceReads } from './sections';
-import { Settings } from './index';
-import { preferenceRows } from './definitions';
+import { preferenceRows, sections } from './definitions';
 
 function keys(section: string) {
   const group = preferenceRows({ section });
@@ -41,18 +40,9 @@ describe('设置控件与库命令', () => {
       };
       const rows = controlRows(event.keys, settings, null, false);
       expect(preferenceControls(event)).toEqual(rows);
-      const mounted = Settings(
-        {
-          settings: null,
-          params: { section },
-          preferenceValues: settings,
-          w: 800,
-          loading: false,
-        },
-        {},
+      expect(sections[section as keyof typeof sections]).toBe(
+        section === 'content' ? '界面与内容' : '播放体验',
       );
-      const sectionRow = mounted.rows.find((row) => row.kind === 'settingControls');
-      expect(sectionRow?.controls).toEqual(rows);
       expect(preferenceRows({ tab: section })).toEqual(preferenceRows({ section, tab: 'storage' }));
     }
     expect(preferenceRows({ section: 'about' })).toEqual({ type: 'diagnostics' });

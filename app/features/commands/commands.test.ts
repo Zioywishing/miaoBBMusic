@@ -1,7 +1,12 @@
 import { expect, test } from 'bun:test';
 import { commandEvent } from './index';
 import { keyboardEvent } from './keyboard';
-import { compose } from '../../router/pages';
+import {
+  isNativePage,
+  nativePageComposition,
+  nativePageMeta,
+  resolveNativeRoute,
+} from '../../router/pages';
 import { routes } from '../../router/routes';
 import type { ShellState } from '../../layouts/Shell';
 
@@ -124,25 +129,48 @@ const shell: ShellState = {
   reduced: true,
   loading: false,
 };
-test('all CLI destinations compose, including the dynamic alias and panels', () => {
+test('all CLI destinations resolve purely via nativePageMeta, including aliases and panels', () => {
   for (const route of Object.keys(routes)) {
-    const result = compose({ ...shell, route });
+    const native = resolveNativeRoute({ route });
+    expect(native).not.toBeNull();
+    const result = nativePageComposition(native!, { ...shell, route });
     expect(typeof result.title).toBe('string');
-    expect(['scroll', 'discussion', 'stream', 'stage']).toContain(result.surface);
+    expect(['scroll', 'stream', 'stage']).toContain(result.surface);
   }
-  expect(compose({ ...shell, route: 'article' }).surface).toBe('discussion');
-  expect(compose({ ...shell, route: 'live', params: { roomId: 1 } }).surface).toBe('stream');
-  expect(compose({ ...shell, route: 'plugin', params: { extension: true } }).rows).toEqual([
-    { kind: 'gap', height: 8 },
-    { kind: 'extensions', width: 640 },
-    { kind: 'gap', height: 28 },
-  ]);
-  expect(compose({ ...shell, route: 'following', w: 751 }).spacing).toBe(18.390625);
-  expect(compose({ ...shell, route: 'settings', params: { section: 'backup' } })).toMatchObject({
+  expect(resolveNativeRoute({ route: 'article' })).toBe('article');
+  expect(nativePageMeta('article', { ...shell, route: 'article' }).surface).toBe('scroll');
+  expect(nativePageMeta('live', { ...shell, route: 'live', params: { roomId: 1 } }).surface).toBe(
+    'stream',
+  );
+  expect(nativePageMeta('detail', { ...shell, route: 'detail' }).surface).toBe('stage');
+  expect(nativePageMeta('player', { ...shell, route: 'player' }).surface).toBe('stage');
+  expect(isNativePage('plugin')).toBe(true);
+  expect(resolveNativeRoute({ route: 'plugin' })).toBe('plugins');
+  expect(
+    resolveNativeRoute({
+      route: 'plugin',
+      snapshot: {
+        empty: false,
+        hasGrid: false,
+        next: false,
+        pending: false,
+        authenticated: false,
+        userId: '0',
+        pluginId: true,
+      },
+    }),
+  ).toBe('plugin');
+  expect(isNativePage('following')).toBe(true);
+  expect(nativePageMeta('following', { ...shell, route: 'following', w: 751 }).surface).toBe(
+    'scroll',
+  );
+  expect(
+    nativePageMeta('settings', { ...shell, route: 'settings', params: { section: 'backup' } }),
+  ).toMatchObject({
     title: '备份与迁移',
   });
 });
-test('tile states, footer and recent shelf never serialize the card array', () => {
+test('pure TS native discovery and profile pages emit zero legacy rows', () => {
   const snapshot = {
     empty: false,
     hasGrid: true,
@@ -151,22 +179,11 @@ test('tile states, footer and recent shelf never serialize the card array', () =
     userId: '999999999999999999',
     authenticated: true,
   };
-  expect(compose({ ...shell, snapshot }).rows[0]).toMatchObject({
-    content: 'grid',
-    end: true,
-    sentinel: false,
-    gap: 16,
-  });
-  expect(compose({ ...shell, snapshot, route: 'ranking', w: 751 }).rows[0]).toMatchObject({
-    sentinel: true,
-    gap: 18,
-  });
-  expect(
-    compose({ ...shell, snapshot: { ...snapshot, hasGrid: false, next: true } }).rows[0],
-  ).toMatchObject({ content: 'next' });
-  const rows = compose({ ...shell, snapshot, route: 'me', w: 1280 }).rows;
-  expect(rows[1]).toMatchObject({ kind: 'profile', mid: snapshot.userId });
-  expect(rows).toContainEqual({ kind: 'recent', columns: 5, pending: false });
+  for (const route of ['home', 'ranking', 'search', 'me'] as const) {
+    const plan = nativePageComposition(route, { ...shell, snapshot, route, w: 1280 });
+    expect(plan.surface).toBe('scroll');
+    expect(plan.fade).toBe(route !== 'search');
+  }
 });
 test('system transport is idempotent and cannot bypass queue or live guards', () => {
   const e = {

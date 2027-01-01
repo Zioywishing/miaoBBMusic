@@ -278,8 +278,26 @@ export enum TextAlign {
 
 export type ParagraphAlign = Exclude<TextAlign, TextAlign.Justify>;
 
+export type ParagraphRunSpec =
+  | {
+      readonly kind: 'text';
+      readonly text: string;
+      readonly color?: Color4f | undefined;
+      readonly weight?: number | undefined;
+      readonly fontSize?: number | undefined;
+      readonly fontFamily?: string | undefined;
+      readonly underline?: boolean | undefined;
+    }
+  | {
+      readonly kind: 'placeholder';
+      readonly width: number;
+      readonly height: number;
+      readonly baselineOffset?: number | undefined;
+    };
+
 export interface ParagraphSpec {
   text: string;
+  runs?: readonly ParagraphRunSpec[] | undefined;
   fontSize: number;
   color: Color4f;
   fontFamily?: string | undefined;
@@ -287,9 +305,24 @@ export interface ParagraphSpec {
   lineHeight?: number | undefined;
   letterSpacing?: number | undefined;
   maxLines?: number | undefined;
+  /**
+   * Native SkParagraph overflow ellipsis string (`ParagraphStyle::set_ellipsis`), e.g. `'\u2026'`
+   * or `'...'`. Takes effect when `maxLines` constrains the paragraph.
+   */
+  ellipsis?: string | undefined;
   align?: ParagraphAlign | undefined;
   maxWidth?: number | undefined;
   singleLine?: boolean | undefined;
+}
+
+export interface TextMetrics {
+  readonly width: number;
+  readonly height: number;
+  readonly maxIntrinsicWidth: number;
+  readonly minIntrinsicWidth: number;
+  readonly alphabeticBaseline: number;
+  readonly lineCount: number;
+  readonly didExceedMaxLines?: boolean | undefined;
 }
 
 export interface BoundParagraphResult {
@@ -344,6 +377,10 @@ export interface LimTextGlobal {
   ): readonly [number, number, number, number];
   wordBoundary?(id: number, offsetUtf16: number): readonly [number, number];
   measureWidth?(id: number): number;
+  measureMetrics?(id: number): TextMetrics;
+  lineCount?(id: number): number;
+  didExceedMaxLines?(id: number): boolean;
+  placeholderRects?(id: number): readonly RectTuple[];
 }
 
 export enum TextInputDevice {
@@ -540,6 +577,7 @@ export interface LimHostIoGlobal {
   unregisterTextSelectionTarget?(node: NodeHandle): void;
   registerDragTarget?(node: NodeHandle): void;
   unregisterDragTarget?(node: NodeHandle): void;
+  setNodeDragAxis?(node: NodeHandle, axis: 'any' | 'horizontal' | 'vertical'): void;
   setNodeCapabilities?(node: NodeHandle, bits: number): void;
   clearNodeCapabilities?(node: NodeHandle): void;
   setPointerObservation?(maskBits: number): void;

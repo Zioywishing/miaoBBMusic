@@ -1,7 +1,6 @@
 //! The creator rail belongs to the signed-in account. Its request and
 //! horizontal position survive changes of the content filter below it.
 use super::*;
-use lim_ui_core::UiEngine;
 use std::{collections::HashMap, rc::Rc};
 
 pub(crate) struct Following {
@@ -9,17 +8,15 @@ pub(crate) struct Following {
     pub loading: bool,
     pub epoch: u64,
     pub(super) tabs: HashMap<String, (Rc<Page>, Offsets)>,
-    pub transition: crate::tabs::Motion,
 }
 
 impl Following {
-    pub(super) fn new(engine: &mut UiEngine) -> Self {
+    pub(super) fn new() -> Self {
         Self {
             portal: Value::Null,
             loading: false,
             epoch: 0,
             tabs: HashMap::new(),
-            transition: crate::tabs::Motion::new(engine),
         }
     }
 
@@ -27,12 +24,6 @@ impl Following {
         self.portal = Value::Null;
         self.loading = false;
         self.tabs.clear();
-        self.transition.stop();
-    }
-
-    pub(super) fn teardown(&mut self, engine: &mut UiEngine) -> Result<()> {
-        self.clear();
-        self.transition.teardown(engine)
     }
 }
 
@@ -44,9 +35,6 @@ fn feed(route: &Route) -> Value {
 struct Switch {
     save: Option<String>,
     restore: String,
-    from: String,
-    to: String,
-    animate: bool,
 }
 
 impl App {
@@ -149,20 +137,15 @@ impl App {
             return true;
         };
         let Some(plan) = plan else { return false };
-        let offsets = self.offsets.take().unwrap_or_else(|| self.scene.offsets());
+        let offsets = self
+            .offsets
+            .take()
+            .unwrap_or_else(|| self.collect_page_offsets(engine));
         let rail = offsets.get("following.ups").copied();
         if let Some(key) = plan.save {
             self.following
                 .tabs
                 .insert(key, (self.screen.page.clone(), offsets));
-        }
-        if plan.animate {
-            self.following.transition.start(
-                engine,
-                self.reduced,
-                crate::social_ui::indicator(&plan.from),
-                crate::social_ui::indicator(&plan.to),
-            );
         }
         self.select_route(target.clone());
         self.focus = None;

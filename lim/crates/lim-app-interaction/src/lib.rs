@@ -36,10 +36,10 @@ use lim_ui_core::{NodeId, ViewportId};
 pub use config::InteractionConfig;
 pub use registry::InteractionRegistry;
 pub use sink::{
-    A11yTreeAccess, DragPhase, EngineAccess, InteractionError, InteractionIntent, InteractionSink,
-    NodeInteractionCapabilities, PointerDetail, PointerObservationMask, PressEndReason,
-    SelectionGestureEvent, SelectionGestureKind, TextEditCommand, pointer_kind_to_device_str,
-    pointer_phase_to_str,
+    A11yTreeAccess, DragAxis, DragPhase, EngineAccess, InteractionError, InteractionIntent,
+    InteractionSink, NodeInteractionCapabilities, PointerDetail, PointerObservationMask,
+    PressEndReason, SelectionGestureEvent, SelectionGestureKind, TextEditCommand,
+    pointer_kind_to_device_str, pointer_phase_to_str,
 };
 pub use step::InteractionStepResult;
 
@@ -228,6 +228,13 @@ impl AppInteraction {
     #[must_use]
     pub fn registry(&self) -> &Rc<RefCell<InteractionRegistry>> {
         &self.registry
+    }
+
+    /// Returns the number of currently active pointer contacts tracked by this controller.
+    #[inline]
+    #[must_use]
+    pub fn active_pointer_count(&self) -> usize {
+        self.active_pointers.len()
     }
 
     /// Read-only access to the active [`InteractionConfig`].
@@ -1635,5 +1642,61 @@ mod tests {
         assert_eq!(sink.clicks[0].pointer.unwrap().viewport_pos, [300.0, 250.0]);
         assert_eq!(sink.clicks[0].pointer.unwrap().local_pos, Some([250.0, 150.0]));
         assert_eq!(engine.borrow().get_slot(ptr_slot).unwrap()[3], 0.0);
+    }
+
+    #[test]
+    fn context_menu_capability_and_drag_axis_lifecycle() {
+        let (vp, engine, root) = setup_viewport(400.0, 600.0);
+        let (node_a, node_b) = {
+            let mut eng = engine.borrow_mut();
+            let a = setup_box_node(&mut eng, vp, root, 0.0, 0.0, 100.0, 40.0);
+            let b = setup_box_node(&mut eng, vp, root, 0.0, 50.0, 100.0, 40.0);
+            (a, b)
+        };
+
+        assert_eq!(NodeInteractionCapabilities::CONTEXT_MENU.bits(), 1 << 7);
+        assert!(
+            NodeInteractionCapabilities::from_bits_truncate(u8::MAX)
+                .contains(NodeInteractionCapabilities::CONTEXT_MENU)
+        );
+        assert_eq!(DragAxis::Any.as_str(), "any");
+        assert_eq!(DragAxis::Horizontal.as_str(), "horizontal");
+        assert_eq!(DragAxis::Vertical.as_str(), "vertical");
+
+        let mut interaction =
+            AppInteraction::new(vp, [400.0, 600.0], 1.0, InteractionConfig::default())
+                .expect("interaction");
+        {
+            let mut reg = interaction.registry().borrow_mut();
+            assert_eq!(reg.node_drag_axis(node_a), DragAxis::Any);
+            reg.register_drag_target(node_a);
+            reg.set_node_drag_axis(node_a, DragAxis::Horizontal);
+            reg.set_node_drag_axis(node_b, DragAxis::Vertical);
+            assert_eq!(reg.node_drag_axis(node_a), DragAxis::Horizontal);
+            assert_eq!(reg.node_drag_axis(node_b), DragAxis::Vertical);
+
+            reg.unregister_drag_target(node_a);
+            assert_eq!(reg.node_drag_axis(node_a), DragAxis::Any);
+
+            reg.set_node_drag_axis(node_a, DragAxis::Horizontal);
+            reg.set_node_drag_axis(node_a, DragAxis::Any);
+            assert_eq!(reg.node_drag_axis(node_a), DragAxis::Any);
+        }
+
+        interaction.on_nodes_removed(&[node_b]);
+        assert_eq!(
+            interaction.registry().borrow().node_drag_axis(node_b),
+            DragAxis::Any
+        );
+
+        interaction
+            .registry()
+            .borrow_mut()
+            .set_node_drag_axis(node_a, DragAxis::Vertical);
+        interaction.registry().borrow_mut().clear();
+        assert_eq!(
+            interaction.registry().borrow().node_drag_axis(node_a),
+            DragAxis::Any
+        );
     }
 }

@@ -51,7 +51,10 @@ describe('document selection', () => {
       expect(pick('tracks.lyrics', op, true)).toEqual({ action: 'input' });
     }
     expect(pick('favorite.renameNode', 'file', true)).toEqual({ action: 'input' });
-    expect(pick('library.exportJson', null, false, false)).toEqual({ action: 'input' });
+    expect(pick('library.exportJson', null, false, false)).toEqual({
+      action: 'input',
+      prompt: '保存到新的 .json 文件，输入完整路径',
+    });
     expect(pick('tracks.lyrics', 'file', false, false)).toEqual({ action: 'input' });
     for (const plan of [
       pick('library.importJson', null, true),

@@ -203,7 +203,7 @@ impl App {
         }
         if changed
             && (matches!(self.screen.route.name, "plugin" | "plugins")
-                || matches!(&self.modal, Some(Modal::Drawer(_))))
+                || self.active_drawer.is_some())
         {
             self.invalidate();
         }

@@ -1,25 +1,3 @@
-import type { AreaInput, AreaStrip } from '../../contracts/sections';
-
-// Compute from the mounted address, including during a retained-header load.
-// Names, room DTOs and inactive subtrees stay in the native list buffer.
-export function areaStrip(input?: AreaInput | null): AreaStrip {
-  const { parent, area, parents, children } = input ?? {
-    parent: '',
-    area: '',
-    parents: [],
-    children: [],
-  };
-  const selected = parent ? parents.indexOf(parent) : -1;
-  return {
-    label: '全部',
-    parent: selected,
-    allParents: !parent,
-    children: selected >= 0 && children.length > 0,
-    allChildren: !area,
-    child: selected >= 0 && area ? children.indexOf(area) : -1,
-  };
-}
-
 export type LiveEvent =
   | { type: 'liveList'; room: boolean; tab: string; cached: boolean; skip: boolean }
   | { type: 'liveRoom'; live: boolean; follow: boolean }

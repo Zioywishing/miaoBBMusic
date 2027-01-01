@@ -31,6 +31,8 @@ export {
   flushPendingAttachments,
   flushDeferredDisposals,
   flushAll,
+  hasPendingDisposals,
+  pendingDisposalCount,
   pendingFailedDisposalCount,
 } from './scheduler';
 

@@ -156,7 +156,9 @@ pub(crate) struct FolderHit {
 #[derive(Clone, Debug)]
 pub(crate) enum MenuSlot {
     Bound(Button),
+    #[allow(dead_code)]
     Edits(String),
+    #[allow(dead_code)]
     Delete(String),
     Detach,
 }

@@ -254,6 +254,80 @@ impl TextAdapterStore {
         Ok(inner.content_width())
     }
 
+    fn measure_metrics_and_overflow(
+        &self,
+        id: u32,
+    ) -> Result<(lim_text::TextMetrics, bool), String> {
+        let entry = self
+            .paragraphs
+            .get(&id)
+            .ok_or_else(|| format!("InvalidHandle: unknown paragraph id {id}"))?;
+        let mut inner = entry
+            .layout
+            .try_borrow_mut()
+            .map_err(|_| "ReentrantBorrow: ParagraphLayout".to_string())?;
+        if inner.committed_width().is_none() && inner.paragraph().max_width() <= 0.0 {
+            let _ = inner.measure(entry.spec.max_width);
+        }
+        let metrics = inner.metrics();
+        let exceeded = inner.did_exceed_max_lines();
+        Ok((metrics, exceeded))
+    }
+
+    /// Returns measured [`lim_text::TextMetrics`] for paragraph `id`.
+    pub fn measure_metrics(&self, id: u32) -> Result<lim_text::TextMetrics, String> {
+        self.measure_metrics_and_overflow(id).map(|(m, _)| m)
+    }
+
+    /// Returns the laid-out visual line count for paragraph `id`.
+    pub fn line_count(&self, id: u32) -> Result<usize, String> {
+        let entry = self
+            .paragraphs
+            .get(&id)
+            .ok_or_else(|| format!("InvalidHandle: unknown paragraph id {id}"))?;
+        let mut inner = entry
+            .layout
+            .try_borrow_mut()
+            .map_err(|_| "ReentrantBorrow: ParagraphLayout".to_string())?;
+        if inner.committed_width().is_none() && inner.paragraph().max_width() <= 0.0 {
+            let _ = inner.measure(entry.spec.max_width);
+        }
+        Ok(inner.line_count())
+    }
+
+    /// Returns `true` when paragraph `id` exceeded its configured `max_lines` limit.
+    pub fn did_exceed_max_lines(&self, id: u32) -> Result<bool, String> {
+        let entry = self
+            .paragraphs
+            .get(&id)
+            .ok_or_else(|| format!("InvalidHandle: unknown paragraph id {id}"))?;
+        let mut inner = entry
+            .layout
+            .try_borrow_mut()
+            .map_err(|_| "ReentrantBorrow: ParagraphLayout".to_string())?;
+        if inner.committed_width().is_none() && inner.paragraph().max_width() <= 0.0 {
+            let _ = inner.measure(entry.spec.max_width);
+        }
+        Ok(inner.did_exceed_max_lines())
+    }
+
+    /// Returns laid-out bounding boxes `[left, top, right, bottom]` for inline placeholders in
+    /// insertion order on paragraph `id`.
+    pub fn placeholder_rects(&self, id: u32) -> Result<Vec<[f32; 4]>, String> {
+        let entry = self
+            .paragraphs
+            .get(&id)
+            .ok_or_else(|| format!("InvalidHandle: unknown paragraph id {id}"))?;
+        let mut inner = entry
+            .layout
+            .try_borrow_mut()
+            .map_err(|_| "ReentrantBorrow: ParagraphLayout".to_string())?;
+        if inner.committed_width().is_none() && inner.paragraph().max_width() <= 0.0 {
+            let _ = inner.measure(entry.spec.max_width);
+        }
+        Ok(inner.placeholder_rects())
+    }
+
     /// Returns the number of currently registered paragraphs.
     #[inline]
     #[must_use]
@@ -277,50 +351,18 @@ impl TextAdapterStore {
         Ok(id)
     }
 
-    fn build_paragraph(&self, spec: &ParagraphSpec) -> sk::textlayout::Paragraph {
-        let mut p_style = sk::textlayout::ParagraphStyle::new();
-        p_style.set_text_align(spec.align);
-        if let Some(max_lines) = spec.max_lines {
-            p_style.set_max_lines(Some(max_lines));
-        }
-
-        let mut t_style = sk::textlayout::TextStyle::new();
-        t_style.set_font_size(spec.font_size);
-
-        let mut paint = sk::Paint::default();
-        paint.set_color4f(spec.color, None);
-        paint.set_anti_alias(true);
-        t_style.set_foreground_paint(&paint);
-
-        if let Some(line_height) = spec.line_height {
-            t_style.set_height(line_height);
-            t_style.set_height_override(true);
-        }
-
-        if let Some(weight) = spec.weight {
-            let font_style = sk::FontStyle::new(
-                sk::font_style::Weight::from(weight),
-                sk::font_style::Width::NORMAL,
-                sk::font_style::Slant::Upright,
-            );
-            t_style.set_font_style(font_style);
-        }
-
-        if let Some(letter_spacing) = spec.letter_spacing {
-            t_style.set_letter_spacing(letter_spacing);
-        }
-
-        match &spec.font_family {
+    fn apply_font_families(&self, t_style: &mut sk::textlayout::TextStyle, font_family: Option<&str>) {
+        match font_family {
             Some(family) => {
                 if self.registered_families.is_empty() {
-                    t_style.set_font_families(&[family.as_str()]);
+                    t_style.set_font_families(&[family]);
                 } else {
                     let lower = family.to_ascii_lowercase();
                     let want_mono = lower.contains("mono");
                     let want_serif = !want_mono && lower.contains("serif") && !lower.contains("sans");
 
                     let mut families: Vec<&str> = Vec::with_capacity(1 + self.registered_families.len());
-                    families.push(family.as_str());
+                    families.push(family);
                     // First append registered families matching the requested generic stylistic class.
                     for reg in &self.registered_families {
                         if reg == family {
@@ -354,17 +396,149 @@ impl TextAdapterStore {
             }
             None => {}
         }
+    }
 
+    fn build_text_style(
+        &self,
+        spec: &ParagraphSpec,
+        color_override: Option<sk::Color4f>,
+        weight_override: Option<i32>,
+        font_size_override: Option<f32>,
+        font_family_override: Option<&str>,
+        underline: bool,
+    ) -> sk::textlayout::TextStyle {
+        let mut t_style = sk::textlayout::TextStyle::new();
+        t_style.set_font_size(font_size_override.unwrap_or(spec.font_size));
+
+        let color = color_override.unwrap_or(spec.color);
+        let mut paint = sk::Paint::default();
+        paint.set_color4f(color, None);
+        paint.set_anti_alias(true);
+        t_style.set_foreground_paint(&paint);
+
+        if let Some(line_height) = spec.line_height {
+            t_style.set_height(line_height);
+            t_style.set_height_override(true);
+        }
+
+        if let Some(weight) = weight_override.or(spec.weight) {
+            let font_style = sk::FontStyle::new(
+                sk::font_style::Weight::from(weight),
+                sk::font_style::Width::NORMAL,
+                sk::font_style::Slant::Upright,
+            );
+            t_style.set_font_style(font_style);
+        }
+
+        if let Some(letter_spacing) = spec.letter_spacing {
+            t_style.set_letter_spacing(letter_spacing);
+        }
+
+        if underline {
+            t_style.set_decoration_type(sk::textlayout::TextDecoration::UNDERLINE);
+            t_style.set_decoration_color(color.to_color());
+        }
+
+        self.apply_font_families(
+            &mut t_style,
+            font_family_override.or(spec.font_family.as_deref()),
+        );
+        t_style
+    }
+
+    fn build_paragraph(&self, spec: &ParagraphSpec) -> sk::textlayout::Paragraph {
+        let mut p_style = sk::textlayout::ParagraphStyle::new();
+        p_style.set_text_align(spec.align);
+        if let Some(max_lines) = spec.max_lines {
+            p_style.set_max_lines(Some(max_lines));
+        }
+        if let Some(ref ellipsis) = spec.ellipsis {
+            p_style.set_ellipsis(ellipsis.as_str());
+        }
+
+        let base_style = self.build_text_style(spec, None, None, None, None, false);
         let mut builder =
             sk::textlayout::ParagraphBuilder::new(&p_style, self.font_collection.clone());
-        builder.push_style(&t_style);
-        builder.add_text(&spec.text);
+        builder.push_style(&base_style);
+        if let Some(runs) = &spec.runs {
+            for run in runs {
+                match run {
+                    ParagraphRunSpec::Text {
+                        text,
+                        color,
+                        weight,
+                        font_size,
+                        font_family,
+                        underline,
+                    } => {
+                        if color.is_some()
+                            || weight.is_some()
+                            || font_size.is_some()
+                            || font_family.is_some()
+                            || *underline
+                        {
+                            let run_style = self.build_text_style(
+                                spec,
+                                *color,
+                                *weight,
+                                *font_size,
+                                font_family.as_deref(),
+                                *underline,
+                            );
+                            builder.push_style(&run_style);
+                            builder.add_text(text);
+                            builder.pop();
+                        } else {
+                            builder.add_text(text);
+                        }
+                    }
+                    ParagraphRunSpec::Placeholder {
+                        width,
+                        height,
+                        baseline_offset,
+                    } => {
+                        builder.add_placeholder(&sk::textlayout::PlaceholderStyle::new(
+                            *width,
+                            *height,
+                            sk::textlayout::PlaceholderAlignment::Middle,
+                            sk::textlayout::TextBaseline::Alphabetic,
+                            *baseline_offset,
+                        ));
+                    }
+                }
+            }
+        } else {
+            builder.add_text(&spec.text);
+        }
         builder.build()
     }
 }
 
+/// Maximum UTF-8 byte length accepted for a custom `ellipsis` string in `ParagraphSpec`.
+const MAX_ELLIPSIS_BYTES: usize = 32;
+
+/// Maximum number of styled runs / inline placeholders accepted in a single `ParagraphSpec`.
+const MAX_PARAGRAPH_RUNS: usize = 2048;
+
+enum ParagraphRunSpec {
+    Text {
+        text: String,
+        color: Option<sk::Color4f>,
+        weight: Option<i32>,
+        font_size: Option<f32>,
+        font_family: Option<String>,
+        underline: bool,
+    },
+    Placeholder {
+        width: f32,
+        height: f32,
+        baseline_offset: f32,
+    },
+}
+
 struct ParagraphSpec {
     text: String,
+    runs: Option<Vec<ParagraphRunSpec>>,
     font_size: f32,
     color: sk::Color4f,
     line_height: Option<f32>,
@@ -372,6 +546,7 @@ struct ParagraphSpec {
     weight: Option<i32>,
     letter_spacing: Option<f32>,
     max_lines: Option<usize>,
+    ellipsis: Option<String>,
     align: sk::textlayout::TextAlign,
     max_width: f32,
     single_line: bool,
@@ -447,6 +622,156 @@ fn parse_color4f(val: &Value<'_>) -> Result<sk::Color4f, String> {
     Ok(sk::Color4f::new(c[0], c[1], c[2], c[3]))
 }
 
+fn parse_paragraph_runs(val: &Value<'_>) -> Result<(Vec<ParagraphRunSpec>, String), String> {
+    let Some(arr) = val.as_array() else {
+        return Err(format!(
+            "TypeMismatch: expected array for 'runs', got {:?}",
+            val.type_of()
+        ));
+    };
+    if arr.len() > MAX_PARAGRAPH_RUNS {
+        return Err(format!(
+            "InvalidSpec: 'runs' must contain at most {MAX_PARAGRAPH_RUNS} entries, got {}",
+            arr.len()
+        ));
+    }
+    let mut runs = Vec::with_capacity(arr.len());
+    let mut flat = String::new();
+    for idx in 0..arr.len() {
+        let elem: Value<'_> = arr.get(idx).map_err(|e| format!("JsError: {e}"))?;
+        let Some(obj) = elem.as_object() else {
+            return Err(format!(
+                "TypeMismatch: expected object for 'runs[{idx}]', got {:?}",
+                elem.type_of()
+            ));
+        };
+        let kind_val: Value<'_> = obj.get("kind").map_err(|e| format!("JsError: {e}"))?;
+        let kind = if kind_val.is_undefined() || kind_val.is_null() {
+            "text".to_string()
+        } else if let Some(s) = kind_val.as_string() {
+            s.to_string().map_err(|e| format!("JsError: {e}"))?
+        } else {
+            return Err(format!(
+                "TypeMismatch: expected string for 'runs[{idx}].kind', got {:?}",
+                kind_val.type_of()
+            ));
+        };
+        match kind.as_str() {
+            "text" => {
+                let text_val: Value<'_> = obj.get("text").map_err(|e| format!("JsError: {e}"))?;
+                let Some(text_js) = text_val.as_string() else {
+                    return Err(format!(
+                        "TypeMismatch: expected string for 'runs[{idx}].text', got {:?}",
+                        text_val.type_of()
+                    ));
+                };
+                let text = text_js.to_string().map_err(|e| format!("JsError: {e}"))?;
+
+                let color_val: Value<'_> = obj.get("color").map_err(|e| format!("JsError: {e}"))?;
+                let color = if color_val.is_undefined() || color_val.is_null() {
+                    None
+                } else {
+                    Some(parse_color4f(&color_val)?)
+                };
+
+                let weight_val: Value<'_> =
+                    obj.get("weight").map_err(|e| format!("JsError: {e}"))?;
+                let weight = if weight_val.is_undefined() || weight_val.is_null() {
+                    None
+                } else {
+                    let w = require_f32(&weight_val, "weight")?;
+                    if !(1.0..=1000.0).contains(&w) {
+                        return Err("InvalidSpec: 'weight' must be in [1, 1000]".to_string());
+                    }
+                    Some(w.round() as i32)
+                };
+
+                let font_size_val: Value<'_> =
+                    obj.get("fontSize").map_err(|e| format!("JsError: {e}"))?;
+                let font_size = if font_size_val.is_undefined() || font_size_val.is_null() {
+                    None
+                } else {
+                    let fs = require_f32(&font_size_val, "fontSize")?;
+                    if fs <= 0.0 {
+                        return Err("InvalidSpec: 'fontSize' must be > 0".to_string());
+                    }
+                    Some(fs)
+                };
+
+                let font_family_val: Value<'_> =
+                    obj.get("fontFamily").map_err(|e| format!("JsError: {e}"))?;
+                let font_family = if font_family_val.is_undefined() || font_family_val.is_null() {
+                    None
+                } else if let Some(s) = font_family_val.as_string() {
+                    Some(s.to_string().map_err(|e| format!("JsError: {e}"))?)
+                } else {
+                    return Err(format!(
+                        "TypeMismatch: expected string for 'runs[{idx}].fontFamily', got {:?}",
+                        font_family_val.type_of()
+                    ));
+                };
+
+                let underline_val: Value<'_> =
+                    obj.get("underline").map_err(|e| format!("JsError: {e}"))?;
+                let underline = if underline_val.is_undefined() || underline_val.is_null() {
+                    false
+                } else if let Some(b) = underline_val.as_bool() {
+                    b
+                } else {
+                    return Err(format!(
+                        "TypeMismatch: expected boolean for 'runs[{idx}].underline', got {:?}",
+                        underline_val.type_of()
+                    ));
+                };
+
+                flat.push_str(&text);
+                runs.push(ParagraphRunSpec::Text {
+                    text,
+                    color,
+                    weight,
+                    font_size,
+                    font_family,
+                    underline,
+                });
+            }
+            "placeholder" => {
+                let width_val: Value<'_> = obj.get("width").map_err(|e| format!("JsError: {e}"))?;
+                let width = require_f32(&width_val, "width")?;
+                if width < 0.0 {
+                    return Err("InvalidSpec: placeholder 'width' must be >= 0".to_string());
+                }
+                let height_val: Value<'_> =
+                    obj.get("height").map_err(|e| format!("JsError: {e}"))?;
+                let height = require_f32(&height_val, "height")?;
+                if height < 0.0 {
+                    return Err("InvalidSpec: placeholder 'height' must be >= 0".to_string());
+                }
+                let baseline_val: Value<'_> = obj
+                    .get("baselineOffset")
+                    .map_err(|e| format!("JsError: {e}"))?;
+                let baseline_offset = if baseline_val.is_undefined() || baseline_val.is_null() {
+                    0.0
+                } else {
+                    require_f32(&baseline_val, "baselineOffset")?
+                };
+                // SkParagraph reserves exactly one UTF-16 code unit (U+FFFC) per placeholder.
+                flat.push('\u{FFFC}');
+                runs.push(ParagraphRunSpec::Placeholder {
+                    width,
+                    height,
+                    baseline_offset,
+                });
+            }
+            other => {
+                return Err(format!(
+                    "InvalidSpec: unsupported run kind '{other}'; expected 'text' or 'placeholder'"
+                ));
+            }
+        }
+    }
+    Ok((runs, flat))
+}
+
 fn parse_paragraph_spec(val: &Value<'_>) -> Result<ParagraphSpec, String> {
     let Some(obj) = val.as_object() else {
         return Err(format!(
@@ -455,14 +780,21 @@ fn parse_paragraph_spec(val: &Value<'_>) -> Result<ParagraphSpec, String> {
         ));
     };
 
-    let text_val: Value<'_> = obj.get("text").map_err(|e| format!("JsError: {e}"))?;
-    let Some(text_js) = text_val.as_string() else {
-        return Err(format!(
-            "TypeMismatch: expected string for 'text', got {:?}",
-            text_val.type_of()
-        ));
+    let runs_val: Value<'_> = obj.get("runs").map_err(|e| format!("JsError: {e}"))?;
+    let (runs, text) = if runs_val.is_undefined() || runs_val.is_null() {
+        let text_val: Value<'_> = obj.get("text").map_err(|e| format!("JsError: {e}"))?;
+        let Some(text_js) = text_val.as_string() else {
+            return Err(format!(
+                "TypeMismatch: expected string for 'text', got {:?}",
+                text_val.type_of()
+            ));
+        };
+        let text = text_js.to_string().map_err(|e| format!("JsError: {e}"))?;
+        (None, text)
+    } else {
+        let (parsed_runs, flat_text) = parse_paragraph_runs(&runs_val)?;
+        (Some(parsed_runs), flat_text)
     };
-    let text = text_js.to_string().map_err(|e| format!("JsError: {e}"))?;
 
     let font_size_val: Value<'_> = obj.get("fontSize").map_err(|e| format!("JsError: {e}"))?;
     let font_size = require_f32(&font_size_val, "fontSize")?;
@@ -527,6 +859,30 @@ fn parse_paragraph_spec(val: &Value<'_>) -> Result<ParagraphSpec, String> {
         Some(n)
     };
 
+    let ellipsis_val: Value<'_> = obj.get("ellipsis").map_err(|e| format!("JsError: {e}"))?;
+    let ellipsis = if ellipsis_val.is_undefined() || ellipsis_val.is_null() {
+        None
+    } else if let Some(b) = ellipsis_val.as_bool() {
+        b.then(|| "\u{2026}".to_string())
+    } else if let Some(s) = ellipsis_val.as_string() {
+        let raw = s.to_string().map_err(|e| format!("JsError: {e}"))?;
+        if raw.is_empty() {
+            None
+        } else if raw.len() > MAX_ELLIPSIS_BYTES {
+            return Err(format!(
+                "InvalidSpec: 'ellipsis' must be at most {MAX_ELLIPSIS_BYTES} bytes, got {}",
+                raw.len()
+            ));
+        } else {
+            Some(raw)
+        }
+    } else {
+        return Err(format!(
+            "TypeMismatch: expected boolean or string for 'ellipsis', got {:?}",
+            ellipsis_val.type_of()
+        ));
+    };
+
     let align_val: Value<'_> = obj.get("align").map_err(|e| format!("JsError: {e}"))?;
     let align = if align_val.is_undefined() || align_val.is_null() {
         sk::textlayout::TextAlign::Left
@@ -577,6 +933,7 @@ fn parse_paragraph_spec(val: &Value<'_>) -> Result<ParagraphSpec, String> {
 
     Ok(ParagraphSpec {
         text,
+        runs,
         font_size,
         color,
         line_height,
@@ -584,6 +941,7 @@ fn parse_paragraph_spec(val: &Value<'_>) -> Result<ParagraphSpec, String> {
         weight,
         letter_spacing,
         max_lines,
+        ellipsis,
         align,
         max_width,
         single_line,
@@ -1210,7 +1568,7 @@ pub fn install<'js>(
 
     // measureWidth(id) -> number
     {
-        let st = store;
+        let st = Rc::clone(&store);
         ns.set(
             "measureWidth",
             Function::new(
@@ -1229,6 +1587,424 @@ pub fn install<'js>(
         )?;
     }
 
+    // measureMetrics(id) -> { width, height, maxIntrinsicWidth, minIntrinsicWidth, alphabeticBaseline, lineCount, didExceedMaxLines }
+    {
+        let st = Rc::clone(&store);
+        ns.set(
+            "measureMetrics",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id_val: Value<'js>|
+                      -> lim_rquickjs::rquickjs::Result<Object<'js>> {
+                    let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
+                    let (metrics, exceeded) = {
+                        let guard = st
+                            .try_borrow()
+                            .map_err(|_| throw_js(&ctx, "ReentrantBorrow: TextAdapterStore"))?;
+                        guard
+                            .measure_metrics_and_overflow(id)
+                            .map_err(|m| throw_js(&ctx, m))?
+                    };
+                    let out = Object::new(ctx.clone())?;
+                    out.set("width", f64::from(metrics.width))?;
+                    out.set("height", f64::from(metrics.height))?;
+                    out.set("maxIntrinsicWidth", f64::from(metrics.max_intrinsic_width))?;
+                    out.set("minIntrinsicWidth", f64::from(metrics.min_intrinsic_width))?;
+                    out.set("alphabeticBaseline", f64::from(metrics.alphabetic_baseline))?;
+                    out.set(
+                        "lineCount",
+                        u32::try_from(metrics.line_count).unwrap_or(u32::MAX),
+                    )?;
+                    out.set("didExceedMaxLines", exceeded)?;
+                    Ok(out)
+                },
+            )?,
+        )?;
+    }
+
+    // lineCount(id) -> number
+    {
+        let st = Rc::clone(&store);
+        ns.set(
+            "lineCount",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id_val: Value<'js>| -> lim_rquickjs::rquickjs::Result<u32> {
+                    let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
+                    let guard = st
+                        .try_borrow()
+                        .map_err(|_| throw_js(&ctx, "ReentrantBorrow: TextAdapterStore"))?;
+                    let count = guard.line_count(id).map_err(|m| throw_js(&ctx, m))?;
+                    Ok(u32::try_from(count).unwrap_or(u32::MAX))
+                },
+            )?,
+        )?;
+    }
+
+    // didExceedMaxLines(id) -> boolean
+    {
+        let st = Rc::clone(&store);
+        ns.set(
+            "didExceedMaxLines",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id_val: Value<'js>| -> lim_rquickjs::rquickjs::Result<bool> {
+                    let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
+                    let guard = st
+                        .try_borrow()
+                        .map_err(|_| throw_js(&ctx, "ReentrantBorrow: TextAdapterStore"))?;
+                    guard
+                        .did_exceed_max_lines(id)
+                        .map_err(|m| throw_js(&ctx, m))
+                },
+            )?,
+        )?;
+    }
+
+    // placeholderRects(id) -> number[][] ([left, top, right, bottom])
+    {
+        let st = store;
+        ns.set(
+            "placeholderRects",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id_val: Value<'js>| -> lim_rquickjs::rquickjs::Result<Array<'js>> {
+                    let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
+                    let rects = {
+                        let guard = st
+                            .try_borrow()
+                            .map_err(|_| throw_js(&ctx, "ReentrantBorrow: TextAdapterStore"))?;
+                        guard.placeholder_rects(id).map_err(|m| throw_js(&ctx, m))?
+                    };
+                    let out = Array::new(ctx.clone())?;
+                    for (i, r) in rects.into_iter().enumerate() {
+                        let item = Array::new(ctx.clone())?;
+                        item.set(0, f64::from(r[0]))?;
+                        item.set(1, f64::from(r[1]))?;
+                        item.set(2, f64::from(r[2]))?;
+                        item.set(3, f64::from(r[3]))?;
+                        out.set(i, item)?;
+                    }
+                    Ok(out)
+                },
+            )?,
+        )?;
+    }
+
     ctx.globals().set("__lim_text", ns)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use lim_rquickjs::lim_ui_core::{UiEngine, ViewportId};
+    use lim_rquickjs::{EngineHandle, LimJsRuntime};
+
+    use super::{TextAdapterStore, install};
+
+    #[test]
+    fn native_ellipsis_single_multiline_cjk_latin_metrics_and_validation() {
+        let engine = EngineHandle::new(UiEngine::new());
+        let rt = LimJsRuntime::new(engine.clone()).expect("init LimJsRuntime");
+        let store = Rc::new(RefCell::new(TextAdapterStore::new()));
+
+        rt.with_ctx(|ctx| install(&ctx, engine.clone(), Rc::clone(&store)))
+            .expect("install __lim_text");
+
+        let ok: bool = rt
+            .eval(
+                r#"
+                const { engine, skia, taffy } = __lim_core;
+
+                const rootStyle = taffy.Style.default();
+                rootStyle.display = taffy.Display.Flex;
+                rootStyle.flexDirection = taffy.FlexDirection.Column;
+                rootStyle.size.width = taffy.Dimension.length(120);
+                rootStyle.size.height = taffy.Dimension.length(240);
+                const root = engine.createViewport(1, { width: 120, height: 240 }, 1.0, rootStyle);
+
+                const nodeStyle = taffy.Style.default();
+                nodeStyle.size.width = taffy.Dimension.length(120);
+                const node = engine.createNode(1, nodeStyle);
+                engine.appendChild(root, node);
+                const rev = engine.createSlot("scalar", 0);
+
+                // 1. Single-line English with ellipsis: true -> U+2026
+                const longLatin = "Native paragraph ellipsis truncation for long multi-word English sentences";
+                const p1 = __lim_text.bindParagraph(
+                    node,
+                    {
+                        text: longLatin,
+                        fontSize: 18,
+                        color: [1, 1, 1, 1],
+                        maxLines: 1,
+                        maxWidth: 120,
+                        ellipsis: true,
+                    },
+                    rev
+                );
+                engine.setVisual(node, {
+                    content: [{ op: "picture", handle: p1.picture }],
+                });
+                engine.withSpatial(1, () => {});
+
+                const m1 = __lim_text.measureMetrics(p1.id);
+                if (m1.lineCount !== 1 || __lim_text.lineCount(p1.id) !== 1) {
+                    throw new Error("expected lineCount === 1 for single-line ellipsis, got " + JSON.stringify(m1));
+                }
+                if (m1.didExceedMaxLines !== true || __lim_text.didExceedMaxLines(p1.id) !== true) {
+                    throw new Error("expected didExceedMaxLines === true for overflowing single-line Latin");
+                }
+                if (!(m1.width > 0 && m1.height > 0 && m1.maxIntrinsicWidth > 120 && m1.minIntrinsicWidth > 0 && m1.alphabeticBaseline > 0)) {
+                    throw new Error("unexpected metrics values: " + JSON.stringify(m1));
+                }
+
+                const sel1 = __lim_text.selectionRects(p1.id, 0, 6);
+                if (!Array.isArray(sel1) || sel1.length === 0 || !(sel1[0][2] > sel1[0][0] && sel1[0][3] > sel1[0][1])) {
+                    throw new Error("expected valid selectionRects for ellipsized Latin paragraph");
+                }
+                const hit1 = __lim_text.hitTestPosition(p1.id, 24, m1.height * 0.5);
+                if (typeof hit1.offset !== "number" || hit1.offset < 0 || hit1.offset > longLatin.length) {
+                    throw new Error("unexpected hitTestPosition offset: " + JSON.stringify(hit1));
+                }
+                if (hit1.affinity !== "upstream" && hit1.affinity !== "downstream") {
+                    throw new Error("unexpected hitTestPosition affinity: " + JSON.stringify(hit1));
+                }
+
+                // 2. Multi-line CJK with custom string ellipsis: "..."
+                const longCjk = "这是一段用于验证原生多行省略号截断排版指标与命中的超长中文段落示例文本";
+                const u2 = __lim_text.updateParagraph(
+                    p1.id,
+                    node,
+                    {
+                        text: longCjk,
+                        fontSize: 18,
+                        color: [1, 1, 1, 1],
+                        maxLines: 2,
+                        maxWidth: 120,
+                        ellipsis: "...",
+                    },
+                    rev
+                );
+                skia.destroyPicture(u2.picture);
+                engine.withSpatial(1, () => {});
+
+                const m2 = __lim_text.measureMetrics(p1.id);
+                if (m2.lineCount !== 2 || __lim_text.lineCount(p1.id) !== 2) {
+                    throw new Error("expected lineCount === 2 for 2-line CJK ellipsis, got " + JSON.stringify(m2));
+                }
+                if (m2.didExceedMaxLines !== true || __lim_text.didExceedMaxLines(p1.id) !== true) {
+                    throw new Error("expected didExceedMaxLines === true for overflowing 2-line CJK");
+                }
+                if (!(m2.height > m1.height)) {
+                    throw new Error("expected 2-line height > 1-line height");
+                }
+                const sel2 = __lim_text.selectionRects(p1.id, 0, 8);
+                if (!Array.isArray(sel2) || sel2.length === 0) {
+                    throw new Error("expected non-empty selectionRects for 2-line CJK paragraph");
+                }
+                const hit2 = __lim_text.hitTestPosition(p1.id, 20, m2.height * 0.75);
+                if (typeof hit2.offset !== "number" || hit2.offset <= 0 || hit2.offset > longCjk.length) {
+                    throw new Error("unexpected CJK line-2 hitTestPosition: " + JSON.stringify(hit2));
+                }
+
+                // 3. Disabled ellipsis values (false / "" / null / undefined) and non-overflowing text
+                for (const disabledVal of [false, "", null, undefined]) {
+                    const upd = __lim_text.updateParagraph(
+                        p1.id,
+                        node,
+                        {
+                            text: "Short",
+                            fontSize: 18,
+                            color: [1, 1, 1, 1],
+                            maxLines: 2,
+                            maxWidth: 120,
+                            ellipsis: disabledVal,
+                        },
+                        rev
+                    );
+                    skia.destroyPicture(upd.picture);
+                }
+                engine.withSpatial(1, () => {});
+                if (__lim_text.lineCount(p1.id) !== 1 || __lim_text.didExceedMaxLines(p1.id) !== false) {
+                    throw new Error("expected short non-overflowing paragraph to have lineCount=1 and didExceedMaxLines=false");
+                }
+
+                // 4. Reject invalid ellipsis types and oversized strings
+                let typeErr = "";
+                try {
+                    __lim_text.updateParagraph(p1.id, node, {
+                        text: "bad type",
+                        fontSize: 16,
+                        color: [1, 1, 1, 1],
+                        ellipsis: 42,
+                    });
+                } catch (e) {
+                    typeErr = String(e.message || e);
+                }
+                if (!typeErr.includes("TypeMismatch")) {
+                    throw new Error("expected TypeMismatch for numeric ellipsis, got: " + typeErr);
+                }
+
+                let objErr = "";
+                try {
+                    __lim_text.updateParagraph(p1.id, node, {
+                        text: "bad obj",
+                        fontSize: 16,
+                        color: [1, 1, 1, 1],
+                        ellipsis: {},
+                    });
+                } catch (e) {
+                    objErr = String(e.message || e);
+                }
+                if (!objErr.includes("TypeMismatch")) {
+                    throw new Error("expected TypeMismatch for object ellipsis, got: " + objErr);
+                }
+
+                let lenErr = "";
+                try {
+                    __lim_text.updateParagraph(p1.id, node, {
+                        text: "too long ellipsis",
+                        fontSize: 16,
+                        color: [1, 1, 1, 1],
+                        ellipsis: ".".repeat(33),
+                    });
+                } catch (e) {
+                    lenErr = String(e.message || e);
+                }
+                if (!lenErr.includes("InvalidSpec")) {
+                    throw new Error("expected InvalidSpec for >32-byte ellipsis, got: " + lenErr);
+                }
+
+                __lim_text.destroyParagraph(p1.id, node);
+                engine.removeNode(node);
+                skia.destroyPicture(p1.picture);
+                engine.destroySlot(rev);
+                true;
+                "#,
+            )
+            .expect("eval native ellipsis adapter test");
+
+        assert!(ok);
+        assert!(store.borrow().is_empty());
+
+        engine
+            .with_engine(|e| {
+                let prepared = e.prepare_frame(ViewportId(1))?;
+                prepared.commit_frame();
+                Ok(())
+            })
+            .expect("prepare_frame after native ellipsis test");
+    }
+
+    #[test]
+    fn styled_runs_inline_placeholders_and_hit_testing() {
+        let engine = EngineHandle::new(UiEngine::new());
+        let rt = LimJsRuntime::new(engine.clone()).expect("init LimJsRuntime");
+        let store = Rc::new(RefCell::new(TextAdapterStore::new()));
+
+        rt.with_ctx(|ctx| install(&ctx, engine.clone(), Rc::clone(&store)))
+            .expect("install __lim_text");
+
+        let ok: bool = rt
+            .eval(
+                r#"
+                const { engine, skia, taffy } = __lim_core;
+
+                const rootStyle = taffy.Style.default();
+                rootStyle.display = taffy.Display.Flex;
+                rootStyle.flexDirection = taffy.FlexDirection.Column;
+                rootStyle.size.width = taffy.Dimension.length(320);
+                rootStyle.size.height = taffy.Dimension.length(240);
+                const root = engine.createViewport(1, { width: 320, height: 240 }, 1.0, rootStyle);
+
+                const nodeStyle = taffy.Style.default();
+                nodeStyle.size.width = taffy.Dimension.length(320);
+                const node = engine.createNode(1, nodeStyle);
+                engine.appendChild(root, node);
+                const rev = engine.createSlot("scalar", 0);
+
+                const p = __lim_text.bindParagraph(
+                    node,
+                    {
+                        text: "",
+                        fontSize: 16,
+                        color: [0.1, 0.1, 0.1, 1],
+                        maxWidth: 320,
+                        runs: [
+                            { kind: "text", text: "Hello " },
+                            { kind: "placeholder", width: 22, height: 22 },
+                            { kind: "text", text: " @alice ", color: [0.2, 0.4, 0.9, 1], weight: 600, underline: true },
+                            { kind: "placeholder", width: 36, height: 36 },
+                            { kind: "text", text: " tail" },
+                        ],
+                    },
+                    rev
+                );
+                engine.setVisual(node, {
+                    content: [{ op: "picture", handle: p.picture }],
+                });
+                engine.withSpatial(1, () => {});
+
+                const placeholders = __lim_text.placeholderRects(p.id);
+                if (!Array.isArray(placeholders) || placeholders.length !== 2) {
+                    throw new Error("expected 2 placeholder rects, got " + JSON.stringify(placeholders));
+                }
+                const [first, second] = placeholders;
+                if (Math.abs((first[2] - first[0]) - 22) > 1.0 || Math.abs((first[3] - first[1]) - 22) > 1.0) {
+                    throw new Error("unexpected first placeholder box: " + JSON.stringify(first));
+                }
+                if (Math.abs((second[2] - second[0]) - 36) > 1.0 || Math.abs((second[3] - second[1]) - 36) > 1.0) {
+                    throw new Error("unexpected second placeholder box: " + JSON.stringify(second));
+                }
+                if (!(second[0] > first[2])) {
+                    throw new Error("expected second placeholder to follow first: " + JSON.stringify(placeholders));
+                }
+
+                // UTF-16 offset space: "Hello " (6) + U+FFFC (1) + " @alice " (8) + U+FFFC (1) + " tail" (5) = 21
+                const linkStart = 7;
+                const linkEnd = 15;
+                const linkRects = __lim_text.selectionRects(p.id, linkStart, linkEnd);
+                if (!Array.isArray(linkRects) || linkRects.length === 0) {
+                    throw new Error("expected selectionRects for styled run");
+                }
+                const midX = (linkRects[0][0] + linkRects[0][2]) * 0.5;
+                const midY = (linkRects[0][1] + linkRects[0][3]) * 0.5;
+                const hit = __lim_text.hitTestPosition(p.id, midX, midY);
+                if (hit.offset < linkStart || hit.offset > linkEnd) {
+                    throw new Error("expected hit inside styled link span [7,15], got " + JSON.stringify(hit));
+                }
+
+                // Reject invalid run kind and negative placeholder size
+                let kindErr = "";
+                try {
+                    __lim_text.updateParagraph(p.id, node, {
+                        text: "",
+                        fontSize: 16,
+                        color: [1, 1, 1, 1],
+                        runs: [{ kind: "unknown" }],
+                    });
+                } catch (e) {
+                    kindErr = String(e.message || e);
+                }
+                if (!kindErr.includes("InvalidSpec")) {
+                    throw new Error("expected InvalidSpec for bad run kind, got: " + kindErr);
+                }
+
+                __lim_text.destroyParagraph(p.id, node);
+                engine.removeNode(node);
+                skia.destroyPicture(p.picture);
+                engine.destroySlot(rev);
+                true;
+                "#,
+            )
+            .expect("eval styled runs test");
+
+        assert!(ok);
+        assert!(store.borrow().is_empty());
+    }
 }

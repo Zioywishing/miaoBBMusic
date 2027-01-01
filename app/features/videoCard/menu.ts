@@ -39,8 +39,21 @@ type Choice =
   | 'unblock'
   | 'disabled';
 
-function option(label: string, action: Choice | 'move' | 'copy' | 'delete', active = false) {
-  return { label, action, active };
+type MenuOption = {
+  label: string;
+  action: Choice | 'move' | 'copy' | 'delete';
+  active: boolean;
+  confirmPrefix?: string;
+  confirmSuffix?: string;
+};
+
+function option(
+  label: string,
+  action: Choice | 'move' | 'copy' | 'delete',
+  active = false,
+  confirm?: { readonly confirmPrefix: string; readonly confirmSuffix: string },
+): MenuOption {
+  return confirm ? { label, action, active, ...confirm } : { label, action, active };
 }
 
 function later(present: boolean) {
@@ -53,7 +66,9 @@ function navigation(queue: boolean) {
 function creator(blocked: boolean) {
   return [
     option('前往 UP 主空间', 'space'),
-    blocked ? option('取消屏蔽此 UP 主', 'unblock') : option('屏蔽此 UP 主', 'block'),
+    blocked
+      ? option('取消屏蔽此 UP 主', 'unblock')
+      : option('屏蔽此 UP 主', 'block', false, { confirmPrefix: '屏蔽「', confirmSuffix: '」？' }),
   ];
 }
 function libraryMenu(e: LibraryCard) {

@@ -1,237 +1,161 @@
-import { batch, computed, flushAll, Show, signal, type Scope } from '@lim/signals-runtime';
-import type { NodeHandle, SlotHandle } from '@lim/ui-core';
-import { NativePart, VirtualList } from '../components/VirtualList';
-import { RetryCard } from '../components/RetryCard';
-import { colors } from '../theme/layout';
-import { IconButton } from '../components/IconButton';
-import { LimNode, fixed } from '@lim/signals-runtime';
-import { HitMode, taffy } from '@lim/ui-core';
+import {
+  batch,
+  computed,
+  fixed,
+  flushAll,
+  LimNode,
+  Show,
+  signal,
+  type Scope,
+} from '@lim/signals-runtime';
+import { HitMode, type NodeHandle } from '@lim/ui-core';
+import { TopBar } from './TopBar';
 import { screen } from '../theme/layout';
-import { template, type WidgetTree } from '../contracts/sections';
-import { compose } from '../router/pages';
+import {
+  mountNativePage,
+  nativePageComposition,
+  nativePageMeta,
+  resolveNativeRoute,
+} from '../router/pages';
+import type { InteractionRegistry } from '@lim/signals-widgets';
+import type { DomainStores } from '../stores/domains';
 import type { ShellState } from './Shell';
 
-type Motion = { matrix: SlotHandle<'matrix'>; alpha: SlotHandle<'scalar'> };
-type Address = ShellState & { viewportHeight: number; failed: boolean; generation: string };
+type Address = ShellState & {
+  viewportHeight: number;
+  failed: boolean;
+  loadFailure?: import('../contracts/loadFailure').LoadFailure | null | undefined;
+  generation: string;
+};
 
-// A committed section owns exactly one empty attachment. Never cache a VM
-// handle beyond its scope or reuse another screen's native binding.
+/**
+ * Pure TS Signals main page viewport (`MainLayout`).
+ *
+ * All 24/24 application routes mount declaratively through `mountNativePage`,
+ * with zero `WidgetTree`, `Plan.rows`, `NativePart`, `LegacyScrollPlane`, or `compose()`.
+ */
 export function MainLayout(
   scope: Scope,
   dark: () => boolean,
-  binding: () => import('../contracts/sections').BoundPage | undefined,
+  reduced: () => boolean,
+  interactions: InteractionRegistry,
+  stores: DomainStores,
 ) {
-  let entrance: Motion | null | undefined;
+  let activeNativeRoute: string | null = null;
+  let activeNativeSync: ((input: Address) => void) | undefined;
   const address = signal<Address | null>(null);
-  // Navigation can switch owners before the outgoing tree has been captured.
-  // Observe only the binding committed with this address under the engine lease.
-  const committed = signal<ReturnType<typeof binding>>(undefined);
-  const plan = computed(() => {
-    const value = address();
-    return value ? compose({ ...value, ...committed()?.project() }) : null;
-  });
-  const scrolling = computed(() => plan()?.surface === 'scroll');
-  const rows = computed(() => {
+
+  const nativeRoute = computed(() => {
     const current = address();
-    const seen = new Map<string, number>();
-    return (plan()?.rows ?? []).map((row) => {
-      const type =
-        row.kind === 'profileNotice'
-          ? 'notice.' + row.field
-          : row.kind === 'groupList'
-            ? 'groups.' + row.widget.part
-            : row.kind === 'packageSection'
-              ? 'plugin.' + row.part.kind
-              : row.kind === 'search' || row.kind === 'shelf'
-                ? row.widget.kind
-                : row.kind;
-      const ordinal = seen.get(type) ?? 0;
-      seen.set(type, ordinal + 1);
-      return { key: current?.route + '/' + type + '/' + ordinal, kind: type, row };
-    });
+    return current ? resolveNativeRoute(current) : null;
   });
-  const mounts = new Map<string, NodeHandle>();
-  const positions = new Map<string, unknown>();
-  function bind(key: string) {
-    return (node: NodeHandle) => {
-      if (mounts.has(key)) throw new Error('Duplicate widget ' + key);
-      mounts.set(key, node);
-      return () => {
-        if (mounts.get(key) === node) mounts.delete(key);
-      };
-    };
-  }
-  function part(key: string) {
-    return NativePart(bind(key));
-  }
-  function mounted(key: string) {
-    const node = mounts.get(key);
-    if (!node) throw new Error('Unbound widget ' + key);
-    return node;
-  }
-  let viewport: NodeHandle;
-  let retry: ReturnType<typeof RetryCard> | undefined;
-  const failure = Show({
-    when: () => scrolling() && address()?.failed,
-    children: (s) => {
-      const card = RetryCard(s, {
-        width: () => address()?.snapshot?.frame?.width ?? 1,
-        palette: () => (dark() ? colors.dark : colors.light),
-        title: '加载失败',
-        retry: '重试',
-        bindRetry: bind('retry'),
-        bindMessage: bind('message'),
-      });
-      retry = card;
-      s.onCleanup(() => {
-        if (card === retry) retry = undefined;
-      });
-      return card.node;
+  const nativeMeta = computed(() => {
+    const current = address();
+    const route = nativeRoute();
+    return current && route !== null ? nativePageMeta(route, current) : null;
+  });
+
+  let backdropNode: NodeHandle | undefined;
+  let foregroundNode: NodeHandle | undefined;
+
+  const backdrop = LimNode({
+    style: fixed(screen),
+    visual: fixed({ hit: HitMode.PassThroughSelf }),
+    onMountNode: (node) => {
+      backdropNode = node;
+    },
+    onUnmountNode: () => {
+      backdropNode = undefined;
     },
   });
-  const page = Show({
-    when: () => address()?.route,
+
+  const foreground = LimNode({
+    style: fixed(screen),
+    visual: fixed({ hit: HitMode.PassThroughSelf }),
+    onMountNode: (node) => {
+      foregroundNode = node;
+    },
+    onUnmountNode: () => {
+      foregroundNode = undefined;
+    },
+  });
+
+  const nativePage = Show({
+    when: nativeRoute,
     keyed: true,
-    children: (scope) => {
-      const tree: WidgetTree = {
+    children: (owner, route) => {
+      const targetRoute = route();
+      const mountedPage = mountNativePage(owner, targetRoute, {
+        address: () => address()!,
         dark,
-        handle: (key) => {
-          let detach: (() => void) | undefined;
-          return {
-            onMountNode: (node) => {
-              detach = bind(key)(node);
-            },
-            onUnmountNode: () => detach?.(),
-          };
-        },
-        position: (owner, key, handle) => {
-          positions.set(key, handle);
-          owner.onCleanup(() => {
-            if (positions.get(key) === handle) positions.delete(key);
-          });
-        },
-        scope,
-        state: () => address()!,
-        plan: () => plan()!,
-        items: rows,
-        widget: part,
-        named: (kind) => part(address()!.route + '/' + kind + '/0'),
-        transition: (...children) =>
-          LimNode(
-            {
-              style: fixed(screen),
-              visual: fixed({
-                hit: HitMode.PassThroughSelf,
-                ...(entrance && { transform: entrance.matrix, layer: { opacity: entrance.alpha } }),
-              }),
-            },
-            ...children,
-          ),
-        group: (...children) =>
-          LimNode(
-            { style: fixed(screen), visual: fixed({ hit: HitMode.PassThroughSelf }) },
-            ...children,
-          ),
-        outlet: (key) => part('@' + key),
-        lane: (key, geometry, children) => {
-          const t = taffy();
-          let detach: (() => void) | undefined;
-          return LimNode(
-            {
-              style: () => {
-                const [x, y, width, height] = geometry();
-                return {
-                  ...screen,
-                  inset: {
-                    left: t.LengthPercentageAuto.length(x),
-                    top: t.LengthPercentageAuto.length(y),
-                  },
-                  size: { width: t.Dimension.length(width), height: t.Dimension.length(height) },
-                };
-              },
-              visual: fixed({ scroll: body.offset, clip: 'Children', hit: HitMode.Auto }),
-              onMountNode: (node) => {
-                detach = bind('@' + key)(node);
-              },
-              onUnmountNode: () => {
-                detach?.();
-              },
-            },
-            children,
-          );
-        },
-      };
-      return Show({
-        when: () => plan()?.[template],
-        keyed: true,
-        children: (owner, render) => render()({ ...tree, scope: owner }),
+        reduced,
+        interactions,
+        stores,
       });
+      if (!mountedPage) return null;
+      const sync = mountedPage.sync;
+      activeNativeRoute = targetRoute;
+      activeNativeSync = sync;
+      owner.onCleanup(() => {
+        if (activeNativeSync === sync) {
+          activeNativeRoute = null;
+          activeNativeSync = undefined;
+        }
+      });
+      return mountedPage.node;
     },
   });
-  const body = VirtualList(scope, {
-    children: page,
-    height: () => address()?.viewportHeight ?? 1,
-    scrolling,
-    capture: (node) => {
-      viewport = node;
-    },
-    footer: failure,
+
+  const topBar = TopBar(scope, {
+    width: () => address()?.w ?? 0,
+    safeTop: () => address()?.snapshot?.frame?.top ?? 0,
+    safeLeft: () => address()?.safeLeft ?? 0,
+    safeRight: () => address()?.safeRight ?? 0,
+    contentX: () => address()?.snapshot?.frame?.x ?? 0,
+    title: () => nativeMeta()?.title ?? '',
+    showBar: () => Boolean(nativeMeta()?.surface === 'scroll' && address()?.snapshot?.bar),
+    showStatusFade: () =>
+      Boolean(
+        nativeMeta()?.surface === 'scroll' &&
+        !address()?.snapshot?.bar &&
+        nativeMeta()?.fade === true,
+      ),
+    dark,
+    reduced,
+    interactions,
   });
-  const back = Show({
-    when: () => scrolling() && address()?.snapshot?.bar,
-    children: () =>
-      IconButton({
-        rect: () => {
-          const p = address()!,
-            frame = p.snapshot?.frame;
-          const x = Math.max((frame?.x ?? 0) - 10, p.safeLeft ?? 0);
-          const width = Math.max(0, Math.min(44, (p.w - (p.safeRight ?? 0) - x - 16) / 2));
-          return { x, y: (frame?.top ?? 0) + 4, width, height: 44 };
-        },
-        bind: bind('back'),
-      }),
-  });
-  const nodes = [
-    part('backdrop'),
-    body.node,
-    Show({ when: scrolling, children: () => part('header') }),
-    back,
-    Show({ when: () => plan()?.pinned, keyed: true, children: (_, kind) => part('@' + kind()) }),
-    part('foreground'),
-  ];
-  function present(input: Address, motion?: Motion | null) {
-    entrance = motion;
+
+  const nodes = [backdrop, nativePage, topBar, foreground];
+
+  function present(input: Address) {
+    const nextNative = resolveNativeRoute(input);
+    if (nextNative === null) {
+      throw new Error(`Unknown route: ${input.route}`);
+    }
     batch(() => {
-      const incoming = binding();
-      incoming?.receive?.(input.snapshot);
-      committed(incoming);
       address(input);
+      if (activeNativeRoute === nextNative) {
+        activeNativeSync?.(input);
+      }
     });
     flushAll();
-    const view = plan();
-    if (!view) throw new Error('Missing current page');
-    const outlets = Object.fromEntries(
-      Array.from(mounts)
-        .filter(([key]) => key.startsWith('@'))
-        .map(([key, node]) => [key.slice(1), node]),
-    );
+    const view = nativePageComposition(nextNative, input);
+    if (!backdropNode || !foregroundNode) {
+      throw new Error('MainLayout backdrop/foreground not mounted');
+    }
     return {
       view,
-      outlets,
-      positions: Object.fromEntries(positions),
-      backdrop: mounted('backdrop'),
-      foreground: mounted('foreground'),
-      header: mounts.get('header'),
-      back: mounts.get('back'),
-      failure: retry && {
-        button: mounted('retry'),
-        message: mounted('message'),
-        offset: retry.offset,
-      },
-      viewport,
-      offset: body.offset,
-      children: rows().map((item) => mounted(item.key)),
+      backdrop: backdropNode,
+      foreground: foregroundNode,
     };
   }
-  return { nodes, present, foreground: () => mounted('foreground') };
+
+  return {
+    nodes,
+    present,
+    foreground: () => {
+      if (!foregroundNode) throw new Error('Unbound foreground');
+      return foregroundNode;
+    },
+  };
 }

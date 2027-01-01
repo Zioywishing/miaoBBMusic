@@ -197,6 +197,7 @@ pub enum PlatformCommand {
         comment: bool,
         grid: bool,
         sending: bool,
+        selection_base: i32,
         caret: i32,
     },
     CorrectEditor {

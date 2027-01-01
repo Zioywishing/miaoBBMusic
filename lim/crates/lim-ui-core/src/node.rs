@@ -32,17 +32,88 @@ pub enum NodeShape {
     /// Adapts automatically to the node's resolved Taffy layout border box `[0, 0, w, h]`.
     #[default]
     SelfBox,
+    /// Rounded rectangle resolved against the node's own Taffy layout box `[0, 0, w, h]`,
+    /// with optional uniform inward inset (e.g. `0.5` for crisp inner strokes).
+    SelfRRect {
+        /// Corner radii in Skia order: `[top_left, top_right, bottom_right, bottom_left]`.
+        radii: [sk::Vector; 4],
+        /// Non-negative uniform inset shrinking `[0, 0, w, h]` and corner radii inward.
+        inset: f32,
+    },
     Rect(sk::Rect),
     RRect(sk::RRect),
     Path(sk::Path),
 }
 
+/// Resolves a [`NodeShape::SelfRRect`] against a node's layout box `[0, 0, w, h]`.
+///
+/// This is the single source of truth shared by layout bounds, painting, clipping,
+/// hit testing, and static clip analysis. Returns `None` when `self_size` has non-finite
+/// or non-positive dimensions, `inset` is non-finite, or the inset collapses either axis
+/// to `<= 0.0`.
+pub fn resolve_self_rrect(
+    self_size: sk::Size,
+    radii: [sk::Vector; 4],
+    inset: f32,
+) -> Option<sk::RRect> {
+    if !self_size.width.is_finite()
+        || !self_size.height.is_finite()
+        || self_size.width <= 0.0
+        || self_size.height <= 0.0
+        || !inset.is_finite()
+    {
+        return None;
+    }
+    let inset = inset.max(0.0);
+    let inner_w = self_size.width - 2.0 * inset;
+    let inner_h = self_size.height - 2.0 * inset;
+    if !inner_w.is_finite() || !inner_h.is_finite() || inner_w <= 0.0 || inner_h <= 0.0 {
+        return None;
+    }
+    let rect = sk::Rect::from_xywh(inset, inset, inner_w, inner_h);
+    let max_r = inner_w.min(inner_h) * 0.5;
+    let clamp_axis = |r: f32| -> f32 {
+        if !r.is_finite() {
+            0.0
+        } else {
+            (r.max(0.0) - inset).clamp(0.0, max_r)
+        }
+    };
+    let corners = [
+        sk::Vector::new(clamp_axis(radii[0].x), clamp_axis(radii[0].y)),
+        sk::Vector::new(clamp_axis(radii[1].x), clamp_axis(radii[1].y)),
+        sk::Vector::new(clamp_axis(radii[2].x), clamp_axis(radii[2].y)),
+        sk::Vector::new(clamp_axis(radii[3].x), clamp_axis(radii[3].y)),
+    ];
+    Some(sk::RRect::new_rect_radii(rect, &corners))
+}
+
 impl NodeShape {
+    /// Creates a [`NodeShape::SelfRRect`] with uniform corner radius `radius` and zero inset.
+    pub fn self_rrect_uniform(radius: f32) -> Self {
+        Self::self_rrect_inset([sk::Vector::new(radius, radius); 4], 0.0)
+    }
+
+    /// Creates a [`NodeShape::SelfRRect`] with explicit per-corner `radii` and zero inset.
+    pub fn self_rrect_radii(radii: [sk::Vector; 4]) -> Self {
+        Self::self_rrect_inset(radii, 0.0)
+    }
+
+    /// Creates a [`NodeShape::SelfRRect`] with explicit per-corner `radii` and inward `inset`.
+    pub fn self_rrect_inset(radii: [sk::Vector; 4], inset: f32) -> Self {
+        Self::SelfRRect { radii, inset }
+    }
+
     /// Conservative local geometric bounds of this shape given `self_size`.
     /// Respects inverse-filled `skia_safe::Path` (returns `Extent::Unbounded`).
     pub(crate) fn local_extent(&self, self_size: sk::Size) -> Extent {
         match self {
             Self::SelfBox => Extent::from_rect(sk::Rect::from_wh(self_size.width, self_size.height)),
+            Self::SelfRRect { radii, inset } => match resolve_self_rrect(self_size, *radii, *inset)
+            {
+                Some(rr) => Extent::from_rect(*rr.bounds()),
+                None => Extent::Empty,
+            },
             Self::Rect(r) => Extent::from_rect(*r),
             Self::RRect(rr) => Extent::from_rect(*rr.bounds()),
             Self::Path(p) => {
@@ -62,6 +133,11 @@ impl NodeShape {
                 let r = sk::Rect::from_wh(self_size.width, self_size.height);
                 r.contains(local_pt)
             }
+            Self::SelfRRect { radii, inset } => match resolve_self_rrect(self_size, *radii, *inset)
+            {
+                Some(rr) => rr.contains_point(local_pt),
+                None => false,
+            },
             Self::Rect(r) => r.contains(local_pt),
             Self::RRect(rr) => rr.contains_point(local_pt),
             Self::Path(p) => p.contains(local_pt),

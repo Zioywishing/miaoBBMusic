@@ -23,24 +23,17 @@ fn search_rail_contract_probe() {
     b.app.navigate(&mut b.engine,Route::new("search",json!({"query":"现场","tab":"video","filterOpen":true})),false);
     b.settled();
     let original=b.app.tab_cache.key(&b.app.screen.route).unwrap();
-    let choose=|b:&mut Bench,test:fn(&Value)->bool|{
-        let node=b.app.scene.order.iter().find(|id|
-            matches!(b.app.scene.actions.get(id),Some(Action::Replace(r)) if r.name=="search"&&test(&r.params))
-        ).copied().expect("visible choice");
-        let rect=b.app.scene.bounds(&mut b.engine,node).unwrap();
-        let pt=rect.center();
-        assert!((0.0..372.).contains(&pt.x)&&(0.0..920.).contains(&pt.y));
-        println!("hit {:?}",rect);
-        b.tap(pt.x,pt.y);
-        b.settled();
-    };
-    assert!(b.app.scene.lanes.contains_key("search.quickClips"));
-    choose(&mut b,|p|p["quickClips"]=="hits");
+    let (_,rect)=find_ts_clickable_by_label(&mut b,"短片热播").expect("visible TS quickClips choice");
+    let pt=rect.center();
+    assert!((0.0..372.).contains(&pt.x)&&(0.0..920.).contains(&pt.y));
+    println!("hit {:?}",rect);
+    b.tap(pt.x,pt.y);
+    b.settled();
     assert_eq!(b.app.screen.param("quickClips"),"hits");
     let selected=b.app.tab_cache.key(&b.app.screen.route).unwrap();
     assert_ne!(selected,original);
     let request=|b:&Bench|{
-        let params=crate::search_ui::search_projection(&b.app.screen.route.params);
+        let params=crate::projections::search::search_projection(&b.app.screen.route.params);
         let plan:Value=b.app.scene.script.program().discovery(&json!({
          "type":"search","params":params,"hasQuery":true,"hasSuggest":false,"link":false,"showHistory":true,"showDiscovery":true})).unwrap();
         assert_eq!(plan["method"],"videos");
@@ -50,16 +43,13 @@ fn search_rail_contract_probe() {
     assert_eq!(request(&b),json!({"order":"click","duration":1}));
     b.app.navigate(&mut b.engine,Route::root("settings"),false);
     b.settled();
-    assert!(!b.app.scene.lanes.contains_key("search.quickClips"));
+    assert!(find_ts_clickable_by_label(&mut b,"短片热播").is_none());
     assert!(b.app.back(&mut b.engine));
     b.settled();
     assert_eq!(b.app.tab_cache.key(&b.app.screen.route).unwrap(),selected);
     assert_eq!(request(&b),json!({"order":"click","duration":1}));
     // The bottom right control is the actual reset, not another sort choice.
-    let reset=b.app.scene.order.iter().rev().find(|id|
-        matches!(b.app.scene.actions.get(id),Some(Action::Replace(r)) if r.name=="search"&&r.params["quickClips"].is_null()&&r.params["tab"]=="video")
-    ).copied().unwrap();
-    let rect=b.app.scene.bounds(&mut b.engine,reset).unwrap();
+    let (_,rect)=find_ts_clickable_by_label(&mut b,"重置筛选").expect("TS filter reset button");
     println!("reset {:?}",rect);
     let pt=rect.center();
     b.tap(pt.x,pt.y);
@@ -88,25 +78,22 @@ fn panel_contract_probe() {
         "comments":{"items":[],"isEnd":true,"total":0,"oidStr":"42"},"supplemented":true});
     b.app.invalidate();
     b.draw();
-    let button=|b:&mut Bench,key:&str|{
-        let id=b.app.scene.actions.iter().find_map(|(&node,a)|{
-          matches!(a,Action::Run("watch.tab",p) if p["tab"]==key).then_some(node)
-        }).unwrap();
-        b.app.scene.bounds(&mut b.engine,id).unwrap().center()
-    };
-    let comments=button(&mut b,"comments");
-    assert!(b.app.scene.lanes.contains_key("watch-side-queue"));
-    b.tap(comments.x,comments.y);
+    let comments = find_ts_clickable_by_label(&mut b, "评论")
+        .expect("TS comments tab button")
+        .1
+        .center();
+    let queue = find_ts_clickable_by_label(&mut b, "选集")
+        .expect("TS queue tab button")
+        .1
+        .center();
+    println!("New queue panel {:?}, comments {:?}", queue, comments);
+    assert!(queue.x < comments.x, "TS-only tab reorder must place queue before comments");
+    b.tap(comments.x, comments.y);
     b.draw();
-    assert_eq!(b.app.screen.param("watchSide"),"comments");
-    assert!(b.app.scene.lanes.contains_key("watch-side-comments"));
-    let queue=button(&mut b,"queue");
-    println!("New queue panel {:?}, comments {:?}",queue,comments);
-    assert!(queue.x<comments.x);
-    b.tap(queue.x,queue.y);
+    assert_eq!(b.app.screen.param("watchSide"), "comments");
+    b.tap(queue.x, queue.y);
     b.draw();
-    assert_eq!(b.app.screen.param("watchSide"),"queue");
-    assert!(b.app.scene.lanes.contains_key("watch-side-queue"));
+    assert_eq!(b.app.screen.param("watchSide"), "queue");
 }
 """
 
@@ -161,7 +148,7 @@ def run():
         # An isolated probe can wait for another checkout behind Cargo's
         # target lock. Distinguish the probe bundle from that checkout even
         # when its edited sources have older timestamps than the lock holder.
-        env={**os.environ,"CARGO_TARGET_DIR":str(ROOT/"target"),
+        env={**os.environ,"CARGO_TARGET_DIR":os.environ.get("CARGO_TARGET_DIR",str(ROOT/"target")),
              "LIM_GIT_SHA":"filter-probe-"+dest.name}
         result=subprocess.run(["cargo","+1.95.0","test","--locked","--features","fixtures","--lib","--","contract_probe","--nocapture","--test-threads=1"],
                               cwd=dest,env=env,text=True,stdout=subprocess.PIPE)

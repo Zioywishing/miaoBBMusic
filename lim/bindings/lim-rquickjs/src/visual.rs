@@ -138,6 +138,78 @@ fn parse_i32(val: &Value<'_>, field: &str) -> Result<i32, BindingError> {
     ))
 }
 
+fn parse_non_negative_f32(val: &Value<'_>, field: &str) -> Result<f32, BindingError> {
+    let n = require_f32(val, field)?;
+    if n < 0.0 {
+        return Err(BindingError::invalid_spec(format!(
+            "'{field}' must be >= 0, got {n}"
+        )));
+    }
+    Ok(n)
+}
+
+fn parse_self_rrect_from_obj(obj: &Object<'_>) -> Result<NodeShape, BindingError> {
+    let inset_val: Value<'_> = obj
+        .get("inset")
+        .map_err(|e| BindingError::Js(e.to_string()))?;
+    let inset = if inset_val.is_undefined() || inset_val.is_null() {
+        0.0
+    } else {
+        parse_non_negative_f32(&inset_val, "selfRRect.inset")?
+    };
+
+    let radii_val: Value<'_> = obj
+        .get("radii")
+        .map_err(|e| BindingError::Js(e.to_string()))?;
+    if !radii_val.is_undefined() && !radii_val.is_null() {
+        let Some(arr) = radii_val.as_array() else {
+            return Err(BindingError::type_mismatch(
+                "radii number[8]",
+                format!("{:?}", radii_val.type_of()),
+            ));
+        };
+        if arr.len() != 8 {
+            return Err(BindingError::invalid_spec(
+                "selfRRect.radii must have 8 numbers [tlx, tly, trx, try, brx, bry, blx, bly]",
+            ));
+        }
+        let mut r = [0.0f32; 8];
+        for (i, slot) in r.iter_mut().enumerate() {
+            let v: Value<'_> = arr.get(i).map_err(|e| BindingError::Js(e.to_string()))?;
+            *slot = parse_non_negative_f32(&v, "selfRRect.radii")?;
+        }
+        let corners = [
+            sk::Vector::new(r[0], r[1]),
+            sk::Vector::new(r[2], r[3]),
+            sk::Vector::new(r[4], r[5]),
+            sk::Vector::new(r[6], r[7]),
+        ];
+        return Ok(NodeShape::self_rrect_inset(corners, inset));
+    }
+
+    let radius_val: Value<'_> = obj
+        .get("radius")
+        .map_err(|e| BindingError::Js(e.to_string()))?;
+    if !radius_val.is_undefined() && !radius_val.is_null() {
+        let r = parse_non_negative_f32(&radius_val, "selfRRect.radius")?;
+        return Ok(NodeShape::self_rrect_inset([sk::Vector::new(r, r); 4], inset));
+    }
+
+    let rx_val: Value<'_> = obj.get("rx").map_err(|e| BindingError::Js(e.to_string()))?;
+    let rx = if rx_val.is_undefined() || rx_val.is_null() {
+        0.0
+    } else {
+        parse_non_negative_f32(&rx_val, "selfRRect.rx")?
+    };
+    let ry_val: Value<'_> = obj.get("ry").map_err(|e| BindingError::Js(e.to_string()))?;
+    let ry = if ry_val.is_undefined() || ry_val.is_null() {
+        rx
+    } else {
+        parse_non_negative_f32(&ry_val, "selfRRect.ry")?
+    };
+    Ok(NodeShape::self_rrect_inset([sk::Vector::new(rx, ry); 4], inset))
+}
+
 fn parse_node_shape(val: &Value<'_>) -> Result<NodeShape, BindingError> {
     let Some(obj) = val.as_object() else {
         return Err(BindingError::type_mismatch(
@@ -146,10 +218,13 @@ fn parse_node_shape(val: &Value<'_>) -> Result<NodeShape, BindingError> {
         ));
     };
     let kind: String = obj.get("kind").map_err(|_| {
-        BindingError::invalid_spec("NodeShape requires string 'kind' ('SelfBox'|'Rect'|'RRect'|'Path')")
+        BindingError::invalid_spec(
+            "NodeShape requires string 'kind' ('SelfBox'|'SelfRRect'|'Rect'|'RRect'|'Path')",
+        )
     })?;
     match kind.as_str() {
         "SelfBox" => Ok(NodeShape::SelfBox),
+        "SelfRRect" => parse_self_rrect_from_obj(obj),
         "Rect" => {
             let rv: Value<'_> = obj.get("rect").map_err(|e| BindingError::Js(e.to_string()))?;
             Ok(NodeShape::Rect(parse_rect(&rv, "shape.rect")?))

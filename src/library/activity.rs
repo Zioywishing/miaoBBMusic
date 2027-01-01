@@ -231,19 +231,62 @@ pub(crate) fn activity_rows(page: &Page) -> impl Iterator<Item = (&Value, &Activ
         .zip(&page.activity)
         .filter(|(item, _)| item["_library"]["visible"] != false)
 }
-pub(crate) fn recent_cards(page: &Page) -> impl Iterator<Item = (&Value, Card)> {
-    list(&page.extra["recent"]).iter().map(|item| {
-        (
-            item,
-            Card {
-                title: s(&item["title"]).into(),
-                cover: cover(item).into(),
-                meta: String::new(),
-                badge: String::new(),
-                action: progress(item, &item["_library"]["target"]).1,
-            },
-        )
-    })
+pub(crate) struct MeRecentItem {
+    pub id: String,
+    pub title: String,
+    pub cover_url: String,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub target: Value,
+}
+
+pub(crate) fn me_recent_items(page: &Page) -> Vec<MeRecentItem> {
+    list(&page.extra["recent"])
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let t = &item["_library"]["target"];
+            let target = match s(&t["type"]) {
+                "article" => json!({"kind": "articleNotice"}),
+                "live" => json!({"kind": "live", "roomId": number(&t["room"])}),
+                "detail" => {
+                    let mut obj = json!({
+                        "kind": "detail",
+                        "videoId": s(&t["video"]),
+                        "startMs": number(&t["start"]),
+                    });
+                    if let Some(p) = item["partId"].as_str() {
+                        obj["partId"] = json!(p);
+                    } else if let Some(p) = item["partId"].as_u64() {
+                        obj["partId"] = json!(p);
+                    }
+                    obj
+                }
+                _ => json!({"kind": "none"}),
+            };
+            let raw_id = s(&item["id"]);
+            let id = if !raw_id.is_empty() {
+                raw_id.to_owned()
+            } else if !s(&item["kid"]).is_empty() {
+                s(&item["kid"]).to_owned()
+            } else if !s(&item["videoId"]).is_empty() {
+                format!("{}:{idx}", s(&item["videoId"]))
+            } else {
+                format!("recent:{idx}")
+            };
+            MeRecentItem {
+                id,
+                title: s(&item["title"]).to_owned(),
+                cover_url: cover(item).to_owned(),
+                position_ms: item["positionMs"]
+                    .as_u64()
+                    .unwrap_or_default()
+                    .max(item["progressMs"].as_u64().unwrap_or_default()),
+                duration_ms: item["durationMs"].as_u64().unwrap_or_default(),
+                target,
+            }
+        })
+        .collect()
 }
 #[cfg(test)]
 mod tests {

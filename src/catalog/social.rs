@@ -242,9 +242,11 @@ fn visible_posts_and_reposts_follow_the_catalog_blocklist() {
         json!([{"id":"1"},{"id":"3","orig":{"id":"5","authorMid":"5"}}])
     );
     page.extra["unrelated"] = json!("转发自 无关内容");
-    let visible: Vec<_> = crate::social_ui::posts(&page, "dynamics")
-        .into_iter()
-        .map(|(v, show_quote)| (s(&v["id"]), show_quote))
+    let visible: Vec<_> = page.extra["dynamics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| (s(&v["id"]), v["orig"].is_object()))
         .collect();
     assert_eq!(visible, vec![("1", false), ("3", true)]);
 }
@@ -292,7 +294,7 @@ pub async fn dynamic_supplement(
     query: CommentQuery,
 ) -> Result<Value> {
     let article = &extra["article"];
-    if !article.is_object() || route.name != "dynamic" {
+    if !article.is_object() || !matches!(route.name, "dynamic" | "article") {
         return Err("缺少动态详情".into());
     }
     let mut result = extra.clone();

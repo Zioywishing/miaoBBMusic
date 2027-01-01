@@ -1,5 +1,14 @@
 import { expect, test } from 'bun:test';
-import { downloadsEvent as run, pickDownload } from './index';
+import type { UiIntent } from '../../native/uiIntents';
+import { createTsOverlayStore } from '../overlay';
+import {
+  createDownloads,
+  createDownloadsDomain,
+  downloadsEvent as run,
+  pickDownload,
+  type DownloadItemProjection,
+  type DownloadsProjection,
+} from './index';
 
 type Input = Parameters<typeof run>[0];
 const huge = '18446744073709551615';
@@ -294,4 +303,272 @@ test('quota or unverifiable receipts stop immediately with prior progress', () =
   });
   for (const raw of ['completed', 'downloading', 'paused'])
     expect(step(state, 0, { ...saved, raw })).toEqual({ message: '新增 1 项，跳过 1 项' });
+});
+
+function makeDomainItem(overrides: Partial<DownloadItemProjection> = {}): DownloadItemProjection {
+  return {
+    id: 'dl-1',
+    videoId: 'BV1SHARED001',
+    partId: '101',
+    title: '共享测试视频',
+    partTitle: 'P1',
+    coverAsset: 'm:1',
+    status: 'completed',
+    mode: 'video',
+    quality: 80,
+    qualityLabel: '1080P',
+    totalBytes: 120 * 1024 * 1024,
+    downloadedBytes: 120 * 1024 * 1024,
+    speedBytesPerSec: 0,
+    errorCode: null,
+    httpStatus: null,
+    errorMessage: null,
+    ...overrides,
+  };
+}
+
+function makeDomainProjection(overrides: Partial<DownloadsProjection> = {}): DownloadsProjection {
+  return {
+    known: true,
+    loading: false,
+    tab: 'all',
+    totalBytes: 120 * 1024 * 1024,
+    quotaBytes: 2 * 1024 * 1024 * 1024,
+    coarse: false,
+    items: [makeDomainItem()],
+    ...overrides,
+  };
+}
+
+test('createDownloadsDomain shares tasksById/statusByKey with rpc rows backfill and respects host overrides', () => {
+  const intents: UiIntent[] = [];
+  const domain = createDownloadsDomain({
+    emitIntent: (i) => intents.push(i),
+    queueVisible: () => true,
+  });
+
+  domain.page.sync(
+    makeDomainProjection({
+      items: [
+        makeDomainItem({
+          id: 'dl-1',
+          videoId: 'BV1SHARED001',
+          partId: '101',
+          status: 'completed',
+          mode: 'audio',
+        }),
+        makeDomainItem({
+          id: 'dl-2',
+          videoId: 'BV1SHARED001',
+          partId: '102',
+          status: 'downloading',
+          mode: 'video',
+        }),
+      ],
+    }),
+  );
+
+  expect(domain.tasksById().size).toBe(2);
+  expect(domain.statusByKey().get('BV1SHARED001::101')).toEqual({
+    status: 'completed',
+    mode: 'audio',
+  });
+  expect(domain.statusByKey().get('BV1SHARED001::102')).toEqual({
+    status: 'downloading',
+    mode: 'video',
+  });
+
+  // rpc('rows') backfills empty raw status from shared statusByKey, while respecting non-empty host preflight override
+  const result = domain.rpc({
+    op: 'rows',
+    episodes: false,
+    video: 'BV1SHARED001',
+    part: '101',
+    rows: [
+      { video: 'BV1SHARED001', part: '101', label: '第一集', index: 0, raw: '', mode: '' },
+      {
+        video: 'BV1SHARED001',
+        part: '102',
+        label: '第二集',
+        index: 1,
+        raw: 'paused',
+        mode: 'video',
+      },
+      { video: 'BV1SHARED001', part: '103', label: '第三集', index: 2, raw: '', mode: '' },
+    ],
+  }) as { items: Array<{ key: string; recordStatus: string; existingMode: string }> };
+
+  expect(result.items).toHaveLength(3);
+  expect(result.items[0]).toMatchObject({
+    key: 'BV1SHARED001::101',
+    recordStatus: 'completed',
+    existingMode: 'audio',
+  });
+  // Host non-empty preflight ('paused') wins over cached 'downloading'
+  expect(result.items[1]).toMatchObject({
+    key: 'BV1SHARED001::102',
+    recordStatus: 'paused',
+    existingMode: 'video',
+  });
+  // Unknown key remains empty
+  expect(result.items[2]).toMatchObject({
+    key: 'BV1SHARED001::103',
+    recordStatus: '',
+    existingMode: '',
+  });
+});
+
+test('createDownloadsDomain auto-invalidates drawer cache on page mutations, batch step saves, and atomic reset', () => {
+  const intents: UiIntent[] = [];
+  const overlay = createTsOverlayStore((i) => intents.push(i));
+  const domain = createDownloadsDomain({
+    emitIntent: (i) => intents.push(i),
+    queueVisible: () => true,
+    overlay,
+  });
+
+  domain.page.sync(
+    makeDomainProjection({
+      items: [
+        makeDomainItem({ id: 'dl-1', status: 'completed' }),
+        makeDomainItem({ id: 'dl-2', partId: '102', status: 'downloading' }),
+      ],
+    }),
+  );
+
+  const primeDrawerCache = () => {
+    domain.rpc({ op: 'invalidate' });
+    const req = domain.rpc({
+      op: 'options',
+      video: 'BV1SHARED001',
+      part: '101',
+      page: 1,
+    }) as { load: boolean; id: number };
+    expect(req.load).toBeTrue();
+    expect(domain.rpc({ op: 'received', id: req.id, page: 1, ok: true })).toBeTrue();
+    // Subsequent options call hits cache
+    expect(domain.rpc({ op: 'options', video: 'BV1SHARED001', part: '101', page: 1 })).toEqual({
+      load: false,
+    });
+  };
+
+  // 1. Page pause invalidates drawer candidate cache
+  primeDrawerCache();
+  domain.page.pauseItem('dl-2');
+  expect(
+    (
+      domain.rpc({ op: 'options', video: 'BV1SHARED001', part: '101', page: 1 }) as {
+        load: boolean;
+      }
+    ).load,
+  ).toBeTrue();
+
+  // 2. Page remove with overlay confirm: cancelling keeps cache & emits nothing; confirming invalidates & emits
+  primeDrawerCache();
+  intents.length = 0;
+  domain.page.removeItem('dl-1');
+  expect(overlay.activeKind()).toBe('confirm');
+  overlay.dismiss(true);
+  expect(intents.filter((i) => i.kind === 'downloadAction')).toEqual([]);
+  expect(domain.rpc({ op: 'options', video: 'BV1SHARED001', part: '101', page: 1 })).toEqual({
+    load: false,
+  });
+
+  domain.page.removeItem('dl-1');
+  expect(overlay.confirmActive()).toBeTrue();
+  expect(intents.filter((i) => i.kind === 'downloadAction')).toEqual([
+    { kind: 'downloadAction', op: 'remove', id: 'dl-1' },
+  ]);
+  expect(
+    (
+      domain.rpc({ op: 'options', video: 'BV1SHARED001', part: '101', page: 1 }) as {
+        load: boolean;
+      }
+    ).load,
+  ).toBeTrue();
+
+  // 3. rpc('step') saving/completing batch auto-invalidates drawer cache
+  primeDrawerCache();
+  const started = domain.rpc({
+    op: 'step',
+    id: null,
+    remaining: 1,
+    skipped: 0,
+    receipt: null,
+  }) as { id: number; delay: number };
+  expect(started.id).toBeGreaterThan(0);
+  const finished = domain.rpc({
+    op: 'step',
+    id: started.id,
+    remaining: 0,
+    skipped: 0,
+    receipt: saved,
+  }) as { message: string };
+  expect(finished.message).toBe('新增 1 项');
+  expect(
+    (
+      domain.rpc({ op: 'options', video: 'BV1SHARED001', part: '101', page: 1 }) as {
+        load: boolean;
+      }
+    ).load,
+  ).toBeTrue();
+
+  // 4. domain.reset() atomically clears drawer list/batch AND page tasks/statusByKey/UI state
+  primeDrawerCache();
+  domain.page.toggleQuotaExpanded();
+  domain.page.enterBatchMode();
+  domain.page.toggleSelect('dl-1');
+  domain.page.sync(makeDomainProjection(), {
+    phase: 'refresh',
+    message: 'err',
+    retryable: true,
+  });
+
+  domain.reset();
+  expect(domain.tasksById().size).toBe(0);
+  expect(domain.statusByKey().size).toBe(0);
+  expect(domain.page.items()).toEqual([]);
+  expect(domain.page.quotaExpanded()).toBeFalse();
+  expect(domain.page.batchMode()).toBeFalse();
+  expect(domain.page.selectedIds()).toEqual([]);
+  expect(domain.page.loadFailure()).toBeNull();
+  expect(
+    (
+      domain.rpc({ op: 'options', video: 'BV1SHARED001', part: '101', page: 1 }) as {
+        load: boolean;
+      }
+    ).load,
+  ).toBeTrue();
+
+  // 5. Legacy createDownloads() wrapper remains 100% compatible
+  const legacyRpc = createDownloads();
+  expect(legacyRpc({ op: 'reset' })).toBeNull();
+  expect(legacyRpc({ op: 'invalidate' })).toBeNull();
+});
+
+test('DownloadsPageStore classifies raw errorCode/httpStatus/errorMessage into user-facing metaText', () => {
+  const domain = createDownloadsDomain({
+    emitIntent: () => {},
+    queueVisible: () => true,
+  });
+
+  domain.page.sync(
+    makeDomainProjection({
+      items: [
+        makeDomainItem({ id: 'e-auth', status: 'failed', errorCode: -101 }),
+        makeDomainItem({ id: 'e-rate', status: 'failed', httpStatus: 429 }),
+        makeDomainItem({ id: 'e-404', status: 'failed', errorMessage: '啥都木有' }),
+        makeDomainItem({ id: 'e-msg', status: 'failed', errorMessage: '磁盘空间不足' }),
+        makeDomainItem({ id: 'e-raw', status: 'failed', errorMessage: 'connection reset' }),
+      ],
+    }),
+  );
+
+  expect(domain.page.items().map((item) => [item.id, item.metaText])).toEqual([
+    ['e-auth', '请先登录 B 站账号'],
+    ['e-rate', '请求过于频繁或触发安全校验，请稍后再试'],
+    ['e-404', '内容已不存在或已被删除'],
+    ['e-msg', '磁盘空间不足'],
+    ['e-raw', '下载中断'],
+  ]);
 });

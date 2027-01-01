@@ -8,6 +8,7 @@ use crate::compiler::{EffectKind, RenderPlan, RenderStep};
 use crate::error::EngineError;
 use crate::node::{
     BindingTarget, DrawOp, ImageSource, NodeBindings, NodeShape, OpStage, VisualSpec,
+    resolve_self_rrect,
 };
 use crate::slots::SlotStore;
 use crate::spatial::{
@@ -779,6 +780,7 @@ fn replay_steps_into_canvas(
     stats: &mut PaintStats,
 ) -> Result<(), EngineError> {
     let mut pc: usize = 0;
+    let mut group_layer_pushed: Vec<bool> = Vec::with_capacity(8);
 
     while pc < plan.steps.len() {
         stats.executed_steps += 1;
@@ -851,6 +853,12 @@ fn replay_steps_into_canvas(
                     .expect("PushGroupLayer emitted only when layer is Some");
 
                 let opacity = layer.opacity.get(slots)?.clamp(0.0, 1.0);
+                if layer.is_alpha_only() && opacity >= 1.0 - 1e-6 {
+                    cull_stack.push(*cull_stack.last().unwrap());
+                    group_layer_pushed.push(false);
+                    pc += 1;
+                    continue;
+                }
                 let mut paint = match &layer.paint {
                     Some(p_spec) => resolved_paint(p_spec, BindingTarget::LayerPaint, nb, slots)
                         .cloned()
@@ -906,11 +914,14 @@ fn replay_steps_into_canvas(
                 }
                 canvas.save_layer(&rec);
                 stats.save_layer_calls += 1;
+                group_layer_pushed.push(true);
                 pc += 1;
             }
 
             RenderStep::PopGroupLayer => {
-                canvas.restore();
+                if group_layer_pushed.pop() == Some(true) {
+                    canvas.restore();
+                }
                 cull_stack.pop();
                 pc += 1;
             }
@@ -1210,6 +1221,15 @@ fn draw_native_shape(canvas: &sk::Canvas, shape: &NodeShape, self_size: sk::Size
         NodeShape::SelfBox => {
             canvas.draw_rect(sk::Rect::from_wh(self_size.width, self_size.height), paint);
         }
+        NodeShape::SelfRRect { radii, inset } => {
+            if let Some(rr) = resolve_self_rrect(self_size, *radii, *inset) {
+                if rr.is_rect() {
+                    canvas.draw_rect(*rr.rect(), paint);
+                } else {
+                    canvas.draw_rrect(rr, paint);
+                }
+            }
+        }
         NodeShape::Rect(r) => {
             canvas.draw_rect(*r, paint);
         }
@@ -1283,6 +1303,20 @@ fn clip_native_shape(
                 false,
             );
             stats.clip_rect_calls += 1;
+        }
+        NodeShape::SelfRRect { radii, inset } => {
+            if let Some(rr) = resolve_self_rrect(self_size, *radii, *inset) {
+                if rr.is_rect() {
+                    canvas.clip_rect(*rr.rect(), sk::ClipOp::Intersect, false);
+                    stats.clip_rect_calls += 1;
+                } else {
+                    canvas.clip_rrect(rr, sk::ClipOp::Intersect, true);
+                    stats.clip_rrect_calls += 1;
+                }
+            } else {
+                canvas.clip_rect(sk::Rect::new_empty(), sk::ClipOp::Intersect, false);
+                stats.clip_rect_calls += 1;
+            }
         }
         NodeShape::Rect(r) => {
             canvas.clip_rect(*r, sk::ClipOp::Intersect, false);

@@ -49,12 +49,12 @@ for (const [name, items] of [
 import { chrome, destinations } from '../layouts/Chrome';
 if (new Set(destinations).size !== 4) throw new Error('Expected four unique dock targets');
 console.log('pub(crate) const TABS:[&str;4]=' + JSON.stringify(destinations) + ';');
-console.log('pub(crate) const FRAMES:&[(&str,[crate::chrome::Frame;2])]=&[');
+console.log('pub(crate) const FRAMES:&[(&str,[crate::app::layout_metrics::Frame;2])]=&[');
 for (const name of names) {
   const pair = [false, true].map((room) => {
     const f = chrome(name, room);
     return (
-      'crate::chrome::Frame{bar:' +
+      'crate::app::layout_metrics::Frame{bar:' +
       f.bar +
       ',inset:' +
       f.inset +

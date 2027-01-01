@@ -8,6 +8,7 @@ import { signal, watch } from '@lim/signals-runtime';
 import type { NodeAttachment, Scope, Signal } from '@lim/signals-runtime';
 import type { LimA11yNodeSpec } from './host';
 import type {
+  DragAxis,
   DragEventHandler,
   DragHandler,
   InteractionRegistry,
@@ -19,8 +20,10 @@ import type { A11yActionCallbacks, A11yToken } from './useA11y';
 
 export interface UseInteractiveOptions {
   onClick?: ((handle: NodeHandle, pointer?: PointerDetail | null) => void) | undefined;
+  onContextMenu?: ((handle: NodeHandle, pointer: PointerDetail) => void) | undefined;
   onDrag?: DragHandler | undefined;
   onDragEvent?: DragEventHandler | undefined;
+  dragAxis?: DragAxis | undefined;
   onPressChange?: ((pressed: boolean, detail?: PressDetail | null) => void) | undefined;
   onPressMove?: ((pointer: PointerDetail) => void) | undefined;
   pressInScroll?: boolean | undefined;
@@ -89,8 +92,10 @@ export function useInteractive(
     try {
       binding.disposeReg = registry.registerScoped(handle, {
         onClick: opts.onClick,
+        onContextMenu: opts.onContextMenu,
         onDrag: opts.onDrag,
         onDragEvent: opts.onDragEvent,
+        dragAxis: opts.dragAxis,
         onPressChange:
           opts.trackPress !== false || opts.onPressChange !== undefined
             ? (p, detail) => {

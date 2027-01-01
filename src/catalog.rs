@@ -6,8 +6,6 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 
 mod browse;
-#[cfg(test)]
-pub(crate) use browse::DiscoveryCache;
 pub(crate) use browse::{FeedPlan, LoadPlan, ReadResources, feed_input, plan, token};
 mod comments;
 pub(crate) use comments::{CommentQuery, comment_query, discussion_input, id as social_id};
@@ -129,7 +127,9 @@ pub(crate) async fn load(
     let plan = plan?;
     match route.name {
         "home" | "ranking" | "search" | "following" | "space" | "collection" | "groups"
-        | "dynamic" | "comments" | "live" => browse::load(host, route, plan, owner).await,
+        | "dynamic" | "article" | "comments" | "live" => {
+            browse::load(host, route, plan, owner).await
+        }
         "image" => Ok(Page::default()),
         _ => Err(format!("无法打开页面 {}", route.name)),
     }
@@ -250,18 +250,6 @@ fn merge(base: &Value, changes: Value) -> Value {
         }
     }
     Value::Object(map)
-}
-
-/// Reset all page cursors when the user changes a filter. A comment offset
-/// is opaque and can contain data which is only meaningful for one sort.
-pub(crate) fn filter(route: &Route, changes: Value) -> Action {
-    let mut reset = json!({"page":null,"offset":null,"next":null,"cursor":null,"freshIdx":null});
-    if changes["board"].is_string() && changes["board"] != route.params["board"] {
-        reset["weeklyNumber"] = Value::Null;
-        reset["weeklyName"] = Value::Null;
-    }
-    let params = merge(&route.params, reset);
-    Action::Replace(Route::new(route.name, merge(&params, changes)))
 }
 
 // Keep the cursor opaque. The application chooses whether to advance and

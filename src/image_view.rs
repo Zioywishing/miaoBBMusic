@@ -3,12 +3,10 @@
 
 #![forbid(unsafe_code)]
 
-use crate::model::Card;
 use crate::motion::FrameClock;
-use lim_ui_core::{NodeShape, Reactive, Slot, UiEngine};
+use lim_ui_core::{Slot, UiEngine};
 use miaobb_native_core::infrastructure::image_variants::ImageSourcePolicy;
 pub(crate) use miaobb_native_core::infrastructure::image_variants::ImageTier;
-use skia_safe::{Color, Rect};
 use std::time::Instant;
 
 /// Standard UI reveal duration matching `docs/ui-guidelines.md` (160 ms).
@@ -181,80 +179,6 @@ impl ImageRole {
             Self::Artwork => ImageTier::Medium,
             Self::Cover | Self::Photo => ImageTier::from_physical_edge(max_px),
         }
-    }
-}
-
-/// Optional reactive geometry override (used by the zoomable fullscreen viewer
-/// so even custom-fitted images share the single unified image component).
-pub struct CustomImageGeometry {
-    pub shape: Reactive<NodeShape>,
-    pub dst: Reactive<Rect>,
-    pub auto_bounds: bool,
-}
-
-/// Unified specification consumed by `Ui::image_view`.
-pub struct ImageSpec<'a> {
-    pub url: &'a str,
-    pub role: ImageRole,
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub radius: f32,
-    /// Optional explicit backdrop color behind the image while loading.
-    pub backdrop: Option<Color>,
-    /// Overrides the role's default contain/cover fit mode when `Some`.
-    pub contain: Option<bool>,
-    /// Associated card metadata (for shared-element transitions and feed previews).
-    pub card: Option<Card>,
-    /// Wraps the image in a press-scale transform slot when `true`.
-    pub press_scale: bool,
-    /// Custom geometry callback (for the zoomable viewer).
-    pub custom_geometry: Option<CustomImageGeometry>,
-}
-
-impl<'a> ImageSpec<'a> {
-    #[must_use]
-    pub fn new(url: &'a str, role: ImageRole, x: f32, y: f32, w: f32, h: f32, radius: f32) -> Self {
-        Self {
-            url,
-            role,
-            x,
-            y,
-            w,
-            h,
-            radius,
-            backdrop: None,
-            contain: None,
-            card: None,
-            press_scale: false,
-            custom_geometry: None,
-        }
-    }
-
-    #[must_use]
-    pub fn with_backdrop(mut self, color: Color) -> Self {
-        self.backdrop = Some(color);
-        self
-    }
-
-    #[allow(dead_code)]
-    #[must_use]
-    pub fn with_contain(mut self, contain: bool) -> Self {
-        self.contain = Some(contain);
-        self
-    }
-
-    #[must_use]
-    pub fn with_card(mut self, card: Card) -> Self {
-        self.card = Some(card);
-        self
-    }
-
-    #[must_use]
-    pub fn with_press_scale(mut self, press_scale: bool) -> Self {
-        self.press_scale = press_scale;
-        self
     }
 }
 

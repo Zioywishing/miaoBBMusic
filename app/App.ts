@@ -1,30 +1,40 @@
 import { RouteSheets } from './layouts/RouteSheets';
-import { SessionBanner, type BannerMotion } from './layouts/SessionBanner';
-import { placePrompt } from './layouts/Chrome';
+import { ActivityBar } from './layouts/ActivityBar';
+import { ActionBanner } from './layouts/ActionBanner';
+import { ToastLayer } from './layouts/ToastLayer';
+import { SessionBanner } from './layouts/SessionBanner';
+import { NavigationBar } from './layouts/NavigationBar';
+import { MiniPlayer } from './layouts/MiniPlayer';
+import { UpdateModal, type UpdateModalState } from './layouts/UpdateModal';
+import { TsOverlayHost } from './layouts/TsOverlayHost';
+import { PlayerDrawerHost } from './features/drawer/PlayerDrawerHost';
+import {
+  eraseActiveCommentComposerEmote,
+  insertActiveCommentComposerEmote,
+  openCommentComposer,
+} from './features/discussion/CommentComposer';
 import { pagination } from './composables/pagination';
-import { Dialog } from './components/Dialog';
 import { loginEvent } from './pages/Login/login';
 import { sectionEvent } from './pages/Settings/sections';
 import { createOwners } from './createOwners';
 import { platformEvent } from './native/platform';
-import { controlsEvent } from './features/playback/controls';
-import { watchFromFacts, type WatchFacts } from './features/playback/watch';
-import { drawerEvent } from './features/playback/drawer';
-import { socialControls } from './features/community/controls';
-import { tileMenuEvent } from './features/videoCard/menu';
-import { preferenceControls as preferences } from './pages/Settings/controls';
-import { resumePrompt } from './features/playback/resume';
+import { setFeedMenuAuthenticated, syncFeedCardMenuFacts } from './features/videoCard/feedMenu';
 import { keyboardEvent } from './features/commands/keyboard';
 import { commandEvent } from './features/commands';
-import { compose } from './router/pages';
 import { MainLayout } from './layouts/MainLayout';
 import { colors, fill, screen } from './theme/layout';
+import { resolvePalette } from './theme/tokens';
+import { createAppInteractions } from './native/interactions';
+import { getDrawerScrollId } from './native/scroll';
+import { markObservedLayoutsDirty, syncObservedLayouts } from './native/layoutMeasure';
 import { nativeLayers } from './native/attachments';
 import { takePort } from './native/tasks';
+import { emitUiIntent } from './native/uiIntents';
 import { Capabilities } from './services/reads';
 import { discoveryEvent } from './pages/Search/requests';
 import { feedPlan } from './features/videoFeed/query';
 import { startupEvent } from './features/playback/startup';
+import type { ActionBannerProjection } from './contracts/player';
 import {
   engine,
   hexColor4f,
@@ -39,23 +49,20 @@ import {
 } from '@lim/ui-core';
 import {
   computed,
-  createDerivedSlot,
+  createSlot,
   fixed,
   flushAll,
   LimNode,
   mountLimApp,
-  Show,
   signal,
+  untrack,
   type Scope,
 } from '@lim/signals-runtime';
-import { LimText, TextAlign } from '@lim/signals-widgets';
 import { createShell, type Shell, type ShellState } from './layouts/Shell';
 
 const t = taffy();
 const px = t.Dimension.length;
 const pad = t.LengthPercentage.length;
-const inset = t.LengthPercentageAuto.length;
-const ignore = fixed({ hit: HitMode.IgnoreSubtree });
 const pass = HitMode.PassThroughSelf;
 
 function canvasFill(dark: boolean) {
@@ -89,146 +96,239 @@ function PageFrame(ui: Shell, capture: (node: NodeHandle) => void) {
   );
 }
 
-// Rust draws its own page-specific placeholders. This also signals background
-// loads that leave existing content on screen, without intercepting input.
-function Activity(ui: Shell) {
-  return Show({
-    when: () => ui.loading() || ui.loadingVisible(),
-    children: (scope) => {
-      const offset = createDerivedSlot(scope, SlotKind.Matrix, () =>
-        skia().Matrix.translate(ui.reduced() ? 0 : ui.width() * (1.3 * ui.loadingPhase() - 0.3), 0),
-      );
-      const opacity = createDerivedSlot(scope, SlotKind.Scalar, () => ui.loadingAlpha());
-      return LimNode({
-        style: () => ({
-          position: t.Position.Absolute,
-          inset: { left: inset(0), top: inset(ui.top()) },
-          size: { width: t.Dimension.percent(ui.reduced() ? 1 : 0.3), height: px(2) },
-        }),
-        visual: () => ({
-          transform: offset.handle,
-          layer: { opacity: opacity.handle },
-          hit: HitMode.IgnoreSubtree,
-          content: [
-            { op: 'shape', paint: { color: hexColor4f(ui.dark() ? '#edeef0' : '#181a1f') } },
-          ],
-        }),
-      });
-    },
-  });
+function resolveDark(state: ShellState): boolean {
+  const mode = state.settings?.themeMode ?? (state.settings?.followSystem ? 'system' : 'light');
+  return mode === 'dark' || (mode === 'system' && state.systemDark);
 }
 
-function Toast(ui: Shell) {
-  const size = signal({ width: 0, height: 0 });
-  let card: NodeHandle | undefined;
-  const node = Show({
-    when: ui.toastDisplay,
-    children: (scope, text) => {
-      const shift = createDerivedSlot(scope, SlotKind.Matrix, () =>
-        skia().Matrix.translate(0, ui.toastDy()),
-      );
-      const opacity = createDerivedSlot(scope, SlotKind.Scalar, () => ui.toastAlpha());
-      return LimNode(
-        {
-          style: () => ({
-            ...screen,
-            flexDirection: t.FlexDirection.Column,
-            alignItems: t.AlignItems.Center,
-            justifyContent: t.JustifyContent.End,
-            padding: { bottom: pad(ui.bottom() + 20) },
-          }),
-          visual: ignore,
-        },
-        LimNode(
-          {
-            onMountNode: (handle) => {
-              card = handle;
-            },
-            onUnmountNode: () => {
-              card = undefined;
-              size({ width: 0, height: 0 });
-            },
-            style: fixed({
-              padding: { left: pad(16), right: pad(16), top: pad(10), bottom: pad(10) },
-            }),
-            visual: () => {
-              const s = size();
-              return {
-                hit: HitMode.IgnoreSubtree,
-                transform: shift.handle,
-                layer: { opacity: opacity.handle },
-                shape:
-                  s.width > 0 && s.height > 0
-                    ? { kind: 'RRect', rect: { x: 0, y: 0, ...s }, radius: 10 }
-                    : { kind: 'SelfBox' },
-                underlay: [
-                  {
-                    op: 'shape',
-                    paint: {
-                      color: hexColor4f(ui.dark() ? '#edeef0' : '#181a1f'),
-                      antiAlias: true,
-                    },
-                  },
-                ],
-              };
-            },
-          },
-          LimText(scope, {
-            text,
-            fontSize: fixed(14),
-            lineHeight: fixed(21),
-            fontWeight: fixed(500),
-            maxWidth: () => Math.max(1, Math.min(ui.width() - 60, 440)),
-            maxLines: fixed(3),
-            textAlign: fixed(TextAlign.Center),
-            color: () => hexColor4f(ui.dark() ? '#0e0f12' : '#fff'),
-          }),
-        ),
-      );
-    },
-  });
-  // Size the rounded background from SkParagraph's actual wrapped layout.
-  // Read layout inside `withSpatial` (read-only phase) and commit the signal
-  // update afterwards so UiEngine is never mutated during `SpatialQuery`.
-  function readLayout() {
-    if (!card) return undefined;
-    const { width, height } = engine().layout(card);
-    return { width, height };
-  }
-  function applyLayout(box: { width: number; height: number } | undefined) {
-    if (!box) return false;
-    const prev = size();
-    if (prev.width === box.width && prev.height === box.height) return false;
-    size(box);
-    return true;
-  }
-  return { node, readLayout, applyLayout };
-}
-
-function mount(
-  viewport: number,
-  root: NodeHandle,
-  initial: ShellState,
-  touch: boolean,
-  slots?: BannerMotion | null,
-) {
+function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: boolean) {
   const ui = createShell(initial, touch);
-  const toast = Toast(ui);
-  const banner = SessionBanner(ui, slots);
-  let dialog!: ReturnType<typeof Dialog>;
+  const interactions = createAppInteractions();
+  const uninstallInteractions = interactions.installGlobal();
+  const chromeStore = selectors.stores.chrome;
+  if (initial.chrome) {
+    chromeStore.sync({
+      width: initial.w,
+      height: initial.h,
+      dpr: initial.dpr,
+      safeTop: initial.chrome.safeTop,
+      safeRight: initial.safeRight ?? 0,
+      safeBottom: initial.chrome.safeBottom,
+      safeLeft: initial.safeLeft ?? 0,
+      dark: resolveDark(initial),
+      reduced: initial.reduced,
+      gpu: initial.chrome.gpu,
+      glassMode: initial.chrome.glassMode,
+      route: initial.route,
+      fromRoute: initial.chrome.fromRoute ?? null,
+      fullscreen: initial.fullscreen,
+      unread: initial.chrome.unread,
+      pageScrollable: initial.chrome.pageScrollable,
+      mini: initial.chrome.mini,
+      nowMs: 0,
+    });
+  }
+  const updateModalState = signal<UpdateModalState | null>(initial.updateModal ?? null);
+  const actionBannerState = signal<ActionBannerProjection | null>(initial.actionBanner ?? null);
+  let lastRetryConfirmSeq = 0;
+  let lastPendingInputSeq = 0;
+
+  let banner!: ReturnType<typeof SessionBanner>;
+  let activityBar!: ReturnType<typeof ActivityBar>;
+  let toastLayer!: ReturnType<typeof ToastLayer>;
+  let actionBanner!: ReturnType<typeof ActionBanner>;
+  let navigationBar!: ReturnType<typeof NavigationBar>;
+  let miniPlayer!: ReturnType<typeof MiniPlayer>;
+  let updateModal!: ReturnType<typeof UpdateModal>;
+  let tsOverlay!: ReturnType<typeof TsOverlayHost>;
+  let sheets!: ReturnType<typeof RouteSheets>;
+  let drawerMounted = false;
+  let incomingFrameOpacitySlot!: ReturnType<typeof createSlot<typeof SlotKind.Scalar>>;
+  let incomingOpacitySlot!: ReturnType<typeof createSlot<typeof SlotKind.Scalar>>;
+  let incomingTranslationSlot!: ReturnType<typeof createSlot<typeof SlotKind.Matrix>>;
+  let outgoingFrameOpacitySlot!: ReturnType<typeof createSlot<typeof SlotKind.Scalar>>;
+  let outgoingOpacitySlot!: ReturnType<typeof createSlot<typeof SlotKind.Scalar>>;
+  let outgoingTranslationSlot!: ReturnType<typeof createSlot<typeof SlotKind.Matrix>>;
   let content: NodeHandle;
   const layers = nativeLayers();
-  const sheets = RouteSheets();
   let page!: ReturnType<typeof MainLayout>;
 
+  let pageTransitionSlotsDirty = false;
+  function syncPageTransitionSlots(force = false): void {
+    const m = untrack(ui.animation);
+    const composite = untrack(ui.compositeCover);
+    const changing =
+      !composite && (m.kind === 'page' || m.kind === 'cover-in' || m.kind === 'cover-out');
+    if (!force && !changing && !pageTransitionSlotsDirty) {
+      return;
+    }
+    incomingFrameOpacitySlot.set(changing && !m.back ? m.incomingFrameAlpha : 1);
+    incomingOpacitySlot.set(changing ? m.incomingAlpha : 1);
+    incomingTranslationSlot.set(skia().Matrix.translate(changing ? m.incomingDx : 0, 0));
+    outgoingFrameOpacitySlot.set(changing && m.back ? m.outgoingFrameAlpha : 1);
+    outgoingOpacitySlot.set(changing ? m.outgoingAlpha : 0);
+    outgoingTranslationSlot.set(skia().Matrix.translate(changing ? m.outgoingDx : 0, 0));
+    pageTransitionSlotsDirty = changing;
+  }
+
   function App(scope: Scope) {
-    dialog = Dialog(scope, {
-      frame: ui.dialog,
+    banner = SessionBanner(scope, ui, interactions.registry);
+    activityBar = ActivityBar(scope, {
+      loading: ui.loading,
+      width: ui.width,
+      top: ui.top,
       dark: ui.dark,
-      labels: ['取消', '确定'],
-      placeholder: '请输入',
+      reduced: ui.reduced,
     });
-    page = MainLayout(scope, ui.dark, selectors.pageBinding);
+    toastLayer = ToastLayer(scope, {
+      text: ui.toast,
+      width: ui.width,
+      bottom: ui.bottom,
+      dark: ui.dark,
+      reduced: ui.reduced,
+    });
+    actionBanner = ActionBanner(scope, {
+      banner: actionBannerState,
+      width: ui.width,
+      bottom: ui.bottom,
+      dark: ui.dark,
+      reduced: ui.reduced,
+      interactions: interactions.registry,
+    });
+    incomingFrameOpacitySlot = createSlot(scope, SlotKind.Scalar, 1);
+    incomingOpacitySlot = createSlot(scope, SlotKind.Scalar, 1);
+    incomingTranslationSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+    outgoingFrameOpacitySlot = createSlot(scope, SlotKind.Scalar, 1);
+    outgoingOpacitySlot = createSlot(scope, SlotKind.Scalar, 0);
+    outgoingTranslationSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+    navigationBar = NavigationBar(scope, {
+      store: chromeStore,
+      interactions: interactions.registry,
+    });
+    miniPlayer = MiniPlayer(scope, {
+      store: chromeStore,
+      interactions: interactions.registry,
+      navMiniShiftSlot: navigationBar.miniShiftSlot,
+    });
+    sheets = RouteSheets(scope, {
+      dark: ui.dark,
+      reduced: ui.reduced,
+      safeArea: chromeStore.safeInsets,
+      interactions: interactions.registry,
+      stores: selectors.stores,
+    });
+    updateModal = UpdateModal(scope, {
+      state: updateModalState,
+      width: ui.width,
+      height: ui.height,
+      safeArea: chromeStore.safeInsets,
+      dark: ui.dark,
+      reduced: ui.reduced,
+      interactions: interactions.registry,
+    });
+    tsOverlay = TsOverlayHost(scope, {
+      store: selectors.stores.overlay,
+      width: ui.width,
+      height: ui.height,
+      imeHeight: ui.imeHeight,
+      lastImeHeight: ui.lastImeHeight,
+      safeArea: computed(() => {
+        const [top, right, bottom, left] = chromeStore.safeInsets();
+        return { top, right, bottom, left };
+      }),
+      coarse: ui.coarse,
+      dark: ui.dark,
+      reduced: ui.reduced,
+      interactions: interactions.registry,
+    });
+    const drawerNode = PlayerDrawerHost(scope, {
+      drawer: selectors.stores.drawer,
+      downloads: selectors.stores.downloads,
+      overlay: selectors.stores.overlay,
+      viewportWidth: ui.width,
+      viewportHeight: ui.height,
+      dark: ui.dark,
+      reduced: ui.reduced,
+      interactions: interactions.registry,
+      zIndex: 86,
+    });
+    drawerMounted = true;
+    const readNavState = () => ({
+      ...navigationBar.inspect(),
+      navActive: navigationBar.active(),
+      miniActive: miniPlayer.active(),
+    });
+    const readShellMotionState = () => {
+      const drawerProj = drawerMounted ? untrack(selectors.stores.drawer.projection) : null;
+      return {
+        navInspect: navigationBar.inspect(),
+        navActive: navigationBar.active(),
+        miniVisible: miniPlayer.visible(),
+        updateActive: updateModal.active(),
+        updateClosing: updateModal.isClosing(),
+        tsOverlayOpen: tsOverlay.isOpen(),
+        tsOverlayKind: tsOverlay.activeKind(),
+        tsOverlayActive: tsOverlay.active(),
+        tsOverlayClosing: tsOverlay.isClosing(),
+        drawerOpen: drawerProj?.open === true,
+        drawerSplit: drawerProj?.open === true && drawerProj.split === true,
+        drawerScrollId: getDrawerScrollId(),
+      };
+    };
+    interactions.setMenuKeyHandler((key) => tsOverlay.handleKey(key));
+    const paletteAcc = computed(() => resolvePalette(ui.dark()));
+    interactions.setTsOverlayControl({
+      readRoot: () => tsOverlay.modalRoot(),
+      dismiss: (immediate) => {
+        selectors.syncUiStores();
+        return tsOverlay.dismiss(immediate);
+      },
+      submit: () => tsOverlay.submit(),
+      openPalette: (facts) => {
+        selectors.stores.overlay.openPalette(facts);
+      },
+      openHelp: () => {
+        selectors.stores.overlay.openHelp();
+      },
+      openCommentComposerFixture: (name, payload) => {
+        const rootId =
+          typeof payload.root === 'number' || typeof payload.root === 'string'
+            ? String(payload.root)
+            : undefined;
+        const parentId =
+          typeof payload.parent === 'number' || typeof payload.parent === 'string'
+            ? String(payload.parent)
+            : undefined;
+        const targetKey = `fixture:${payload.aid ?? 0}:${rootId ?? '0'}:${parentId ?? '0'}`;
+        openCommentComposer({
+          overlay: selectors.stores.overlay,
+          store: selectors.stores.discussion,
+          target: {
+            targetKey,
+            rootRpid: rootId,
+            parentRpid: parentId,
+            replyToName: name,
+          },
+          palette: paletteAcc,
+          reduced: ui.reduced,
+          coarse: ui.coarse,
+          interactions: interactions.registry,
+        });
+        return true;
+      },
+      insertComposerEmote: (text) => insertActiveCommentComposerEmote(text),
+      eraseComposerEmote: () => eraseActiveCommentComposerEmote(),
+    });
+    interactions.setNavInspectReader(readNavState);
+    interactions.setShellMotionReader(readShellMotionState);
+    interactions.setPageScrollableHandler((scrollable) => {
+      chromeStore.setPageScrollable(scrollable);
+    });
+    interactions.setClearTransitionMaskHandler(() => {
+      ui.clearTransition();
+      syncPageTransitionSlots(true);
+    });
+    page = MainLayout(scope, ui.dark, ui.reduced, interactions.registry, selectors.stores);
     const slotStyle = computed<TaffyStyle>(() => ({
       ...screen,
       size: { width: px(ui.width()), height: px(ui.height()) },
@@ -249,8 +349,6 @@ function mount(
         const hole = hidden();
         if (!hole) return { kind: 'SelfBox' };
         const [x, y, width, height] = hole.rect;
-        // Cover a full physical pixel of antialiasing on the page copy
-        // only. The moving shape keeps the measured radius and bounds.
         const bleed = hole.radius > 0 ? ui.pixelSize() : 0;
         const rect = {
           x: x - bleed,
@@ -258,8 +356,6 @@ function mount(
           width: width + 2 * bleed,
           height: height + 2 * bleed,
         };
-        // Mask just the static endpoint without altering any native child
-        // or permanently cutting a hole in the fallback page picture.
         return {
           kind: 'Path',
           fillType: 'evenOdd',
@@ -272,20 +368,9 @@ function mount(
         };
       });
       const foreground = computed(() => changingPage() && ui.animation().back === leaving);
-      // The host blends cached covers directly. Keep both native pages
-      // stationary and avoid writing unused opacity slots on those ticks.
-      const frameOpacity = createDerivedSlot(scope, SlotKind.Scalar, () => {
-        if (!foreground()) return 1;
-        return leaving ? ui.animation().outgoingFrameAlpha : ui.animation().incomingFrameAlpha;
-      });
-      const opacity = createDerivedSlot(scope, SlotKind.Scalar, () => {
-        if (!changingPage()) return leaving ? 0 : 1;
-        return leaving ? ui.animation().outgoingAlpha : ui.animation().incomingAlpha;
-      });
-      const dx = leaving ? computed(() => ui.animation().outgoingDx) : ui.shift;
-      const translation = createDerivedSlot(scope, SlotKind.Matrix, () =>
-        skia().Matrix.translate(dx(), 0),
-      );
+      const frameOpacity = leaving ? outgoingFrameOpacitySlot : incomingFrameOpacitySlot;
+      const opacity = leaving ? outgoingOpacitySlot : incomingOpacitySlot;
+      const translation = leaving ? outgoingTranslationSlot : incomingTranslationSlot;
       return LimNode(
         {
           style: slotStyle,
@@ -316,7 +401,6 @@ function mount(
       );
     }
 
-    // Only the current page has live sections. Outgoing is a frozen picture.
     return [
       PageFrame(ui, (node) => {
         content = node;
@@ -324,82 +408,208 @@ function mount(
       pageLayer(true),
       pageLayer(false),
       LimNode({ style: slotStyle, visual: fixed({ hit: pass }), attach: layers.attach('chrome') }),
+      navigationBar.node,
       banner.node,
-      Activity(ui),
+      activityBar.node,
       LimNode({
         style: slotStyle,
         visual: fixed({ hit: pass }),
         attach: layers.attach('underlay'),
       }),
+      miniPlayer.node,
       sheets.node,
       LimNode({ style: slotStyle, visual: fixed({ hit: pass }), attach: layers.attach('overlay') }),
-      dialog.node,
-      toast.node,
+      drawerNode,
+      updateModal.node,
+      tsOverlay.node,
+      actionBanner.node,
+      toastLayer.node,
     ];
   }
 
   engine().setStyle(root, { size: fill });
+  selectors.setUiMounted(true);
   const app = mountLimApp(App, { viewport, root });
   flushAll();
   let measuredFrame: ReturnType<typeof ui.frame> | undefined;
-  let measuredToast: string | false = false;
   let rect: LayoutRect;
 
   function update(state: ShellState, now: number) {
-    // Only publish a new dialog identity in the engine owner phase. Command
-    // delivery has no native engine lease and must never trigger a mount.
-    const placement = placePrompt(
-      state.prompt,
-      state.w,
-      state.coarse === true,
-      selectors.dialogPresentation(),
-    );
-    if (placement.dialog) state.dialog = placement.dialog;
-    else delete state.dialog;
-    sheets.present(state.w, !!state.coarse, state.sheets);
-    banner.present(state, selectors.expiration());
-    ui.update(state, now);
-    // withSpatial synchronizes dirty Taffy layout. Read once after the signal
-    // batch, before the host repopulates its native children for this frame.
-    const frame = ui.frame();
-    const message = ui.toastDisplay();
-    let toastBox: { width: number; height: number } | undefined;
-    if (measuredFrame !== frame || (message && measuredToast !== message)) {
-      // PageFrame starts at (0, 0). Its child's local box also preserves
-      // the non-empty axis when a window is temporarily shorter than chrome.
-      rect = engine().withSpatial(viewport, () => {
-        const measured = engine().layout(content);
-        toastBox = toast.readLayout();
-        return measured;
+    selectors.syncUiStores();
+
+    if (state.chrome) {
+      chromeStore.sync({
+        width: state.w,
+        height: state.h,
+        dpr: state.dpr,
+        safeTop: state.chrome.safeTop,
+        safeRight: state.safeRight ?? 0,
+        safeBottom: state.chrome.safeBottom,
+        safeLeft: state.safeLeft ?? 0,
+        dark: resolveDark(state),
+        reduced: state.reduced,
+        gpu: state.chrome.gpu,
+        glassMode: state.chrome.glassMode,
+        route: state.route,
+        fromRoute: state.chrome.fromRoute ?? null,
+        fullscreen: state.fullscreen,
+        unread: state.chrome.unread,
+        pageScrollable: state.chrome.pageScrollable,
+        mini: state.chrome.mini,
+        nowMs: now,
       });
-      if (toast.applyLayout(toastBox)) flushAll();
+    }
+    const nextUpdate = state.updateModal ?? null;
+    if (updateModalState() !== nextUpdate) updateModalState(nextUpdate);
+
+    const nextBanner = state.actionBanner ?? null;
+    if (actionBannerState() !== nextBanner) actionBannerState(nextBanner);
+
+    if (state.drawerData !== undefined) {
+      selectors.stores.drawer.sync(state.drawerData ?? null);
+    }
+
+    if (state.drawerDownloadsData != null) {
+      selectors.stores.downloads.sync(state.drawerDownloadsData);
+    }
+
+    const retry = state.retryConfirm ?? null;
+    if (retry !== null && retry.seq > lastRetryConfirmSeq) {
+      lastRetryConfirmSeq = retry.seq;
+      const seq = retry.seq;
+      selectors.stores.overlay.openConfirm({
+        title: retry.kind === 'confirm' ? '确认操作' : '操作失败',
+        message: retry.message,
+        confirmLabel: retry.kind === 'confirm' ? '确认' : '重试',
+        cancelLabel: '取消',
+        onConfirm: () => {
+          emitUiIntent({ kind: 'retryMutation', seq });
+        },
+        onCancel: () => {
+          emitUiIntent({ kind: 'retryMutation', seq, cancel: true });
+        },
+      });
+    }
+
+    const hostInput = state.pendingInput ?? null;
+    if (hostInput !== null && hostInput.seq > lastPendingInputSeq) {
+      lastPendingInputSeq = hostInput.seq;
+      const seq = hostInput.seq;
+      const labelMap: Record<string, { readonly title: string; readonly label: string }> = {
+        'lyric.import': {
+          title: '导入本地歌词文件',
+          label: '请输入本地 .lrc / .txt 歌词文件路径',
+        },
+        'lyric.export': {
+          title: '导出 LRC 歌词文件',
+          label: '请输入导出的 .lrc 文件保存路径',
+        },
+      };
+      const mapped = labelMap[hostInput.label];
+      selectors.stores.overlay.openInput({
+        title: mapped?.title ?? (hostInput.label || '输入路径'),
+        label: mapped?.label ?? hostInput.label,
+        initialValue: hostInput.initial,
+        placeholder: mapped !== undefined ? '/path/to/lyrics.lrc' : '请输入文件路径…',
+        confirmLabel: '确认',
+        cancelLabel: '取消',
+        onSubmit: (value) => {
+          emitUiIntent({ kind: 'submitHostInput', seq, value });
+        },
+        onCancel: () => {
+          emitUiIntent({ kind: 'submitHostInput', seq, cancel: true });
+        },
+      });
+    }
+
+    sheets.present(
+      state.w,
+      state.h,
+      !!state.coarse,
+      state.sheets,
+      state.sheetElapsedMs,
+      state.viewerAnchored,
+      state.reduced,
+    );
+    banner.present(state, selectors.expiration(), now);
+    ui.update(state, now);
+    flushAll();
+    syncPageTransitionSlots();
+
+    const frame = ui.frame();
+    if (measuredFrame !== frame) {
+      rect = engine().withSpatial(viewport, () => engine().layout(content));
+      markObservedLayoutsDirty();
       measuredFrame = frame;
     }
-    measuredToast = message;
+    if (!ui.compositeCover()) {
+      syncObservedLayouts(viewport);
+    }
+
+    const drawerProj = drawerMounted ? untrack(selectors.stores.drawer.projection) : null;
+
     return {
       body: page.foreground(),
       outgoing: layers.get('outgoing'),
-
       motion: ui.animation(),
+      transitionDirection: ui.transitionDirection(),
+      transitionClipTop: ui.transitionClipTop(),
+      pageTransitionSlots: {
+        incomingFrameOpacity: incomingFrameOpacitySlot.handle,
+        incomingOpacity: incomingOpacitySlot.handle,
+        incomingTranslation: incomingTranslationSlot.handle,
+        outgoingFrameOpacity: outgoingFrameOpacitySlot.handle,
+        outgoingOpacity: outgoingOpacitySlot.handle,
+        outgoingTranslation: outgoingTranslationSlot.handle,
+      },
       chrome: layers.get('chrome'),
       underlay: layers.get('underlay'),
-      sheets: sheets.bindings(),
+      sheetSlots: sheets.slots(),
+      sheetMotionMeta: sheets.sheetMotionMeta(),
       overlay: layers.get('overlay'),
-      dialog: dialog.current(),
-      editor: placement.editor,
-      banner: banner.bindings(),
       rect,
       dark: ui.dark(),
       view: ui.view(),
-      animating: ui.animating(),
+      animating: false,
+      navInspect: navigationBar.inspect(),
+      navActive: navigationBar.active(),
+      navShiftSlot: navigationBar.navShiftSlot,
+      miniShiftSlot: navigationBar.miniShiftSlot,
+      miniMatrixSlot: miniPlayer.miniMatrixSlot,
+      miniProgressSlot: miniPlayer.miniProgressSlot,
+      miniVisible: miniPlayer.visible(),
+      updateActive: updateModal.active(),
+      updateClosing: updateModal.isClosing(),
+      tsOverlayOpen: tsOverlay.isOpen(),
+      tsOverlayKind: tsOverlay.activeKind(),
+      tsOverlayActive: tsOverlay.active(),
+      tsOverlayClosing: tsOverlay.isClosing(),
+      tsOverlayRoot: tsOverlay.modalRoot(),
+      drawerOpen: drawerProj?.open === true,
+      drawerSplit: drawerProj?.open === true && drawerProj.split === true,
+      drawerScrollId: getDrawerScrollId(),
+      actionBannerActive: actionBanner.active(),
+      actionBannerClosing: actionBanner.isClosing(),
+      toastActive: toastLayer.active(),
+      toastClosing: toastLayer.isClosing(),
+      activityActive: activityBar.active(),
     };
   }
   return {
     root,
     update,
-    present: page.present,
+    present(input: Parameters<ReturnType<typeof MainLayout>['present']>[0]) {
+      selectors.syncUiStores();
+      const result = page.present(input);
+      syncObservedLayouts(viewport, true);
+      return result;
+    },
     viewportChanged: ui.viewportChanged,
-    unmount: app.unmount,
+    unmount() {
+      app.unmount();
+      selectors.setUiMounted(false);
+      uninstallInteractions();
+    },
   };
 }
 
@@ -409,92 +619,27 @@ export const bridge = {
   ...owners,
   keyboard: keyboardEvent,
   platform: platformEvent,
-  controls: controlsEvent,
-  watch: (facts: WatchFacts) => watchFromFacts(facts, selectors.reading()),
-  drawer: drawerEvent,
-  social_controls: socialControls,
-  resume: resumePrompt,
   command: commandEvent,
-  composition(state: ShellState) {
-    const binding = selectors.pageBinding();
-    binding?.receive?.(state.snapshot);
-    return compose({ ...state, ...binding?.project(), queueVisible: selectors.queueVisible });
-  },
-  present(
-    input: Parameters<ReturnType<typeof MainLayout>['present']>[0] & { video?: WatchFacts },
-    motion?: Parameters<ReturnType<typeof MainLayout>['present']>[1],
-  ) {
+  present(input: Parameters<ReturnType<typeof MainLayout>['present']>[0]) {
     if (!app) throw new Error('Missing application mount');
-    const { video, ...address } = input;
-    const model = video && selectors.presentation();
-    const summary = video && selectors.queue();
-    const search = address.snapshot?.search;
-    if (search && address.route === 'search') {
-      search.suggest = search.suggest && selectors.suggestVisible(Number(address.generation));
+    if (input.snapshot?.authenticated !== undefined) {
+      setFeedMenuAuthenticated(input.snapshot.authenticated === true);
     }
-    const media =
-      video &&
-      watchFromFacts(
-        {
-          ...video,
-          selected: model?.selected ?? video.selected,
-          expanded: model?.expanded ?? video.expanded,
-          description: model?.description ?? video.description,
-          summaryClosed: model?.summaryClosed ?? video.summaryClosed,
-          queue: {
-            ...video.queue,
-            ...summary,
-            selected: model?.queue ?? video.queue.selected,
-            editing: model?.editing ?? video.queue.editing,
-          },
-        },
-        selectors.reading(),
-      );
-    const reading = media && {
-      active: media.active,
-      loaded: !media.loading,
-      failed: media.error !== null,
-      tabs: media.tabs.length > 0,
-      thread: media.discussion.thread,
-      compose: media.discussion.compose,
-    };
-    const page = app.present(
-      {
-        ...address,
-        reading,
-        inbox:
-          address.route === 'messages'
-            ? { counts: selectors.unread(), unsupported: selectors.notice() === 'unsupported' }
-            : undefined,
-        searchOpen: selectors.searchOpen(),
-        queueVisible: selectors.queueVisible,
-        preferenceValues: address.route === 'settings' ? selectors.preferenceValues() : undefined,
-      },
-      motion,
-    );
-    return { ...page, media };
+    syncFeedCardMenuFacts(input.snapshot?.tileMenuFacts);
+    return app.present(input);
   },
   login: loginEvent,
   preference_page: sectionEvent,
   pagination,
-  preferences,
-  tile_menu: tileMenuEvent,
   discovery: discoveryEvent,
   feed: feedPlan,
   startup: startupEvent,
-  update(
-    viewport: number,
-    root: NodeHandle,
-    state: ShellState,
-    now: number,
-    touch: boolean,
-    slots?: BannerMotion | null,
-  ) {
+  update(viewport: number, root: NodeHandle, state: ShellState, now: number, touch: boolean) {
     if (app && !engine().sameNode(root, app.root))
       throw new Error('Unmount before replacing the viewport root');
     if (!app || app.viewportChanged(state))
       engine().setViewportSize(viewport, { width: state.w, height: state.h }, state.dpr);
-    app ??= mount(viewport, root, state, touch, slots);
+    app ??= mount(viewport, root, state, touch);
     return app.update(state, now);
   },
   unmount() {

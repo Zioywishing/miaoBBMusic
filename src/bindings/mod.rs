@@ -8,9 +8,15 @@ use lim_rquickjs::{
 use serde::{Serialize, de::DeserializeOwned};
 use std::rc::Rc;
 
+pub(crate) mod extension_panel_host;
+pub(crate) mod gallery_surface;
+pub(crate) mod media_image;
 mod reply;
 pub(crate) use reply::{Controller, Decision};
+pub(crate) mod stage_surface;
 mod tasks;
+pub(crate) mod text_input;
+pub(crate) mod ui_intents;
 pub(crate) mod view;
 pub(crate) mod routes {
     use anyhow::{Result, bail};
@@ -37,25 +43,16 @@ impl Program {
         Self(runtime)
     }
 
-    #[cfg(test)]
-    entry!(resume, composition);
-
     entry!(
         player,
         overlays,
         session,
         platform,
-        controls,
-        watch,
-        drawer,
         composer,
-        social_controls,
         documents,
-        tile_menu,
         login,
         preference_page,
         pagination,
-        preferences,
         tracks,
         downloads,
         keyboard,

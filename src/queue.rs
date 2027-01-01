@@ -2,7 +2,6 @@
 //! The decoder clock, resource addresses, I/O and drawing caches stay here.
 mod context;
 mod drawer;
-pub(crate) use drawer::QueuePanel;
 mod list;
 mod practice;
 mod protocol;
@@ -33,8 +32,6 @@ pub(crate) struct ReadingQueue<'a> {
     pub selected: Option<usize>,
     pub mode: &'a str,
     pub auto: Option<bool>,
-    pub a: Option<u64>,
-    pub b: Option<u64>,
 }
 
 impl Queue {
@@ -45,8 +42,6 @@ impl Queue {
             selected: self.list.current.filter(|_| enabled),
             mode: &self.view.mode,
             auto: Some(self.view.auto),
-            a: self.practice.a,
-            b: self.practice.b,
         }
     }
 }

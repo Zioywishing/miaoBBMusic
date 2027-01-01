@@ -222,17 +222,13 @@ impl App {
         ctx: &mut gpu::DirectContext,
     ) {
         if self.pointer.is_some()
-            || self.hover.is_some()
+            || self.ts_hover.is_some()
             || self.reduced
-            || self.modal.is_some()
+            || self.has_active_modal()
             || self.toast.is_some()
             || self.notice.is_some()
             || !self.settled()
-            || self
-                .scene
-                .lanes
-                .values()
-                .any(|lane| lane.state.is_dragging() || lane.state.is_animating())
+            || self.ts_scroll_animating
         {
             return;
         }
@@ -251,9 +247,9 @@ impl App {
             {
                 let bg = self
                     .retained
-                    .map_or_else(|| crate::ui::Palette::new(self.system_dark).bg, |v| v.0.bg);
+                    .map_or_else(|| super::canvas_bg(self.system_dark), |(bg, _, _)| bg);
                 let source = page.image_snapshot();
-                *blurred = crate::search_ui::soften_image_with_context(
+                *blurred = super::cover::soften_image_with_context(
                     Some(ctx),
                     source,
                     bg,
@@ -286,11 +282,11 @@ impl App {
         if !matches!(
             self.screen.route.name,
             "home" | "ranking" | "search" | "favorites" | "later" | "history"
-        ) || !self.scene.images.iter().any(|i| i.card.is_some())
+        ) || self.scene.script.media_images().borrow().is_empty()
         {
             return;
         }
-        let Some((palette, _)) = self.retained else {
+        let Some((bg, _, _)) = self.retained else {
             return;
         };
         let [pw, ph] = self.physical_size();
@@ -315,7 +311,7 @@ impl App {
         };
         if self
             .scene
-            .capture_page_offscreen(engine, page.canvas(), palette.bg)
+            .capture_page_offscreen(engine, page.canvas(), bg)
             .is_ok()
             && ctx
                 .flush_and_submit_surface(&mut page, gpu::SyncCpu::No)

@@ -33,7 +33,13 @@ test('cold menu order and queue actions match the video menu', () => {
     { label: '加入播放队列', action: 'enqueue', active: false },
     { label: '加入稍后再看', action: 'add', active: false },
     { label: '前往 UP 主空间', action: 'space', active: false },
-    { label: '屏蔽此 UP 主', action: 'block', active: false },
+    {
+      label: '屏蔽此 UP 主',
+      action: 'block',
+      active: false,
+      confirmPrefix: '屏蔽「',
+      confirmSuffix: '」？',
+    },
   ]);
 });
 

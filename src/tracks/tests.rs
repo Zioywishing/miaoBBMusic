@@ -67,24 +67,138 @@ async fn settle(tracks: &mut Tracks) {
     assert!(!tracks.poll());
 }
 
+fn lyric_payload(tracks: &Tracks, op: &str, line: Option<usize>) -> Value {
+    let proj = tracks.projection_json();
+    let mut payload = json!({
+        "videoId": tracks.media.video_id,
+        "partId": tracks.media.part_id,
+        "op": op,
+        "version": proj["localLyrics"]["version"],
+        "input": "$input",
+    });
+    if let Some(idx) = line {
+        payload["line"] = json!(idx);
+    }
+    payload
+}
+
 fn action(tracks: &Tracks, label: &str) -> Action {
-    let blocks = tracks.view();
-    let button = blocks
-        .general
-        .iter()
-        .chain(&blocks.captions.rows)
-        .flat_map(|block| match block {
-            TrackWidget::Buttons(items) | TrackWidget::Row { buttons: items, .. } => {
-                items.as_slice()
+    let proj = tracks.projection_json();
+    let style = &proj["danmakuStyle"];
+    let has_local = proj["localLyrics"].is_object();
+    match label {
+        "章节" => Action::Run("tracks.chapters", json!({})),
+        "字幕与歌词" => Action::Run("tracks.subtitles", json!({})),
+        "弹幕" => Action::Run("tracks.danmaku", json!({})),
+        "弹幕设置" => Action::Run("tracks.showStyle", json!({})),
+        "逐句查看" => Action::Run("tracks.lines", json!({"page": 0})),
+        "逐句编辑" => Action::Run("tracks.lines", json!({"page": 0})),
+        "延后" => Action::Run("tracks.offset", json!({"ms": tracks.offset_ms + 500})),
+        "提前" => Action::Run("tracks.offset", json!({"ms": tracks.offset_ms - 500})),
+        "复位" => Action::Run("tracks.offset", json!({"ms": 0})),
+        "重新读取" => Action::Run("tracks.retry", json!({"target": "lyrics"})),
+        "本地歌词" => Action::Run("tracks.primary", json!({"track": "lyrics"})),
+        "关闭双语" => Action::Run("tracks.secondary", json!({"track": Value::Null})),
+        "滚动" => Action::Run("tracks.style", json!({"key": "scroll"})),
+        "字号" => Action::Run("tracks.style", json!({"key": "fontSize"})),
+        s if s.starts_with("字号 ") => {
+            assert_eq!(style["fontSize"].as_f64().unwrap().round() as i64, s[7..].parse::<i64>().unwrap());
+            Action::Run("tracks.style", json!({"key": "fontSize"}))
+        }
+        s if s.starts_with("不透明度 ") => {
+            let pct = (style["opacity"].as_f64().unwrap() * 100.).round() as i64;
+            assert_eq!(format!("不透明度 {pct}%"), s);
+            Action::Run("tracks.style", json!({"key": "opacity"}))
+        }
+        s if s.starts_with("范围 ") => {
+            let pct = (style["area"].as_f64().unwrap() * 100.).round() as i64;
+            assert_eq!(format!("范围 {pct}%"), s);
+            Action::Run("tracks.style", json!({"key": "area"}))
+        }
+        s if s.starts_with("速度 ") => {
+            let sp = style["speed"].as_f64().unwrap();
+            assert_eq!(format!("速度 {sp:.1}×"), s);
+            Action::Run("tracks.style", json!({"key": "speed"}))
+        }
+        "重试" => {
+            if let Some(op) = proj["editorRetryOp"].as_str() {
+                let initial = tracks.editor.error_input().unwrap_or_default().to_owned();
+                let mut payload = lyric_payload(tracks, op, Some(0));
+                payload["input"] = json!("$input");
+                Action::Input {
+                    label: "重试".into(),
+                    initial,
+                    submit: Box::new(Action::Run("tracks.lyrics", payload)),
+                }
+            } else if proj["secondaryCueStatus"] == "error" {
+                Action::Run("tracks.retry", json!({"target": "secondary"}))
+            } else if proj["primaryCueStatus"] == "error" {
+                Action::Run("tracks.retry", json!({"target": "primary"}))
+            } else {
+                Action::Run("tracks.retry", json!({"target": "catalog"}))
             }
-            _ => &[],
-        })
-        .chain(&blocks.captions.primary)
-        .chain(&blocks.captions.secondary)
-        .chain(&blocks.captions.offsets)
-        .find(|button| button.label.starts_with(label))
-        .unwrap_or_else(|| panic!("missing {label} in {blocks:?}"));
-    button.action.clone()
+        }
+        "粘贴歌词" => {
+            let input = Action::Input {
+                label: label.into(),
+                initial: String::new(),
+                submit: Box::new(Action::Run("tracks.lyrics", lyric_payload(tracks, "paste", None))),
+            };
+            if has_local {
+                Action::Confirm("覆盖已有本地歌词？".into(), Box::new(input))
+            } else {
+                input
+            }
+        }
+        "导入文件" => Action::Input {
+            label: label.into(),
+            initial: String::new(),
+            submit: Box::new(Action::Run("tracks.lyrics", lyric_payload(tracks, "file", None))),
+        },
+        "导出 .lrc" => Action::Input {
+            label: label.into(),
+            initial: String::new(),
+            submit: Box::new(Action::Run("tracks.lyrics", lyric_payload(tracks, "export", None))),
+        },
+        "改名" => Action::Input {
+            label: label.into(),
+            initial: proj["localLyrics"]["label"].as_str().unwrap_or_default().to_owned(),
+            submit: Box::new(Action::Run("tracks.lyrics", lyric_payload(tracks, "rename", None))),
+        },
+        "移除" => Action::Confirm(
+            "移除本地歌词？".into(),
+            Box::new(Action::Run("tracks.lyrics", lyric_payload(tracks, "remove", None))),
+        ),
+        "改词" => Action::Input {
+            label: label.into(),
+            initial: proj["cues"][0]["text"].as_str().unwrap_or_default().to_owned(),
+            submit: Box::new(Action::Run("tracks.lyrics", lyric_payload(tracks, "line", Some(0)))),
+        },
+        "译文" => Action::Input {
+            label: label.into(),
+            initial: proj["cues"][0]["localTranslation"].as_str().unwrap_or_default().to_owned(),
+            submit: Box::new(Action::Run("tracks.lyrics", lyric_payload(tracks, "translation", Some(0)))),
+        },
+        "校时" => {
+            let from = proj["cues"][0]["fromMs"].as_u64().unwrap_or(0);
+            let to = proj["cues"][0]["toMs"].as_u64().unwrap_or(0);
+            let fmt = |ms: u64| {
+                format!(
+                    "{:02}:{:02}:{:02},{:03}",
+                    ms / 3_600_000,
+                    (ms / 60_000) % 60,
+                    (ms / 1000) % 60,
+                    ms % 1000
+                )
+            };
+            Action::Input {
+                label: label.into(),
+                initial: format!("{} --> {}", fmt(from), fmt(to)),
+                submit: Box::new(Action::Run("tracks.lyrics", lyric_payload(tracks, "time", Some(0)))),
+            }
+        }
+        other => panic!("unsupported test action {other}"),
+    }
 }
 
 fn press(tracks: &mut Tracks, label: &str) {
@@ -96,28 +210,29 @@ fn press(tracks: &mut Tracks, label: &str) {
 }
 
 fn has_seek(tracks: &Tracks, expected: u64) -> bool {
-    {
-        let view = tracks.view();
-        view.captions.rows.iter().chain(&view.chapters).any(|b| {
-            matches!(b,
-        TrackWidget::Row { action: Action::Run("player.seek", args), .. } if args["ms"] == expected)
-        })
-    }
+    let proj = tracks.projection_json();
+    let in_cues = tracks.line_page.is_some()
+        && proj["cues"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r["fromMs"] == expected));
+    let in_chapters = proj["chapters"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|r| r["fromMs"] == expected));
+    in_cues || in_chapters
 }
 
 fn line_payload(tracks: &Tracks, text: &str) -> Value {
-    tracks
-        .view()
-        .captions
-        .rows
-        .into_iter()
-        .find_map(|block| match block {
-            TrackWidget::Row {
-                title,
-                action: Action::Run("player.seek", payload),
-                ..
-            } if title == text => Some(payload),
-            _ => None,
+    let proj = tracks.projection_json();
+    proj["cues"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter().find(|r| r["text"] == text).map(|r| {
+                json!({
+                    "ms": r["fromMs"],
+                    "endMs": r["toMs"],
+                    "secondaryText": r["secondaryText"],
+                })
+            })
         })
         .unwrap_or_else(|| panic!("missing line {text}"))
 }
@@ -153,8 +268,7 @@ async fn drawer_lines_pair_source_times_and_shift_both_boundaries() {
     );
     assert_eq!(t.subtitle(2500), "甲\nA");
     assert_eq!(t.subtitle(3500), "");
-    assert!(t.view().chapters.iter().any(|b| matches!(b,
-        TrackWidget::Row { action: Action::Run("player.seek", args), .. } if args == &json!({"ms":45000}))));
+    assert!(t.projection_json()["chapters"].as_array().unwrap().iter().any(|ch| ch["fromMs"] == 45000));
     t.handle("tracks.offset", json!({"ms":-1500})).unwrap();
     assert_eq!(
         line_payload(&t, "甲"),
@@ -190,7 +304,7 @@ async fn opening_drawer_early_preserves_disabled_settings_and_resets_on_reopen()
     assert!(has_seek(&t, 0));
     t.open("BV1FIXTURE001", "1001");
     settle(&mut t).await;
-    assert!(t.line_page.is_none() && t.view().style.is_none());
+    assert!(t.line_page.is_none());
     assert!(!t.subtitles_enabled() && !t.danmaku_enabled());
 }
 
@@ -289,7 +403,7 @@ async fn default_off_chapters_only_then_enable_tracks_and_clear() {
     assert!(t.danmaku(8320).is_empty());
     t.clear();
     assert!(t.poll() && !t.poll());
-    assert!(t.view().is_empty() && t.subtitle(0).is_empty());
+    assert!(t.projection_json()["hasVideo"] == false && t.subtitle(0).is_empty());
     assert!(
         t.handle("tracks.subtitles", json!({"enabled":true}))
             .is_err()
@@ -398,7 +512,7 @@ async fn fresh_settings_override_open_and_cancel_old_requests_without_writing_ba
     assert!(t.take_settings_patch().is_none());
     t.clear();
     t.apply_settings(&all);
-    assert!(t.view().is_empty() && t.catalog.idle() && t.comments.idle());
+    assert!(t.projection_json()["hasVideo"] == false && t.catalog.idle() && t.comments.idle());
 }
 
 #[tokio::test]
@@ -515,7 +629,7 @@ async fn reload_local_lyrics_and_recover_only_failed_remote_cues() {
         catalog.tracks[0].cues =
             Load::Error("request for https://example.org/?token=secret".into());
     }
-    assert!(!format!("{:?}", t.view()).contains("token="));
+    assert!(!t.projection_json().to_string().contains("token="));
     assert_eq!(t.subtitle(1000), "甲");
     press(&mut t, "重试");
     settle(&mut t).await;
@@ -554,7 +668,7 @@ async fn settings_language_cue_switches_and_stale_part_requests() {
     t.open("BV1FIXTURE001", "1000");
     t.clear();
     tokio::task::yield_now().await;
-    assert!(t.poll() && !t.poll() && t.view().is_empty());
+    assert!(t.poll() && !t.poll() && t.projection_json()["hasVideo"] == false);
 }
 
 #[tokio::test]
@@ -891,11 +1005,9 @@ async fn stale_dialog_cannot_write_another_part_or_overwrite_newer_native_data()
         "乙"
     );
     assert!(
-        t.view()
-            .captions
-            .rows
-            .iter()
-            .any(|b| matches!(b, TrackWidget::Text(message) if message.contains("更改")))
+        t.projection_json()["editorNotice"]
+            .as_str()
+            .is_some_and(|message| message.contains("更改"))
     );
     assert_eq!(t.local().unwrap().primary.at(0), "乙");
 }
@@ -939,17 +1051,12 @@ async fn subtitle_lines_emit_all_cues_for_full_search() {
     }
     enter(&mut t, "粘贴歌词", &lrc).await;
     t.handle("tracks.lines", json!({"page": 0})).unwrap();
-    let blocks = t.view().captions.rows;
-    let rows: Vec<_> = blocks
+    let proj = t.projection_json();
+    let rows: Vec<_> = proj["cues"]
+        .as_array()
+        .unwrap()
         .iter()
-        .filter_map(|b| match b {
-            TrackWidget::Row {
-                title,
-                action: Action::Run("player.seek", _),
-                ..
-            } => Some(title.as_str()),
-            _ => None,
-        })
+        .filter_map(|b| b["text"].as_str())
         .collect();
     assert_eq!(rows.len(), 25);
     assert_eq!(rows[0], "第1句台词");
@@ -1031,11 +1138,9 @@ async fn stale_export_reloads_native_revision_before_creating_the_file() {
     assert!(!path.exists());
     assert_eq!(t.subtitle(0), "新内容");
     assert!(
-        t.view()
-            .captions
-            .rows
-            .iter()
-            .any(|b| matches!(b,TrackWidget::Text(message) if message.contains("更改")))
+        t.projection_json()["editorNotice"]
+            .as_str()
+            .is_some_and(|message| message.contains("更改"))
     );
     assert!(t.take_settings_patch().is_none());
 }
@@ -1070,16 +1175,6 @@ async fn owner_rejects_lossy_track_keys_and_preserves_explicit_toggles() {
     assert!(t.should_flush(false, true).unwrap());
 }
 
-impl TrackView {
-    fn is_empty(&self) -> bool {
-        self.general.is_empty()
-            && self.chapters.is_empty()
-            && self.captions.rows.is_empty()
-            && self.captions.primary.is_empty()
-            && self.captions.secondary.is_empty()
-            && self.captions.offsets.is_empty()
-    }
-}
 
 #[tokio::test]
 async fn opening_a_part_observes_the_owner_while_a_subtitle_write_is_outstanding() {

@@ -122,6 +122,7 @@ fn allowed(status: &str, existing_mode: &str, mode: &str) -> bool {
         && (status == "none" || (status == "failed" && existing_mode == mode))
 }
 
+#[cfg(test)]
 pub(crate) fn selectable(item: &Value, mode: &str) -> bool {
     item["options"][mode]["enabled"] == true
 }
@@ -338,11 +339,17 @@ async fn checked(owner: &Controller, input: &Value, snapshot: &Value) -> Result<
     }
 }
 
-pub(crate) async fn candidates(host: &Host, detail: Value, owner: &Controller) -> Result<Value> {
-    let snapshot = call(host, "downloads.list", json!({}))
-        .await
-        .map_err(|e| format!("{UNKNOWN}（{}）", safe_error(&e)))?;
-    checked(owner, &detail, &snapshot).await
+pub(crate) async fn candidates_with_snapshot(
+    host: &Host,
+    detail: Value,
+    owner: &Controller,
+) -> (Option<Value>, Result<Value>) {
+    let snapshot = match call(host, "downloads.list", json!({})).await {
+        Ok(v) => v,
+        Err(e) => return (None, Err(format!("{UNKNOWN}（{}）", safe_error(&e)))),
+    };
+    let result = checked(owner, &detail, &snapshot).await;
+    (Some(snapshot), result)
 }
 
 async fn selection(owner: &Controller, mut payload: Value) -> Result<Vec<(String, Value)>> {

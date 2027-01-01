@@ -6,6 +6,26 @@ use crate::bindings::Program;
 use serde::Deserialize;
 use std::{collections::HashMap, rc::Rc};
 
+pub(crate) fn sheet_widget(route: &Route) -> Option<&'static str> {
+    crate::bindings::routes::ROUTE_SHEETS
+        .iter()
+        .find_map(|&(name, widget, tabs)| {
+            (route.name == name
+                && (tabs.is_empty()
+                    || route.params["standalone"] != true
+                        && tabs.contains(&route.params["tab"].as_str().unwrap_or_default().trim())))
+            .then_some(widget)
+        })
+}
+
+pub(crate) fn is_drawer(route: &Route) -> bool {
+    sheet_widget(route).is_some()
+}
+
+pub(crate) fn is_gallery(route: &Route) -> bool {
+    sheet_widget(route) == Some("lightbox")
+}
+
 pub(super) fn identity(route: &Route) -> Value {
     const PARAMS: &[&str] = &[
         "literal",
@@ -72,19 +92,11 @@ pub(super) fn identity(route: &Route) -> Value {
     if route.name == "search" {
         params.remove("order");
         params.remove("tab");
-        if let Value::Object(search) = crate::search_ui::search_projection(&route.params) {
+        if let Value::Object(search) = crate::projections::search::search_projection(&route.params) {
             params.extend(search);
         }
     }
     json!({"name":route.name,"params":params})
-}
-
-#[cfg(test)]
-impl Route {
-    /// Fixture mounts use the same redaction, root and integer rules as App::page_event.
-    pub(crate) fn fixture_address(&self) -> Value {
-        identity(self)
-    }
 }
 
 #[derive(Deserialize)]
@@ -357,14 +369,19 @@ impl App {
                     };
                     self.scene.composition.invalidate();
                 }
+                let prev_generation = self.generation;
                 self.generation = page.generation;
                 self.loading = page.loading;
                 self.fetching = page.fetching;
                 self.appending = page.appending;
+                if self.generation != prev_generation {
+                    self.sync_ts_text_input_generation();
+                }
                 page.current
             }
             Err(e) => {
                 self.error = Some(e.to_string());
+                self.error_phase = Some(crate::bindings::ui_intents::LoadFailurePhase::Initial);
                 self.invalidate();
                 false
             }
@@ -450,7 +467,7 @@ impl App {
             else {
                 return false;
             };
-            if !matches!(&self.modal, Some(Modal::Drawer(section)) if section == "download")
+            if self.active_drawer.as_deref() != Some("download")
                 || matches!(
                     self.mutation,
                     Some(("player.downloadBatch" | "downloads.start", _))
@@ -458,16 +475,7 @@ impl App {
             {
                 return false;
             }
-            let Some(pick) = crate::drawer::download_pick(
-                &self.media.downloads["downloadCandidates"],
-                &self.tray_view,
-                &intent,
-                video_id,
-                part_id,
-            ) else {
-                return false;
-            };
-            intent = pick;
+            let _ = (video_id, part_id);
         }
         if intent["kind"] == "photo" {
             let Some(index) = intent["index"].as_u64() else {
@@ -557,7 +565,7 @@ impl App {
     "sameVideo":!old["videoId"].is_null()&&old["videoId"]==data["videoId"],"samePart":old["partId"]==data["partId"],
     "supplemented":old["supplemented"]==true,"oldRelation":old["detail"]["relation"].is_object(),"newRelation":data["detail"]["relation"].is_object(),
     "missingFolders":data["folders"].is_null()&&old["folders"].is_array(),"waiting":old["auth"]["status"]=="waiting",
-    "completed":data["qrCompleted"]==true,"jump":self.screen.route.name=="search"&&crate::search_ui::is_jump(s(&p["query"])),
+    "completed":data["qrCompleted"]==true,"jump":self.screen.route.name=="search"&&crate::projections::search::is_jump(s(&p["query"])),
     "seek":p["startMs"].as_u64().is_some(),"room":p["roomId"].as_u64().is_some()}))
     }
 }

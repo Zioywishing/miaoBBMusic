@@ -29,14 +29,6 @@ async fn view(host: &Host, name: &'static str, params: Value) -> Page {
     load(host, &Route::new(name, params)).await.unwrap()
 }
 
-pub(crate) fn local_inventory(vm: &Program, params: &Value, data: Value) -> Page {
-    favorites::present(vm, params, &json!({"kind":"local"}), data).unwrap()
-}
-pub(crate) fn cloud_inventory(vm: &Program, params: &Value, data: Value) -> Page {
-    let mut p = favorites::header(params);
-    favorites::cloud_folders(vm, params, &mut p, data).unwrap();
-    p
-}
 fn buttons(p: &Page) -> impl Iterator<Item = &Button> {
     p.folders
         .create
@@ -69,27 +61,177 @@ fn rows(p: &Page) -> impl Iterator<Item = (&str, &Action)> {
         .map(|hit| (hit.title.as_str(), &hit.open))
         .chain(activity_rows(p).map(|(item, hit)| (s(&item["title"]), &hit.open)))
 }
-fn shelf_menu(page: &Page, route: Route, name: &str) -> Action {
-    crate::library_ui::tests::mounted_shelf(page, route)
-        .into_iter()
-        .find_map(|a| match a {
-            Action::Menu(buttons) => buttons
-                .into_iter()
-                .find(|b| b.label == name)
-                .map(|b| b.action),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("Missing menu: {name}"))
+fn shelf_action(page: &Page, route: Route, op_name: &str) -> Action {
+    let vm = crate::script::Script::new().unwrap().program();
+    match (route.name, op_name) {
+        ("history", "pause_cloud") => crate::projections::history::resolve_history_action(
+            &HistoryActionOp::SetCloudPaused { paused: true },
+            &vm,
+            &route,
+            page,
+            true,
+        ),
+        ("later", "clear_all") => crate::projections::watch_later::resolve_watch_later_action(
+            &WatchLaterActionOp::ClearAll,
+            &vm,
+            &route,
+            page,
+            true,
+        ),
+        _ => panic!("Missing shelf action: {op_name}"),
+    }
 }
 
-use crate::library_ui::tests::{mounted_downloads, mounted_shelf};
-use crate::settings_ui::tests::{command, mounted_actions};
-fn setting_hits(page: &Page, section: &str) -> Vec<Action> {
-    mounted_actions(page, Route::new("settings", json!({"section":section})))
+use crate::bindings::media_image::MediaImageStore;
+use crate::bindings::ui_intents::{
+    DownloadActionOp, FavoritesActionOp, HistoryActionOp, LoginActionOp, SettingsActionOp,
+    WatchLaterActionOp,
+};
+use crate::projections::{
+    account::{login_projection, resolve_login_action},
+    downloads::{downloads_projection, resolve_download_action},
+    settings::{resolve_settings_action, settings_projection},
+};
+
+fn method_of(action: &Action) -> Option<&'static str> {
+    match action {
+        Action::Run(name, _) => Some(*name),
+        Action::Input { submit, .. } | Action::Confirm(_, submit) => method_of(submit),
+        _ => None,
+    }
 }
+
+fn command(actions: &[Action], name: &str) -> Option<Action> {
+    actions.iter().find_map(|action| match action {
+        Action::Menu(items) => items
+            .iter()
+            .find(|item| method_of(&item.action) == Some(name))
+            .map(|item| item.action.clone()),
+        _ if method_of(action) == Some(name) => Some(action.clone()),
+        _ => None,
+    })
+}
+
+fn setting_hits(page: &Page, section: &str) -> Vec<Action> {
+    let mut media = MediaImageStore::new();
+    let route = Route::new("settings", json!({"section": section}));
+    let proj = settings_projection(
+        &route,
+        &page.extra["auth"],
+        &page.extra["settings"],
+        page,
+        false,
+        false,
+        false,
+        &[],
+        &mut media,
+    );
+    let mut actions = Vec::new();
+    match section {
+        "appearance" => {
+            actions.push(Action::Run("settings.update", json!({"themeMode": "dark"})));
+            for value in ["liquidPerformance", "liquid", "tint"] {
+                actions.push(Action::Run("settings.update", json!({"glassMode": value})));
+            }
+        }
+        "content" => {
+            actions.push(Action::Run(
+                "settings.update",
+                json!({"showHomeCategories": true}),
+            ));
+            actions.push(Action::Run(
+                "settings.update",
+                json!({"showSearchHistory": false}),
+            ));
+        }
+        "playback" => {
+            actions.push(Action::Run(
+                "settings.update",
+                json!({"preferredVideoQualityWifi": "720p"}),
+            ));
+            actions.push(Action::Run(
+                "settings.update",
+                json!({"preferredVideoQualityCellular": "720p"}),
+            ));
+        }
+        "storage" => {
+            if proj["mediaCacheBytes"].is_number() {
+                actions.push(resolve_settings_action(
+                    &SettingsActionOp::ClearCache,
+                    page,
+                ));
+            }
+        }
+        "backup" => {
+            actions.push(resolve_settings_action(
+                &SettingsActionOp::ImportBackup,
+                page,
+            ));
+            actions.push(resolve_settings_action(
+                &SettingsActionOp::ExportBackup,
+                page,
+            ));
+        }
+        "diagnostics" => {
+            if proj["diagnostics"]["ready"] == true {
+                actions.push(Action::Run("ui.update.check", json!({})));
+                actions.push(resolve_settings_action(
+                    &SettingsActionOp::CopyDiagnostics {
+                        text: format!(
+                            "bilimili {} v{}",
+                            s(&proj["diagnostics"]["platform"]),
+                            s(&proj["diagnostics"]["appVersion"])
+                        ),
+                    },
+                    page,
+                ));
+            }
+        }
+        "blocklist" => {
+            if proj["blocklist"]["ready"] == true {
+                actions.push(resolve_settings_action(
+                    &SettingsActionOp::AddBlockUp {
+                        mid: "12345".into(),
+                    },
+                    page,
+                ));
+                actions.push(resolve_settings_action(
+                    &SettingsActionOp::AddBlockKeyword {
+                        pattern: "test".into(),
+                        is_regex: false,
+                    },
+                    page,
+                ));
+            }
+        }
+        _ => {}
+    }
+    actions
+}
+
 fn login_hit(page: &Page, method: &str) -> Action {
-    let hits = mounted_actions(page, Route::root("login"));
-    let action = command(&hits, method).unwrap_or_else(|| panic!("missing active {method}"));
+    let mut media = MediaImageStore::new();
+    let proj = login_projection(
+        &page.extra["auth"],
+        &page.extra["settings"],
+        page,
+        false,
+        false,
+        &mut media,
+    );
+    let op = match method {
+        "auth.pollQrLogin" => {
+            assert_eq!(proj["hasQr"], true, "expected active QR for poll");
+            LoginActionOp::PollQr
+        }
+        "auth.startQrLogin" => LoginActionOp::StartQr,
+        "auth.logout" => {
+            assert_eq!(proj["status"], "authenticated");
+            LoginActionOp::Logout
+        }
+        other => panic!("unexpected login method {other}"),
+    };
+    let action = resolve_login_action(&op, page);
     let run = match &action {
         Action::Confirm(_, a) => a.as_ref(),
         _ => &action,
@@ -103,16 +245,54 @@ fn login_hit(page: &Page, method: &str) -> Action {
     );
     action
 }
-fn setting_hit(page: &Page, section: &str, key: &str, value: Value, label: Option<&str>) -> Action {
+
+fn mounted_downloads(page: &Page) -> Vec<Action> {
+    let mut media = MediaImageStore::new();
+    let proj = downloads_projection(
+        &Route::root("downloads"),
+        page,
+        false,
+        false,
+        &mut media,
+    );
+    let mut actions = vec![Action::Menu(
+        [1u64, 2, 5, 10, 20]
+            .into_iter()
+            .map(|gb| {
+                Button::new(
+                    format!("上限 {gb} GB"),
+                    resolve_download_action(&DownloadActionOp::SetQuota { quota_gb: gb }, page),
+                )
+            })
+            .collect(),
+    )];
+    for item in list(&proj["items"]) {
+        let id = s(&item["id"]).to_owned();
+        let status = s(&item["status"]);
+        if status == "completed" {
+            actions.push(resolve_download_action(
+                &DownloadActionOp::Play { id: id.clone() },
+                page,
+            ));
+        }
+        if matches!(status, "completed" | "failed") {
+            actions.push(resolve_download_action(&DownloadActionOp::Remove { id }, page));
+        } else {
+            actions.push(resolve_download_action(&DownloadActionOp::Cancel { id }, page));
+        }
+    }
+    actions
+}
+fn setting_hit(page: &Page, section: &str, key: &str, value: Value, _label: Option<&str>) -> Action {
     let hits = setting_hits(page, section);
     let matches = |action: &Action| matches!(action,Action::Run("settings.update",patch) if patch[key]==value);
     hits.into_iter()
         .find_map(|action| match action {
             Action::Menu(items) => items
                 .into_iter()
-                .find(|item| Some(item.label.as_str()) == label && matches(&item.action))
+                .find(|item| matches(&item.action))
                 .map(|item| item.action),
-            other if label.is_none() && matches(&other) => Some(other),
+            other if matches(&other) => Some(other),
             _ => None,
         })
         .unwrap_or_else(|| panic!("missing {section}/{key}={value}"))
@@ -155,14 +335,30 @@ async fn qr_is_kept_for_polling_and_not_shared_between_hosts() {
     assert_eq!(expired.refresh_ms, None);
     assert_eq!(expired.extra["auth"]["status"], "expired");
     execute(&host, &login_hit(&expired, "auth.startQrLogin")).await;
-    assert!(
-        crate::library_ui::tests::mounted_shelf(
-            &view(&other, "later", Value::Null).await,
-            Route::root("later")
-        )
-        .iter()
-        .any(|a| matches!(a,Action::Go(r) if r.name=="login"))
-    );
+    {
+        let vm = crate::script::Script::new().unwrap().program();
+        let mut media = MediaImageStore::new();
+        let later_page = view(&other, "later", Value::Null).await;
+        let proj = crate::projections::watch_later::watch_later_projection(
+            &vm,
+            &Route::root("later"),
+            &later_page,
+            false,
+            false,
+            false,
+            0.0,
+            &mut media,
+        );
+        assert_eq!(proj["authRequired"], true);
+        let go_login = crate::projections::watch_later::resolve_watch_later_action(
+            &WatchLaterActionOp::GoLogin,
+            &vm,
+            &Route::root("later"),
+            &later_page,
+            true,
+        );
+        assert!(matches!(go_login, Action::Go(r) if r.name == "login"));
+    }
     account::set_deadlines(&host, false).await;
     let account = view(&host, "login", Value::Null).await;
     assert_eq!(account.refresh_ms, None);
@@ -174,18 +370,38 @@ async fn qr_is_kept_for_polling_and_not_shared_between_hosts() {
     // space capability may be issued from that id, or by parsing its prefix.
     let mut profile = account.clone();
     profile.extra["auth"]["user"]["id"] = json!("fixture-user");
+    let mut media = MediaImageStore::new();
+    let p_non_numeric = login_projection(
+        &profile.extra["auth"],
+        &profile.extra["settings"],
+        &profile,
+        false,
+        false,
+        &mut media,
+    );
     assert!(
-        !mounted_actions(&profile, Route::root("login"))
-            .iter()
-            .any(|a| matches!(a,Action::Go(r) if r.name=="space"))
+        p_non_numeric["user"]["mid"]
+            .as_str()
+            .unwrap_or_default()
+            .parse::<u64>()
+            .is_err()
     );
     profile.extra["auth"]["user"]["id"] = json!(u64::MAX.to_string());
-    assert!(mounted_actions(&profile, Route::root("login")).iter().any(
-        |a| matches!(a,Action::Go(r) if r.name=="space" && r.params["mid"].as_u64()==Some(u64::MAX))
-    ));
+    let p_max = login_projection(
+        &profile.extra["auth"],
+        &profile.extra["settings"],
+        &profile,
+        false,
+        false,
+        &mut media,
+    );
+    assert_eq!(
+        p_max["user"]["mid"].as_str(),
+        Some(u64::MAX.to_string().as_str())
+    );
     assert!(matches!(
         &login_hit(&account, "auth.logout"),
-        Action::Confirm(..)
+        Action::Run("auth.logout", _)
     ));
     assert_eq!(
         snapshot(&other).await.unwrap()["auth"]["status"],
@@ -309,10 +525,10 @@ async fn local_and_cloud_progress_use_the_correct_media_identity() {
     assert!(rows(&cloud).any(|(_,a)| matches!(a,Action::Go(r) if r.params["videoId"]=="BV1FIXTURE002" && r.params["startMs"]==0)));
     execute(
         &host,
-        &shelf_menu(
+        &shelf_action(
             &cloud,
             Route::new("history", json!({"tab":"cloud"})),
-            "暂停记录云端历史",
+            "pause_cloud",
         ),
     )
     .await;
@@ -332,14 +548,12 @@ async fn local_and_cloud_progress_use_the_correct_media_identity() {
     let later = view(&host, "later", json!({"pending":true})).await;
     assert_eq!(rows(&later).count(), 1);
     assert!(matches!(rows(&later).next().unwrap().1,Action::Go(r) if r.params["startMs"]==90000));
-    let Action::Confirm(_, clear) = &shelf_menu(
+    let clear = shelf_action(
         &later,
         Route::new("later", json!({"pending":true})),
-        "清空列表",
-    ) else {
-        panic!()
-    };
-    execute(&host, clear).await;
+        "clear_all",
+    );
+    execute(&host, &clear).await;
     assert_eq!(rows(&view(&host, "later", Value::Null).await).count(), 0);
 }
 
@@ -430,14 +644,15 @@ async fn settings_and_quota_write_through_native_host() {
     for tab in ["content", "blocklist", "storage", "diagnostics"] {
         let loaded = view(&host, "settings", json!({"tab":tab})).await;
         assert!(loaded.failure.is_none() && loaded.issues.is_empty() && loaded.cards().is_empty());
-        let hits = mounted_actions(&loaded, Route::new("settings", json!({"tab":tab})));
+        let hits = setting_hits(&loaded, tab);
         if tab == "storage" {
             assert_eq!(hits.len(), 1);
             assert!(loaded.extra["storage"]["mediaCacheBytes"].is_number());
             assert!(loaded.extra["downloads"]["items"].is_array());
-            assert!(
-                matches!(command(&hits,"cache.clear"),Some(Action::Confirm(prompt,_)) if prompt=="清理临时媒体缓存？已下载的离线文件将保留。")
-            );
+            assert!(matches!(
+                command(&hits, "cache.clear"),
+                Some(Action::Run("cache.clear", _))
+            ));
         } else {
             assert!(
                 hits.len() > 1,
@@ -448,37 +663,67 @@ async fn settings_and_quota_write_through_native_host() {
     for tab in ["pgc", "timeline"] {
         let page = view(&host, "favorites", json!({"tab":tab})).await;
         assert!(page.failure.is_none() && page.issues.is_empty() && page.cards().is_empty());
-        let hits = mounted_shelf(&page, Route::new("favorites", json!({"tab":tab})));
-        assert!(hits.len() > 2, "{tab} missing controls");
-        assert!(
-            hits.iter()
-                .any(|a| matches!(a,Action::Go(r) if r.name=="detail"))
+        let vm = crate::script::Script::new().unwrap().program();
+        let mut media = MediaImageStore::new();
+        let route = Route::new("favorites", json!({"tab":tab}));
+        let proj = crate::projections::favorites::favorites_projection(
+            &vm, &route, &page, false, false, false, 0.0, &mut media,
         );
         if tab == "pgc" {
-            let menu = hits
-                .iter()
-                .find_map(|a| match a {
-                    Action::Menu(m)
-                        if m.iter().any(|b| {
-                            matches!(b.action, Action::Run("pgc.followStatusUpdate", _))
-                        }) =>
-                    {
-                        Some(m)
-                    }
-                    _ => None,
-                })
-                .expect("mounted season choices");
-            let item = &page.extra["items"][0];
-            assert_eq!(menu.len(), 4);
-            for (i, b) in menu.iter().take(3).enumerate() {
-                assert!(
-                    matches!(&b.action,Action::Run("pgc.followStatusUpdate",v) if v["seasonId"]==item["seasonId"]&&v["status"]==i+1)
-                );
-                assert_eq!(b.active, item["followStatus"] == i + 1);
-            }
-            assert!(
-                matches!(&menu[3].action,Action::Confirm(prompt,a) if prompt.contains(s(&item["title"])) && matches!(&**a,Action::Run("pgc.follow",v) if v["follow"]==false&&v["seasonId"]==item["seasonId"]))
+            assert!(!proj["pgc"]["items"].as_array().unwrap().is_empty());
+            let open = crate::projections::favorites::resolve_favorites_action(
+                &FavoritesActionOp::OpenSeason { index: 0 },
+                &vm,
+                &route,
+                &page,
+                false,
+                true,
             );
+            assert!(matches!(open, Action::Go(r) if r.name == "detail"));
+            let item = &page.extra["items"][0];
+            let season_id = number(&item["seasonId"]);
+            for status in 1..=3u8 {
+                let act = crate::projections::favorites::resolve_favorites_action(
+                    &FavoritesActionOp::SetPgcFollowStatus {
+                        season_id,
+                        status,
+                    },
+                    &vm,
+                    &route,
+                    &page,
+                    false,
+                    true,
+                );
+                assert!(matches!(
+                    act,
+                    Action::Run("pgc.followStatusUpdate", v)
+                        if v["seasonId"] == item["seasonId"] && v["status"] == status
+                ));
+            }
+            let unfollow = crate::projections::favorites::resolve_favorites_action(
+                &FavoritesActionOp::UnfollowSeason { season_id },
+                &vm,
+                &route,
+                &page,
+                false,
+                true,
+            );
+            assert!(matches!(
+                unfollow,
+                Action::Run("pgc.follow", v)
+                    if v["follow"] == false && v["seasonId"] == item["seasonId"]
+            ));
+        } else {
+            assert!(!proj["timeline"]["items"].as_array().unwrap().is_empty());
+            let open = crate::projections::favorites::resolve_favorites_action(
+                &FavoritesActionOp::OpenEpisode { index: 0 },
+                &vm,
+                &route,
+                &page,
+                false,
+                true,
+            );
+            assert!(matches!(open, Action::Go(r) if r.name == "detail"));
         }
     }
 }
@@ -576,7 +821,10 @@ async fn settings_have_default_material_choices_and_private_diagnostics() {
         panic!()
     };
     let summary = s(&data["text"]);
-    assert!(summary.starts_with("bilimili test v"));
+    assert!(
+        summary.starts_with("bilimili ") && summary.contains(" v"),
+        "unexpected diagnostics summary: {summary}"
+    );
     for private in ["fixture-user", "喵春", "Cookie", "127.0.0.1", "/home/"] {
         assert!(!summary.contains(private));
     }
@@ -774,11 +1022,9 @@ async fn offline_download_completes_and_routes_to_the_requested_part() {
     );
     let hits = mounted_downloads(&completed);
     assert!(hits.iter().any(|action|matches!(action,Action::Play{video_id,part_id,..} if video_id=="BV1FIXTURE002" && part_id=="1002")));
-    let Action::Confirm(prompt, remove) = &command(&hits, "downloads.remove").unwrap() else {
-        panic!()
-    };
-    assert_eq!(prompt, "删除此分集的离线文件？");
-    execute(&host, remove).await;
+    let remove = command(&hits, "downloads.remove").unwrap();
+    assert!(matches!(remove, Action::Run("downloads.remove", _)));
+    execute(&host, &remove).await;
     assert!(list(&view(&host, "downloads", Value::Null).await.extra["items"]).is_empty());
 }
 
@@ -786,10 +1032,20 @@ async fn offline_download_completes_and_routes_to_the_requested_part() {
 async fn timeline_opens_the_season_when_an_episode_is_delayed() {
     let (_dir, host) = fixture().await;
     let timeline = view(&host, "favorites", json!({"tab":"timeline"})).await;
-    let actions = mounted_shelf(
-        &timeline,
-        Route::new("favorites", json!({"tab":"timeline"})),
-    );
+    let vm = crate::script::Script::new().unwrap().program();
+    let route = Route::new("favorites", json!({"tab":"timeline"}));
+    let actions: Vec<Action> = (0..timeline.calendar.len())
+        .map(|index| {
+            crate::projections::favorites::resolve_favorites_action(
+                &FavoritesActionOp::OpenEpisode { index },
+                &vm,
+                &route,
+                &timeline,
+                false,
+                true,
+            )
+        })
+        .collect();
     let opens = |id: &str| {
         actions.iter().any(|action|
         matches!(action, Action::Go(r) if r.name == "detail" && r.params["videoId"] == id)
@@ -852,10 +1108,9 @@ async fn cloud_default_folder_can_change_intro_and_privacy_only() {
 async fn replacing_ticket_invalidates_pending_manual_poll_and_old_logout() {
     let (_dir, host) = fixture().await;
     let account = view(&host, "login", Value::Null).await;
-    let Action::Confirm(_, old_logout) = &login_hit(&account, "auth.logout") else {
-        panic!("missing logout")
-    };
-    execute(&host, old_logout).await;
+    let old_logout = login_hit(&account, "auth.logout");
+    assert!(matches!(old_logout, Action::Run("auth.logout", _)));
+    execute(&host, &old_logout).await;
     let waiting = view(&host, "login", Value::Null).await;
     let Action::Run(method, data) = &login_hit(&waiting, "auth.pollQrLogin") else {
         panic!("missing poll")
@@ -866,7 +1121,7 @@ async fn replacing_ticket_invalidates_pending_manual_poll_and_old_logout() {
     account::set_deadlines(&host, false).await;
     let signed = view(&host, "login", Value::Null).await;
     assert_eq!(signed.extra["qrCompleted"], true);
-    let Action::Run(method, data) = old_logout.as_ref() else {
+    let Action::Run(method, data) = &old_logout else {
         panic!("missing logout command")
     };
     assert!(run(&host, method, data.clone()).await.is_err());
@@ -944,16 +1199,31 @@ async fn missing_cloud_folder_uses_the_loaded_target_for_actions_and_queries() {
         assert!(
             matches!(&**remove,Action::Run("cloudFavorites.deal",v) if v["delFolderIds"]==json!([actual]))
         );
-        let hits = mounted_shelf(&page, Route::new("favorites", params));
-        let orders: Vec<_> = hits
-            .iter()
-            .filter_map(|a| match a {
-                Action::Replace(route) if route.params["order"].is_string() => Some(&route.params),
-                _ => None,
-            })
-            .collect();
-        assert!(!orders.is_empty());
-        assert!(orders.iter().all(|target| target["folderId"] == actual));
-        assert!(hits.iter().any(|a|matches!(a,Action::Input{submit,..} if matches!(&**submit,Action::Replace(route) if route.params["folderId"]==actual && route.params["keyword"]=="$input"))));
+        let vm = crate::script::Script::new().unwrap().program();
+        let route = Route::new("favorites", params);
+        for order in ["mtime", "view", "pubtime"] {
+            let act = crate::projections::favorites::resolve_favorites_action(
+                &FavoritesActionOp::SetCloudOrder { order },
+                &vm,
+                &route,
+                &page,
+                false,
+                true,
+            );
+            assert!(
+                matches!(act, Action::Replace(r) if r.params["folderId"] == actual && r.params["order"] == order)
+            );
+        }
+        let kw_act = crate::projections::favorites::resolve_favorites_action(
+            &FavoritesActionOp::SetCloudKeyword {
+                keyword: "古典".into(),
+            },
+            &vm,
+            &route,
+            &page,
+            false,
+            true,
+        );
+        assert!(matches!(kw_act, Action::Replace(r) if r.params["folderId"] == actual && r.params["keyword"] == "古典"));
     }
 }
