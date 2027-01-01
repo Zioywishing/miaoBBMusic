@@ -36,6 +36,11 @@ export interface GallerySurfaceSlots {
     SlotHandle<SlotKind.Scalar>,
     SlotHandle<SlotKind.Scalar>,
   ];
+  readonly underlayFadeSlots: readonly [
+    SlotHandle<SlotKind.Scalar>,
+    SlotHandle<SlotKind.Scalar>,
+    SlotHandle<SlotKind.Scalar>,
+  ];
   readonly transformSlots: readonly [
     SlotHandle<SlotKind.Matrix>,
     SlotHandle<SlotKind.Matrix>,

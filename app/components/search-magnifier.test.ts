@@ -285,14 +285,17 @@ describe('GlassSurface P1-01 / P1-09 alignment', () => {
 
     const staticContainer = mock.core.engine.children(root)[0]!;
     const staticChildren = mock.core.engine.children(staticContainer);
-    expect(staticChildren).toHaveLength(2);
-    const [staticShadow, staticPlate] = staticChildren;
+    expect(staticChildren).toHaveLength(3);
+    const [staticShadow, staticPlate, staticRimPlate] = staticChildren;
     expect(mock.getNodeVisual(staticShadow!)?.clip).toBe(ClipScope.None);
     expect(mock.getNodeVisual(staticShadow!)?.underlay?.[0]?.op).toBe(DrawOpKind.Shape);
 
     const staticPlateVis = mock.getNodeVisual(staticPlate!)!;
     expect(staticPlateVis.underlay?.[0]?.op).toBe(DrawOpKind.Backdrop);
-    const staticRim = staticPlateVis.content?.[1];
+    expect(staticPlateVis.content?.length).toBe(1);
+    const staticRimVis = mock.getNodeVisual(staticRimPlate!)!;
+    expect(staticRimVis.clip).toBe(ClipScope.None);
+    const staticRim = staticRimVis.content?.[0];
     expect(staticRim?.op).toBe(DrawOpKind.Shape);
     if (staticRim?.op === DrawOpKind.Shape) {
       // Exact outer bounds (sw=480, sh=120, sr=60), zero 0.5*spaceScale inset!
@@ -307,7 +310,7 @@ describe('GlassSurface P1-01 / P1-09 alignment', () => {
     // Disabling shadow cleanly unmounts ElevationShadow node.
     shadowToggle(false);
     flushAll();
-    expect(mock.core.engine.children(staticContainer)).toHaveLength(1);
+    expect(mock.core.engine.children(staticContainer)).toHaveLength(2);
     staticApp.unmount();
     flushDeferredDisposals();
 
@@ -337,10 +340,14 @@ describe('GlassSurface P1-01 / P1-09 alignment', () => {
     flushAll();
 
     const dynNormalContainer = mock.core.engine.children(root)[0]!;
-    const [dynNormalShadow, dynNormalPlate] = mock.core.engine.children(dynNormalContainer);
+    const [dynNormalShadow, dynNormalPlate, dynNormalRimPlate] =
+      mock.core.engine.children(dynNormalContainer);
     expect(mock.getNodeVisual(dynNormalShadow!)?.clip).toBe(ClipScope.None);
     expect(mock.getNodeVisual(dynNormalShadow!)?.transform).toBe(translationSlot.handle);
-    const dynNormalRim = mock.getNodeVisual(dynNormalPlate!)?.content?.[1];
+    expect(mock.getNodeVisual(dynNormalPlate!)?.content?.length).toBe(1);
+    const dynNormalRimVis = mock.getNodeVisual(dynNormalRimPlate!)!;
+    expect(dynNormalRimVis.clip).toBe(ClipScope.None);
+    const dynNormalRim = dynNormalRimVis.content?.[0];
     expect(dynNormalRim?.op).toBe(DrawOpKind.Shape);
     if (dynNormalRim?.op === DrawOpKind.Shape) {
       expect(dynNormalRim.geometry).toEqual({
@@ -375,11 +382,15 @@ describe('GlassSurface P1-01 / P1-09 alignment', () => {
     flushAll();
 
     const dynOpacityContainer = mock.core.engine.children(root)[0]!;
-    const [dynOpacityShadow, dynOpacityOuter] = mock.core.engine.children(dynOpacityContainer);
+    const [dynOpacityShadow, dynOpacityOuter, dynOpacityRimPlate] =
+      mock.core.engine.children(dynOpacityContainer);
     expect(mock.getNodeVisual(dynOpacityShadow!)?.clip).toBe(ClipScope.None);
     expect(mock.getNodeVisual(dynOpacityShadow!)?.transform).toBe(translationSlot.handle);
     const dynOpacityInner = mock.core.engine.children(dynOpacityOuter!)[0]!;
-    const dynOpacityRim = mock.getNodeVisual(dynOpacityInner)?.content?.[1];
+    expect(mock.getNodeVisual(dynOpacityInner)?.content?.length).toBe(1);
+    const dynOpacityRimVis = mock.getNodeVisual(dynOpacityRimPlate!)!;
+    expect(dynOpacityRimVis.clip).toBe(ClipScope.None);
+    const dynOpacityRim = dynOpacityRimVis.content?.[0];
     expect(dynOpacityRim?.op).toBe(DrawOpKind.Shape);
     if (dynOpacityRim?.op === DrawOpKind.Shape) {
       expect(dynOpacityRim.geometry).toEqual({

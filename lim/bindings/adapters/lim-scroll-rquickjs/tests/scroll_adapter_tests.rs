@@ -452,3 +452,100 @@ fn scroll_adapter_derived_bindings_and_pull_overscroll_120hz_zero_js() {
         r#"{"stickyTy":100,"radius":0,"pullOffAfterReset":0,"pullOffWasZeroAfterAnimate":true}"#
     );
 }
+
+#[test]
+fn js_infinity_threshold_remaining_ramp_and_pull_engaged_roundtrip() {
+    let engine = EngineHandle::new(UiEngine::new());
+    let rt = LimJsRuntime::new(engine.clone()).expect("init LimJsRuntime");
+    let store = Rc::new(RefCell::new(ScrollAdapterStore::new()));
+    rt.with_ctx(|ctx| lim_scroll_rquickjs::install(&ctx, engine.clone(), Rc::clone(&store)))
+        .expect("install __lim_scroll");
+    let scroll_id: u32 = rt
+        .eval(
+            r#"
+            (() => {
+                const { engine } = __lim_core;
+                const scrollSlot = engine.createSlot('vec2', [0, 0]);
+                const pullOff = engine.createSlot('scalar', 0);
+                const pullProg = engine.createSlot('scalar', 0);
+                const pullArm = engine.createSlot('scalar', 0);
+                const remXSlot = engine.createSlot('scalar', 0);
+                const id = __lim_scroll.create(scrollSlot, {
+                    axes: 'both',
+                    physics: { inertia: { deceleration: 3, minVelocity: 10 } },
+                    pull: {
+                        deadzone: 12,
+                        triggerDistance: 120,
+                        cancelDistance: 90,
+                        resistance: 0.45,
+                        maxOffset: 84,
+                        offsetSlot: pullOff,
+                        progressSlot: pullProg,
+                        armedSlot: pullArm,
+                    },
+                });
+                __lim_scroll.setBounds(id, [300, 500], [900, 2500]);
+                __lim_scroll.subscribe(id, Infinity);
+                __lim_scroll.drainEvents();
+                const remBid = __lim_scroll.bindScrollRamp(id, remXSlot, 'remainingX', 0, 1, 0, 20);
+                globalThis.__rem = { remXSlot, remBid, pullOff };
+                return id;
+            })();
+            "#,
+        )
+        .expect("setup js");
+
+    // Verify Infinity threshold emits 0 mid-fling events and remainingX updates to 0 at right edge.
+    engine
+        .with_engine(|e| {
+            let mut st = store.borrow_mut();
+            st.scroll_to(scroll_id, e, [600.0, 0.0]).unwrap();
+            let _ = st.drain_events();
+            st.begin_drag_with_edge(scroll_id, true).unwrap();
+            for _ in 0..4 {
+                st.drag_by(scroll_id, e, [0.0, 45.0], 1.0 / 60.0).unwrap();
+            }
+            st.end_drag(scroll_id).unwrap();
+            let mut mid_count = 0usize;
+            for _ in 0..120 {
+                let active = st.step_all(e, 1.0 / 60.0).unwrap();
+                let evs = st.drain_events();
+                if active {
+                    mid_count += evs.len();
+                } else {
+                    break;
+                }
+            }
+            assert_eq!(mid_count, 0);
+            Ok(())
+        })
+        .expect("fling");
+
+    let rem_val: f64 = rt
+        .eval("(() => __lim_core.engine.getSlot(globalThis.__rem.remXSlot))();")
+        .expect("read remX");
+    assert!(rem_val.abs() < 1e-4);
+
+    // Verify pullEngaged stays true on push-back into deadzone and survives cancel() retract.
+    engine
+        .with_engine(|e| {
+            let mut st = store.borrow_mut();
+            st.scroll_to(scroll_id, e, [0.0, 0.0]).unwrap();
+            let _ = st.drain_events();
+            st.begin_drag_with_edge(scroll_id, false).unwrap();
+            st.drag_by(scroll_id, e, [0.0, -70.0], 1.0 / 60.0).unwrap();
+            let _ = st.drain_events();
+            st.drag_by(scroll_id, e, [0.0, 62.0], 1.0 / 60.0).unwrap();
+            Ok(())
+        })
+        .expect("deadzone");
+    let dz_json: String = rt
+        .eval(
+            r#"(() => {
+                const evs = __lim_scroll.drainEvents();
+                return JSON.stringify({ len: evs.length, active: evs[0].pullActive, engaged: evs[0].pullEngaged });
+            })();"#,
+        )
+        .expect("dz ev");
+    assert_eq!(dz_json, r#"{"len":1,"active":false,"engaged":true}"#);
+}

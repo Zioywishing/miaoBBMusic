@@ -2,11 +2,11 @@
  * Multi-tab reading sheet (`WatchReadingTabs`) embedded inside `VideoDetail`'s single
  * primary `ScrollView` (`0.4.1` single-scroll architecture).
  *
- * - Continuous white (`palette.surface`) sheet whose top corners dynamically ramp `16dp -> 0dp`
+ * - Continuous white (`palette.surface`) sheet whose top corners dynamically ramp `20dp -> 0dp`
  *   on the 120Hz native path via `SelfRRect { radii: [cornerSlot, ..., 0, 0, 0, 0] }`.
- * - Sticky `44dp` tab header (`zIndex: 2`, solid `palette.surface` underlay) pinned at 120Hz
+ * - Sticky `52dp` tab header (`zIndex: 2`, solid `palette.surface` underlay) pinned at 120Hz
  *   via `bindStickyTransform(stickyTransformSlot, 'y', H)` with zero JS scroll re-entry.
- * - Tab body (`minHeight = max(0, viewportHeight - 44)`) renders embedded virtualized content
+ * - Tab body (`minHeight = max(0, viewportHeight - 52)`) renders embedded virtualized content
  *   directly in the single outer scroll flow (`CommentListPanel`, `EpisodesTab`, embedded
  *   related list, `SubtitlesSection`) with zero nested vertical `ScrollView`.
  */
@@ -59,10 +59,10 @@ import {
   type ThemePalette,
 } from '../../theme/tokens';
 import { formatCount } from '../../utils/format';
-import { EpisodesTab } from './episodesTab';
+import { EpisodesTab, WATCH_TAB_BAR_HEIGHT } from './episodesTab';
 import { RelatedTab } from './relatedTab';
 
-export const WATCH_TAB_BAR_HEIGHT = 44;
+export { WATCH_TAB_BAR_HEIGHT };
 
 export interface WatchReadingTabsProps {
   readonly store: WatchStore;
@@ -162,7 +162,7 @@ export function WatchReadingTabs(scope: Scope, props: WatchReadingTabsProps): Li
         };
       },
     },
-    // Sticky 44dp Tab Bar (`zIndex: 2`, 120Hz `bindStickyTransform`, solid surface underlay)
+    // Sticky 52dp Tab Bar (`zIndex: 2`, 120Hz `bindStickyTransform`, solid surface underlay, Opaque hit)
     LimNode(
       {
         style: computed<TaffyStyle>(() => ({
@@ -182,7 +182,7 @@ export function WatchReadingTabs(scope: Scope, props: WatchReadingTabsProps): Li
           },
         })),
         visual: (): VisualSpec => ({
-          hit: HitMode.PassThroughSelf,
+          hit: HitMode.Opaque,
           zIndex: 2,
           transform: props.stickyTransformSlot,
           underlay: [
@@ -317,7 +317,7 @@ export function WatchReadingTabs(scope: Scope, props: WatchReadingTabsProps): Li
           ),
       }),
     ),
-    // Embedded tab body container (`minHeight = max(0, readingViewportH - 44)` so short/empty tabs fold `H`)
+    // Embedded tab body container (`minHeight = max(0, readingViewportH - 52)` so short/empty tabs fold `H`)
     LimNode(
       {
         style: computed<TaffyStyle>(() => ({

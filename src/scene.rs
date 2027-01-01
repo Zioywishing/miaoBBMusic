@@ -95,6 +95,7 @@ pub struct Scene {
     pub search_chrome_alpha: Slot<f32>,
     pub search_chrome_shift: Slot<sk::Matrix>,
     pub search_body_alpha: Slot<f32>,
+    pub backdrop_capture_hide: Slot<sk::Matrix>,
     pub search_rect: Option<Rect>,
 
     pub(crate) preferences: crate::bindings::view::Presentation,
@@ -208,6 +209,7 @@ impl Scene {
             search_chrome_alpha: engine.create_slot(1.),
             search_chrome_shift: engine.create_slot(sk::Matrix::new_identity()),
             search_body_alpha,
+            backdrop_capture_hide: engine.create_slot(sk::Matrix::new_identity()),
             search_rect: None,
 
             preferences,
@@ -442,6 +444,7 @@ impl Scene {
             self.search_text_shift,
             self.search_body_shift,
             self.search_chrome_shift,
+            self.backdrop_capture_hide,
         ] {
             engine.destroy_slot(slot)?;
         }
@@ -546,6 +549,56 @@ impl Scene {
         }
         let _ = self.script.set_capture_clean(engine, false);
         result
+    }
+
+    /// Captures the clean page into an offscreen raster `sk::Image` at device
+    /// resolution without floating chrome or transient overlays (zero
+    /// `PictureRecorder` allocation). When `hide_backdrop` is true, also hides
+    /// nodes gated by `backdrop_capture_hide` so transparent-background content
+    /// can be frozen cleanly without baking backdrop layers into the snapshot.
+    pub fn capture_page_image_offscreen(
+        &mut self,
+        engine: &mut UiEngine,
+        w: f32,
+        h: f32,
+        dpr: f32,
+        bg: Color,
+        hide_backdrop: bool,
+    ) -> Result<Option<sk::Image>> {
+        let pw = (w * dpr).round() as i32;
+        let ph = (h * dpr).round() as i32;
+        if pw <= 0 || ph <= 0 {
+            return Ok(None);
+        }
+        let Some(mut surface) = sk::surfaces::raster_n32_premul((pw, ph)) else {
+            return Ok(None);
+        };
+        let page_backdrop_slot = hide_backdrop
+            .then(|| self.script.page_backdrop_hide_slot())
+            .flatten();
+        let saved_backdrop = if hide_backdrop {
+            let prev = *engine.get_slot(self.backdrop_capture_hide)?;
+            engine.set_slot(self.backdrop_capture_hide, hidden_shift())?;
+            Some(prev)
+        } else {
+            None
+        };
+        let saved_page_backdrop = if let Some(slot) = page_backdrop_slot {
+            let prev = *engine.get_slot(slot)?;
+            engine.set_slot(slot, hidden_shift())?;
+            Some(prev)
+        } else {
+            None
+        };
+        let capture = self.capture_page_offscreen(engine, surface.canvas(), bg);
+        if let (Some(slot), Some(prev)) = (page_backdrop_slot, saved_page_backdrop) {
+            let _ = engine.set_slot(slot, prev);
+        }
+        if let Some(prev) = saved_backdrop {
+            let _ = engine.set_slot(self.backdrop_capture_hide, prev);
+        }
+        capture?;
+        Ok(Some(surface.image_snapshot()))
     }
 
     pub fn route(

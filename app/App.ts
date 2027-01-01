@@ -49,6 +49,7 @@ import {
   type LayoutRect,
   type NodeHandle,
   type NodeShape,
+  type SlotHandle,
   type TaffyStyle,
 } from '@lim/ui-core';
 import {
@@ -80,7 +81,11 @@ function canvasFill(dark: boolean) {
   ] as const;
 }
 
-function PageFrame(ui: Shell, capture: (node: NodeHandle) => void) {
+function PageFrame(
+  ui: Shell,
+  capture: (node: NodeHandle) => void,
+  backdropHideSlot: SlotHandle<'matrix'>,
+) {
   return LimNode(
     {
       style: () => {
@@ -95,6 +100,7 @@ function PageFrame(ui: Shell, capture: (node: NodeHandle) => void) {
       visual: () => ({
         hit: HitMode.IgnoreSubtree,
         zIndex: -3,
+        transform: backdropHideSlot,
         underlay: canvasFill(ui.dark()),
       }),
     },
@@ -181,7 +187,9 @@ function mount(
   let tsOverlay!: ReturnType<typeof TsOverlayHost>;
   let sheets!: ReturnType<typeof RouteSheets>;
   let drawerMounted = false;
+  let pendingToast: string | null = null;
   let captureHideSlot!: ReturnType<typeof createSlot<typeof SlotKind.Matrix>>;
+  let pageBackdropHideSlot!: ReturnType<typeof createSlot<typeof SlotKind.Matrix>>;
   let incomingFrameOpacitySlot!: ReturnType<typeof createSlot<typeof SlotKind.Scalar>>;
   let incomingOpacitySlot!: ReturnType<typeof createSlot<typeof SlotKind.Scalar>>;
   let incomingTranslationSlot!: ReturnType<typeof createSlot<typeof SlotKind.Matrix>>;
@@ -210,9 +218,28 @@ function mount(
     pageTransitionSlotsDirty = changing;
   }
 
+  function drainPendingToast(): string | null {
+    const consumed = chromeStore.consumeGlassFallbackNotice();
+    if (consumed !== null) {
+      pendingToast = consumed;
+    }
+    const out = pendingToast;
+    pendingToast = null;
+    return out;
+  }
+
   function App(scope: Scope) {
     const paletteAcc = computed(() => resolvePalette(ui.dark()));
+    const unsubGlassNotice = chromeStore.onGlassFallbackNotice((notice) => {
+      pendingToast = notice;
+      chromeStore.dismissGlassFallbackNotice();
+    });
+    scope.onCleanup(() => {
+      unsubGlassNotice();
+      pendingToast = null;
+    });
     captureHideSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+    pageBackdropHideSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
     banner = SessionBanner(scope, ui, interactions.registry);
     activityBar = ActivityBar(scope, {
       loading: ui.loading,
@@ -260,6 +287,7 @@ function mount(
       store: chromeStore,
       navSearchHideSlot: navigationBar.searchShiftSlot,
       interactions: interactions.registry,
+      searchStore: selectors.stores.search,
     });
     miniPlayer = MiniPlayer(scope, {
       store: chromeStore,
@@ -343,6 +371,8 @@ function mount(
         drawerOpen: drawerProj?.open === true,
         drawerSplit: drawerProj?.open === true && drawerProj.split === true,
         drawerScrollId: getDrawerScrollId(),
+        toastActive: toastLayer.active(),
+        toastClosing: toastLayer.isClosing(),
         searchOpen: searchOverlay.open,
         searchActive: searchOverlay.active,
         searchClosing: searchOverlay.closing,
@@ -489,9 +519,13 @@ function mount(
     }
 
     return [
-      PageFrame(ui, (node) => {
-        content = node;
-      }),
+      PageFrame(
+        ui,
+        (node) => {
+          content = node;
+        },
+        pageBackdropHideSlot.handle,
+      ),
       pageLayer(true),
       pageLayer(false),
       LimNode({ style: slotStyle, visual: fixed({ hit: pass }), attach: layers.attach('chrome') }),
@@ -679,7 +713,9 @@ function mount(
       miniMatrixSlot: miniPlayer.miniMatrixSlot,
       miniProgressSlot: miniPlayer.miniProgressSlot,
       captureHideSlot: captureHideSlot.handle,
+      pageBackdropHideSlot: pageBackdropHideSlot.handle,
       coverOverlaySlots: coverOverlay.slots,
+      searchLeavingSnapshotSlot: searchTransitionOverlay.leavingSnapshotSlot,
       miniVisible: miniPlayer.visible(),
       updateActive: updateModal.active(),
       updateClosing: updateModal.isClosing(),
@@ -696,6 +732,7 @@ function mount(
       toastActive: toastLayer.active(),
       toastClosing: toastLayer.isClosing(),
       activityActive: activityBar.active(),
+      pendingToast: drainPendingToast(),
     };
   }
   return {
@@ -706,7 +743,8 @@ function mount(
       syncMediaImageStatusRevision();
       const result = page.present(input);
       syncObservedLayouts(viewport, true);
-      return result;
+      const toastMsg = drainPendingToast();
+      return toastMsg !== null ? { ...result, pendingToast: toastMsg } : result;
     },
     viewportChanged: ui.viewportChanged,
     unmount() {

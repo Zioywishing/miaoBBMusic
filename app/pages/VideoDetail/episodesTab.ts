@@ -63,6 +63,9 @@ import {
 } from '../../theme/tokens';
 import { formatDurationMs } from '../../utils/format';
 
+/** Sticky tab bar height matching golden `6d8dfca` (`52dp`). */
+export const WATCH_TAB_BAR_HEIGHT = 52;
+
 export interface EpisodesTabProps {
   readonly store: WatchStore;
   readonly overlay: TsOverlayStore;
@@ -102,6 +105,7 @@ interface EpisodesAutoRevealOptions {
   readonly contentTopOffset?: Accessor<number> | undefined;
   readonly stickyBarHeight?: number | undefined;
   readonly headerHeight?: Accessor<number> | undefined;
+  readonly controlsHeight?: Accessor<number> | undefined;
   readonly suppressed: Accessor<boolean>;
   readonly reduced: Accessor<boolean>;
 }
@@ -109,7 +113,7 @@ interface EpisodesAutoRevealOptions {
 /**
  * Waits for real laid-out scroll bounds (`viewport[1] > 0 && content[1] > 0`) before revealing
  * the active episode/part/chapter/queue row, and never hijacks user scroll/drag or filtering.
- * When embedded inside VideoDetail's single ScrollView, deducts `stickyBarHeight` (44 dp) so the
+ * When embedded inside VideoDetail's single ScrollView, deducts `stickyBarHeight` (52 dp) so the
  * revealed row is never occluded by the pinned sticky tab bar.
  */
 function createEpisodesAutoReveal(
@@ -126,7 +130,7 @@ function createEpisodesAutoReveal(
     if (untrack(opts.suppressed)) return;
     const native = ctrl.nativeController();
     const snap = native?.state();
-    if (snap?.dragging === true || userInteracted) return;
+    if (snap?.dragging === true || snap?.animating === true || userInteracted) return;
 
     const vpH = snap?.viewport[1] ?? 0;
     const contentH = snap?.content[1] ?? 0;
@@ -136,13 +140,15 @@ function createEpisodesAutoReveal(
     const idx = untrack(opts.activeIndex);
     if (count <= 0 || idx < 0 || idx >= count) return;
 
-    const key = `${untrack(opts.listKey)}|${count}|${idx}`;
-    if (key === lastRevealedKey) return;
-
     const contentTop =
       opts.contentTopOffset !== undefined ? Math.max(0, untrack(opts.contentTopOffset)) : 0;
     const stickyH = Math.max(0, opts.stickyBarHeight ?? 0);
     const headerH = opts.headerHeight !== undefined ? Math.max(0, untrack(opts.headerHeight)) : 0;
+    const controlsH =
+      opts.controlsHeight !== undefined ? Math.max(0, untrack(opts.controlsHeight)) : 0;
+    const key = `${untrack(opts.listKey)}|${count}|${idx}|${Math.round(vpH)}|${Math.round(contentTop)}|${Math.round(stickyH)}|${Math.round(headerH)}|${Math.round(controlsH)}`;
+    if (key === lastRevealedKey) return;
+
     const stride = opts.itemHeight + opts.gap;
     const rowTop = contentTop + opts.paddingTop + idx * stride;
     const rowBottom = rowTop + opts.itemHeight;
@@ -193,6 +199,20 @@ function createEpisodesAutoReveal(
     { equals: shallowArrayEqual },
   );
 
+  watch(
+    listScope,
+    () =>
+      [
+        opts.contentTopOffset !== undefined ? Math.round(opts.contentTopOffset()) : 0,
+        opts.headerHeight !== undefined ? Math.round(opts.headerHeight()) : 0,
+        opts.controlsHeight !== undefined ? Math.round(opts.controlsHeight()) : 0,
+      ] as const,
+    () => {
+      tryReveal();
+    },
+    { equals: shallowArrayEqual },
+  );
+
   return (nextCtrl) => {
     cleanupSub();
     ctrl = nextCtrl;
@@ -205,10 +225,15 @@ function createEpisodesAutoReveal(
           userInteracted = true;
           return;
         }
-        if ((ev.reason === 'bounds' || ev.reason === 'restore') && ev.viewport[1] > 0) {
+        if (
+          (ev.reason === 'bounds' ||
+            ev.reason === 'restore' ||
+            (ev.reason === 'animation' && ev.settled)) &&
+          ev.viewport[1] > 0
+        ) {
           tryReveal();
         }
-      }, 0);
+      }, Number.POSITIVE_INFINITY);
     }
     tryReveal();
   };
@@ -554,7 +579,7 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
   });
 
   const isSingleScroll = props.externalScroll !== undefined;
-  const stickyBarHeight = props.stickyBarHeight ?? (isSingleScroll ? 44 : 0);
+  const stickyBarHeight = props.stickyBarHeight ?? (isSingleScroll ? WATCH_TAB_BAR_HEIGHT : 0);
   const listContentTopOffset = computed(() =>
     props.externalScroll !== undefined
       ? Math.max(0, props.externalScroll.contentTopOffset()) + effectiveControlsHeight()
@@ -831,6 +856,7 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
                 ...(props.headerHeight !== undefined ? { headerHeight: props.headerHeight } : {}),
               }
             : {}),
+          controlsHeight: effectiveControlsHeight,
           suppressed: autoRevealSuppressed,
           reduced: props.reduced,
         });
@@ -971,6 +997,7 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
                 ...(props.headerHeight !== undefined ? { headerHeight: props.headerHeight } : {}),
               }
             : {}),
+          controlsHeight: effectiveControlsHeight,
           suppressed: autoRevealSuppressed,
           reduced: props.reduced,
         });

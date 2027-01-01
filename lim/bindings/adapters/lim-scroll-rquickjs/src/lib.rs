@@ -38,6 +38,32 @@ fn to_js_binding<'js, T>(
     res.map_err(|e| throw_js(ctx, e.to_string()))
 }
 
+fn require_threshold(val: &Value<'_>, field: &str) -> Result<f32, String> {
+    let raw = if let Some(i) = val.as_int() {
+        i as f64
+    } else if let Some(f) = val.as_float() {
+        f
+    } else {
+        return Err(format!(
+            "TypeMismatch: expected number for '{field}', got {:?}",
+            val.type_of()
+        ));
+    };
+    if raw.is_nan() || raw < 0.0 {
+        return Err(format!(
+            "InvalidSpec: '{field}' must be non-negative (or +Infinity)"
+        ));
+    }
+    if raw.is_infinite() {
+        return Ok(f32::INFINITY);
+    }
+    let f = raw as f32;
+    if !f.is_finite() {
+        return Ok(f32::INFINITY);
+    }
+    Ok(f)
+}
+
 fn require_f32(val: &Value<'_>, field: &str) -> Result<f32, String> {
     let raw = if let Some(i) = val.as_int() {
         i as f64
@@ -225,6 +251,8 @@ fn parse_derived_source(val: &Value<'_>, field: &str) -> Result<ScrollDerivedSou
     match name.as_str() {
         "x" | "offsetX" => Ok(ScrollDerivedSource::OffsetX),
         "y" | "offsetY" => Ok(ScrollDerivedSource::OffsetY),
+        "remainingX" => Ok(ScrollDerivedSource::RemainingX),
+        "remainingY" => Ok(ScrollDerivedSource::RemainingY),
         "pullOffset" => Ok(ScrollDerivedSource::PullOffset),
         "pullProgress" => Ok(ScrollDerivedSource::PullProgress),
         other => Err(format!(
@@ -500,6 +528,7 @@ pub fn scroll_event_to_js<'js>(
     obj.set("active", event.active)?;
     obj.set("settled", event.settled)?;
     obj.set("pullActive", event.pull_active)?;
+    obj.set("pullEngaged", event.pull_engaged)?;
     obj.set("pullArmed", event.pull_armed)?;
     obj.set("pullTriggered", event.pull_triggered)?;
     obj.set("pullOffset", f64::from(event.pull_offset))?;
@@ -520,6 +549,7 @@ fn scroll_snapshot_to_js<'js>(
     obj.set("dragging", snap.dragging)?;
     obj.set("animating", snap.animating)?;
     obj.set("pullActive", snap.pull_active)?;
+    obj.set("pullEngaged", snap.pull_engaged)?;
     obj.set("pullArmed", snap.pull_armed)?;
     obj.set("pullOffset", f64::from(snap.pull_offset))?;
     obj.set("pullEnabled", snap.pull_enabled)?;
@@ -796,7 +826,7 @@ pub fn install<'js>(
                     let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
                     let threshold = match threshold_val.0 {
                         Some(v) if !v.is_undefined() && !v.is_null() => {
-                            require_f32(&v, "threshold").map_err(|m| throw_js(&ctx, m))?
+                            require_threshold(&v, "threshold").map_err(|m| throw_js(&ctx, m))?
                         }
                         _ => 0.0,
                     };
@@ -846,7 +876,7 @@ pub fn install<'js>(
                       -> lim_rquickjs::rquickjs::Result<()> {
                     let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
                     let threshold =
-                        require_f32(&threshold_val, "threshold").map_err(|m| throw_js(&ctx, m))?;
+                        require_threshold(&threshold_val, "threshold").map_err(|m| throw_js(&ctx, m))?;
                     let mut guard = st
                         .try_borrow_mut()
                         .map_err(|_| throw_js(&ctx, "ReentrantBorrow: ScrollStore"))?;
@@ -992,7 +1022,7 @@ pub fn install<'js>(
                     let slot = to_js_binding(&ctx, eng.extract_slot_matrix(&slot_val))?;
                     let axis = parse_axis(&axis_val, "axis").map_err(|m| throw_js(&ctx, m))?;
                     let threshold =
-                        require_f32(&threshold_val, "threshold").map_err(|m| throw_js(&ctx, m))?;
+                        require_threshold(&threshold_val, "threshold").map_err(|m| throw_js(&ctx, m))?;
                     let res = to_js_binding(
                         &ctx,
                         eng.with_engine(|e| {
@@ -1029,7 +1059,7 @@ pub fn install<'js>(
                     let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
                     let bid = parse_u32(&bid_val, "bindingId").map_err(|m| throw_js(&ctx, m))?;
                     let threshold =
-                        require_f32(&threshold_val, "threshold").map_err(|m| throw_js(&ctx, m))?;
+                        require_threshold(&threshold_val, "threshold").map_err(|m| throw_js(&ctx, m))?;
                     let res = to_js_binding(
                         &ctx,
                         eng.with_engine(|e| {
@@ -1321,6 +1351,7 @@ mod tests {
             active: false,
             settled: true,
             pull_active: false,
+            pull_engaged: false,
             pull_armed: false,
             pull_triggered: false,
             pull_offset: 0.0,

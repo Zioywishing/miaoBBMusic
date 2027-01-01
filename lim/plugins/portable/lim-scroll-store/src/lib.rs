@@ -41,6 +41,10 @@ pub enum ScrollDerivedSource {
     OffsetX,
     /// Vertical scroll offset (`offset[1]`).
     OffsetY,
+    /// Remaining horizontal scrollable distance (`(max_offset[0] - offset[0]).max(0.0)`).
+    RemainingX,
+    /// Remaining vertical scrollable distance (`(max_offset[1] - offset[1]).max(0.0)`).
+    RemainingY,
     /// Top overscroll pull visual offset (`0.0..=max_offset`).
     PullOffset,
     /// Top overscroll pull normalized progress (`0.0..=1.0`).
@@ -173,6 +177,7 @@ struct PullRuntimeState {
     offset: f32,
     progress: f32,
     pulling: bool,
+    engaged: bool,
     armed: bool,
     slots_dirty: bool,
 }
@@ -197,6 +202,25 @@ enum DerivedBindingKind {
 struct DerivedBindingEntry {
     id: u32,
     kind: DerivedBindingKind,
+}
+
+impl DerivedBindingEntry {
+    #[inline]
+    fn is_pull_dependent(&self) -> bool {
+        let src = match self.kind {
+            DerivedBindingKind::Ramp { source, .. } => source,
+            DerivedBindingKind::Transform { spec, .. } => match spec {
+                ScrollTransformSpec::Sticky { .. } => return false,
+                ScrollTransformSpec::Translate { source, .. }
+                | ScrollTransformSpec::Scale { source, .. }
+                | ScrollTransformSpec::Rotate { source, .. } => source,
+            },
+        };
+        matches!(
+            src,
+            ScrollDerivedSource::PullOffset | ScrollDerivedSource::PullProgress
+        )
+    }
 }
 
 #[inline]
@@ -366,6 +390,9 @@ pub struct ScrollStateEvent {
     pub settled: bool,
     /// Whether top overscroll pull is currently active past `deadzone`.
     pub pull_active: bool,
+    /// Whether the active drag gesture has entered top overscroll pull and remains engaged
+    /// (stays `true` if pushed back into the `<= deadzone` band before releasing or crossing back).
+    pub pull_engaged: bool,
     /// Whether top overscroll pull is currently armed past `trigger_distance` (with cancel hysteresis).
     pub pull_armed: bool,
     /// Single-shot edge flag set to `true` when a drag releases while armed past `cancel_distance`.
@@ -395,6 +422,8 @@ pub struct ScrollStateSnapshot {
     pub animating: bool,
     /// Whether top overscroll pull is currently active past `deadzone`.
     pub pull_active: bool,
+    /// Whether an active drag gesture is currently engaged in top overscroll pull.
+    pub pull_engaged: bool,
     /// Whether top overscroll pull is currently armed.
     pub pull_armed: bool,
     /// Current visual top overscroll pull offset.
@@ -462,6 +491,12 @@ impl ScrollBinding {
         match source {
             ScrollDerivedSource::OffsetX => self.state.offset()[0],
             ScrollDerivedSource::OffsetY => self.state.offset()[1],
+            ScrollDerivedSource::RemainingX => {
+                (self.state.max_offset()[0] - self.state.offset()[0]).max(0.0)
+            }
+            ScrollDerivedSource::RemainingY => {
+                (self.state.max_offset()[1] - self.state.offset()[1]).max(0.0)
+            }
             ScrollDerivedSource::PullOffset => self.pull.offset,
             ScrollDerivedSource::PullProgress => self.pull.progress,
         }
@@ -556,6 +591,15 @@ impl ScrollBinding {
         Ok(())
     }
 
+    fn sync_pull_derived_slots(&self, engine: &mut UiEngine) -> Result<(), EngineError> {
+        for entry in &self.derived {
+            if entry.is_pull_dependent() {
+                self.sync_derived_entry(engine, entry)?;
+            }
+        }
+        Ok(())
+    }
+
     fn sync_derived_slots(&self, engine: &mut UiEngine) -> Result<(), EngineError> {
         for entry in &self.derived {
             self.sync_derived_entry(engine, entry)?;
@@ -574,13 +618,14 @@ impl ScrollBinding {
     }
 
     fn reset_pull_state(&mut self, engine: &mut UiEngine) -> Result<bool, EngineError> {
-        let was_visible = self.pull.pulling || self.pull.armed || self.pull.offset > 0.0;
+        let was_visible =
+            self.pull.pulling || self.pull.engaged || self.pull.armed || self.pull.offset > 0.0;
         self.pull = PullRuntimeState::default();
         if self.pull_config.is_some() {
             self.sync_pull_slots(engine)?;
         }
         if !self.derived.is_empty() {
-            self.sync_derived_slots(engine)?;
+            self.sync_pull_derived_slots(engine)?;
         }
         Ok(was_visible)
     }
@@ -598,6 +643,7 @@ impl ScrollBinding {
             dragging,
             animating,
             pull_active: self.pull.pulling,
+            pull_engaged: self.pull.engaged,
             pull_armed: self.pull.armed,
             pull_offset: self.pull.offset,
             pull_enabled: self.pull_config.is_some() && self.pull_enabled,
@@ -605,6 +651,9 @@ impl ScrollBinding {
     }
 
     fn exceeds_threshold(&self, offset: [f32; 2]) -> bool {
+        if self.event_threshold.is_infinite() {
+            return false;
+        }
         let Some(last) = self.last_emitted_offset else {
             return true;
         };
@@ -618,6 +667,9 @@ impl ScrollBinding {
     }
 
     fn reached_boundary(&self, offset: [f32; 2]) -> bool {
+        if self.event_threshold.is_infinite() {
+            return false;
+        }
         let Some(last) = self.last_emitted_offset else {
             return false;
         };
@@ -688,6 +740,7 @@ impl ScrollBinding {
             active,
             settled: merged_settled,
             pull_active: self.pull.pulling,
+            pull_engaged: self.pull.engaged,
             pull_armed: self.pull.armed,
             pull_triggered: merged_triggered,
             pull_offset: self.pull.offset,
@@ -849,15 +902,16 @@ impl ScrollStore {
     }
 
     /// Subscribes controller `id` to coalesced [`ScrollStateEvent`] notifications with per-axis
-    /// intermediate throttling `threshold` (in logical pixels; settled terminal events bypass
-    /// `threshold`).
+    /// intermediate throttling `threshold` (in logical pixels; `+f32::INFINITY` suppresses all
+    /// continuous intermediate offset notifications while still delivering settled, bounds,
+    /// discrete, and pull-edge events).
     ///
     /// When bounds are already known or the slot has already been synchronized, immediately queues
     /// a settled initial state synchronization event.
     pub fn subscribe(&mut self, id: u32, threshold: f32) -> Result<(), ScrollStoreError> {
-        if !threshold.is_finite() || threshold < 0.0 {
+        if threshold.is_nan() || threshold < 0.0 {
             return Err(ScrollStoreError::Scroll(ScrollError::InvalidConfig(
-                "event threshold must be finite and >= 0",
+                "event threshold must be non-negative (or +infinity)",
             )));
         }
         let binding = self
@@ -892,12 +946,12 @@ impl ScrollStore {
         Ok(())
     }
 
-    /// Updates the non-settled per-axis displacement throttling threshold (in logical pixels) for
-    /// controller `id`.
+    /// Updates the non-settled per-axis displacement throttling threshold (in logical pixels,
+    /// or `+f32::INFINITY` for discrete/settled/edge-only delivery) for controller `id`.
     pub fn set_event_threshold(&mut self, id: u32, threshold: f32) -> Result<(), ScrollStoreError> {
-        if !threshold.is_finite() || threshold < 0.0 {
+        if threshold.is_nan() || threshold < 0.0 {
             return Err(ScrollStoreError::Scroll(ScrollError::InvalidConfig(
-                "event threshold must be finite and >= 0",
+                "event threshold must be non-negative (or +infinity)",
             )));
         }
         let binding = self
@@ -1155,6 +1209,10 @@ impl ScrollStore {
 
     /// Cancels any active drag, inertia, overscroll bounce, or spring animation on controller
     /// `id`, clamping any overscroll back into bounds and synchronizing its `Slot<[f32; 2]>`.
+    ///
+    /// When an active top overscroll pull was engaged, transitions pull to released (untriggered)
+    /// while preserving visual pull offset/progress so the host can animate a smooth retract
+    /// before calling [`Self::reset_pull`].
     pub fn cancel(&mut self, id: u32, engine: &mut UiEngine) -> Result<(), ScrollError> {
         let binding = self
             .bindings
@@ -1167,14 +1225,24 @@ impl ScrollStore {
         } else {
             ScrollChangeReason::Jump
         };
+        let was_pull_engaged = binding.pull.pulling || binding.pull.engaged || binding.pull.armed;
         binding.pending_offset = None;
         binding.has_driven_target = false;
         binding.restored_initial = false;
         binding.state.cancel();
         binding.target_offset = binding.state.offset();
-        let _ = binding.reset_pull_state(engine)?;
+        if was_pull_engaged {
+            binding.pull.candidate = false;
+            binding.pull.pulling = false;
+            binding.pull.engaged = false;
+            binding.pull.armed = false;
+            binding.pull.dy = 0.0;
+            binding.pull.slots_dirty = false;
+        } else {
+            let _ = binding.reset_pull_state(engine)?;
+        }
         binding.sync_all_slots(engine)?;
-        binding.queue_event(id, reason, false, true, true);
+        binding.queue_event_with_pull(id, reason, false, true, true, false);
         Ok(())
     }
 
@@ -1204,27 +1272,52 @@ impl ScrollStore {
 
     /// Configures or removes the optional generic top overscroll pull recognizer on controller `id`.
     ///
-    /// Passing `Some(config)` validates the parameters and slots, zeroes the three pull slots
-    /// immediately, and enables pull recognition (unless changed later via [`Self::set_pull_enabled`]).
+    /// Atomically validates controller existence, numeric parameters, and all target slot handles
+    /// BEFORE performing any mutation. When replacing or removing an existing pull config, resets
+    /// the previously bound output slots to `0.0` before committing the new configuration.
     pub fn set_pull_config(
         &mut self,
         id: u32,
         engine: &mut UiEngine,
         config: Option<PullOverscrollConfig>,
     ) -> Result<(), ScrollStoreError> {
+        if !self.bindings.contains_key(&id) {
+            return Err(ScrollStoreError::UnknownId(id));
+        }
         if let Some(cfg) = config {
             cfg.validate()?;
-            engine.set_slot(cfg.offset_slot, 0.0)?;
-            engine.set_slot(cfg.progress_slot, 0.0)?;
-            engine.set_slot(cfg.armed_slot, 0.0)?;
+            // Validate all three target slots exist before mutating any state or slot values.
+            let _ = engine.get_slot(cfg.offset_slot)?;
+            let _ = engine.get_slot(cfg.progress_slot)?;
+            let _ = engine.get_slot(cfg.armed_slot)?;
         }
         let binding = self
             .bindings
             .get_mut(&id)
             .ok_or(ScrollStoreError::UnknownId(id))?;
+        let prev_cfg = binding.pull_config;
+        let was_visible = binding.pull.pulling
+            || binding.pull.engaged
+            || binding.pull.armed
+            || binding.pull.offset > 0.0;
+        if let Some(old) = prev_cfg {
+            // Reset previously bound output slots so hot-swapping or removing pull never leaves
+            // stale non-zero visual values behind.
+            let _ = engine.set_slot(old.offset_slot, 0.0);
+            let _ = engine.set_slot(old.progress_slot, 0.0);
+            let _ = engine.set_slot(old.armed_slot, 0.0);
+        }
+        if let Some(cfg) = config {
+            engine.set_slot(cfg.offset_slot, 0.0)?;
+            engine.set_slot(cfg.progress_slot, 0.0)?;
+            engine.set_slot(cfg.armed_slot, 0.0)?;
+        }
         binding.pull_config = config;
         binding.pull_enabled = config.is_some();
-        let was_visible = binding.reset_pull_state(engine)?;
+        binding.pull = PullRuntimeState::default();
+        if !binding.derived.is_empty() {
+            let _ = binding.sync_pull_derived_slots(engine);
+        }
         if was_visible {
             let active = binding.is_active();
             binding.queue_event(id, ScrollChangeReason::Drag, active, !active, true);
@@ -1248,7 +1341,7 @@ impl ScrollStore {
             .ok_or(ScrollStoreError::UnknownId(id))?;
         binding.pull_enabled = enabled;
         if !enabled {
-            let was_pulling = binding.pull.pulling || binding.pull.armed;
+            let was_pulling = binding.pull.pulling || binding.pull.engaged || binding.pull.armed;
             let _ = binding.reset_pull_state(engine)?;
             if was_pulling {
                 let active = binding.is_active();
@@ -1259,12 +1352,16 @@ impl ScrollStore {
     }
 
     /// Explicitly resets pull overscroll visual offset/progress/armed slots back to `0.0` (for
-    /// example after a host retract animation completes).
+    /// example after a host retract animation completes). No-ops while an active pull drag
+    /// gesture is still in progress so stale retract completions never abort a live drag.
     pub fn reset_pull(&mut self, id: u32, engine: &mut UiEngine) -> Result<(), ScrollStoreError> {
         let binding = self
             .bindings
             .get_mut(&id)
             .ok_or(ScrollStoreError::UnknownId(id))?;
+        if binding.state.is_dragging() && binding.pull.candidate {
+            return Ok(());
+        }
         let _ = binding.reset_pull_state(engine)?;
         Ok(())
     }
@@ -1287,7 +1384,8 @@ impl ScrollStore {
         )
     }
 
-    /// Updates the threshold of an existing sticky transform binding and re-synchronizes its slot.
+    /// Atomically updates the threshold of an existing sticky transform binding and re-synchronizes
+    /// its slot. Leaves internal state untouched if slot synchronization fails.
     pub fn update_sticky_transform(
         &mut self,
         id: u32,
@@ -1304,24 +1402,28 @@ impl ScrollStore {
             .bindings
             .get_mut(&id)
             .ok_or(ScrollStoreError::UnknownId(id))?;
-        let Some(entry) = binding.derived.iter_mut().find(|e| e.id == binding_id) else {
+        let Some(pos) = binding.derived.iter().position(|e| e.id == binding_id) else {
             return Err(ScrollStoreError::UnknownId(binding_id));
         };
-        match &mut entry.kind {
+        let candidate = match binding.derived[pos].kind {
             DerivedBindingKind::Transform {
-                spec: ScrollTransformSpec::Sticky { threshold: cur, .. },
-                ..
-            } => {
-                *cur = threshold;
-            }
+                slot,
+                spec: ScrollTransformSpec::Sticky { axis, .. },
+            } => DerivedBindingEntry {
+                id: binding_id,
+                kind: DerivedBindingKind::Transform {
+                    slot,
+                    spec: ScrollTransformSpec::Sticky { axis, threshold },
+                },
+            },
             _ => {
                 return Err(ScrollStoreError::Scroll(ScrollError::InvalidConfig(
                     "derived binding is not a sticky transform",
                 )));
             }
-        }
-        let updated = *entry;
-        binding.sync_derived_entry(engine, &updated)?;
+        };
+        binding.sync_derived_entry(engine, &candidate)?;
+        binding.derived[pos] = candidate;
         Ok(())
     }
 
@@ -1345,7 +1447,7 @@ impl ScrollStore {
             .get_mut(&id)
             .ok_or(ScrollStoreError::UnknownId(id))?;
         let bid = binding.next_derived_id;
-        binding.next_derived_id = bid
+        let next_bid = bid
             .checked_add(1)
             .ok_or(ScrollStoreError::IdSpaceExhausted)?;
         let entry = DerivedBindingEntry {
@@ -1360,11 +1462,13 @@ impl ScrollStore {
             },
         };
         binding.sync_derived_entry(engine, &entry)?;
+        binding.next_derived_id = next_bid;
         binding.derived.push(entry);
         Ok(bid)
     }
 
-    /// Updates an existing scalar ramp binding's range and immediately re-synchronizes its slot.
+    /// Atomically updates an existing scalar ramp binding's range and immediately re-synchronizes
+    /// its slot. Leaves internal state untouched if slot synchronization fails.
     #[allow(clippy::too_many_arguments)]
     pub fn update_scroll_ramp(
         &mut self,
@@ -1381,30 +1485,29 @@ impl ScrollStore {
             .bindings
             .get_mut(&id)
             .ok_or(ScrollStoreError::UnknownId(id))?;
-        let Some(entry) = binding.derived.iter_mut().find(|e| e.id == binding_id) else {
+        let Some(pos) = binding.derived.iter().position(|e| e.id == binding_id) else {
             return Err(ScrollStoreError::UnknownId(binding_id));
         };
-        match &mut entry.kind {
-            DerivedBindingKind::Ramp {
-                from: cur_from,
-                to: cur_to,
-                start: cur_start,
-                end: cur_end,
-                ..
-            } => {
-                *cur_from = from;
-                *cur_to = to;
-                *cur_start = start;
-                *cur_end = end;
-            }
+        let candidate = match binding.derived[pos].kind {
+            DerivedBindingKind::Ramp { slot, source, .. } => DerivedBindingEntry {
+                id: binding_id,
+                kind: DerivedBindingKind::Ramp {
+                    slot,
+                    source,
+                    from,
+                    to,
+                    start,
+                    end,
+                },
+            },
             _ => {
                 return Err(ScrollStoreError::Scroll(ScrollError::InvalidConfig(
                     "derived binding is not a scalar ramp",
                 )));
             }
-        }
-        let updated = *entry;
-        binding.sync_derived_entry(engine, &updated)?;
+        };
+        binding.sync_derived_entry(engine, &candidate)?;
+        binding.derived[pos] = candidate;
         Ok(())
     }
 
@@ -1423,7 +1526,7 @@ impl ScrollStore {
             .get_mut(&id)
             .ok_or(ScrollStoreError::UnknownId(id))?;
         let bid = binding.next_derived_id;
-        binding.next_derived_id = bid
+        let next_bid = bid
             .checked_add(1)
             .ok_or(ScrollStoreError::IdSpaceExhausted)?;
         let entry = DerivedBindingEntry {
@@ -1431,6 +1534,7 @@ impl ScrollStore {
             kind: DerivedBindingKind::Transform { slot, spec },
         };
         binding.sync_derived_entry(engine, &entry)?;
+        binding.next_derived_id = next_bid;
         binding.derived.push(entry);
         Ok(bid)
     }
@@ -1480,6 +1584,7 @@ impl ScrollStore {
         let had_stale_pull = binding.pull.offset > 0.0
             || binding.pull.progress > 0.0
             || binding.pull.pulling
+            || binding.pull.engaged
             || binding.pull.armed;
         binding.pull = PullRuntimeState {
             candidate: can_pull,
@@ -1487,6 +1592,7 @@ impl ScrollStore {
             offset: 0.0,
             progress: 0.0,
             pulling: false,
+            engaged: false,
             armed: false,
             slots_dirty: can_pull || had_stale_pull,
         };
@@ -1522,6 +1628,7 @@ impl ScrollStore {
             let at_top = binding.state.offset()[1] <= 0.0;
             if at_top && binding.pull_enabled {
                 let prev_pulling = binding.pull.pulling;
+                let prev_engaged = binding.pull.engaged;
                 let prev_armed = binding.pull.armed;
                 let next_dy = binding.pull.dy - delta[1];
                 if next_dy > 0.0 {
@@ -1535,13 +1642,18 @@ impl ScrollStore {
                         || (prev_armed && next_dy > cfg.cancel_distance);
                     let next_progress = (next_offset / cfg.progress_distance).clamp(0.0, 1.0);
                     let next_pulling = next_offset > 0.0;
+                    let next_engaged = prev_engaged || next_pulling;
                     binding.pull.offset = next_offset;
                     binding.pull.progress = next_progress;
                     binding.pull.pulling = next_pulling;
+                    binding.pull.engaged = next_engaged;
                     binding.pull.armed = next_armed;
                     binding.pull.slots_dirty = true;
                     effective_delta[1] = 0.0;
-                    if next_pulling != prev_pulling || next_armed != prev_armed {
+                    if next_pulling != prev_pulling
+                        || next_engaged != prev_engaged
+                        || next_armed != prev_armed
+                    {
                         pull_edge_event = true;
                     }
                 } else {
@@ -1551,18 +1663,19 @@ impl ScrollStore {
                         ..PullRuntimeState::default()
                     };
                     effective_delta[1] = remainder_y;
-                    if prev_pulling || prev_armed {
+                    if prev_pulling || prev_engaged || prev_armed {
                         pull_edge_event = true;
                     }
                 }
             } else {
                 let prev_pulling = binding.pull.pulling;
+                let prev_engaged = binding.pull.engaged;
                 let prev_armed = binding.pull.armed;
                 binding.pull = PullRuntimeState {
                     slots_dirty: true,
                     ..PullRuntimeState::default()
                 };
-                if prev_pulling || prev_armed {
+                if prev_pulling || prev_engaged || prev_armed {
                     pull_edge_event = true;
                 }
             }
@@ -1597,11 +1710,12 @@ impl ScrollStore {
             && let Some(cfg) = binding.pull_config
         {
             let at_top = binding.state.offset()[1] <= 0.0;
-            pull_released = binding.pull.pulling || binding.pull.armed;
+            pull_released = binding.pull.pulling || binding.pull.engaged || binding.pull.armed;
             pull_triggered =
                 at_top && binding.pull.armed && binding.pull.dy > cfg.cancel_distance;
             binding.pull.candidate = false;
             binding.pull.pulling = false;
+            binding.pull.engaged = false;
             binding.pull.armed = false;
             binding.pull.dy = 0.0;
         }
@@ -2297,5 +2411,216 @@ mod tests {
         for ev in store.drain_events() {
             assert!(!ev.pull_triggered);
         }
+    }
+
+    #[test]
+    fn pull_config_and_derived_updates_are_atomic_and_support_deadzone_re_pull_cancel_and_remaining_ramp() {
+        let mut engine = UiEngine::new();
+        let vp = ViewportId(0);
+        let _root = engine
+            .create_viewport(vp, sk::Size::new(400.0, 600.0), 1.0, taffy::Style::default())
+            .expect("viewport");
+        let scroll_slot = engine.create_slot([0.0f32, 0.0]);
+        let old_off = engine.create_slot(12.0f32);
+        let old_prog = engine.create_slot(0.5f32);
+        let old_arm = engine.create_slot(1.0f32);
+        let new_off = engine.create_slot(9.0f32);
+        let new_prog = engine.create_slot(0.25f32);
+        let new_arm = engine.create_slot(1.0f32);
+        let destroyed_slot = engine.create_slot(0.0f32);
+        engine.destroy_slot(destroyed_slot).unwrap();
+
+        let mut store = ScrollStore::new();
+        let cfg = ScrollConfig {
+            axes: ScrollAxes::Both,
+            overscroll: OverscrollBehavior::Clamp,
+            physics: ScrollPhysics::Inertia {
+                deceleration: 3.0,
+                min_velocity: 10.0,
+            },
+        };
+        let id = store
+            .create(&mut engine, scroll_slot, cfg, None, false, None)
+            .expect("create");
+        store
+            .set_bounds(id, &mut engine, [400.0, 600.0], [1000.0, 2400.0])
+            .expect("bounds");
+
+        // 1. Unknown id leaves slots completely untouched.
+        assert!(matches!(
+            store.set_pull_config(
+                999,
+                &mut engine,
+                Some(PullOverscrollConfig {
+                    deadzone: 12.0,
+                    trigger_distance: 120.0,
+                    cancel_distance: 90.0,
+                    resistance: 0.45,
+                    max_offset: 84.0,
+                    progress_distance: DEFAULT_PULL_PROGRESS_DISTANCE,
+                    offset_slot: old_off,
+                    progress_slot: old_prog,
+                    armed_slot: old_arm,
+                }),
+            ),
+            Err(ScrollStoreError::UnknownId(999))
+        ));
+        assert_eq!(*engine.get_slot(old_off).unwrap(), 12.0);
+        assert_eq!(*engine.get_slot(old_prog).unwrap(), 0.5);
+        assert_eq!(*engine.get_slot(old_arm).unwrap(), 1.0);
+
+        // 2. Bind valid pull config, pull to non-zero, then reject invalid hot-swap with destroyed slot.
+        let valid_old = PullOverscrollConfig {
+            deadzone: 12.0,
+            trigger_distance: 120.0,
+            cancel_distance: 90.0,
+            resistance: 0.45,
+            max_offset: 84.0,
+            progress_distance: DEFAULT_PULL_PROGRESS_DISTANCE,
+            offset_slot: old_off,
+            progress_slot: old_prog,
+            armed_slot: old_arm,
+        };
+        store
+            .set_pull_config(id, &mut engine, Some(valid_old))
+            .unwrap();
+        store.begin_drag_with_edge(id, false).unwrap();
+        store
+            .drag_by(id, &mut engine, [0.0, -140.0], 1.0 / 60.0)
+            .unwrap();
+        let active_val = *engine.get_slot(old_off).unwrap();
+        assert!(active_val > 50.0);
+
+        let bad_swap = PullOverscrollConfig {
+            offset_slot: new_off,
+            progress_slot: destroyed_slot,
+            armed_slot: new_arm,
+            ..valid_old
+        };
+        assert!(store.set_pull_config(id, &mut engine, Some(bad_swap)).is_err());
+        // Neither old nor new slots were mutated on failed swap!
+        assert_eq!(*engine.get_slot(old_off).unwrap(), active_val);
+        assert_eq!(*engine.get_slot(new_off).unwrap(), 9.0);
+
+        // 3. Valid hot-swap resets OLD output slots to 0.0 and zeroes NEW slots.
+        let valid_new = PullOverscrollConfig {
+            offset_slot: new_off,
+            progress_slot: new_prog,
+            armed_slot: new_arm,
+            ..valid_old
+        };
+        store
+            .set_pull_config(id, &mut engine, Some(valid_new))
+            .unwrap();
+        assert_eq!(*engine.get_slot(old_off).unwrap(), 0.0);
+        assert_eq!(*engine.get_slot(old_prog).unwrap(), 0.0);
+        assert_eq!(*engine.get_slot(old_arm).unwrap(), 0.0);
+        assert_eq!(*engine.get_slot(new_off).unwrap(), 0.0);
+        store.end_drag(id).unwrap();
+
+        // 4. Deadzone push-back keeps pull_engaged=true and reset_pull() during drag is ignored;
+        //    pulling back down to 130dp in the SAME gesture still arms and triggers!
+        store.subscribe(id, f32::INFINITY).unwrap();
+        let _ = store.drain_events();
+        store.begin_drag_with_edge(id, false).unwrap();
+        store
+            .drag_by(id, &mut engine, [0.0, -60.0], 1.0 / 60.0)
+            .unwrap();
+        let enter_ev = store.drain_events();
+        assert_eq!(enter_ev.len(), 1);
+        assert!(enter_ev[0].pull_active && enter_ev[0].pull_engaged);
+        // Push back into deadzone (dy = 6dp <= 12dp): offset=0, pull_active=false, pull_engaged=TRUE!
+        store
+            .drag_by(id, &mut engine, [0.0, 54.0], 1.0 / 60.0)
+            .unwrap();
+        assert_eq!(*engine.get_slot(new_off).unwrap(), 0.0);
+        let dz_ev = store.drain_events();
+        assert_eq!(dz_ev.len(), 1);
+        assert!(!dz_ev[0].pull_active && dz_ev[0].pull_engaged);
+        // Stale reset_pull during active drag must NOT kill candidate.
+        store.reset_pull(id, &mut engine).unwrap();
+        // Pull back down to dy = 136dp in SAME gesture -> arms and triggers on release!
+        store
+            .drag_by(id, &mut engine, [0.0, -130.0], 1.0 / 60.0)
+            .unwrap();
+        assert_eq!(*engine.get_slot(new_arm).unwrap(), 1.0);
+        store.end_drag(id).unwrap();
+        let rel = store.drain_events();
+        assert!(rel.iter().any(|e| e.pull_triggered));
+        store.reset_pull(id, &mut engine).unwrap();
+
+        // 5. System cancel preserves visual pull offset for smooth retract instead of snapping to 0.
+        store.begin_drag_with_edge(id, false).unwrap();
+        store
+            .drag_by(id, &mut engine, [0.0, -140.0], 1.0 / 60.0)
+            .unwrap();
+        let pulled_off = *engine.get_slot(new_off).unwrap();
+        let _ = store.drain_events();
+        store.cancel(id, &mut engine).unwrap();
+        let cancel_ev = store.drain_events();
+        assert_eq!(cancel_ev.len(), 1);
+        assert!(!cancel_ev[0].pull_active && !cancel_ev[0].pull_engaged && !cancel_ev[0].pull_triggered);
+        assert!((*engine.get_slot(new_off).unwrap() - pulled_off).abs() < 1e-4);
+        store.reset_pull(id, &mut engine).unwrap();
+        assert_eq!(*engine.get_slot(new_off).unwrap(), 0.0);
+
+        // 6. Infinity threshold emits ZERO intermediate events across 60-frame inertia fling!
+        let _ = store.drain_events();
+        store.begin_drag_with_edge(id, true).unwrap();
+        for _ in 0..4 {
+            store
+                .drag_by(id, &mut engine, [0.0, 40.0], 1.0 / 60.0)
+                .unwrap();
+        }
+        store.end_drag(id).unwrap();
+        assert!(store.drain_events().is_empty());
+        let mut mid_events = 0usize;
+        let mut settled_events = 0usize;
+        for _ in 0..180 {
+            let active = store.step_all(&mut engine, 1.0 / 60.0).unwrap();
+            let evs = store.drain_events();
+            if active {
+                mid_events += evs.len();
+            } else {
+                settled_events += evs.len();
+                break;
+            }
+        }
+        assert_eq!(mid_events, 0, "Infinity threshold must emit 0 fling callbacks");
+        assert_eq!(settled_events, 1, "Fling settle must emit final settled event");
+
+        // 7. RemainingX ramp tracks right-edge distance automatically (0 when short or at right end).
+        let rem_slot = engine.create_slot(0.0f32);
+        let rem_bid = store
+            .bind_scroll_ramp(
+                id,
+                &mut engine,
+                rem_slot,
+                ScrollDerivedSource::RemainingX,
+                0.0,
+                1.0,
+                0.0,
+                16.0,
+            )
+            .unwrap();
+        // maxX = 600, offsetX = 0 -> remaining = 600 >= 16 -> 1.0
+        assert!((*engine.get_slot(rem_slot).unwrap() - 1.0).abs() < 1e-4);
+        store.scroll_to(id, &mut engine, [592.0, 0.0]).unwrap();
+        assert!((*engine.get_slot(rem_slot).unwrap() - 0.5).abs() < 1e-4);
+        store.scroll_to(id, &mut engine, [600.0, 0.0]).unwrap();
+        assert!((*engine.get_slot(rem_slot).unwrap() - 0.0).abs() < 1e-4);
+
+        // 8. Atomic derived update failure preserves prior internal binding state.
+        engine.destroy_slot(rem_slot).unwrap();
+        assert!(
+            store
+                .update_scroll_ramp(id, rem_bid, &mut engine, 0.0, 2.0, 0.0, 32.0)
+                .is_err()
+        );
+        // Removing pull config resets new_off/new_prog/new_arm back to 0 cleanly even if an
+        // unrelated derived slot was destroyed prior to unbind.
+        store.set_pull_config(id, &mut engine, None).unwrap();
+        assert_eq!(*engine.get_slot(new_off).unwrap(), 0.0);
+        store.unbind_derived(id, rem_bid).unwrap();
     }
 }

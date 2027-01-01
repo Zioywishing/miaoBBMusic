@@ -107,6 +107,23 @@ export function isDiscussionClosed(data: DiscussionProjection | null): boolean {
 }
 
 /**
+ * Comment list row height estimate (`CommentListPanel`).
+ * Omits the phantom 1-line text height (22dp / 30dp) for pure-image comments whose
+ * trimmed message body is empty (`message.trim().length === 0`).
+ */
+export function estimateCommentListItemHeight(item: CommentItemProjection, width: number): number {
+  if (item.message.trim().length === 0) {
+    const lineH = item.emotes.some((e) => e.size > 1 && !e.isText) ? 30 : 22;
+    const base =
+      item.message.length === 0
+        ? estimateCommentRowHeight(item, width)
+        : estimateCommentRowHeight({ ...item, message: '' }, width);
+    return Math.max(0, base - lineH);
+  }
+  return estimateCommentRowHeight(item, width);
+}
+
+/**
  * Reusable bottom comment composer trigger bar (`CommentComposerTriggerBar`).
  * Mounted outside `ScrollView` as a dedicated Flex sibling (`flexShrink: 0`) in single-scroll pages
  * such as `VideoDetail` so it stays anchored to the bottom edge without floating or clipping.
@@ -949,7 +966,7 @@ export function CommentListPanel(scope: Scope, props: CommentListPanelProps): Li
         : { primary: props.primary ?? true }),
       items: virtualItems,
       keyOf: (item) => item.rpid,
-      itemHeightOf: (item) => estimateCommentRowHeight(item, untrack(innerWidth)),
+      itemHeightOf: (item) => estimateCommentListItemHeight(item, innerWidth()),
       viewportHeight: props.externalScroll?.viewportHeight ?? standaloneHeight,
       overscan: 5,
       ...(savedScrollY > 0 ? { initialOffset: savedScrollY } : {}),

@@ -51,6 +51,60 @@ describe('ElevationShadow', () => {
 
     expect(ELEVATION_SHADOW_SKSL).toContain('outside_mask');
     expect(ELEVATION_SHADOW_SKSL).toContain('smoothstep(-0.5, 0.5, d_here)');
+    expect(ELEVATION_SHADOW_SKSL).toContain('u_meta.yzw * alpha');
+  });
+
+  test('uses #0f172a shadow RGB in light theme and #000000 in dark theme', () => {
+    const { harness, root } = installMockCore();
+    const origCreateSlot = harness.core.engine.createSlot.bind(harness.core.engine);
+    const createdSlots: Array<{ kind: unknown; handle: unknown }> = [];
+    harness.core.engine.createSlot = ((kind: unknown, init: unknown) => {
+      const h = origCreateSlot(kind as never, init as never);
+      createdSlots.push({ kind, handle: h });
+      return h;
+    }) as typeof harness.core.engine.createSlot;
+
+    const dark = signal(false);
+    const app = mountLimApp(
+      (scope: Scope) =>
+        ElevationShadow(scope, {
+          level: fixed('small'),
+          dark,
+          width: fixed(120),
+          height: fixed(48),
+          radius: fixed(24),
+        }),
+      { viewport: 0, root },
+    );
+    flushAll();
+
+    let metaHandle: unknown;
+    for (const entry of createdSlots) {
+      if (entry.kind !== SlotKind.Vec4) continue;
+      const v = harness.core.engine.getSlot(entry.handle as never) as unknown;
+      if (
+        Array.isArray(v) &&
+        v.length === 4 &&
+        v[0] === 1 &&
+        Math.abs((v[1] as number) - 15 / 255) < 1e-4
+      ) {
+        metaHandle = entry.handle;
+        break;
+      }
+    }
+    expect(metaHandle).toBeDefined();
+    const lightMeta = harness.core.engine.getSlot(metaHandle as never) as readonly number[];
+    expect(lightMeta[1]).toBeCloseTo(15 / 255, 5);
+    expect(lightMeta[2]).toBeCloseTo(23 / 255, 5);
+    expect(lightMeta[3]).toBeCloseTo(42 / 255, 5);
+
+    dark(true);
+    flushAll();
+    expect(harness.core.engine.getSlot(metaHandle as never)).toEqual([1, 0, 0, 0]);
+
+    app.unmount();
+    flushAll();
+    expect(harness.core.engine.slotCount()).toBe(0);
   });
 
   test('mounts static/reactive mode, updates uniforms on theme change, and disposes with zero leaks', () => {

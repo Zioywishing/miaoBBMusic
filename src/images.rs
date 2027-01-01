@@ -1036,6 +1036,38 @@ impl Images {
         self.retry_failed();
     }
 
+    #[cfg(test)]
+    pub(crate) fn clear_fixture_covers_for_test(&mut self) {
+        self.fixture_covers.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_cached_for_test(&mut self, url: &str, tier: ImageTier, image: sk::Image) {
+        if let Some(source) = Source::parse(url.trim(), false) {
+            let (asset, _) = self.resolve_asset(url.trim(), source);
+            let _ = self.insert(VariantKey { asset, tier }, image);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn evict_url_for_test(&mut self, url: &str) {
+        if let Some(source) = Source::parse(url.trim(), false) {
+            let (asset, _) = self.resolve_asset(url.trim(), source);
+            self.remount.remove(&asset);
+            let keys_to_drop: Vec<VariantKey> = self
+                .keys
+                .keys()
+                .filter(|k| k.asset == asset)
+                .cloned()
+                .collect();
+            for vk in keys_to_drop {
+                if let Some(ck) = self.keys.remove(&vk) {
+                    self.cache.remove(&ck);
+                }
+            }
+        }
+    }
+
     fn insert(&mut self, variant: VariantKey, image: sk::Image) -> Result<()> {
         // The plugin evicts by bytes. Bound the URL index and tiny rasters too.
         let key = if let Some(key) = self.keys.get(&variant) {

@@ -1,10 +1,15 @@
 import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
 import {
+  GLASS_FALLBACK_AUTO_DISMISS_MS,
+  consumeGlassFallbackNotice,
   dismissGlassFallbackNotice,
   getGlassFallbackNotice,
+  registerGlassFallbackNoticeListener,
   reportGlassFallback,
+  type GlassFallbackNoticeListener,
   type GlassSurfaceMode,
 } from '../../components/GlassSurface';
+export { GLASS_FALLBACK_AUTO_DISMISS_MS };
 import {
   GLASS_BLUR_SOFTWARE_AREA_MAX_PX,
   computeGlassAreaPx,
@@ -177,6 +182,8 @@ export interface ChromeStore {
   resolveGlassModeForArea(width: number, height: number): GlassSurfaceMode;
   reportGlassFallback(requested: GlassSurfaceMode, effective: GlassSurfaceMode): string | null;
   dismissGlassFallbackNotice(): void;
+  consumeGlassFallbackNotice(): string | null;
+  onGlassFallbackNotice(listener: GlassFallbackNoticeListener): () => void;
   setPageScrollable(scrollable: boolean): void;
   cancelAllGestures(): void;
   beginNavDrag(
@@ -479,7 +486,20 @@ function primaryTabIndex(route: string): number {
   return -1;
 }
 
-export function createChromeStore(initial?: ChromeSyncInput): ChromeStore {
+export interface ChromeStoreOptions {
+  readonly glassFallbackAutoDismissMs?: number | undefined;
+}
+
+export function createChromeStore(
+  initial?: ChromeSyncInput,
+  options?: ChromeStoreOptions,
+): ChromeStore {
+  const autoDismissMs = Math.max(
+    0,
+    options?.glassFallbackAutoDismissMs ?? GLASS_FALLBACK_AUTO_DISMISS_MS,
+  );
+  let fallbackShownAtMs: number | null = null;
+  let fallbackShownNotice: string | null = null;
   const widthSig = signal(390);
   const heightSig = signal(844);
   const dprSig = signal(1);
@@ -580,7 +600,26 @@ export function createChromeStore(initial?: ChromeSyncInput): ChromeStore {
     return resolveGlassModeForArea(d.track.width, d.track.height);
   });
 
-  const glassFallbackNotice: Accessor<string | null> = getGlassFallbackNotice;
+  const glassFallbackNotice = computed<string | null>(() => {
+    const raw = getGlassFallbackNotice();
+    if (raw === null) {
+      fallbackShownAtMs = null;
+      fallbackShownNotice = null;
+      return null;
+    }
+    const now = nowMsSig();
+    if (untrack(syncedSig)) {
+      if (fallbackShownNotice !== raw || fallbackShownAtMs === null) {
+        fallbackShownNotice = raw;
+        fallbackShownAtMs = now;
+      } else if (now < fallbackShownAtMs) {
+        fallbackShownAtMs = now;
+      } else if (now - fallbackShownAtMs >= autoDismissMs) {
+        return null;
+      }
+    }
+    return raw;
+  });
 
   const navLight = computed<boolean>(() => {
     if (darkSig()) return false;
@@ -780,6 +819,24 @@ export function createChromeStore(initial?: ChromeSyncInput): ChromeStore {
       ) {
         returningSearchSig(nextReturningSearch);
       }
+      const rawFallback = untrack(getGlassFallbackNotice);
+      if (rawFallback === null) {
+        fallbackShownAtMs = null;
+        fallbackShownNotice = null;
+      } else {
+        const wasSynced = untrack(syncedSig);
+        if (fallbackShownNotice !== rawFallback || fallbackShownAtMs === null) {
+          fallbackShownNotice = rawFallback;
+          fallbackShownAtMs = wasSynced ? untrack(nowMsSig) : nextNowMs;
+        } else if (nextNowMs < fallbackShownAtMs) {
+          fallbackShownAtMs = nextNowMs;
+        }
+        if (nextNowMs - fallbackShownAtMs >= autoDismissMs) {
+          dismissGlassFallbackNotice();
+          fallbackShownAtMs = null;
+          fallbackShownNotice = null;
+        }
+      }
       if (untrack(nowMsSig) !== nextNowMs) nowMsSig(nextNowMs);
 
       if (!nextEnabled) {
@@ -872,9 +929,26 @@ export function createChromeStore(initial?: ChromeSyncInput): ChromeStore {
     sync,
     resolveGlassModeForArea,
     reportGlassFallback(requested, effective) {
-      return reportGlassFallback(requested, effective);
+      const notice = reportGlassFallback(requested, effective);
+      if (notice !== null) {
+        fallbackShownNotice = notice;
+        fallbackShownAtMs = untrack(syncedSig) ? untrack(nowMsSig) : null;
+      }
+      return notice;
     },
-    dismissGlassFallbackNotice,
+    dismissGlassFallbackNotice() {
+      fallbackShownAtMs = null;
+      fallbackShownNotice = null;
+      dismissGlassFallbackNotice();
+    },
+    consumeGlassFallbackNotice() {
+      fallbackShownAtMs = null;
+      fallbackShownNotice = null;
+      return consumeGlassFallbackNotice();
+    },
+    onGlassFallbackNotice(listener) {
+      return registerGlassFallbackNoticeListener(listener);
+    },
     setPageScrollable,
     cancelAllGestures,
     beginNavDrag,

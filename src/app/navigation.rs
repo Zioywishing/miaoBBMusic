@@ -924,9 +924,17 @@ impl App {
             .as_ref()
             .filter(|f| !f.finished() && f.current.width() > 0.5 && f.current.height() > 0.5)
             .map(|f| f.current);
-        let reversing_search = self.screen.route.name == "search"
-            && (next.name == "search" || chrome::primary(next))
+        let reversing_search = ((self.screen.route.name == "search"
+            && (next.name == "search" || chrome::primary(next)))
+            || (chrome::primary(&self.screen.route) && next.name == "search"))
             && active_search_rect.is_some();
+        self.interrupted_search_rect = if chrome::primary(&self.screen.route)
+            && next.name == "search"
+        {
+            active_search_rect
+        } else {
+            None
+        };
         self.tile_menu_facts = None;
         let search_flight_already_finished = prev_search_flight
             .as_ref()
@@ -962,102 +970,27 @@ impl App {
                 let draft = self
                     .active_input_text()
                     .filter(|t| !t.is_empty())
+                    .or_else(|| {
+                        self.ts_input_text_cache
+                            .as_deref()
+                            .filter(|t| !t.is_empty())
+                            .map(str::to_owned)
+                    })
                     .unwrap_or_else(|| query.clone());
-                let leaving_discovery = if idle && self.settings["showSearchDiscovery"] == true {
-                    let history: Vec<String> = self.screen.page.extra["history"]
-                        .as_array()
-                        .map(|arr| {
-                            arr.iter()
-                                .map(s)
-                                .filter(|v| !v.is_empty())
-                                .map(str::to_owned)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let hot: Vec<Value> = self.screen.page.extra["hot"]
-                        .as_array()
-                        .map(|arr| {
-                            arr.iter()
-                                .enumerate()
-                                .map(|(index, item)| {
-                                    let pos = num(&item["position"]);
-                                    let rank = if pos == 0 { index + 1 } else { pos as usize };
-                                    let kw = s(&item["keyword"]);
-                                    let show_name = s(&item["showName"]);
-                                    json!({
-                                        "rank": rank,
-                                        "keyword": kw,
-                                        "showName": if show_name.is_empty() { kw } else { show_name },
-                                    })
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let suggestions: Vec<String> = self.suggestions["items"]
-                        .as_array()
-                        .or_else(|| self.suggestions.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .map(|v| {
-                                    let term = s(&v["term"]);
-                                    if !term.is_empty() {
-                                        term
-                                    } else {
-                                        s(v)
-                                    }
-                                })
-                                .filter(|v| !v.is_empty())
-                                .map(str::to_owned)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    (!history.is_empty() || !hot.is_empty() || !suggestions.is_empty()).then(|| {
-                        json!({
-                            "history": history,
-                            "hot": hot,
-                            "suggestions": suggestions,
-                        })
-                    })
-                } else {
-                    None
-                };
-                let leaving_results_summary = (!idle).then(|| {
-                    let active_tab = s(&self.screen.route.params["tab"]);
-                    let active_tab = if active_tab.is_empty() {
-                        "video"
+                let [bg_alpha_start, body_alpha_start, chrome_alpha_start] =
+                    if active_search_rect.is_some() {
+                        self.last_search_alphas
                     } else {
-                        active_tab
+                        [1.0, 1.0, 1.0]
                     };
-                    let tab_defs = [
-                        ("video", "视频"),
-                        ("bangumi", "番剧"),
-                        ("ft", "影视"),
-                        ("live", "直播"),
-                        ("user", "用户"),
-                    ];
-                    let tabs: Vec<Value> = tab_defs
-                        .into_iter()
-                        .map(|(id, label)| {
-                            json!({
-                                "id": id,
-                                "label": label,
-                                "active": id == active_tab,
-                            })
-                        })
-                        .collect();
-                    json!({
-                        "activeTab": active_tab,
-                        "tabs": tabs,
-                        "total": num(&self.screen.page.extra["total"]),
-                    })
-                });
                 render::LeavingSearchOverlay {
                     rect,
                     mode,
                     draft,
-                    placeholder: None,
-                    leaving_discovery,
-                    leaving_results_summary,
+                    snapshot: None,
+                    bg_alpha_start,
+                    body_alpha_start,
+                    chrome_alpha_start,
                 }
             })
         } else {
@@ -1075,6 +1008,32 @@ impl App {
             self.search_flight = start_search_rect.map(render::SearchFlight::new);
         }
         animate
+    }
+
+    fn capture_leaving_search_snapshot(&mut self, engine: &mut UiEngine) {
+        let Some(idle) = self
+            .leaving_search_overlay
+            .as_ref()
+            .map(|leaving| leaving.mode == "idle")
+        else {
+            return;
+        };
+        if self.scene.layers.is_empty() || self.w <= 1. || self.fullscreen() || self.pip {
+            return;
+        }
+        let bg = if idle {
+            sk::Color::TRANSPARENT
+        } else {
+            self.retained
+                .map_or_else(|| canvas_bg(self.system_dark), |(bg, _, _)| bg)
+        };
+        if let Ok(Some(img)) = self
+            .scene
+            .capture_page_image_offscreen(engine, self.w, self.h, self.dpr, bg, idle)
+            && let Some(leaving) = self.leaving_search_overlay.as_mut()
+        {
+            leaving.snapshot = Some(img);
+        }
     }
     pub(crate) fn navigate(&mut self, engine: &mut UiEngine, mut route: Route, replace: bool) {
         // Recognize a Home tab re-tap even during loading or after a refresh
@@ -1269,6 +1228,7 @@ impl App {
             && s(&new.route.params["query"]).is_empty()
             && chrome::primary(&self.screen.route);
         if (changes_view || opening_search) && !router::is_drawer(&new.route) {
+            self.capture_leaving_search_snapshot(engine);
             let ready = self.prepared_page.as_mut().and_then(|(_, pic)| pic.take());
             self.freeze_page(engine);
             if opening_search {
@@ -1277,8 +1237,10 @@ impl App {
                     .or_else(|| self.outgoing.clone().map(|pic| (pic, false)));
                 if changes_view {
                     let button = chrome::Dock::at(self.w, self.h, self.safe, true).search;
-                    self.search_flight = Some(render::SearchFlight::new(button));
+                    let start_rect = self.interrupted_search_rect.take().unwrap_or(button);
+                    self.search_flight = Some(render::SearchFlight::new(start_rect));
                 } else {
+                    self.interrupted_search_rect = None;
                     self.outgoing = None;
                 }
             }
@@ -1402,8 +1364,11 @@ impl App {
             && matches!(&self.media.transition,
                 Some(media::Transition::Cover { key, source: media::CoverSource::Card { .. }, .. })
                     if key == &id);
+        let resume_live = (self.player.status.video_ready && !self.player.status.audio_only)
+            .then_some(self.media.frame.as_ref())
+            .flatten();
         let resume = if reversing && let Some(animation) = self.animation.as_mut() {
-            animation.interrupt_cover(engine, &mut self.scene)
+            animation.interrupt_cover(engine, &mut self.scene, resume_live)
         } else {
             None
         };
@@ -1476,6 +1441,7 @@ impl App {
         let closing_dialog = changes_view && router::is_drawer(&self.screen.route);
         if changes_view {
             if !closing_dialog {
+                self.capture_leaving_search_snapshot(engine);
                 self.freeze_page(engine);
             }
             self.previous = Some((self.screen.route.clone(), crate::motion::now()));

@@ -7,9 +7,14 @@ import {
   type MountedLimApp,
 } from '@lim/signals-runtime';
 import {
+  ClipScope,
+  DrawOpKind,
   FilterNodeKind,
+  NodeShapeKind,
+  SlotKind,
   TileMode,
   type Dim,
+  type ImageHandle,
   type LimCoreGlobal,
   type Matrix3,
   type NativePictureCmd,
@@ -3669,6 +3674,378 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     expect(
       resultsNodes.some((n) => lpLength(h.mock.getNodeStyle(n)?.inset?.left) === 60 + 314 + 12),
     ).toBe(false);
+
+    activeApp.unmount();
+    activeApp = null;
+    h.assertZeroLeaks();
+  });
+
+  test('C1-1 / C2-11: SearchTransitionOverlay renders pure-TS frozen leavingSnapshotSlot DrawOp::Image for Idle (+16dp clipped below bar) & Results (0..splitY bg mask + splitY..h snapshot under searchBgAlpha) with live searchStore draft and zero leaks', () => {
+    const h = setupHarness(390, 844);
+    activeHarness = h;
+
+    const boundFlights = new Map<
+      number,
+      { slots: SearchGlassFlightSlots; spec: SearchGlassFlightSpec }
+    >();
+    let nextId = 1;
+    g.__lim_glass_motion = {
+      bindLens: () => ({ id: 999 }),
+      updateLens: () => true,
+      unbindLens: () => true,
+      bindSearchFlight(slots, spec) {
+        const id = nextId++;
+        boundFlights.set(id, { slots, spec });
+        return { id };
+      },
+      updateSearchFlight(id, spec) {
+        const rec = boundFlights.get(id);
+        if (!rec) return false;
+        rec.spec = spec;
+        return true;
+      },
+      unbindSearchFlight(id) {
+        return boundFlights.delete(id);
+      },
+    };
+
+    const searchStore = createSearchStore(
+      makeProjection({ query: '', draft: '实时草稿关键词', editing: true }),
+      (intent) => h.intents.push(intent),
+    );
+    const chromeStore = createChromeStore({
+      width: 390,
+      height: 844,
+      dpr: 2,
+      safeTop: 44,
+      safeRight: 0,
+      safeBottom: 16,
+      safeLeft: 0,
+      dark: false,
+      reduced: false,
+      gpu: true,
+      glassMode: 'liquid',
+      route: 'home',
+      fromRoute: null,
+      fullscreen: false,
+      unread: 0,
+      pageScrollable: true,
+      mini: null,
+      returningSearch: {
+        active: false,
+        rect: [314, 748, 60, 60],
+        leavingRect: null,
+        light: false,
+        query: '',
+      },
+      nowMs: 0,
+    });
+
+    let navHandle!: ReturnType<typeof NavigationBar>;
+    let overlayHandle!: ReturnType<typeof SearchTransitionOverlay>;
+    activeApp = mountLimApp(
+      (scope) => {
+        navHandle = NavigationBar(scope, {
+          store: chromeStore,
+          interactions: h.interactions,
+        });
+        overlayHandle = SearchTransitionOverlay(scope, {
+          store: chromeStore,
+          navSearchHideSlot: navHandle.searchShiftSlot,
+          interactions: h.interactions,
+          searchStore,
+        });
+        return [navHandle.node, overlayHandle.node];
+      },
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    // 1. leavingSnapshotSlot MUST be allocated in outer scope immediately on mount (even while inactive!).
+    expect(overlayHandle.leavingSnapshotSlot).toBeDefined();
+    expect(overlayHandle.leavingSnapshotSlot.kind).toBe(SlotKind.Image);
+    expect(h.mock.core.engine.getSlot(overlayHandle.leavingSnapshotSlot)).toBeNull();
+
+    // Populate a frozen snapshot image handle before activating Idle returning flight.
+    const fakeSnapshot = Object.freeze({ __limBrand: 'ImageHandle' as const }) as ImageHandle;
+    h.mock.core.engine.setSlot(overlayHandle.leavingSnapshotSlot, fakeSnapshot);
+
+    chromeStore.sync({
+      width: 390,
+      height: 844,
+      dpr: 2,
+      safeTop: 44,
+      safeRight: 0,
+      safeBottom: 16,
+      safeLeft: 0,
+      dark: false,
+      reduced: false,
+      gpu: true,
+      glassMode: 'liquid',
+      route: 'home',
+      fromRoute: 'search',
+      fullscreen: false,
+      unread: 0,
+      pageScrollable: true,
+      mini: null,
+      returningSearch: {
+        active: true,
+        mode: 'idle',
+        rect: [314, 748, 60, 60],
+        leavingRect: [16, 200, 294, 52],
+        light: false,
+        query: '',
+        draft: '',
+        // Even if legacy leavingDiscovery is supplied, frozen snapshot MUST take precedence (no double draw).
+        leavingDiscovery: { history: ['不应双画的旧快照'] },
+      },
+      nowMs: 16,
+    });
+    flushAll();
+
+    const retFlight = boundFlights.get(1)!;
+    expect(retFlight.slots.searchBgAlpha).toBeDefined();
+    expect(retFlight.slots.searchBgAlpha?.kind).toBe(SlotKind.Scalar);
+
+    // Idle pill reads live draft from searchStore when current().draft is empty, and avoids legacy double-draw.
+    const idleTexts = h.collectTexts();
+    expect(idleTexts).toContain('实时草稿关键词');
+    expect(idleTexts).not.toContain('不应双画的旧快照');
+    expect(h.findDrawTextFontSize('实时草稿关键词')).toBe(16);
+
+    // Idle frozen snapshot node clips below leavingRect bottom (200 + 52 = 252) with searchBodyShift + searchBodyAlpha.
+    const overlayRoot = h.mock.core.engine.children(h.root)[1]!;
+    const idleNodes = h.walkSubtree(overlayRoot);
+    const idleFrozenNode = idleNodes.find((n) => {
+      const vis = h.mock.getNodeVisual(n);
+      const op = vis?.content?.[0];
+      return op?.op === DrawOpKind.Image && op.source === overlayHandle.leavingSnapshotSlot;
+    });
+    expect(idleFrozenNode).toBeDefined();
+    const idleFrozenVis = h.mock.getNodeVisual(idleFrozenNode!)!;
+    expect(idleFrozenVis.clip).toBe(ClipScope.Content);
+    expect(idleFrozenVis.transform).toBe(retFlight.slots.searchBodyShift);
+    expect(idleFrozenVis.layer?.opacity).toBe(retFlight.slots.searchBodyAlpha);
+    expect(idleFrozenVis.shape).toEqual({
+      kind: NodeShapeKind.Rect,
+      rect: { x: 0, y: 252, width: 390, height: 844 - 252 },
+    });
+
+    // 2. Switch to Results close: pure-TS 0..splitY palette().bg mask + splitY..h DrawOp::Image under searchBgAlpha.
+    chromeStore.sync({
+      width: 390,
+      height: 844,
+      dpr: 2,
+      safeTop: 44,
+      safeRight: 0,
+      safeBottom: 16,
+      safeLeft: 0,
+      dark: false,
+      reduced: false,
+      gpu: true,
+      glassMode: 'liquid',
+      route: 'home',
+      fromRoute: 'search',
+      fullscreen: false,
+      unread: 0,
+      pageScrollable: true,
+      mini: null,
+      returningSearch: {
+        active: true,
+        mode: 'results',
+        rect: [314, 748, 60, 60],
+        leavingRect: [60, 60, 314, 48],
+        light: false,
+        query: '冻结结果查询',
+      },
+      nowMs: 32,
+    });
+    flushAll();
+
+    const expectedSplitY = 60 + 48 + 6; // 114
+    const resultsNodes = h.walkSubtree(overlayRoot);
+    const resultsBgWrap = resultsNodes.find(
+      (n) => h.mock.getNodeVisual(n)?.layer?.opacity === retFlight.slots.searchBgAlpha,
+    );
+    expect(resultsBgWrap).toBeDefined();
+    const bgWrapChildren = h.mock.core.engine.children(resultsBgWrap!);
+    expect(bgWrapChildren).toHaveLength(2);
+    const [topMaskNode, frozenResultsNode] = bgWrapChildren;
+    expect(dimLength(h.mock.getNodeStyle(topMaskNode!)?.size?.height)).toBe(expectedSplitY);
+    expect(h.mock.getNodeVisual(topMaskNode!)?.content?.[0]).toMatchObject({
+      op: DrawOpKind.Shape,
+      paint: { color: color4f(LIGHT_PALETTE.bg) },
+    });
+    const frozenResultsVis = h.mock.getNodeVisual(frozenResultsNode!)!;
+    expect(frozenResultsVis.clip).toBe(ClipScope.Content);
+    expect(frozenResultsVis.shape).toEqual({
+      kind: NodeShapeKind.Rect,
+      rect: { x: 0, y: expectedSplitY, width: 390, height: 844 - expectedSplitY },
+    });
+    expect(frozenResultsVis.content?.[0]).toMatchObject({
+      op: DrawOpKind.Image,
+      source: overlayHandle.leavingSnapshotSlot,
+    });
+    // Results exit keeps left ← back button at 10dp and NEVER renders right × button at 386dp.
+    expect(resultsNodes.some((n) => lpLength(h.mock.getNodeStyle(n)?.inset?.left) === 10)).toBe(
+      true,
+    );
+    expect(
+      resultsNodes.some((n) => lpLength(h.mock.getNodeStyle(n)?.inset?.left) === 60 + 314 + 12),
+    ).toBe(false);
+
+    // 3. Deactivate returningSearch -> inner Show unmounts with zero SlotInUse while outer leavingSnapshotSlot stays valid!
+    chromeStore.sync({
+      width: 390,
+      height: 844,
+      dpr: 2,
+      safeTop: 44,
+      safeRight: 0,
+      safeBottom: 16,
+      safeLeft: 0,
+      dark: false,
+      reduced: false,
+      gpu: true,
+      glassMode: 'liquid',
+      route: 'home',
+      fromRoute: null,
+      fullscreen: false,
+      unread: 0,
+      pageScrollable: true,
+      mini: null,
+      returningSearch: {
+        active: false,
+        rect: [314, 748, 60, 60],
+        leavingRect: null,
+        light: false,
+        query: '',
+      },
+      nowMs: 320,
+    });
+    flushAll();
+    expect(overlayHandle.active()).toBe(false);
+    expect(h.mock.core.engine.getSlot(overlayHandle.leavingSnapshotSlot)).toBe(fakeSnapshot);
+
+    activeApp.unmount();
+    activeApp = null;
+    h.assertZeroLeaks();
+  });
+
+  test('C2-13: SearchTransitionOverlay resolves dynamic pill glass mode from max(destAreaPx, leavingAreaPx) envelope to prevent DPR=3 software tint->blur jump', () => {
+    const h = setupHarness(480, 844);
+    activeHarness = h;
+
+    // Software rendering at DPR=3:
+    // - destRect 60x60 => 60*60*9 = 32,400 px² (<= 180,000 => blur)
+    // - leavingRect 420x52 => 420*52*9 = 196,560 px² (> 180,000 => tint!)
+    // Pill MUST resolve 'tint' (zero DrawOp::Backdrop) so frame 0 matches SearchBarSection without tint->blur flash!
+    const chromeStore = createChromeStore({
+      width: 480,
+      height: 844,
+      dpr: 3,
+      safeTop: 44,
+      safeRight: 0,
+      safeBottom: 16,
+      safeLeft: 0,
+      dark: false,
+      reduced: false,
+      gpu: false,
+      glassMode: 'auto',
+      route: 'home',
+      fromRoute: 'search',
+      fullscreen: false,
+      unread: 0,
+      pageScrollable: true,
+      mini: null,
+      returningSearch: {
+        active: true,
+        mode: 'idle',
+        rect: [390, 748, 60, 60],
+        leavingRect: [16, 200, 420, 52],
+        light: false,
+        query: '',
+      },
+      nowMs: 16,
+    });
+
+    let navHandle!: ReturnType<typeof NavigationBar>;
+    activeApp = mountLimApp(
+      (scope) => {
+        navHandle = NavigationBar(scope, {
+          store: chromeStore,
+          interactions: h.interactions,
+        });
+        const overlay = SearchTransitionOverlay(scope, {
+          store: chromeStore,
+          navSearchHideSlot: navHandle.searchShiftSlot,
+          interactions: h.interactions,
+        });
+        return [navHandle.node, overlay.node];
+      },
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    const overlayRoot = h.mock.core.engine.children(h.root)[1]!;
+    // Find the pill GlassSurface container anchored at destRect (left = 390, top = 748)
+    const pillContainer = h
+      .walkSubtree(overlayRoot)
+      .find(
+        (n) =>
+          lpLength(h.mock.getNodeStyle(n)?.inset?.left) === 390 &&
+          lpLength(h.mock.getNodeStyle(n)?.inset?.top) === 748 &&
+          h.mock.core.engine.children(n).length >= 2,
+      );
+    expect(pillContainer).toBeDefined();
+    const pillHasBackdrop = h
+      .walkSubtree(pillContainer!)
+      .some((n) => h.mock.getNodeVisual(n)?.underlay?.some((op) => op.op === DrawOpKind.Backdrop));
+    expect(pillHasBackdrop).toBe(false);
+
+    // When leavingRect area at DPR=2 is small (294*52*4 = 61,152 <= 180,000), software auto cleanly uses blur!
+    chromeStore.sync({
+      width: 390,
+      height: 844,
+      dpr: 2,
+      safeTop: 44,
+      safeRight: 0,
+      safeBottom: 16,
+      safeLeft: 0,
+      dark: false,
+      reduced: false,
+      gpu: false,
+      glassMode: 'auto',
+      route: 'home',
+      fromRoute: 'search',
+      fullscreen: false,
+      unread: 0,
+      pageScrollable: true,
+      mini: null,
+      returningSearch: {
+        active: true,
+        mode: 'idle',
+        rect: [314, 748, 60, 60],
+        leavingRect: [16, 200, 294, 52],
+        light: false,
+        query: '',
+      },
+      nowMs: 32,
+    });
+    flushAll();
+
+    const smallPillContainer = h
+      .walkSubtree(overlayRoot)
+      .find(
+        (n) =>
+          lpLength(h.mock.getNodeStyle(n)?.inset?.left) === 314 &&
+          lpLength(h.mock.getNodeStyle(n)?.inset?.top) === 748 &&
+          h.mock.core.engine.children(n).length >= 2,
+      );
+    expect(smallPillContainer).toBeDefined();
+    const smallPillHasBackdrop = h
+      .walkSubtree(smallPillContainer!)
+      .some((n) => h.mock.getNodeVisual(n)?.underlay?.some((op) => op.op === DrawOpKind.Backdrop));
+    expect(smallPillHasBackdrop).toBe(true);
 
     activeApp.unmount();
     activeApp = null;

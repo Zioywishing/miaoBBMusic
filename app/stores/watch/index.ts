@@ -67,6 +67,7 @@ export interface WatchStore {
   readonly episodeFilterQuery: Accessor<string>;
   readonly queueReordering: Accessor<boolean>;
   readonly resumeDismissedLocal: Accessor<boolean>;
+  readonly initialScrollSeq: Accessor<number>;
 
   sync(next: WatchProjection | null | undefined, externalFailure?: LoadFailure | null): void;
   reset(): void;
@@ -75,6 +76,8 @@ export interface WatchStore {
   getFoldState(): WatchFoldState;
   recordReadingScroll(tabKey: string, scrollY: number, headerHeight: number): WatchFoldState;
   computeRestoreScrollY(tabKey: string, headerHeight: number): number;
+  peekInitialScrollY(): number | null;
+  consumeInitialScrollY(tabKey: string, headerHeight: number): number | null;
   resetFoldState(): void;
   toggleInfoExpanded(): void;
   toggleDescriptionExpanded(): void;
@@ -364,10 +367,13 @@ export function createWatchStore(deps: WatchStoreDeps = {}): WatchStore {
   const episodeFilterQuerySig = signal('');
   const queueReorderingSig = signal(false);
   const resumeDismissedLocalSig = signal(false);
+  const initialScrollSeqSig = signal(0);
   let folded = false;
   let foldY = 0;
   const bodyOffsetByTab = new Map<string, number>();
   let lastVideoKey = '';
+  let pendingInitialScrollY: number | null = null;
+  let lastScrollResetToken: number | null = null;
 
   const errorState = computed<WatchErrorState | null>(() => {
     const proj = projectionSig();
@@ -465,9 +471,22 @@ export function createWatchStore(deps: WatchStoreDeps = {}): WatchStore {
   };
 
   const computeRestoreScrollY = (tabKey: string, rawHeaderHeight: number): number => {
+    if (pendingInitialScrollY !== null && pendingInitialScrollY > 0) {
+      return pendingInitialScrollY;
+    }
     const headerH = Number.isFinite(rawHeaderHeight) ? Math.max(0, rawHeaderHeight) : 0;
     const savedBodyY = tabKey.length > 0 ? (bodyOffsetByTab.get(tabKey) ?? 0) : 0;
     return folded ? headerH + savedBodyY : Math.min(foldY, headerH);
+  };
+
+  const peekInitialScrollY = (): number | null => pendingInitialScrollY;
+
+  const consumeInitialScrollY = (tabKey: string, rawHeaderHeight: number): number | null => {
+    if (pendingInitialScrollY === null) return null;
+    const targetY = pendingInitialScrollY;
+    pendingInitialScrollY = null;
+    recordReadingScroll(tabKey, targetY, rawHeaderHeight);
+    return targetY;
   };
 
   const resetFoldState = (): void => {
@@ -514,6 +533,7 @@ export function createWatchStore(deps: WatchStoreDeps = {}): WatchStore {
     episodeFilterQuery: () => episodeFilterQuerySig(),
     queueReordering: () => queueReorderingSig(),
     resumeDismissedLocal: () => resumeDismissedLocalSig(),
+    initialScrollSeq: () => initialScrollSeqSig(),
 
     getTabScrollOffset(key: string): number {
       return bodyOffsetByTab.get(key) ?? 0;
@@ -525,6 +545,8 @@ export function createWatchStore(deps: WatchStoreDeps = {}): WatchStore {
     getFoldState,
     recordReadingScroll,
     computeRestoreScrollY,
+    peekInitialScrollY,
+    consumeInitialScrollY,
     resetFoldState,
 
     sync(next, externalFailure) {
@@ -541,13 +563,38 @@ export function createWatchStore(deps: WatchStoreDeps = {}): WatchStore {
           : rawFailure;
       const nextKey =
         resolved?.detail != null ? `${resolved.detail.videoId}:${resolved.detail.partId}` : '';
+      const rawInitY =
+        resolved !== null && Number.isFinite(resolved.initialScrollY)
+          ? Math.max(0, resolved.initialScrollY)
+          : 0;
+      const nextResetToken =
+        resolved !== null && Number.isFinite(resolved.scrollResetToken)
+          ? resolved.scrollResetToken
+          : 0;
       setFeedMenuAuthenticated(resolved?.authenticated === true);
 
       batch(() => {
         if (nextKey.length > 0 && nextKey !== lastVideoKey) {
           lastVideoKey = nextKey;
+          lastScrollResetToken = nextResetToken;
           clearPerVideoUiState();
+          if (rawInitY > 0) {
+            pendingInitialScrollY = rawInitY;
+            initialScrollSeqSig(untrack(initialScrollSeqSig) + 1);
+          } else {
+            pendingInitialScrollY = null;
+          }
         } else if (resolved !== null) {
+          if (lastScrollResetToken !== null && nextResetToken !== lastScrollResetToken) {
+            lastScrollResetToken = nextResetToken;
+            resetFoldState();
+            pendingInitialScrollY = rawInitY;
+            initialScrollSeqSig(untrack(initialScrollSeqSig) + 1);
+          } else if (nextKey.length === 0 && rawInitY > 0 && pendingInitialScrollY === null) {
+            lastScrollResetToken = nextResetToken;
+            pendingInitialScrollY = rawInitY;
+            initialScrollSeqSig(untrack(initialScrollSeqSig) + 1);
+          }
           const resolvedTab = resolved.selectedTab ?? resolved.activeTab;
           if (localWatchTabSig() === resolvedTab) localWatchTabSig(null);
           const resolvedList = resolved.episodes.requestedList ?? resolved.episodes.activeList;
@@ -563,6 +610,8 @@ export function createWatchStore(deps: WatchStoreDeps = {}): WatchStore {
 
     reset() {
       lastVideoKey = '';
+      pendingInitialScrollY = null;
+      lastScrollResetToken = null;
       resetFeedCardMenuSession();
       setFeedMenuAuthenticated(false);
       batch(() => {

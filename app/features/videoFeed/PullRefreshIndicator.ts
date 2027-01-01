@@ -53,7 +53,7 @@ const PULL_CIRCLE_INSET = (PULL_INDICATOR_CONTAINER_SIZE - PULL_CIRCLE_SIZE) * 0
 const PULL_ICON_SIZE = 18;
 const PULL_RETRACT_SHIFT_Y = -18;
 const PULL_MOTION_SECS = DURATION.micro / 1000;
-const PULL_EDGE_ONLY_THRESHOLD = 1e6;
+const PULL_EDGE_ONLY_THRESHOLD = Number.POSITIVE_INFINITY;
 
 export interface PullRefreshIndicatorProps {
   readonly controller: Accessor<ScrollControllerHandle | null>;
@@ -109,7 +109,7 @@ export function PullRefreshIndicator(scope: Scope, props: PullRefreshIndicatorPr
   let rotateBinding: DerivedBindingHandle | null = null;
   let unsubScroll: (() => void) | null = null;
 
-  let wasPullActive = false;
+  let wasPullEngaged = false;
   let wasArmed = false;
   let retracting = false;
   let retractRunGen = 0;
@@ -117,7 +117,7 @@ export function PullRefreshIndicator(scope: Scope, props: PullRefreshIndicatorPr
   const snapIdleState = (resetNative: boolean): void => {
     retractRunGen++;
     retracting = false;
-    wasPullActive = false;
+    wasPullEngaged = false;
     wasArmed = false;
     retractMatrixTween.snap([1, 1, 0, 0]);
     retractAlphaTween.snap(1);
@@ -144,14 +144,15 @@ export function PullRefreshIndicator(scope: Scope, props: PullRefreshIndicatorPr
   };
 
   const handlePullEvent = (event: ScrollStateEvent): void => {
-    const pullActive = event.pullActive === true;
+    const pullEngaged =
+      event.pullEngaged !== undefined ? event.pullEngaged === true : event.pullActive === true;
     const pullArmed = event.pullArmed === true;
 
-    if (pullActive && !wasPullActive) {
-      // Enter pull (or interrupt in-flight retract immediately).
+    if (pullEngaged && !wasPullEngaged) {
+      // Enter pull gesture (or interrupt in-flight retract immediately).
       retractRunGen++;
       retracting = false;
-      wasPullActive = true;
+      wasPullEngaged = true;
       wasArmed = pullArmed;
       retractMatrixTween.snap([1, 1, 0, 0]);
       retractAlphaTween.snap(1);
@@ -160,7 +161,9 @@ export function PullRefreshIndicator(scope: Scope, props: PullRefreshIndicatorPr
       return;
     }
 
-    if (pullActive) {
+    if (pullEngaged) {
+      // Finger remains engaged (even if pushed back to pullOffset == 0 deadzone):
+      // never retract or call resetPull() mid-gesture so re-pulling arms normally.
       if (pullArmed !== wasArmed) {
         wasArmed = pullArmed;
         applyArmedTransition(pullArmed, false);
@@ -168,9 +171,9 @@ export function PullRefreshIndicator(scope: Scope, props: PullRefreshIndicatorPr
       return;
     }
 
-    if (wasPullActive) {
-      // Edge transition: `pullActive: true -> false` (release, cancel, or pushed past start).
-      wasPullActive = false;
+    if (wasPullEngaged) {
+      // Edge transition: `pullEngaged: true -> false` (release, system cancel, or pushed past start).
+      wasPullEngaged = false;
       wasArmed = false;
       const offsetAlreadyZero = event.pullOffset !== undefined && event.pullOffset <= 0;
       if (untrack(props.reduced) || offsetAlreadyZero) {

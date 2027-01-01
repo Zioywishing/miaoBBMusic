@@ -13,8 +13,10 @@
  *    - `cover-in`: static source card cover when provided directly via `startImageSlot`.
  * 3. Target/source card cover layer (`coverImageSlot` + `coverMatrixSlot` + `coverAlphaSlot`):
  *    - `cover-out`: strictly bound to the real target card cover artwork (never a video
- *      frame), fading smoothly to `1.0` in mid-flight for 100% pixel-exact landing.
- *    - `cover-in`: morphs from card cover crop to stage contain crop.
+ *      frame), held at full opacity (`1.0`) underneath `startImageSlot` so fading the
+ *      departing stage slice (`1 -> 0`) produces zero dark-backdrop luminance dip.
+ *    - `cover-in`: morphs from card cover crop to stage contain crop, or carries the
+ *      live video frame underneath the fading card cover during live handoff.
  * 4. Shared `<CoverOverlayDecor>` subtree wrapped by `decorMatrixSlot` + `decorAlphaSlot`
  *    at the card's original layout dimensions (`cardWidth × cardHeight`) scaled uniformly
  *    without reflow so badges, progress bar, tint, and 1px stroke match static cards 1:1.
@@ -47,6 +49,7 @@ import {
 } from '@lim/signals-runtime';
 import { CoverOverlayDecor, type CoverOverlayDecorSpec } from '../components/CoverOverlayDecor';
 import { lookupCoverDecorEntry } from '../native/mediaImage';
+import { DURATION, smoothCurve } from '../theme/motion';
 import { color4f, type ThemePalette } from '../theme/tokens';
 
 export interface CoverTransitionOverlaySlots {
@@ -102,6 +105,40 @@ export interface CoverTransitionOverlayHandle {
 const ZERO_RECT: readonly [number, number, number, number] = [0, 0, 0, 0];
 const UNIT_DST = Object.freeze({ x: 0, y: 0, width: 1, height: 1 });
 const AUTO_BOUNDS = Object.freeze({ kind: 'Auto' as const });
+
+export interface CoverOutAlphaSample {
+  readonly coverAlpha: number;
+  readonly startAlpha: number;
+}
+
+export interface CoverOutAlphaOptions {
+  readonly hasCoverImage?: boolean | undefined;
+  readonly hasStartImage?: boolean | undefined;
+  readonly resumeStartAlpha?: number | undefined;
+}
+
+/**
+ * Deterministic `cover-out` layer alpha parity with `src/app/transition_motion.rs`:
+ * the lower target cover stays fully opaque (`1.0`) whenever present while the upper
+ * departing stage slice fades smoothly to `0.0` over `DURATION.micro` (`120 ms`),
+ * eliminating any dark-backdrop dip when white-on-white surfaces crossfade.
+ */
+export function sampleCoverOutAlphas(
+  elapsedMs: number,
+  options?: CoverOutAlphaOptions,
+): CoverOutAlphaSample {
+  const hasCover = options?.hasCoverImage ?? true;
+  const hasStart = options?.hasStartImage ?? true;
+  const safeElapsed = Number.isFinite(elapsedMs) ? Math.max(0, elapsedMs) : 0;
+  const release = smoothCurve(safeElapsed / DURATION.micro);
+  const startFrom =
+    options?.resumeStartAlpha !== undefined && Number.isFinite(options.resumeStartAlpha)
+      ? Math.max(0, Math.min(1, options.resumeStartAlpha))
+      : 1;
+  const startAlpha = hasStart ? Math.max(0, Math.min(1, startFrom * (1 - release))) : 0;
+  const coverAlpha = hasCover ? 1 : 0;
+  return { coverAlpha, startAlpha };
+}
 
 function sanitizePositive(val: number, fallback: number): number {
   return Number.isFinite(val) && val > 0 ? val : fallback;

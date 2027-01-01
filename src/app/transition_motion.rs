@@ -10,7 +10,6 @@ use std::sync::OnceLock;
 
 const DURATION_MS: f64 = 160.0;
 const MICRO_MS: f64 = 120.0;
-const COVER_FADE_IN_MS: f64 = 80.0;
 const MEDIA_DURATION_MS: f64 = DURATION_MS * 2.0;
 const DISTANCE: f64 = 18.0;
 const EXIT_DISTANCE: f64 = 12.0;
@@ -57,12 +56,16 @@ pub(crate) struct CoverOverlaySlots {
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct CoverOverlayFrameInput<'a> {
-    /// Departing frozen stage snapshot on `cover-out` (or static card cover on `cover-in` when `cover_image` is absent).
+    /// Departing frozen stage snapshot on `cover-out` (or live video frame on `cover-in` handoff / static card cover when `cover_image` is absent).
     pub start_image: Option<&'a sk::Image>,
     /// Real target card cover image on `cover-out` (or source card cover image on `cover-in`).
     pub cover_image: Option<&'a sk::Image>,
     /// Resting card cover layout size `[width, height]` used to drive uniform `decor_matrix` without relayout.
     pub card_size: Option<[f32; 2]>,
+    /// Active stage aspect ratio mode (`"fit"`, `"fill"`, `"16:9"`, `"4:3"`; defaults to `"fit"` contain).
+    pub stage_aspect: &'a str,
+    /// Active stage horizontal mirror flag matching `StageSurface`.
+    pub stage_mirror: bool,
 }
 
 /// Deterministic sampled values written to `CoverOverlaySlots` on a single 120 Hz frame.
@@ -81,6 +84,7 @@ pub(crate) struct CoverOverlaySample {
     pub decor_matrix: sk::Matrix,
     pub decor_alpha: f32,
     pub reading_alpha: f32,
+    pub live_handed_off: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -94,7 +98,7 @@ pub(crate) struct SheetTransitionState {
     pub h: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct CoverResume {
     pub rect: [f32; 4],
     pub image: [f32; 4],
@@ -109,6 +113,32 @@ pub(crate) struct CoverResume {
     pub outgoing_alpha: f32,
     pub incoming_frame_alpha: f32,
     pub outgoing_frame_alpha: f32,
+    pub start_image: Option<sk::Image>,
+    pub cover_image: Option<sk::Image>,
+    pub live_handed_off: bool,
+}
+
+impl PartialEq for CoverResume {
+    fn eq(&self, other: &Self) -> bool {
+        self.rect == other.rect
+            && self.image == other.image
+            && self.radius == other.radius
+            && self.alpha == other.alpha
+            && self.start_alpha == other.start_alpha
+            && self.cover_alpha == other.cover_alpha
+            && self.decor_alpha == other.decor_alpha
+            && self.decor_scale == other.decor_scale
+            && self.back == other.back
+            && self.incoming_alpha == other.incoming_alpha
+            && self.outgoing_alpha == other.outgoing_alpha
+            && self.incoming_frame_alpha == other.incoming_frame_alpha
+            && self.outgoing_frame_alpha == other.outgoing_frame_alpha
+            && self.start_image.as_ref().map(sk::Image::unique_id)
+                == other.start_image.as_ref().map(sk::Image::unique_id)
+            && self.cover_image.as_ref().map(sk::Image::unique_id)
+                == other.cover_image.as_ref().map(sk::Image::unique_id)
+            && self.live_handed_off == other.live_handed_off
+    }
 }
 
 impl CoverResume {
@@ -130,6 +160,9 @@ impl CoverResume {
             outgoing_alpha: m.outgoing_alpha,
             incoming_frame_alpha: m.incoming_frame_alpha,
             outgoing_frame_alpha: m.outgoing_frame_alpha,
+            start_image: None,
+            cover_image: None,
+            live_handed_off: false,
         })
     }
 
@@ -140,16 +173,42 @@ impl CoverResume {
         m: &Motion,
         overlay: &CoverOverlaySample,
     ) -> Option<Self> {
+        Self::from_motion_with_overlay_and_images(
+            m,
+            overlay,
+            None,
+            None,
+            overlay.live_handed_off,
+        )
+    }
+
+    /// Captures full mid-flight interruption state including the active start/live and cover
+    /// images plus whether `cover-in` had already handed off to live video, so an immediate
+    /// reversal into `cover-out` continues from the live video frame without popping back to
+    /// the static card cover.
+    #[allow(dead_code)]
+    pub(crate) fn from_motion_with_overlay_and_images(
+        m: &Motion,
+        overlay: &CoverOverlaySample,
+        start_image: Option<sk::Image>,
+        cover_image: Option<sk::Image>,
+        live_handed_off: bool,
+    ) -> Option<Self> {
         if !matches!(m.kind.as_str(), "cover-in" | "cover-out") {
             return None;
         }
+        let handed_off = live_handed_off;
+        let (start_alpha, cover_alpha) = (
+            overlay.start_alpha.clamp(0.0, 1.0),
+            overlay.cover_alpha.clamp(0.0, 1.0),
+        );
         Some(Self {
             rect: m.rect?,
             image: m.image?,
             radius: m.radius,
             alpha: m.alpha,
-            start_alpha: overlay.start_alpha.clamp(0.0, 1.0),
-            cover_alpha: overlay.cover_alpha.clamp(0.0, 1.0),
+            start_alpha,
+            cover_alpha,
             decor_alpha: m.decor_alpha,
             decor_scale: m.decor_scale,
             back: m.back,
@@ -157,6 +216,9 @@ impl CoverResume {
             outgoing_alpha: m.outgoing_alpha,
             incoming_frame_alpha: m.incoming_frame_alpha,
             outgoing_frame_alpha: m.outgoing_frame_alpha,
+            start_image,
+            cover_image,
+            live_handed_off: handed_off,
         })
     }
 
@@ -354,7 +416,7 @@ impl TransitionPlayback {
                 } else {
                     0.0
                 };
-                let receding = resume.map_or(*back, |r| !r.back);
+                let receding = resume.as_ref().map_or(*back, |r| !r.back);
                 let entering = !*reverse;
                 let release = smooth(elapsed / MICRO_MS);
                 let restore = smooth((elapsed - (MEDIA_DURATION_MS - MICRO_MS)) / MICRO_MS);
@@ -372,23 +434,26 @@ impl TransitionPlayback {
                 );
 
                 let incoming_alpha = mix(
-                    resume.map_or(if receding { 1.0 } else { 0.0 }, |r| {
+                    resume.as_ref().map_or(if receding { 1.0 } else { 0.0 }, |r| {
                         f64::from(r.outgoing_alpha)
                     }),
                     1.0,
                     p,
                 );
                 let outgoing_alpha =
-                    resume.map_or(1.0, |r| f64::from(r.incoming_alpha)) * (1.0 - p);
+                    resume.as_ref().map_or(1.0, |r| f64::from(r.incoming_alpha)) * (1.0 - p);
                 let incoming_frame_alpha = mix(
-                    resume.map_or(if receding { 1.0 } else { 0.0 }, |r| {
+                    resume.as_ref().map_or(if receding { 1.0 } else { 0.0 }, |r| {
                         f64::from(r.outgoing_frame_alpha)
                     }),
                     1.0,
                     (p / 0.65).min(1.0),
                 );
                 let outgoing_frame_alpha = if receding {
-                    resume.map_or(1.0, |r| f64::from(r.incoming_frame_alpha)) * (1.0 - p)
+                    resume
+                        .as_ref()
+                        .map_or(1.0, |r| f64::from(r.incoming_frame_alpha))
+                        * (1.0 - p)
                 } else {
                     1.0
                 };
@@ -396,19 +461,21 @@ impl TransitionPlayback {
                     1.0 - release
                 } else {
                     mix(
-                        resume.map_or(0.0, |r| f64::from(r.decor_alpha)),
+                        resume.as_ref().map_or(0.0, |r| f64::from(r.decor_alpha)),
                         1.0,
                         restore,
                     )
                 };
                 let decor_scale = mix(
-                    resume.map_or(f64::from(*from_scale), |r| f64::from(r.decor_scale)),
+                    resume
+                        .as_ref()
+                        .map_or(f64::from(*from_scale), |r| f64::from(r.decor_scale)),
                     1.0,
                     release,
                 );
                 let from_alpha = if *from_live {
                     mix(
-                        resume.map_or(0.0, |r| f64::from(r.alpha)),
+                        resume.as_ref().map_or(0.0, |r| f64::from(r.alpha)),
                         1.0,
                         (fade / 0.3).min(1.0),
                     )
@@ -496,6 +563,7 @@ impl TransitionPlayback {
             decor_matrix: sk::Matrix::new_identity(),
             decor_alpha: 0.0,
             reading_alpha,
+            live_handed_off: false,
         };
 
         let is_cover_out = motion.kind == "cover-out";
@@ -516,10 +584,24 @@ impl TransitionPlayback {
             0.0
         };
         let release = smooth(elapsed / MICRO_MS);
-        let cover_in_t = smooth(elapsed / COVER_FADE_IN_MS);
         let resume = match &self.spec {
             TransitionKindSpec::Cover { resume, .. } => resume.as_ref(),
             _ => None,
+        };
+        let eff_start_image = input
+            .start_image
+            .or_else(|| resume.and_then(|r| r.start_image.as_ref()));
+        let eff_cover_image = input
+            .cover_image
+            .or_else(|| resume.and_then(|r| r.cover_image.as_ref()));
+        let live_in_img = if is_cover_in && motion.alpha < 1.0 {
+            input.start_image.or_else(|| {
+                resume
+                    .filter(|r| r.live_handed_off)
+                    .and_then(|r| r.start_image.as_ref())
+            })
+        } else {
+            None
         };
 
         let clip_rect = motion.clip.unwrap_or([
@@ -536,62 +618,103 @@ impl TransitionPlayback {
             let fitted = fit(rect_f64(frame_rect), [iw, ih], true);
             unit_rect_matrix(rect_f32(fitted))
         };
-
-        let (frame_alpha, start_matrix, start_alpha, cover_matrix, cover_alpha) = if is_cover_out {
-            let (sm, sa, ca) = if let Some(start_img) = input.start_image {
-                let start_from = resume.map_or(1.0_f64, |r| f64::from(r.start_alpha));
-                let sa = (mix(start_from, 0.0, release) as f32).clamp(0.0, 1.0);
-                let cover_from = resume.map_or(0.0_f64, |r| f64::from(r.cover_alpha));
-                let ca = (mix(cover_from, 1.0, cover_in_t) as f32).clamp(0.0, 1.0);
-                (start_fit_matrix(start_img), sa, ca)
-            } else {
-                let cover_from = resume.map_or(1.0_f64, |r| f64::from(r.cover_alpha));
-                let ca = (mix(cover_from, 1.0, release) as f32).clamp(0.0, 1.0);
-                (zero_mat, 0.0, ca)
-            };
-            let cm = if input.cover_image.is_some() {
-                unit_rect_matrix(image_rect)
-            } else {
-                zero_mat
-            };
-            (1.0_f32, sm, sa, cm, if input.cover_image.is_some() { ca } else { 0.0 })
-        } else if motion.alpha < 1.0
-            && let Some(live_img) = input.start_image
-            && input.cover_image.is_some()
-        {
-            // `cover-in` handing off to live video: render live video in the lower
-            // `coverImageSlot` (1.0) and fade the source card cover out on top via
-            // `startImageSlot` (`motion.alpha: 1 -> 0`) inside the moving rounded clip.
-            (
-                1.0_f32,
-                unit_rect_matrix(image_rect),
-                motion.alpha.clamp(0.0, 1.0),
-                start_fit_matrix(live_img),
-                1.0_f32,
-            )
-        } else {
-            // `cover-in`: source card cover morphs into target stage; fades out cleanly when handing off to live video.
-            let frame_alpha = motion.alpha.clamp(0.0, 1.0);
-            if input.cover_image.is_some() {
-                let cover_from = resume.map_or(1.0_f64, |r| f64::from(r.cover_alpha));
-                let ca = (mix(cover_from, 1.0, release) as f32).clamp(0.0, 1.0);
-                let cm = unit_rect_matrix(image_rect);
-                let (sm, sa) = if let Some(start_img) = input.start_image
-                    && let Some(r) = resume
-                    && r.start_alpha > 1e-4
-                {
-                    let sa = (mix(f64::from(r.start_alpha), 0.0, release) as f32).clamp(0.0, 1.0);
-                    (start_fit_matrix(start_img), sa)
-                } else {
-                    (zero_mat, 0.0)
-                };
-                (frame_alpha, sm, sa, cm, ca)
-            } else if input.start_image.is_some() {
-                (frame_alpha, unit_rect_matrix(image_rect), 1.0, zero_mat, 0.0)
-            } else {
-                (frame_alpha, zero_mat, 0.0, zero_mat, 0.0)
-            }
+        let live_fit_matrix = |img: &sk::Image| -> sk::Matrix {
+            live_stage_matrix(frame_rect, img, input.stage_aspect, input.stage_mirror)
         };
+
+        let (frame_alpha, start_matrix, start_alpha, cover_matrix, cover_alpha, live_handed_off) =
+            if is_cover_out {
+                if let Some(r) = resume.filter(|r| r.live_handed_off)
+                    && let Some(live_img) = eff_start_image
+                    && eff_cover_image.is_some()
+                {
+                    // Reversing a live-handed-off `cover-in`: keep live video on the lower
+                    // `coverImageSlot` over the black frame underlay (preserving non-16:9
+                    // pillarboxes 1:1 with zero pop) and fade the static card cover back in
+                    // on the upper `startImageSlot` (`r.start_alpha -> 1.0` over `MICRO_MS`).
+                    let sa = (mix(f64::from(r.start_alpha), 1.0, release) as f32).clamp(0.0, 1.0);
+                    let live_visible = sa < 0.9999;
+                    (
+                        1.0_f32,
+                        unit_rect_matrix(image_rect),
+                        sa,
+                        if live_visible {
+                            live_fit_matrix(live_img)
+                        } else {
+                            zero_mat
+                        },
+                        if live_visible { 1.0_f32 } else { 0.0_f32 },
+                        true,
+                    )
+                } else {
+                    let (sm, sa) = if let Some(start_img) = eff_start_image {
+                        let start_from = resume.map_or(1.0_f64, |r| f64::from(r.start_alpha));
+                        let sa = (mix(start_from, 0.0, release) as f32).clamp(0.0, 1.0);
+                        (start_fit_matrix(start_img), sa)
+                    } else {
+                        (zero_mat, 0.0)
+                    };
+                    // Lower target card cover stays fully opaque (1.0) throughout `cover-out`
+                    // while the upper departing slice fades `start_from -> 0.0` over `MICRO_MS`,
+                    // eliminating black-backdrop luminance dip during crossfade.
+                    let (cm, ca) = if eff_cover_image.is_some() {
+                        (unit_rect_matrix(image_rect), 1.0_f32)
+                    } else {
+                        (zero_mat, 0.0_f32)
+                    };
+                    (1.0_f32, sm, sa, cm, ca, false)
+                }
+            } else if let Some(live_img) = live_in_img
+                && eff_cover_image.is_some()
+            {
+                // `cover-in` handing off to live video: render live video in the lower
+                // `coverImageSlot` (1.0) using exact StageSurface aspect + mirror geometry,
+                // and fade the source card cover out on top via `startImageSlot`
+                // (`motion.alpha: 1 -> 0`) inside the moving rounded clip.
+                (
+                    1.0_f32,
+                    unit_rect_matrix(image_rect),
+                    motion.alpha.clamp(0.0, 1.0),
+                    live_fit_matrix(live_img),
+                    1.0_f32,
+                    true,
+                )
+            } else {
+                // `cover-in`: source card cover morphs into target stage; fades out cleanly when handing off to live video.
+                let frame_alpha = motion.alpha.clamp(0.0, 1.0);
+                if eff_cover_image.is_some() {
+                    let cover_from = resume.map_or(1.0_f64, |r| f64::from(r.cover_alpha));
+                    let ca = (mix(cover_from, 1.0, release) as f32).clamp(0.0, 1.0);
+                    let cm = unit_rect_matrix(image_rect);
+                    let (sm, sa) = if let Some(start_img) = eff_start_image
+                        && let Some(r) = resume
+                        && r.start_alpha > 1e-4
+                    {
+                        let sa =
+                            (mix(f64::from(r.start_alpha), 0.0, release) as f32).clamp(0.0, 1.0);
+                        let sm = if r.live_handed_off {
+                            live_fit_matrix(start_img)
+                        } else {
+                            start_fit_matrix(start_img)
+                        };
+                        (sm, sa)
+                    } else {
+                        (zero_mat, 0.0)
+                    };
+                    (frame_alpha, sm, sa, cm, ca, false)
+                } else if eff_start_image.is_some() {
+                    (
+                        frame_alpha,
+                        unit_rect_matrix(image_rect),
+                        1.0,
+                        zero_mat,
+                        0.0,
+                        false,
+                    )
+                } else {
+                    (frame_alpha, zero_mat, 0.0, zero_mat, 0.0, false)
+                }
+            };
 
         let decor_alpha = motion.decor_alpha.clamp(0.0, 1.0);
         let decor_matrix = match input.card_size {
@@ -624,6 +747,7 @@ impl TransitionPlayback {
             decor_matrix,
             decor_alpha,
             reading_alpha,
+            live_handed_off,
         }
     }
 
@@ -646,15 +770,27 @@ impl TransitionPlayback {
         engine.set_slot(slots.frame_radius, sample.frame_radius)?;
         engine.set_slot(slots.frame_alpha, sample.frame_alpha)?;
 
-        let cover_in_live_swap = motion.kind == "cover-in"
-            && motion.alpha < 1.0
-            && input.start_image.is_some()
-            && input.cover_image.is_some();
+        let resume = match &self.spec {
+            TransitionKindSpec::Cover { resume, .. } => resume.as_ref(),
+            _ => None,
+        };
+        let eff_start_image = input
+            .start_image
+            .or_else(|| resume.and_then(|r| r.start_image.as_ref()));
+        let eff_cover_image = input
+            .cover_image
+            .or_else(|| resume.and_then(|r| r.cover_image.as_ref()));
+        let cover_in_live_swap = sample.live_handed_off;
+        let live_in_img = if cover_in_live_swap {
+            eff_start_image
+        } else {
+            None
+        };
         let next_start_img = if sample.active && sample.start_alpha > 1e-4 {
             if cover_in_live_swap {
-                input.cover_image
+                eff_cover_image
             } else {
-                input.start_image
+                eff_start_image
             }
         } else {
             None
@@ -672,9 +808,9 @@ impl TransitionPlayback {
 
         let next_cover_img = if sample.active && sample.cover_alpha > 1e-4 {
             if cover_in_live_swap {
-                input.start_image
+                live_in_img
             } else {
-                input.cover_image
+                eff_cover_image
             }
         } else {
             None
@@ -824,6 +960,70 @@ fn unit_rect_matrix([x, y, w, h]: [f32; 4]) -> sk::Matrix {
         return sk::Matrix::scale((0.0, 0.0));
     }
     sk::Matrix::new_all(w, 0.0, x, 0.0, h, y, 0.0, 0.0, 1.0)
+}
+
+/// Computes the exact pixel-1:1 unit-rect transform for a live video frame inside `frame_rect`,
+/// matching `StageSurfaceStore::sync_stage` across `"fit"` (contain), `"fill"` (cover), `"16:9"`,
+/// `"4:3"`, and horizontal mirror around the frame center.
+fn live_stage_matrix(
+    frame_rect: [f32; 4],
+    img: &sk::Image,
+    aspect: &str,
+    mirror: bool,
+) -> sk::Matrix {
+    let [sx, sy, sw, sh] = frame_rect;
+    if !sx.is_finite()
+        || !sy.is_finite()
+        || !sw.is_finite()
+        || !sh.is_finite()
+        || sw <= 0.0
+        || sh <= 0.0
+    {
+        return sk::Matrix::scale((0.0, 0.0));
+    }
+    let iw = img.width().max(1) as f32;
+    let ih = img.height().max(1) as f32;
+    let (dx, dy, dw, dh) = match aspect {
+        "fill" => {
+            let scale = (sw / iw).max(sh / ih);
+            let w = iw * scale;
+            let h = ih * scale;
+            ((sw - w) * 0.5, (sh - h) * 0.5, w, h)
+        }
+        "16:9" | "4:3" => {
+            let ratio: f32 = if aspect == "16:9" {
+                16.0 / 9.0
+            } else {
+                4.0 / 3.0
+            };
+            let w = sw.min(sh * ratio);
+            let h = w / ratio;
+            ((sw - w) * 0.5, (sh - h) * 0.5, w, h)
+        }
+        _ => {
+            let scale = (sw / iw).min(sh / ih);
+            let w = iw * scale;
+            let h = ih * scale;
+            ((sw - w) * 0.5, (sh - h) * 0.5, w, h)
+        }
+    };
+    let left = sx + dx;
+    let top = sy + dy;
+    if !left.is_finite()
+        || !top.is_finite()
+        || !dw.is_finite()
+        || !dh.is_finite()
+        || dw <= 0.0
+        || dh <= 0.0
+    {
+        return sk::Matrix::scale((0.0, 0.0));
+    }
+    let unit = sk::Matrix::new_all(dw, 0.0, left, 0.0, dh, top, 0.0, 0.0, 1.0);
+    if !mirror {
+        return unit;
+    }
+    let flip = sk::Matrix::new_all(-1.0, 0.0, sx * 2.0 + sw, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0);
+    sk::Matrix::concat(&flip, &unit)
 }
 
 fn still_motion() -> Motion {
@@ -1467,21 +1667,35 @@ mod tests {
             start_image: Some(&stage_slice),
             cover_image: Some(&card_cover),
             card_size: Some([card[2], card[3]]),
+            stage_aspect: "fit",
+            stage_mirror: false,
         };
 
-        // t=0ms: departing stage slice is fully opaque (1.0), target cover starts at 0.0.
+        // t=0ms: departing stage slice is fully opaque (1.0) on top of fully opaque lower target cover (1.0).
         let m0 = cover_out.sample(0.0);
         let s0 = cover_out.apply_cover_overlay_slots(&mut engine, &m0, &slots, 0.0, input)?;
         assert!(s0.active);
         assert_near(*engine.get_slot(slots.start_alpha)?, 1.0, "cover-out t=0 start_alpha");
-        assert_near(*engine.get_slot(slots.cover_alpha)?, 0.0, "cover-out t=0 cover_alpha");
+        assert_near(*engine.get_slot(slots.cover_alpha)?, 1.0, "cover-out t=0 cover_alpha");
         assert!(engine.get_slot(slots.start_image)?.is_some());
+        assert!(engine.get_slot(slots.cover_image)?.is_some());
 
-        // t=60ms: start_alpha smoothly halfway (0.5), target cover already fading in (>0.8).
+        // t=40ms (C2-8): lower cover_alpha stays strictly 1.0 while upper start_alpha is in (0, 1),
+        // producing 0% dark-backdrop luminance dip on white-over-white crossfade.
+        let m40 = cover_out.sample(40.0);
+        let s40 = cover_out.apply_cover_overlay_slots(&mut engine, &m40, &slots, 40.0, input)?;
+        assert_near(s40.cover_alpha, 1.0, "cover-out t=40 cover_alpha");
+        assert!(s40.start_alpha > 0.0 && s40.start_alpha < 1.0);
+        assert_near(s40.start_alpha, 20.0 / 27.0, "cover-out t=40 start_alpha");
+        let white_composite =
+            s40.start_alpha * 1.0 + (1.0 - s40.start_alpha) * (s40.cover_alpha * 1.0);
+        assert_near(white_composite, 1.0, "cover-out t=40 zero dark dip");
+
+        // t=60ms: start_alpha smoothly halfway (0.5), target cover remains 1.0 underneath.
         let m60 = cover_out.sample(60.0);
         let s60 = cover_out.apply_cover_overlay_slots(&mut engine, &m60, &slots, 60.0, input)?;
         assert_near(*engine.get_slot(slots.start_alpha)?, 0.5, "cover-out t=60 start_alpha");
-        assert!(*engine.get_slot(slots.cover_alpha)? > 0.8);
+        assert_near(*engine.get_slot(slots.cover_alpha)?, 1.0, "cover-out t=60 cover_alpha");
         assert!(engine.get_slot(slots.cover_image)?.is_some());
 
         // t=120ms: start_alpha reaches 0.0 (releases start_image), target cover is 1.0.
@@ -1535,6 +1749,246 @@ mod tests {
         assert_eq!(*engine.get_slot(slots.frame_rect)?, [0.0; 4]);
         assert_near(*engine.get_slot(slots.reading_alpha)?, 1.0, "clear restores reading_alpha");
         assert!(engine.get_slot(slots.start_image)?.is_none());
+        assert!(engine.get_slot(slots.cover_image)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn c2_10_non_16_9_live_video_fit_mirror_and_interrupted_resume_continuity() -> Result<()> {
+        let mut engine = UiEngine::new();
+        let slots = make_cover_overlay_slots(&mut engine);
+        // Portrait 9:16 live video entering a 16:9 stage.
+        let portrait_live = solid_raster(360, 640, [40, 180, 220, 255]);
+        let card_cover = solid_raster(640, 360, [220, 100, 40, 255]);
+        let card = [32.0, 420.0, 256.0, 144.0];
+        let stage = [32.0, 118.0, 640.0, 360.0];
+
+        let cover_in = TransitionPlayback {
+            spec: TransitionKindSpec::Cover {
+                reverse: false,
+                back: false,
+                from: card,
+                to: stage,
+                image: [640.0, 360.0],
+                from_scale: 1.0,
+                from_radius: 16.0,
+                to_radius: 0.0,
+                from_live: false,
+                to_live: true,
+                clip_top: 57.0,
+                w: 1138.0,
+                h: 711.0,
+                resume: None,
+            },
+            composite_cover: false,
+            sheets: None,
+        };
+
+        // 1. At t=240ms near landing (`motion.alpha == 0.0`), check `fit` + `mirror = true` matrix
+        //    matches StageSurface 1:1 (portrait 9:16 contained inside frame_rect and horizontally flipped).
+        let m_end = cover_in.sample(240.0);
+        assert!(m_end.alpha < 1.0);
+        let [fx, fy, fw, fh] = m_end.rect.expect("cover-in rect");
+        let fit_mirror_input = CoverOverlayFrameInput {
+            start_image: Some(&portrait_live),
+            cover_image: Some(&card_cover),
+            card_size: Some([card[2], card[3]]),
+            stage_aspect: "fit",
+            stage_mirror: true,
+        };
+        let s_fit_mirror =
+            cover_in.apply_cover_overlay_slots(&mut engine, &m_end, &slots, 240.0, fit_mirror_input)?;
+        assert!(s_fit_mirror.live_handed_off);
+        assert_near(s_fit_mirror.cover_alpha, 1.0, "live lower layer opaque");
+        let expected_scale = (fw / 360.0).min(fh / 640.0);
+        let expected_w = 360.0 * expected_scale;
+        let expected_h = 640.0 * expected_scale;
+        let expected_left = fx + (fw - expected_w) * 0.5;
+        let expected_top = fy + (fh - expected_h) * 0.5;
+        assert_near(
+            s_fit_mirror.cover_matrix.scale_x(),
+            -expected_w,
+            "9:16 fit+mirror negative width",
+        );
+        assert!(
+            (s_fit_mirror.cover_matrix.translate_x() - (expected_left + expected_w)).abs() < 1e-3,
+            "9:16 fit+mirror right-edge origin: actual={} expected={}",
+            s_fit_mirror.cover_matrix.translate_x(),
+            expected_left + expected_w,
+        );
+        assert_near(
+            s_fit_mirror.cover_matrix.scale_y(),
+            expected_h,
+            "9:16 fit+mirror height",
+        );
+        assert!(
+            (s_fit_mirror.cover_matrix.translate_y() - expected_top).abs() < 1e-3,
+            "9:16 fit+mirror top: actual={} expected={}",
+            s_fit_mirror.cover_matrix.translate_y(),
+            expected_top,
+        );
+        // Center point (0.5, 0.5) stays pinned to exact stage center under horizontal mirror.
+        let center_pt = s_fit_mirror.cover_matrix.map_point(sk::Point::new(0.5, 0.5));
+        assert!(
+            (center_pt.x - (fx + fw * 0.5)).abs() < 1e-3,
+            "mirror center x invariant: actual={} expected={}",
+            center_pt.x,
+            fx + fw * 0.5,
+        );
+        assert!(
+            (center_pt.y - (fy + fh * 0.5)).abs() < 1e-3,
+            "mirror center y invariant: actual={} expected={}",
+            center_pt.y,
+            fy + fh * 0.5,
+        );
+
+        // Also check `"fill"`, `"4:3"`, and `"16:9"` aspect modes against StageSurface formulas.
+        let s_fill = cover_in.sample_cover_overlay(
+            &m_end,
+            240.0,
+            CoverOverlayFrameInput {
+                stage_aspect: "fill",
+                stage_mirror: false,
+                ..fit_mirror_input
+            },
+        );
+        let fill_scale = (fw / 360.0).max(fh / 640.0);
+        assert_near(s_fill.cover_matrix.scale_x(), 360.0 * fill_scale, "fill width");
+        assert_near(s_fill.cover_matrix.scale_y(), 640.0 * fill_scale, "fill height");
+
+        let s_4_3 = cover_in.sample_cover_overlay(
+            &m_end,
+            240.0,
+            CoverOverlayFrameInput {
+                stage_aspect: "4:3",
+                stage_mirror: false,
+                ..fit_mirror_input
+            },
+        );
+        let w43 = fw.min(fh * (4.0 / 3.0));
+        assert_near(s_4_3.cover_matrix.scale_x(), w43, "4:3 locked width");
+        assert_near(s_4_3.cover_matrix.scale_y(), w43 / (4.0 / 3.0), "4:3 locked height");
+
+        // 2. Mid-handoff interruption at t=80ms (`0 < motion.alpha < 1`, live video already handed off):
+        //    reversing into `cover-out` must continue from `portrait_live` with exact fit+mirror
+        //    and pixel-continuous alpha (not pop back to `card_cover`), even when `input.start_image` is None!
+        let m80 = cover_in.sample(80.0);
+        assert!(m80.alpha > 0.0 && m80.alpha < 1.0);
+        let s80 =
+            cover_in.apply_cover_overlay_slots(&mut engine, &m80, &slots, 80.0, fit_mirror_input)?;
+        assert!(s80.live_handed_off);
+        assert_eq!(
+            engine
+                .get_slot(slots.cover_image)?
+                .as_ref()
+                .map(sk::Image::unique_id),
+            Some(portrait_live.unique_id()),
+            "cover-in handoff places live video in lower coverImageSlot"
+        );
+        assert_eq!(
+            engine
+                .get_slot(slots.start_image)?
+                .as_ref()
+                .map(sk::Image::unique_id),
+            Some(card_cover.unique_id()),
+            "cover-in handoff places fading card cover in upper startImageSlot"
+        );
+
+        let resume = CoverResume::from_motion_with_overlay_and_images(
+            &m80,
+            &s80,
+            Some(portrait_live.clone()),
+            Some(card_cover.clone()),
+            s80.live_handed_off,
+        )
+        .expect("live handoff interruption produces CoverResume");
+        assert!(resume.live_handed_off);
+        assert_near(
+            resume.start_alpha,
+            s80.start_alpha,
+            "resume start_alpha captures exact upper card cover alpha",
+        );
+        assert!(resume.to_json().get("startImage").is_none());
+
+        let reversed_out = TransitionPlayback {
+            spec: TransitionKindSpec::Cover {
+                reverse: true,
+                back: true,
+                from: stage,
+                to: card,
+                image: [640.0, 360.0],
+                from_scale: 1.0,
+                from_radius: 0.0,
+                to_radius: 16.0,
+                from_live: true,
+                to_live: false,
+                clip_top: 57.0,
+                w: 1138.0,
+                h: 711.0,
+                resume: Some(resume),
+            },
+            composite_cover: false,
+            sheets: None,
+        };
+        let rev_input = CoverOverlayFrameInput {
+            start_image: None,
+            cover_image: Some(&card_cover),
+            card_size: Some([card[2], card[3]]),
+            stage_aspect: "fit",
+            stage_mirror: true,
+        };
+        let m_rev0 = reversed_out.sample(0.0);
+        let s_rev0 =
+            reversed_out.apply_cover_overlay_slots(&mut engine, &m_rev0, &slots, 0.0, rev_input)?;
+        assert!(
+            s_rev0.live_handed_off,
+            "reversed cover-out preserves live_handed_off layer order (zero pillarbox pop)"
+        );
+        assert_near(
+            s_rev0.start_alpha,
+            s80.start_alpha,
+            "reversed cover-out t=0 preserves exact card cover blend weight",
+        );
+        assert_near(s_rev0.cover_alpha, 1.0, "reversed cover-out t=0 lower live layer stays opaque");
+        assert_eq!(
+            engine
+                .get_slot(slots.cover_image)?
+                .as_ref()
+                .map(sk::Image::unique_id),
+            Some(portrait_live.unique_id()),
+            "reversed cover-out keeps live video in lower coverImageSlot over black pillarboxes"
+        );
+        assert_eq!(
+            engine
+                .get_slot(slots.start_image)?
+                .as_ref()
+                .map(sk::Image::unique_id),
+            Some(card_cover.unique_id()),
+            "reversed cover-out fades real card cover back in on upper startImageSlot"
+        );
+        // Matrix of live video at t=0 of reversal matches the pre-interruption live matrix 1:1.
+        assert_near(
+            s_rev0.cover_matrix.scale_x(),
+            s80.cover_matrix.scale_x(),
+            "reversed live matrix scale_x continuous",
+        );
+        assert_near(
+            s_rev0.cover_matrix.translate_x(),
+            s80.cover_matrix.translate_x(),
+            "reversed live matrix tx continuous",
+        );
+
+        // At t=120ms of reversed cover-out: card cover reaches 1.0 opaque and live slot releases.
+        let m_rev120 = reversed_out.sample(120.0);
+        let s_rev120 = reversed_out.apply_cover_overlay_slots(
+            &mut engine,
+            &m_rev120,
+            &slots,
+            120.0,
+            rev_input,
+        )?;
+        assert_near(s_rev120.start_alpha, 1.0, "reversed cover-out t=120 card cover fully opaque");
+        assert_near(s_rev120.cover_alpha, 0.0, "reversed cover-out t=120 lower live released");
         assert!(engine.get_slot(slots.cover_image)?.is_none());
         Ok(())
     }

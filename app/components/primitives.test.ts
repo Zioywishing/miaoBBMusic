@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { ClipScope, DrawOpKind, HitMode, NodeShapeKind, SlotKind } from '@lim/ui-core';
+import { ClipScope, DrawOpKind, HitMode, NodeShapeKind, PaintStyle, SlotKind } from '@lim/ui-core';
 import type {
   Color4f,
   LimCoreGlobal,
@@ -1594,6 +1594,195 @@ describe('layout and surface UI primitives', () => {
     app.unmount();
     flushDeferredDisposals();
     expect(activeEmotes.size).toBe(0);
+    assertZeroLeaks(mock);
+  });
+
+  test('C1-5: GlassSurface renders 1dp center rim stroke on a separate ClipScope.None sibling across static, dynamic normal, and dynamic opacity branches with zero leaks', () => {
+    const { mock, root } = setupMockCore();
+
+    let liveEffects = 0;
+    let nextEffId = 1;
+    const effByFilter = new Map<object, ReturnType<typeof mock.core.skia.compileRuntimeShader>>();
+    const origDestroyReactive = mock.core.skia.destroyReactive.bind(mock.core.skia);
+    mock.core.skia.destroyReactive = (h) => {
+      origDestroyReactive(h);
+      const eff = effByFilter.get(h);
+      if (eff) {
+        effByFilter.delete(h);
+        mock.core.skia.destroyRuntimeEffect(eff);
+      }
+    };
+    const makeFilter = (slots: GlassBackdropSlots): ReactiveImageFilterHandle => {
+      const eff = mock.core.skia.compileRuntimeShader('half4 main(float2 p) { return half4(1); }');
+      const filter = mock.core.skia.bindBackdropFilter({
+        kind: 'runtimeShader',
+        effect: eff,
+        sampleRadius: 4,
+        childShaderName: 'u_bg',
+        uniforms: { u_viewport: slots.viewportMeta },
+      });
+      effByFilter.set(filter, eff);
+      return filter;
+    };
+    g.__lim_liquid_glass = {
+      GLASS_SHADOW_PAD: 24,
+      compileEffects() {
+        liveEffects++;
+        return nextEffId++;
+      },
+      destroyEffects() {
+        liveEffects--;
+      },
+      bindBackdrop: (_id, _spec, slots) => makeFilter(slots),
+      bindDeviceBackdrop: (_id, _spec, slots) => makeFilter(slots),
+      bindShadow() {
+        throw new Error('unused');
+      },
+    };
+
+    const parentScope = createScope();
+    const translationSlot = createSlot(
+      parentScope,
+      SlotKind.Matrix,
+      mock.core.skia.Matrix.identity(),
+    );
+    const shapeRectSlot = createSlot(parentScope, SlotKind.Vec4, [0, 0, 480, 104]);
+    const opacitySlot = createSlot(parentScope, SlotKind.Scalar, 0.75);
+    const toneSlot = createSlot(parentScope, SlotKind.Scalar, 0.4);
+
+    // 1. Static branch
+    const staticApp = mountLimApp(
+      (s) =>
+        GlassSurface(s, {
+          mode: fixed('liquid'),
+          width: fixed(240),
+          height: fixed(60),
+          radius: fixed(30),
+          light: fixed(false),
+          dpr: fixed(2),
+        }),
+      { viewport: 0, root },
+    );
+    flushAll();
+    const staticContainer = mock.core.engine.children(root)[0]!;
+    const staticChildren = mock.core.engine.children(staticContainer);
+    expect(staticChildren).toHaveLength(3); // shadow, backdropPlate, rimPlate
+    const [, staticPlate, staticRimNode] = staticChildren;
+    const staticPlateVis = mock.getNodeVisual(staticPlate!)!;
+    const staticRimVis = mock.getNodeVisual(staticRimNode!)!;
+    expect(staticPlateVis.clip).toBe(ClipScope.Content);
+    expect(staticPlateVis.content).toHaveLength(1); // tint only, NO rim stroke clipped by Content
+    expect(staticRimVis.clip).toBe(ClipScope.None);
+    expect(staticRimVis.hit).toBe(HitMode.IgnoreSubtree);
+    expect(staticRimVis.shape).toEqual(staticPlateVis.shape);
+    expect(staticRimVis.transform).toEqual(staticPlateVis.transform);
+    expect(staticRimVis.content).toHaveLength(1);
+    expect(staticRimVis.content![0]).toMatchObject({
+      op: DrawOpKind.Shape,
+      geometry: { kind: NodeShapeKind.RRect, rect: [0, 0, 480, 120], rx: 60, ry: 60 },
+      paint: { style: PaintStyle.Stroke, strokeWidth: 2 },
+    });
+    staticApp.unmount();
+    flushDeferredDisposals();
+
+    // 2. Dynamic normal branch (with toneAlphaSlot -> toneRimPaint shared on unclipped sibling)
+    const dynNormalApp = mountLimApp(
+      (s) =>
+        GlassSurface(s, {
+          mode: fixed('liquid'),
+          width: fixed(240),
+          height: fixed(52),
+          radius: fixed(26),
+          light: fixed(true),
+          dpr: fixed(2),
+          dynamic: {
+            translationSlot: translationSlot.handle,
+            shapeRectSlot: shapeRectSlot.handle,
+            toneAlphaSlot: toneSlot.handle,
+            fromLight: fixed(false),
+            toLight: fixed(true),
+            envelopeWidth: fixed(300),
+            envelopeHeight: fixed(60),
+          },
+        }),
+      { viewport: 0, root },
+    );
+    flushAll();
+    const dynNormalContainer = mock.core.engine.children(root)[0]!;
+    const dynNormalChildren = mock.core.engine.children(dynNormalContainer);
+    expect(dynNormalChildren).toHaveLength(3); // shadow, backdropPlate, rimPlate
+    const [, dynNormalPlate, dynNormalRimNode] = dynNormalChildren;
+    const dynNormalPlateVis = mock.getNodeVisual(dynNormalPlate!)!;
+    const dynNormalRimVis = mock.getNodeVisual(dynNormalRimNode!)!;
+    expect(dynNormalPlateVis.clip).toBe(ClipScope.Content);
+    expect(dynNormalPlateVis.content).toHaveLength(1);
+    expect(dynNormalRimVis.clip).toBe(ClipScope.None);
+    expect(dynNormalRimVis.hit).toBe(HitMode.IgnoreSubtree);
+    expect(dynNormalRimVis.shape).toEqual({
+      kind: NodeShapeKind.SlotRRect,
+      rect: shapeRectSlot.handle,
+    });
+    expect(dynNormalRimVis.transform).toBe(translationSlot.handle);
+    expect(dynNormalRimVis.content).toHaveLength(1);
+    const dynNormalRimOp = dynNormalRimVis.content![0]!;
+    expect(dynNormalRimOp.op).toBe(DrawOpKind.Shape);
+    if (dynNormalRimOp.op === DrawOpKind.Shape) {
+      expect(dynNormalRimOp.geometry).toEqual({
+        kind: NodeShapeKind.SlotRRect,
+        rect: shapeRectSlot.handle,
+      });
+      // Reactive toneRimPaint handle (not static PaintSpec)
+      expect(dynNormalRimOp.paint).toMatchObject({ __limBrand: 'ReactivePaintHandle' });
+    }
+    dynNormalApp.unmount();
+    flushDeferredDisposals();
+
+    // 3. Dynamic opacity branch (rim sibling outside outer ClipScope.Children, sharing opacitySlot & transform)
+    const dynOpacityApp = mountLimApp(
+      (s) =>
+        GlassSurface(s, {
+          mode: fixed('liquid'),
+          width: fixed(52),
+          height: fixed(52),
+          radius: fixed(26),
+          light: fixed(true),
+          dpr: fixed(2),
+          dynamic: {
+            translationSlot: translationSlot.handle,
+            shapeRectSlot: shapeRectSlot.handle,
+            opacitySlot: opacitySlot.handle,
+            toneAlphaSlot: toneSlot.handle,
+            fromLight: fixed(false),
+            toLight: fixed(true),
+            envelopeWidth: fixed(52),
+            envelopeHeight: fixed(52),
+            rimWidthDp: 1.5,
+          },
+        }),
+      { viewport: 0, root },
+    );
+    flushAll();
+    const dynOpacityContainer = mock.core.engine.children(root)[0]!;
+    const dynOpacityChildren = mock.core.engine.children(dynOpacityContainer);
+    expect(dynOpacityChildren).toHaveLength(3); // shadow, outerPlate, rimPlate
+    const [, dynOpacityOuter, dynOpacityRimNode] = dynOpacityChildren;
+    const dynOpacityInner = mock.core.engine.children(dynOpacityOuter!)[0]!;
+    expect(mock.getNodeVisual(dynOpacityInner)?.content).toHaveLength(1);
+    const dynOpacityRimVis = mock.getNodeVisual(dynOpacityRimNode!)!;
+    expect(dynOpacityRimVis.clip).toBe(ClipScope.None);
+    expect(dynOpacityRimVis.hit).toBe(HitMode.IgnoreSubtree);
+    expect(dynOpacityRimVis.transform).toBe(translationSlot.handle);
+    expect(dynOpacityRimVis.layer?.opacity).toBe(opacitySlot.handle);
+    expect(dynOpacityRimVis.shape).toEqual({
+      kind: NodeShapeKind.SlotRRect,
+      rect: shapeRectSlot.handle,
+    });
+    expect(dynOpacityRimVis.content).toHaveLength(1);
+    dynOpacityApp.unmount();
+    flushDeferredDisposals();
+
+    expect(liveEffects).toBe(0);
+    parentScope.dispose();
     assertZeroLeaks(mock);
   });
 });

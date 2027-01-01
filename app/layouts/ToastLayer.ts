@@ -90,7 +90,8 @@ export function ToastLayer(
   watch(
     scope,
     () => [props.text(), props.reduced()] as const,
-    ([nextText, reduced]) => {
+    ([rawText, reduced]) => {
+      const nextText = rawText !== false && rawText.length > 0 ? rawText : false;
       if (nextText !== false) {
         displayText(nextText);
         if (reduced) {

@@ -7,6 +7,7 @@ import {
   type MountedLimApp,
 } from '@lim/signals-runtime';
 import {
+  HitMode,
   SlotKind,
   type LimCoreGlobal,
   type NodeHandle,
@@ -49,10 +50,12 @@ import { mountPlayerPage } from './index';
 import {
   WATCH_RAIL_MEDIUM_WIDTH,
   WATCH_RAIL_WIDE_WIDTH,
+  computeStickyCornerRadius,
   computeWatchLayout,
   mountVideoDetailPage,
   type WatchPageAddress,
 } from './index';
+import { WATCH_TAB_BAR_HEIGHT } from './readingTabs';
 
 interface TestGlobals {
   __lim_core?: LimCoreGlobal | undefined;
@@ -1247,7 +1250,7 @@ describe('VideoDetail & Player mounted view integration', () => {
         ? (sheetVisual.shape.radii[0] as SlotHandle<'scalar'>)
         : undefined;
     expect(cornerRadiusSlot).toBeDefined();
-    expect(harness!.mock.core.engine.getSlot(cornerRadiusSlot!)).toBe(16);
+    expect(harness!.mock.core.engine.getSlot(cornerRadiusSlot!)).toBe(20);
 
     const stickyBarNode = walk(harness!.root).find((n) => {
       const v = harness!.mock.getNodeVisual(n);
@@ -1258,7 +1261,7 @@ describe('VideoDetail & Player mounted view integration', () => {
       .transform as SlotHandle<'matrix'>;
     expect(harness!.mock.core.engine.getSlot(stickySlot)[5]).toBe(0);
 
-    // Mid-fold (final 20dp of 100dp header -> y=90): corner radius ramps smoothly 16dp -> 8dp, sticky bar still at 0
+    // Mid-fold (final 20dp of 100dp header -> y=90): corner radius ramps smoothly 20dp -> 10dp, sticky bar still at 0
     scrollOffsets.set(primaryId!, [0, 90]);
     syncDerivedFor(primaryId!);
     dispatchScrollStateEvents([
@@ -1276,7 +1279,7 @@ describe('VideoDetail & Player mounted view integration', () => {
     ]);
     flushAll();
     expect(snapshotStyles()).toBe(beforeStyles);
-    expect(harness!.mock.core.engine.getSlot(cornerRadiusSlot!)).toBe(8);
+    expect(harness!.mock.core.engine.getSlot(cornerRadiusSlot!)).toBe(10);
     expect(harness!.mock.core.engine.getSlot(stickySlot)[5]).toBe(0);
 
     // Folded past header (y=240 > H=100): corner radius collapses to 0dp, sticky bar pins at +140dp, ZERO layout mutations
@@ -2052,12 +2055,12 @@ describe('VideoDetail & Player mounted view integration', () => {
     expect(composerBtn).toBeDefined();
     expect(isDescendant(mainScrollNode, composerBtn!)).toBe(false);
 
-    // Re-measuring WatchInfoHeader (140 -> 200) updates sticky & ramp thresholds dynamically
+    // Re-measuring WatchInfoHeader (140 -> 200) updates sticky & ramp thresholds dynamically (20 -> 0)
     measuredH = 200;
     syncObservedLayouts(1, true);
     flushAll();
     expect(stickyUpdates).toContain(200);
-    expect(rampUpdates).toContainEqual({ from: 16, to: 0, start: 180, end: 200 });
+    expect(rampUpdates).toContainEqual({ from: 20, to: 0, start: 180, end: 200 });
 
     // Open Reply Thread Detail while unfolded -> independent thread branch slides in +20->0 over 160ms
     const threadProj = sampleWatch({
@@ -2108,6 +2111,722 @@ describe('VideoDetail & Player mounted view integration', () => {
     expect(walk(harness.root).some((n) => harness!.mock.getNodeVisual(n)?.zIndex === 4)).toBe(
       false,
     );
+
+    app.unmount();
+    app = null;
+    harness.assertZeroLeaks();
+  });
+
+  test('C2-1: sticky tab bar container uses HitMode.Opaque to block clicks in blank gaps from penetrating to cards underneath', () => {
+    harness = setupHarness(1280, 800);
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((i) => intents.push(i));
+
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const watch = createWatchStore({ emitIntent: (i) => intents.push(i), overlay });
+    const discussion = createDiscussionStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+    const playerControls = createPlayerControlsStore();
+
+    const addr = signal<WatchPageAddress>(
+      makeAddress(sampleWatch({ activeTab: 'related' }), 1280, 800),
+    );
+    app = mountLimApp(
+      (scope) =>
+        mountVideoDetailPage(scope, {
+          address: addr,
+          dark: () => false,
+          reduced: () => true,
+          interactions: harness!.interactions,
+          stores: { watch, discussion, playerControls, overlay },
+        }).node,
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    const walk = (n: NodeHandle): NodeHandle[] => {
+      const out: NodeHandle[] = [n];
+      for (const c of harness!.mock.core.engine.children(n)) out.push(...walk(c));
+      return out;
+    };
+    const stickyBarNode = walk(harness.root).find((n) => {
+      const v = harness!.mock.getNodeVisual(n);
+      return v?.zIndex === 2 && v.transform !== undefined;
+    });
+    expect(stickyBarNode).toBeDefined();
+    expect(harness.mock.getNodeVisual(stickyBarNode!)?.hit).toBe(HitMode.Opaque);
+
+    app.unmount();
+    app = null;
+    harness.assertZeroLeaks();
+  });
+
+  test('C2-3: returning A->B->A consumes projection initialScrollY and restores WatchStore fold state and related tab deep scroll offset', () => {
+    harness = setupHarness(1280, 800);
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((i) => intents.push(i));
+
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const watch = createWatchStore({ emitIntent: (i) => intents.push(i), overlay });
+    const discussion = createDiscussionStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+    const playerControls = createPlayerControlsStore();
+
+    const scrollOffsets = new Map<number, readonly [number, number]>();
+    const scrollToLog: number[] = [];
+    const origScroll = g.__lim_scroll!;
+    g.__lim_scroll = {
+      ...origScroll,
+      create(slot, cfg) {
+        const id = origScroll.create(slot, cfg);
+        scrollOffsets.set(id, cfg?.initialOffset ?? [0, 0]);
+        return id;
+      },
+      scrollTo(id, off) {
+        scrollOffsets.set(id, off);
+        scrollToLog.push(off[1]);
+      },
+      offset: (id) => scrollOffsets.get(id) ?? [0, 0],
+      state: (id) => {
+        const off = scrollOffsets.get(id) ?? [0, 0];
+        return {
+          offset: off,
+          targetOffset: off,
+          viewport: [416, 700],
+          content: [416, 2400],
+          maxOffset: [0, 1700],
+          active: false,
+          dragging: false,
+          animating: false,
+        };
+      },
+    };
+
+    const manyRelated = Array.from({ length: 24 }, (_, idx) => ({
+      index: idx,
+      videoId: `BV1REL000${String(idx).padStart(3, '0')}`,
+      aid: 100 + idx,
+      title: `Related Clip ${idx}`,
+      authorName: 'Peer Channel',
+      authorMid: '30003',
+      coverAsset: 'm:6',
+      durationMs: 150_000,
+      viewCount: 9800,
+      pubdateMs: 1_700_000_000_000,
+      isFollowed: false,
+      inWatchLater: false,
+      isAuthorBlocked: false,
+    }));
+
+    const projA = sampleWatch({
+      detail: { ...sampleWatch().detail!, videoId: 'BV1VIDEO_A', partId: '1001' },
+      activeTab: 'related',
+      related: { loading: false, failed: false, items: manyRelated },
+      initialScrollY: 0,
+      scrollResetToken: 1,
+    });
+    const addr = signal<WatchPageAddress>(makeAddress(projA, 1280, 800));
+    let mountedRef: ReturnType<typeof mountVideoDetailPage> | null = null;
+
+    app = mountLimApp(
+      (scope) => {
+        mountedRef = mountVideoDetailPage(scope, {
+          address: addr,
+          dark: () => false,
+          reduced: () => true,
+          interactions: harness!.interactions,
+          stores: { watch, discussion, playerControls, overlay },
+        });
+        return mountedRef.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    const scrollId = getPrimaryScrollId()!;
+    // Scroll deeply in Video A's related tab (y = 640, headerH = 100 in mockLimCore)
+    scrollOffsets.set(scrollId, [0, 640]);
+    dispatchScrollStateEvents([
+      {
+        id: scrollId,
+        offset: [0, 640],
+        targetOffset: [0, 640],
+        viewport: [416, 700],
+        content: [416, 2400],
+        maxOffset: [0, 1700],
+        reason: 'wheel',
+        active: false,
+        settled: true,
+      },
+    ]);
+    flushAll();
+
+    // Navigate from A -> related video B (initialScrollY = 0)
+    const projB = sampleWatch({
+      detail: { ...sampleWatch().detail!, videoId: 'BV1VIDEO_B', partId: '2001' },
+      activeTab: 'comments',
+      initialScrollY: 0,
+      scrollResetToken: 2,
+    });
+    const addrB = makeAddress(projB, 1280, 800);
+    addr(addrB);
+    mountedRef!.sync(addrB);
+    flushAll();
+    expect(scrollOffsets.get(scrollId)?.[1]).toBe(0);
+
+    // Navigate back B -> A with saved initialScrollY = 640 on related tab
+    scrollToLog.length = 0;
+    const projABack = sampleWatch({
+      detail: { ...sampleWatch().detail!, videoId: 'BV1VIDEO_A', partId: '1001' },
+      activeTab: 'related',
+      related: { loading: false, failed: false, items: manyRelated },
+      initialScrollY: 640,
+      scrollResetToken: 3,
+    });
+    const addrABack = makeAddress(projABack, 1280, 800);
+    addr(addrABack);
+    mountedRef!.sync(addrABack);
+    flushAll();
+
+    // Must consume initialScrollY = 640 (NOT force 0!) and synchronize WatchStore fold + related body offset
+    expect(scrollOffsets.get(scrollId)?.[1]).toBe(640);
+    expect(watch.getFoldState().folded).toBe(true);
+    expect(watch.computeRestoreScrollY('related', 100)).toBe(640);
+
+    // Subsequent unrelated projection update for A carrying same initialScrollY must NOT snap user back
+    scrollOffsets.set(scrollId, [0, 920]);
+    dispatchScrollStateEvents([
+      {
+        id: scrollId,
+        offset: [0, 920],
+        targetOffset: [0, 920],
+        viewport: [416, 700],
+        content: [416, 2400],
+        maxOffset: [0, 1700],
+        reason: 'drag',
+        active: false,
+        settled: true,
+      },
+    ]);
+    flushAll();
+    const addrATick = makeAddress({ ...projABack, currentPositionMs: 25_000 }, 1280, 800);
+    addr(addrATick);
+    mountedRef!.sync(addrATick);
+    flushAll();
+    expect(scrollOffsets.get(scrollId)?.[1]).toBe(920);
+
+    app.unmount();
+    app = null;
+    harness.assertZeroLeaks();
+  });
+
+  test('C2-4: EpisodesTab auto-reveal re-evaluates when viewport height, contentTopOffset, or measured controls height changes', () => {
+    harness = setupHarness(1280, 800);
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((i) => intents.push(i));
+
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const watch = createWatchStore({ emitIntent: (i) => intents.push(i), overlay });
+    const discussion = createDiscussionStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+    const playerControls = createPlayerControlsStore();
+
+    const scrollCalls: number[] = [];
+    let currentScrollY = 0;
+    let currentVpH = 700;
+    let currentContentH = 1900;
+    const origScroll = g.__lim_scroll!;
+    g.__lim_scroll = {
+      ...origScroll,
+      scrollTo(_id, off) {
+        currentScrollY = off[1];
+        scrollCalls.push(off[1]);
+      },
+      animateTo(_id, target) {
+        currentScrollY = target[1];
+        scrollCalls.push(target[1]);
+      },
+      offset: () => [0, currentScrollY],
+      state: () => ({
+        offset: [0, currentScrollY],
+        targetOffset: [0, currentScrollY],
+        viewport: [416, currentVpH],
+        content: [416, currentContentH],
+        maxOffset: [0, Math.max(0, currentContentH - currentVpH)],
+        active: false,
+        dragging: false,
+        animating: false,
+      }),
+    };
+
+    let measuredBoxH = 100;
+    const origLayout = harness.mock.core.engine.layout.bind(harness.mock.core.engine);
+    (harness.mock.core.engine as { layout: typeof origLayout }).layout = (node) => ({
+      ...origLayout(node),
+      height: measuredBoxH,
+    });
+
+    // Active part index = 7 (with initial vpH=700, row 7 is ALREADY visible at y=0, so 0 scroll calls)
+    const manyParts = Array.from({ length: 30 }, (_, idx) => ({
+      id: `p-${idx + 1}`,
+      pageNumber: idx + 1,
+      title: `Part ${idx + 1}`,
+      durationMs: 120_000,
+      active: idx === 7,
+    }));
+    const proj = sampleWatch({
+      activeTab: 'queue',
+      episodes: {
+        ...sampleWatch().episodes,
+        activeList: 'parts',
+        availableLists: ['parts'],
+        currentPartIndex: 7,
+        parts: manyParts,
+      },
+    });
+    const addr = signal<WatchPageAddress>(makeAddress(proj, 1280, 800));
+    app = mountLimApp(
+      (scope) =>
+        mountVideoDetailPage(scope, {
+          address: addr,
+          dark: () => false,
+          reduced: () => true,
+          interactions: harness!.interactions,
+          stores: { watch, discussion, playerControls, overlay },
+        }).node,
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    const primaryId = getPrimaryScrollId()!;
+    // 1. First bounds at tall viewport (700dp): part 7 fits in view -> revealed without scrolling
+    dispatchScrollStateEvents([
+      {
+        id: primaryId,
+        offset: [0, 0],
+        targetOffset: [0, 0],
+        viewport: [416, 700],
+        content: [416, 1900],
+        maxOffset: [0, 1200],
+        reason: 'bounds',
+        active: false,
+        settled: true,
+      },
+    ]);
+    flushAll();
+    expect(scrollCalls).toHaveLength(0);
+
+    // 2. Window/split-screen shrinks viewport height (700 -> 300dp): part 7 is now below visible bottom!
+    // Reveal key MUST include viewport height so auto-reveal re-evaluates and scrolls part 7 into view!
+    currentVpH = 300;
+    dispatchScrollStateEvents([
+      {
+        id: primaryId,
+        offset: [0, 0],
+        targetOffset: [0, 0],
+        viewport: [416, 300],
+        content: [416, 1900],
+        maxOffset: [0, 1600],
+        reason: 'bounds',
+        active: false,
+        settled: true,
+      },
+    ]);
+    flushAll();
+    expect(scrollCalls.length).toBeGreaterThanOrEqual(1);
+    const revealedYAfterResize = scrollCalls[scrollCalls.length - 1]!;
+    expect(revealedYAfterResize).toBeGreaterThan(200);
+
+    // 3. Controls/header re-measure pushes active row further down past visible bottom -> re-reveals!
+    const callsBeforeLayoutGrow = scrollCalls.length;
+    measuredBoxH = 260;
+    currentContentH = 2400;
+    syncObservedLayouts(1, true);
+    flushAll();
+    expect(scrollCalls.length).toBeGreaterThan(callsBeforeLayoutGrow);
+    expect(scrollCalls[scrollCalls.length - 1]!).toBeGreaterThan(revealedYAfterResize);
+
+    app.unmount();
+    app = null;
+    harness.assertZeroLeaks();
+  });
+
+  test('C2-13: mountVideoDetailPage computes pause glass area from computePauseBadgeDiameter across narrow/wide/fullscreen/capped stages', () => {
+    harness = setupHarness(1280, 800);
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((i) => intents.push(i));
+
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const watch = createWatchStore({ emitIntent: (i) => intents.push(i), overlay });
+    const discussion = createDiscussionStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+    const playerControls = createPlayerControlsStore();
+
+    const walk = (n: NodeHandle): NodeHandle[] => {
+      const out: NodeHandle[] = [n];
+      for (const c of harness!.mock.core.engine.children(n)) out.push(...walk(c));
+      return out;
+    };
+    const hasBackdropFilter = (): boolean =>
+      walk(harness!.root).some((n) => {
+        const v = harness!.mock.getNodeVisual(n);
+        if (v?.layer?.backdrop !== undefined) return true;
+        return v?.underlay?.some((op) => op.op === 'backdrop') === true;
+      });
+
+    const pausedProj = sampleWatch({
+      fullscreen: false,
+      stage: sampleStage({ paused: true, active: true, fullscreen: false }),
+    });
+    // Wide non-fullscreen (1280x800, dpr=5, gpu=false): real diam=76 -> (76*5)^2 = 144,400 <= 180,000 => 'blur'
+    // Hardcoded 88 would produce (88*5)^2 = 193,600 > 180,000 => wrong 'tint'!
+    const wideNonFsAddr: WatchPageAddress = {
+      ...makeAddress(pausedProj, 1280, 800),
+      dpr: 5,
+      chrome: { gpu: false },
+    };
+    const addr = signal<WatchPageAddress>(wideNonFsAddr);
+    let mountedRef: ReturnType<typeof mountVideoDetailPage> | null = null;
+
+    app = mountLimApp(
+      (scope) => {
+        mountedRef = mountVideoDetailPage(scope, {
+          address: addr,
+          dark: () => false,
+          reduced: () => true,
+          interactions: harness!.interactions,
+          stores: { watch, discussion, playerControls, overlay },
+        });
+        return mountedRef.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+    expect(hasBackdropFilter()).toBe(true);
+
+    // Wide fullscreen (1280x800, dpr=5, gpu=false): real diam=88 -> (88*5)^2 = 193,600 > 180,000 => 'tint'
+    const wideFsProj = sampleWatch({
+      fullscreen: true,
+      stage: sampleStage({ paused: true, active: true, fullscreen: true }),
+    });
+    const wideFsAddr: WatchPageAddress = {
+      ...makeAddress(wideFsProj, 1280, 800),
+      dpr: 5,
+      chrome: { gpu: false },
+    };
+    addr(wideFsAddr);
+    mountedRef!.sync(wideFsAddr);
+    flushAll();
+    expect(hasBackdropFilter()).toBe(false);
+
+    // Narrow non-fullscreen (390x844, dpr=6, gpu=false): real diam=60 -> (60*6)^2 = 129,600 <= 180,000 => 'blur'
+    const narrowNonFsAddr: WatchPageAddress = {
+      ...makeAddress(pausedProj, 390, 844),
+      dpr: 6,
+      chrome: { gpu: false },
+    };
+    addr(narrowNonFsAddr);
+    mountedRef!.sync(narrowNonFsAddr);
+    flushAll();
+    expect(hasBackdropFilter()).toBe(true);
+
+    // Narrow fullscreen (390x844, dpr=6, gpu=false): real diam=72 -> (72*6)^2 = 186,624 > 180,000 => 'tint'
+    const narrowFsAddr: WatchPageAddress = {
+      ...makeAddress(wideFsProj, 390, 844),
+      dpr: 6,
+      chrome: { gpu: false },
+    };
+    addr(narrowFsAddr);
+    mountedRef!.sync(narrowFsAddr);
+    flushAll();
+    expect(hasBackdropFilter()).toBe(false);
+
+    // 44% stage height cap (w=750, h=240 -> stageH=124.8 -> diam=54.912, dpr=7.5 -> area=169,612 <= 180,000 => 'blur')
+    const cappedAddr: WatchPageAddress = {
+      ...makeAddress(pausedProj, 750, 240),
+      dpr: 7.5,
+      chrome: { gpu: false },
+    };
+    addr(cappedAddr);
+    mountedRef!.sync(cappedAddr);
+    flushAll();
+    expect(hasBackdropFilter()).toBe(true);
+
+    app.unmount();
+    app = null;
+    harness.assertZeroLeaks();
+  });
+
+  test('C2-15: fullscreenTransitioning keeps reading area mounted at non-fullscreen geometry with IgnoreSubtree + readingAlphaSlot during enter flight and preserves single PlayerStageView identity', () => {
+    harness = setupHarness(1280, 800);
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((i) => intents.push(i));
+
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const watch = createWatchStore({ emitIntent: (i) => intents.push(i), overlay });
+    const discussion = createDiscussionStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+    const playerControls = createPlayerControlsStore();
+
+    let bindCount = 0;
+    let unbindCount = 0;
+    let lastStageRect: readonly number[] = [];
+    const gAny = globalThis as unknown as { __lim_stage_surface?: unknown };
+    gAny.__lim_stage_surface = {
+      bindStage(_nodes: unknown, _slots: unknown, spec: { stageRect: number[] }) {
+        bindCount += 1;
+        lastStageRect = spec.stageRect;
+        return { id: bindCount };
+      },
+      updateStage(_id: number, spec: { stageRect: number[] }) {
+        lastStageRect = spec.stageRect;
+      },
+      unbindStage() {
+        unbindCount += 1;
+        return true;
+      },
+      bindTimeline() {
+        return { id: 1 };
+      },
+      updateTimeline() {},
+      unbindTimeline() {
+        return true;
+      },
+    };
+
+    try {
+      const base = sampleWatch();
+      const fsTransitioningSig = signal(false);
+      const addr = signal<WatchPageAddress>({
+        ...makeAddress(base, 1280, 800),
+        safeInsets: { top: 24, right: 0, bottom: 16, left: 0 },
+      });
+      let mountedRef: ReturnType<typeof mountVideoDetailPage> | null = null;
+      let readingAlphaHandle: SlotHandle<'scalar'> | null = null;
+
+      app = mountLimApp(
+        (scope) => {
+          const alphaSlot = createSlot(scope, SlotKind.Scalar, 1);
+          readingAlphaHandle = alphaSlot.handle;
+          mountedRef = mountVideoDetailPage(scope, {
+            address: addr,
+            dark: () => false,
+            reduced: () => false,
+            interactions: harness!.interactions,
+            readingAlphaSlot: alphaSlot.handle,
+            fullscreenTransitioning: fsTransitioningSig,
+            stores: { watch, discussion, playerControls, overlay },
+          });
+          return mountedRef.node;
+        },
+        { viewport: 1, root: harness.root },
+      );
+      flushAll();
+
+      const walk = (n: NodeHandle): NodeHandle[] => {
+        const out: NodeHandle[] = [n];
+        for (const c of harness!.mock.core.engine.children(n)) out.push(...walk(c));
+        return out;
+      };
+      const findReadingWrapper = () =>
+        walk(harness!.root).find(
+          (n) => harness!.mock.getNodeVisual(n)?.layer?.opacity === readingAlphaHandle,
+        );
+
+      expect(bindCount).toBe(1);
+      expect(unbindCount).toBe(0);
+      expect(lastStageRect).toEqual([0, 0, 864, 776]);
+      const initialReading = findReadingWrapper();
+      expect(initialReading).toBeDefined();
+      expect(harness.mock.getNodeVisual(initialReading!)?.hit).toBe(HitMode.PassThroughSelf);
+
+      // Enter fullscreen flight: fullscreen=true & fullscreenTransitioning=true
+      fsTransitioningSig(true);
+      const fsAddr: WatchPageAddress = {
+        ...makeAddress(sampleWatch({ fullscreen: true }), 1280, 800),
+        safeInsets: { top: 24, right: 0, bottom: 16, left: 0 },
+      };
+      addr(fsAddr);
+      mountedRef!.sync(fsAddr);
+      flushAll();
+
+      // Reading area MUST remain mounted at original non-fullscreen geometry (416x776), IgnoreSubtree + readingAlphaSlot!
+      const flyingReading = findReadingWrapper();
+      expect(flyingReading).toBeDefined();
+      expect(harness.hasLabel('点赞')).toBe(true);
+      expect(harness.mock.getNodeVisual(flyingReading!)?.hit).toBe(HitMode.IgnoreSubtree);
+      expect(
+        (harness.mock.getNodeStyle(flyingReading!)?.size?.width as { value?: number } | undefined)
+          ?.value,
+      ).toBe(416);
+      expect(
+        (harness.mock.getNodeStyle(flyingReading!)?.size?.height as { value?: number } | undefined)
+          ?.value,
+      ).toBe(776);
+      // Stage uses fullscreen stageRect & preserves single PlayerStageView identity
+      expect(lastStageRect).toEqual([0, 0, 1280, 800]);
+      expect(bindCount).toBe(1);
+      expect(unbindCount).toBe(0);
+
+      // Smoothly ramp readingAlphaSlot 1 -> 0 while mounted
+      harness.mock.core.engine.setSlot(readingAlphaHandle!, 0.35);
+      expect(harness.mock.core.engine.getSlot(readingAlphaHandle!)).toBe(0.35);
+
+      // Transition settles: fullscreenTransitioning=false -> reading area unmounts completely
+      fsTransitioningSig(false);
+      flushAll();
+      expect(findReadingWrapper()).toBeUndefined();
+      expect(harness.hasLabel('点赞')).toBe(false);
+      expect(getPrimaryScrollId()).toBeNull();
+      expect(bindCount).toBe(1);
+      expect(unbindCount).toBe(0);
+
+      // Exit fullscreen flight: fullscreen=false & fullscreenTransitioning=true -> remounts reading with readingAlphaSlot
+      harness.mock.core.engine.setSlot(readingAlphaHandle!, 0);
+      fsTransitioningSig(true);
+      const exitAddr: WatchPageAddress = {
+        ...makeAddress(base, 1280, 800),
+        safeInsets: { top: 24, right: 0, bottom: 16, left: 0 },
+      };
+      addr(exitAddr);
+      mountedRef!.sync(exitAddr);
+      flushAll();
+      const exitingReading = findReadingWrapper();
+      expect(exitingReading).toBeDefined();
+      expect(harness.mock.getNodeVisual(exitingReading!)?.layer?.opacity).toBe(readingAlphaHandle!);
+      expect(lastStageRect).toEqual([0, 0, 864, 776]);
+      expect(bindCount).toBe(1);
+      expect(unbindCount).toBe(0);
+
+      // Exit settles -> hit restores to PassThroughSelf
+      fsTransitioningSig(false);
+      flushAll();
+      expect(harness.mock.getNodeVisual(exitingReading!)?.hit).toBe(HitMode.PassThroughSelf);
+    } finally {
+      gAny.__lim_stage_surface = undefined;
+      if (app !== null) {
+        app.unmount();
+        app = null;
+      }
+      harness.assertZeroLeaks();
+    }
+  });
+
+  test('C1-4: restores 6d8dfca exact geometry (20->0 corner radius, 52dp sticky tab bar, wide top fade inside safeTop last min(safeTop, 6))', () => {
+    expect(WATCH_TAB_BAR_HEIGHT).toBe(52);
+    expect(computeStickyCornerRadius(0, 180)).toBe(20);
+    expect(computeStickyCornerRadius(170, 180)).toBe(10);
+    expect(computeStickyCornerRadius(180, 180)).toBe(0);
+
+    harness = setupHarness(1280, 800);
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((i) => intents.push(i));
+
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const watch = createWatchStore({ emitIntent: (i) => intents.push(i), overlay });
+    const discussion = createDiscussionStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+    const playerControls = createPlayerControlsStore();
+
+    const base = sampleWatch();
+    const addr = signal<WatchPageAddress>({
+      ...makeAddress(base, 1280, 800),
+      safeInsets: { top: 24, right: 0, bottom: 16, left: 0 },
+    });
+    let mountedRef: ReturnType<typeof mountVideoDetailPage> | null = null;
+    app = mountLimApp(
+      (scope) => {
+        mountedRef = mountVideoDetailPage(scope, {
+          address: addr,
+          dark: () => false,
+          reduced: () => true,
+          interactions: harness!.interactions,
+          stores: { watch, discussion, playerControls, overlay },
+        });
+        return mountedRef.node;
+      },
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    const walk = (n: NodeHandle): NodeHandle[] => {
+      const out: NodeHandle[] = [n];
+      for (const c of harness!.mock.core.engine.children(n)) out.push(...walk(c));
+      return out;
+    };
+
+    // 1. Sticky tab bar height is 52dp
+    const stickyBarNode = walk(harness.root).find((n) => {
+      const v = harness!.mock.getNodeVisual(n);
+      return v?.zIndex === 2 && v.transform !== undefined;
+    });
+    expect(stickyBarNode).toBeDefined();
+    expect(
+      (harness.mock.getNodeStyle(stickyBarNode!)?.size?.height as { value?: number } | undefined)
+        ?.value,
+    ).toBe(52);
+
+    // 2. Wide top fade mask sits strictly inside safeTop last min(safeTop, 6): top = 24 - 6 = 18, height = 6
+    //    and NO erroneous zIndex:3 16dp fade mask exists inside the reading area!
+    const topFadeNodes = walk(harness.root).filter((n) => {
+      const v = harness!.mock.getNodeVisual(n);
+      const op = v?.underlay?.[0];
+      return (
+        op?.op === 'shape' &&
+        typeof op.paint === 'object' &&
+        op.paint !== null &&
+        'gradient' in op.paint &&
+        op.paint.gradient?.kind === 'linear' &&
+        v?.layer?.opacity !== undefined
+      );
+    });
+    expect(topFadeNodes).toHaveLength(1);
+    const fadeStyle = harness.mock.getNodeStyle(topFadeNodes[0]!)!;
+    expect((fadeStyle.size?.height as { value?: number } | undefined)?.value).toBe(6);
+    expect((fadeStyle.inset?.top as { value?: number } | undefined)?.value).toBe(18);
+    expect((fadeStyle.size?.width as { value?: number } | undefined)?.value).toBe(416);
+
+    // 3. Small safeTop = 4 -> fadeH = min(4, 6) = 4, top = 4 - 4 = 0
+    const smallSafeAddr: WatchPageAddress = {
+      ...makeAddress(base, 1280, 800),
+      safeInsets: { top: 4, right: 0, bottom: 0, left: 0 },
+    };
+    addr(smallSafeAddr);
+    mountedRef!.sync(smallSafeAddr);
+    flushAll();
+    const smallFadeStyle = harness.mock.getNodeStyle(topFadeNodes[0]!)!;
+    expect((smallFadeStyle.size?.height as { value?: number } | undefined)?.value).toBe(4);
+    expect((smallFadeStyle.inset?.top as { value?: number } | undefined)?.value).toBe(0);
 
     app.unmount();
     app = null;

@@ -1001,6 +1001,62 @@ describe('NavigationBar', () => {
     flushDeferredDisposals();
     assertZeroLeaks(mock);
   });
+
+  test('C2-14: glass fallback notice auto-dismisses after standard timeout, supports one-shot consume, and never re-triggers within session', () => {
+    const { mock, root } = setupMockCore(390, 844, 2);
+    const interactions = createAppInteractions();
+    const store = createChromeStore(
+      baseSyncInput({ route: 'home', glassMode: 'liquid', nowMs: 1000 }),
+    );
+
+    const observedNotices: string[] = [];
+    const unsubscribe = store.onGlassFallbackNotice((notice) => {
+      observedNotices.push(notice);
+    });
+
+    // Mount NavigationBar without __lim_liquid_glass -> degrades liquid -> blur and shows fallback notice once.
+    const app1 = mountLimApp(
+      (s) => NavigationBar(s, { store, interactions: interactions.registry }).node,
+      { viewport: 0, root },
+    );
+    flushAll();
+
+    expect(store.glassFallbackNotice()).toBe(GLASS_FALLBACK_BLUR_NOTICE);
+    expect(observedNotices).toEqual([GLASS_FALLBACK_BLUR_NOTICE]);
+
+    // Still visible before standard 3200ms toast timeout (at +2000ms).
+    store.sync(baseSyncInput({ route: 'home', glassMode: 'liquid', nowMs: 3000 }));
+    flushAll();
+    expect(store.glassFallbackNotice()).toBe(GLASS_FALLBACK_BLUR_NOTICE);
+
+    // At +3200ms (nowMs = 4200), glassFallbackNotice MUST automatically clear to null (never permanent!).
+    store.sync(baseSyncInput({ route: 'home', glassMode: 'liquid', nowMs: 4200 }));
+    flushAll();
+    expect(store.glassFallbackNotice()).toBeNull();
+
+    // Mounting another degraded glass bar in the same session MUST NOT re-trigger the fallback toast!
+    const app2 = mountLimApp(
+      (s) => NavigationBar(s, { store, interactions: interactions.registry }).node,
+      { viewport: 0, root },
+    );
+    flushAll();
+    expect(store.glassFallbackNotice()).toBeNull();
+    expect(observedNotices).toHaveLength(1);
+
+    app2.unmount();
+    app1.unmount();
+    flushDeferredDisposals();
+
+    // Fresh session verifies one-shot consumeGlassFallbackNotice().
+    resetGlassFallbackNoticeForTest();
+    expect(store.reportGlassFallback('liquid', 'blur')).toBe(GLASS_FALLBACK_BLUR_NOTICE);
+    expect(store.consumeGlassFallbackNotice()).toBe(GLASS_FALLBACK_BLUR_NOTICE);
+    expect(store.glassFallbackNotice()).toBeNull();
+    expect(store.consumeGlassFallbackNotice()).toBeNull();
+
+    unsubscribe();
+    assertZeroLeaks(mock);
+  });
 });
 
 describe('TopBar', () => {

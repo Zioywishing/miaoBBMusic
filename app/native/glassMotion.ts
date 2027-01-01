@@ -38,6 +38,8 @@ export interface SearchGlassFlightSlots {
   readonly searchTextShift: SlotHandle<'matrix'>;
   readonly searchBodyShift: SlotHandle<'matrix'>;
   readonly searchBodyAlpha: SlotHandle<'scalar'>;
+  /** Optional 120Hz scalar slot driving Search exit backdrop opacity (`1 -> 0` in flight, `1` idle). */
+  readonly searchBgAlpha?: SlotHandle<'scalar'> | null | undefined;
   readonly searchChromeShift: SlotHandle<'matrix'>;
   readonly searchChromeAlpha: SlotHandle<'scalar'>;
   readonly pillTranslation: SlotHandle<'matrix'>;

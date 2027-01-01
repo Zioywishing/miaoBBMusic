@@ -12,7 +12,13 @@ import type { Scope } from '@lim/signals-runtime';
 
 export type ScrollAxes = 'vertical' | 'horizontal' | 'both';
 export type ScrollAxis = 'x' | 'y';
-export type ScrollDerivedSource = 'x' | 'y' | 'pullOffset' | 'pullProgress';
+export type ScrollDerivedSource =
+  | 'x'
+  | 'y'
+  | 'remainingX'
+  | 'remainingY'
+  | 'pullOffset'
+  | 'pullProgress';
 
 export type ScrollTransformSpec =
   | { readonly kind: 'sticky'; readonly axis: ScrollAxis; readonly threshold: number }
@@ -112,6 +118,7 @@ export interface ScrollStateEvent {
   readonly active: boolean;
   readonly settled: boolean;
   readonly pullActive?: boolean | undefined;
+  readonly pullEngaged?: boolean | undefined;
   readonly pullArmed?: boolean | undefined;
   readonly pullTriggered?: boolean | undefined;
   readonly pullOffset?: number | undefined;
@@ -127,6 +134,7 @@ export interface ScrollStateSnapshot {
   readonly dragging: boolean;
   readonly animating: boolean;
   readonly pullActive?: boolean | undefined;
+  readonly pullEngaged?: boolean | undefined;
   readonly pullArmed?: boolean | undefined;
   readonly pullOffset?: number | undefined;
   readonly pullEnabled?: boolean | undefined;
@@ -268,6 +276,13 @@ function addScrollStateListener(
   };
 }
 
+function sanitizeThreshold(value: number | undefined, fallback = 0): number {
+  if (value === undefined || Number.isNaN(value)) return fallback;
+  if (value === Number.POSITIVE_INFINITY) return Number.POSITIVE_INFINITY;
+  if (!Number.isFinite(value)) return fallback;
+  return Math.max(0, value);
+}
+
 function minListenerThreshold(id: number, fallback = 0): number {
   const set = scrollStateListeners.get(id);
   if (set === undefined || set.size === 0) return fallback;
@@ -277,7 +292,7 @@ function minListenerThreshold(id: number, fallback = 0): number {
       min = entry.threshold;
     }
   }
-  return Number.isFinite(min) ? min : fallback;
+  return min;
 }
 
 export function dispatchScrollStateEvents(events: readonly ScrollStateEvent[]): void {
@@ -541,12 +556,17 @@ function readDerivedSourceValue(
   offset: readonly [number, number],
   pullOffset = 0,
   pullProgress = 0,
+  maxOffset: readonly [number, number] = [0, 0],
 ): number {
   switch (source) {
     case 'x':
       return offset[0];
     case 'y':
       return offset[1];
+    case 'remainingX':
+      return Math.max(0, maxOffset[0] - offset[0]);
+    case 'remainingY':
+      return Math.max(0, maxOffset[1] - offset[1]);
     case 'pullOffset':
       return pullOffset;
     case 'pullProgress':
@@ -559,6 +579,7 @@ function evalDerivedTransform(
   offset: readonly [number, number],
   pullOffset = 0,
   pullProgress = 0,
+  maxOffset: readonly [number, number] = [0, 0],
 ): Matrix3 {
   switch (spec.kind) {
     case 'sticky': {
@@ -567,19 +588,19 @@ function evalDerivedTransform(
       return spec.axis === 'x' ? [1, 0, shift, 0, 1, 0, 0, 0, 1] : [1, 0, 0, 0, 1, shift, 0, 0, 1];
     }
     case 'translate': {
-      const v = readDerivedSourceValue(spec.source, offset, pullOffset, pullProgress);
+      const v = readDerivedSourceValue(spec.source, offset, pullOffset, pullProgress, maxOffset);
       const shift = v * (spec.factor ?? 1) + (spec.offset ?? 0);
       return spec.axis === 'x' ? [1, 0, shift, 0, 1, 0, 0, 0, 1] : [1, 0, 0, 0, 1, shift, 0, 0, 1];
     }
     case 'scale': {
-      const v = readDerivedSourceValue(spec.source, offset, pullOffset, pullProgress);
+      const v = readDerivedSourceValue(spec.source, offset, pullOffset, pullProgress, maxOffset);
       const s = evalDerivedRamp(v, spec.from, spec.to, spec.start, spec.end);
       const px = spec.pivot?.[0] ?? 0;
       const py = spec.pivot?.[1] ?? 0;
       return [s, 0, px * (1 - s), 0, s, py * (1 - s), 0, 0, 1];
     }
     case 'rotate': {
-      const v = readDerivedSourceValue(spec.source, offset, pullOffset, pullProgress);
+      const v = readDerivedSourceValue(spec.source, offset, pullOffset, pullProgress, maxOffset);
       const deg = evalDerivedRamp(v, spec.fromDeg, spec.toDeg, spec.start, spec.end);
       const rad = (deg * Math.PI) / 180;
       const c = Math.cos(rad);
@@ -715,7 +736,7 @@ export function createScrollController(
       },
       subscribe(listener, threshold): () => void {
         if (destroyed) return () => {};
-        const normalized = sanitizeNonNegative(threshold, 0);
+        const normalized = sanitizeThreshold(threshold, 0);
         const remove = addScrollStateListener(rawId, listener, normalized);
         api.subscribe?.(rawId, minListenerThreshold(rawId, normalized));
         let active = true;
@@ -723,14 +744,18 @@ export function createScrollController(
           if (!active) return;
           active = false;
           remove();
-          if (!destroyed && !scrollStateListeners.has(rawId)) {
-            api.unsubscribe?.(rawId);
+          if (!destroyed) {
+            if (!scrollStateListeners.has(rawId)) {
+              api.unsubscribe?.(rawId);
+            } else {
+              api.setEventThreshold?.(rawId, minListenerThreshold(rawId, 0));
+            }
           }
         };
       },
       setEventThreshold(threshold) {
         if (destroyed) return;
-        api.setEventThreshold?.(rawId, sanitizeNonNegative(threshold, 0));
+        api.setEventThreshold?.(rawId, sanitizeThreshold(threshold, 0));
       },
       state(): ScrollStateSnapshot {
         if (!destroyed && typeof api.state === 'function') {
@@ -803,10 +828,10 @@ export function createScrollController(
           },
           dispose() {
             if (!active) return;
-            active = false;
             if (!destroyed) {
               api.unbindDerived?.(rawId, bid);
             }
+            active = false;
           },
         };
       },
@@ -817,7 +842,7 @@ export function createScrollController(
             trySyncScalarSlot(
               targetSlot,
               evalDerivedRamp(
-                readDerivedSourceValue(source, lastOffset),
+                readDerivedSourceValue(source, lastOffset, 0, 0, lastMaxOffset),
                 cur.from,
                 cur.to,
                 cur.start,
@@ -842,16 +867,19 @@ export function createScrollController(
           },
           dispose() {
             if (!active) return;
-            active = false;
             if (!destroyed) {
               api.unbindDerived?.(rawId, bid);
             }
+            active = false;
           },
         };
       },
       bindScrollTransform(targetSlot, spec) {
         if (destroyed || typeof api.bindScrollTransform !== 'function') {
-          trySyncMatrixSlot(targetSlot, evalDerivedTransform(spec, lastOffset));
+          trySyncMatrixSlot(
+            targetSlot,
+            evalDerivedTransform(spec, lastOffset, 0, 0, lastMaxOffset),
+          );
           return { dispose() {} };
         }
         const bid = api.bindScrollTransform(rawId, targetSlot, spec);
@@ -859,10 +887,10 @@ export function createScrollController(
         return {
           dispose() {
             if (!active) return;
-            active = false;
             if (!destroyed) {
               api.unbindDerived?.(rawId, bid);
             }
+            active = false;
           },
         };
       },
@@ -1074,7 +1102,7 @@ export function createScrollController(
         trySyncScalarSlot(
           targetSlot,
           evalDerivedRamp(
-            readDerivedSourceValue(source, curOffset),
+            readDerivedSourceValue(source, curOffset, 0, 0, currentMaxOffset()),
             cur.from,
             cur.to,
             cur.start,
@@ -1096,7 +1124,11 @@ export function createScrollController(
       };
     },
     bindScrollTransform(targetSlot, spec) {
-      const sync = () => trySyncMatrixSlot(targetSlot, evalDerivedTransform(spec, curOffset));
+      const sync = () =>
+        trySyncMatrixSlot(
+          targetSlot,
+          evalDerivedTransform(spec, curOffset, 0, 0, currentMaxOffset()),
+        );
       if (!destroyed) {
         fallbackDerivedSyncs.add(sync);
         sync();

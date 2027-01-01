@@ -51,9 +51,7 @@ import { createTsOverlayStore } from '../stores/overlay';
 import { easeCurve } from '../theme/motion';
 import { DARK_PALETTE, LIGHT_PALETTE, color4f } from '../theme/tokens';
 import { MiniPlayer } from './MiniPlayer';
-import { SessionBanner } from './SessionBanner';
 import { createShell, type ShellState } from './Shell';
-import { ToastLayer } from './ToastLayer';
 
 interface TestGlobals {
   __lim_core?: LimCoreGlobal | undefined;
@@ -376,11 +374,15 @@ describe('P1-04 Gallery upgrade fade binding (underlaySlots, zero PictureRecorde
     expect(boundSlots!.imageSlots).toHaveLength(3);
     expect(boundSlots!.underlaySlots).toHaveLength(3);
     expect(boundSlots!.fadeSlots).toHaveLength(3);
+    expect(boundSlots!.underlayFadeSlots).toHaveLength(3);
     expect(boundSlots!.transformSlots).toHaveLength(3);
     // All 3 underlaySlots start as null (no preview retained before upgrade) and are distinct from imageSlots.
+    // All 3 underlayFadeSlots start at 1.0 and are distinct from fadeSlots (C2-16).
     for (let i = 0; i < 3; i++) {
       expect(boundSlots!.underlaySlots[i]).not.toBe(boundSlots!.imageSlots[i]);
       expect(mock.core.engine.getSlot(boundSlots!.underlaySlots[i]!)).toBeNull();
+      expect(boundSlots!.underlayFadeSlots[i]).not.toBe(boundSlots!.fadeSlots[i]);
+      expect(mock.core.engine.getSlot(boundSlots!.underlayFadeSlots[i]!)).toBe(1);
     }
     expect(mock.livePictureCount()).toBe(0);
 
@@ -552,8 +554,10 @@ describe('P1-07 Switch 0.4.0 parity (16dp thumb, 3dp padding, 120ms ease) & Mini
 });
 
 describe('P1-08 Zero 0.01 alpha jump across all 7 overlays on t=0 immediate close', () => {
-  test('Disclosure, ToastLayer, SessionBanner, MiniPlayer, PlayerDrawerHost, Popover, ModalSheet snap directly to 0 at t=0 and fade smoothly when interrupted mid-flight', () => {
+  test('Disclosure, ToastLayer, SessionBanner, MiniPlayer, PlayerDrawerHost, Popover, ModalSheet snap directly to 0 at t=0 and fade smoothly when interrupted mid-flight', async () => {
     const { mock, root, interactions, uninstallInteractions } = setupMockCore(1280, 800);
+    const { ToastLayer } = await import('./ToastLayer');
+    const { SessionBanner } = await import('./SessionBanner');
 
     // 1. Disclosure
     const discScope = createScope();
@@ -596,22 +600,33 @@ describe('P1-08 Zero 0.01 alpha jump across all 7 overlays on t=0 immediate clos
     );
     toastText('已复制');
     flushAll();
+    const toastWrap = mock.core.engine.children(root)[0]!;
+    const toastCard = mock.core.engine.children(toastWrap)[0]!;
+    const toastAlphaSlot = mock.getNodeVisual(toastCard)?.layer?.opacity as SlotHandle<'scalar'>;
+    expect(mock.core.engine.getSlot(toastAlphaSlot)).toBe(0);
     toastText(false);
     flushAll();
+    expect(mock.core.engine.getSlot(toastAlphaSlot)).toBe(0);
     expect(toastHandle.isClosing()).toBe(false);
     expect(toastHandle.active()).toBe(false);
     expect(mock.core.engine.children(root)).toHaveLength(0);
-    // Mid-flight close fades smoothly.
+    // Mid-flight close fades smoothly without jumping alpha while reporting isClosing() === true until settled.
     toastText('已复制');
     flushAll();
     stepMockTweens(0.04);
+    const toastMidAlpha = mock.core.engine.getSlot(toastAlphaSlot) as number;
+    expect(toastMidAlpha).toBeGreaterThan(0);
     toastText(false);
     flushAll();
     expect(toastHandle.isClosing()).toBe(true);
     expect(toastHandle.active()).toBe(true);
-    stepMockTweens(0.12);
+    expect(mock.core.engine.getSlot(toastAlphaSlot) as number).toBeCloseTo(toastMidAlpha, 5);
+    stepMockTweens(0.06);
+    expect(toastHandle.isClosing()).toBe(true);
+    stepMockTweens(0.06);
     flushAll();
     expect(toastHandle.isClosing()).toBe(false);
+    expect(toastHandle.active()).toBe(false);
     expect(mock.core.engine.children(root)).toHaveLength(0);
     toastApp.unmount();
 

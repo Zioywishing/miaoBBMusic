@@ -75,6 +75,7 @@ export interface PageInput {
   } | null;
   systemDark: boolean;
   fullscreen: boolean;
+  fullscreenTransitioning?: boolean | undefined;
   reduced: boolean;
   loading: boolean;
   coarse?: boolean;

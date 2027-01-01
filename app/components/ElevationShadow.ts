@@ -117,11 +117,18 @@ export function resolveElevationShadowSpec(
   return dark ? SMALL_DARK : SMALL_LIGHT;
 }
 
+const LIGHT_SHADOW_RGB: readonly [number, number, number] = Object.freeze([
+  15 / 255,
+  23 / 255,
+  42 / 255,
+]); // #0f172a matching 6d8dfca:src/controls.rs / src/components.rs
+const DARK_SHADOW_RGB: readonly [number, number, number] = Object.freeze([0, 0, 0]);
+
 export const ELEVATION_SHADOW_SKSL = `
 uniform float4 u_rect;    // (x, y, w, h) in node local coordinates (scaled by u_meta.x)
 uniform float  u_radius;  // corner radius in same coordinate space (< 0.0 => capsule min(w, h) * 0.5)
 uniform float  u_opacity; // overall opacity multiplier in [0, 1]
-uniform float4 u_meta;    // (space_scale, 0, 0, 0)
+uniform float4 u_meta;    // (space_scale, shadow_r, shadow_g, shadow_b)
 uniform float4 u_layer1;  // ambient: (offset_y_dp, blur_dp, alpha, 0)
 uniform float4 u_layer2;  // contact: (offset_y_dp, blur_dp, alpha, 0)
 
@@ -166,7 +173,7 @@ half4 main(float2 coord) {
     float a2 = clamp(u_layer2.z * shadowLayerCov(coord_dp, center_dp, half_dp, r_dp, u_layer2.x, u_layer2.y), 0.0, 1.0);
     float combined = 1.0 - (1.0 - a1) * (1.0 - a2);
     float alpha = clamp(combined * outside_mask * clamp(u_opacity, 0.0, 1.0), 0.0, 1.0);
-    return half4(0.0, 0.0, 0.0, half(alpha));
+    return half4(half3(u_meta.yzw * alpha), half(alpha));
 }
 `;
 
@@ -210,7 +217,10 @@ export function ElevationShadow(scope: Scope, props: ElevationShadowProps): LimC
       return Math.max(0, Math.min(1, raw));
     }).handle;
 
-  const metaSlot = createDerivedSlot(scope, SlotKind.Vec4, (): Vec4 => [spaceScaleVal(), 0, 0, 0]);
+  const metaSlot = createDerivedSlot(scope, SlotKind.Vec4, (): Vec4 => {
+    const [r, g, b] = darkVal() ? DARK_SHADOW_RGB : LIGHT_SHADOW_RGB;
+    return [spaceScaleVal(), r, g, b];
+  });
   const layer1Slot = createDerivedSlot(scope, SlotKind.Vec4, (): Vec4 => {
     const l = specVal().ambient;
     return [l.offsetY, l.blur, l.alpha, 0];

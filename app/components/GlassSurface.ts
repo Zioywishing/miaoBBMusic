@@ -99,6 +99,7 @@ export type GlassFallbackNoticeListener = (notice: string, kind: GlassFallbackKi
 
 export const GLASS_FALLBACK_BLUR_NOTICE = '当前设备暂不支持液态玻璃，已自动切换为高斯模糊';
 export const GLASS_FALLBACK_TINT_NOTICE = '当前设备暂不支持背景滤镜，已自动切换为半透明材质';
+export const GLASS_FALLBACK_AUTO_DISMISS_MS = 3200;
 
 const glassFallbackNoticeSig = signal<string | null>(null);
 const fallbackNoticeListeners = new Set<GlassFallbackNoticeListener>();
@@ -112,6 +113,13 @@ export function dismissGlassFallbackNotice(): void {
   if (untrack(glassFallbackNoticeSig) !== null) {
     glassFallbackNoticeSig(null);
   }
+}
+
+export function consumeGlassFallbackNotice(): string | null {
+  const current = untrack(glassFallbackNoticeSig);
+  if (current === null) return null;
+  glassFallbackNoticeSig(null);
+  return current;
 }
 
 export function registerGlassFallbackNoticeListener(
@@ -709,6 +717,7 @@ export function GlassSurface(
   });
 
   let backdropPlate: LimChild;
+  let rimPlate: LimChild = null;
 
   if (dynamic !== undefined) {
     const rimWidthDp = dynamic.rimWidthDp ?? 1;
@@ -738,29 +747,10 @@ export function GlassSurface(
               : null;
 
         const tint = glassTintColor(mode, light);
-        const rim = glassRimColor(light);
-        const rimPaint = toneRimPaintSig();
 
         const content: DrawOp[] = [
           shapeOp(toneTintPaint ?? { color: tint, antiAlias: true }, { bounds: autoBounds() }),
         ];
-
-        if (rimWidthDp > 0) {
-          content.push(
-            shapeOp(
-              rimPaint ?? {
-                color: rim,
-                style: PaintStyle.Stroke,
-                strokeWidth: rimWidthDp * spaceScale,
-                antiAlias: true,
-              },
-              {
-                geometry: buildSlotRRectShape(dynamic),
-                bounds: autoBounds(),
-              },
-            ),
-          );
-        }
 
         const layer: SaveLayerSpec = {
           opacity: opacitySlot,
@@ -799,6 +789,42 @@ export function GlassSurface(
         },
         innerPlate,
       );
+
+      if (rimWidthDp > 0) {
+        const dynamicOpacityRimVisual = computed<VisualSpec>(() => {
+          const light = lightVal();
+          const spaceScale = plateSpaceScale();
+          const rim = glassRimColor(light);
+          const rimPaint = toneRimPaintSig();
+
+          return {
+            shape: buildSlotRRectShape(dynamic),
+            clip: ClipScope.None,
+            hit: HitMode.IgnoreSubtree,
+            transform: dynamic.translationSlot,
+            layer: { opacity: opacitySlot },
+            content: [
+              shapeOp(
+                rimPaint ?? {
+                  color: rim,
+                  style: PaintStyle.Stroke,
+                  strokeWidth: rimWidthDp * spaceScale,
+                  antiAlias: true,
+                },
+                {
+                  geometry: buildSlotRRectShape(dynamic),
+                  bounds: autoBounds(),
+                },
+              ),
+            ],
+          };
+        });
+
+        rimPlate = LimNode({
+          style: plateStyle,
+          visual: dynamicOpacityRimVisual,
+        });
+      }
     } else {
       const dynamicPlateVisual = computed<VisualSpec>(() => {
         const envW = envWidthVal();
@@ -816,29 +842,10 @@ export function GlassSurface(
               : null;
 
         const tint = glassTintColor(mode, light);
-        const rim = glassRimColor(light);
-        const rimPaint = toneRimPaintSig();
 
         const content: DrawOp[] = [
           shapeOp(toneTintPaint ?? { color: tint, antiAlias: true }, { bounds: autoBounds() }),
         ];
-
-        if (rimWidthDp > 0) {
-          content.push(
-            shapeOp(
-              rimPaint ?? {
-                color: rim,
-                style: PaintStyle.Stroke,
-                strokeWidth: rimWidthDp * spaceScale,
-                antiAlias: true,
-              },
-              {
-                geometry: buildSlotRRectShape(dynamic),
-                bounds: autoBounds(),
-              },
-            ),
-          );
-        }
 
         const underlay: DrawOp[] | undefined =
           activeFilter !== null
@@ -870,6 +877,41 @@ export function GlassSurface(
         style: plateStyle,
         visual: dynamicPlateVisual,
       });
+
+      if (rimWidthDp > 0) {
+        const dynamicRimVisual = computed<VisualSpec>(() => {
+          const light = lightVal();
+          const spaceScale = plateSpaceScale();
+          const rim = glassRimColor(light);
+          const rimPaint = toneRimPaintSig();
+
+          return {
+            shape: buildSlotRRectShape(dynamic),
+            clip: ClipScope.None,
+            hit: HitMode.IgnoreSubtree,
+            transform: dynamic.translationSlot,
+            content: [
+              shapeOp(
+                rimPaint ?? {
+                  color: rim,
+                  style: PaintStyle.Stroke,
+                  strokeWidth: rimWidthDp * spaceScale,
+                  antiAlias: true,
+                },
+                {
+                  geometry: buildSlotRRectShape(dynamic),
+                  bounds: autoBounds(),
+                },
+              ),
+            ],
+          };
+        });
+
+        rimPlate = LimNode({
+          style: plateStyle,
+          visual: dynamicRimVisual,
+        });
+      }
     }
   } else {
     const plateVisual = computed<VisualSpec>(() => {
@@ -898,30 +940,12 @@ export function GlassSurface(
       const sr = r * spaceScale;
 
       const tint = glassTintColor(mode, light);
-      const rim = glassRimColor(light);
       const outerShape: NodeShape =
         sr > 0 ? rrectShape(sw, sh, sr) : { kind: NodeShapeKind.SelfBox };
 
       const content: DrawOp[] = [
         shapeOp({ color: tint, antiAlias: true }, { bounds: autoBounds() }),
       ];
-
-      if (w > 1 && h > 1) {
-        content.push(
-          shapeOp(
-            {
-              color: rim,
-              style: PaintStyle.Stroke,
-              strokeWidth: spaceScale,
-              antiAlias: true,
-            },
-            {
-              geometry: outerShape,
-              bounds: autoBounds(),
-            },
-          ),
-        );
-      }
 
       const underlay: DrawOp[] | undefined =
         activeFilter !== null
@@ -949,9 +973,59 @@ export function GlassSurface(
       });
     });
 
+    const staticRimVisual = computed<VisualSpec>(() => {
+      const w = widthVal();
+      const h = heightVal();
+      const r = Math.min(radiusVal(), w * 0.5, h * 0.5);
+      const light = lightVal();
+      const origin = originVal();
+      const ox = origin !== undefined && Number.isFinite(origin[0]) ? origin[0] : 0;
+      const oy = origin !== undefined && Number.isFinite(origin[1]) ? origin[1] : 0;
+
+      const spaceScale = plateSpaceScale();
+      const sw = w * spaceScale;
+      const sh = h * spaceScale;
+      const sr = r * spaceScale;
+
+      const rim = glassRimColor(light);
+      const outerShape: NodeShape =
+        sr > 0 ? rrectShape(sw, sh, sr) : { kind: NodeShapeKind.SelfBox };
+
+      const content: DrawOp[] =
+        w > 1 && h > 1
+          ? [
+              shapeOp(
+                {
+                  color: rim,
+                  style: PaintStyle.Stroke,
+                  strokeWidth: spaceScale,
+                  antiAlias: true,
+                },
+                {
+                  geometry: outerShape,
+                  bounds: autoBounds(),
+                },
+              ),
+            ]
+          : [];
+
+      return makeVisual({
+        shape: outerShape,
+        clip: ClipScope.None,
+        hit: HitMode.IgnoreSubtree,
+        ...(spaceScale !== 1 ? { transform: computeGlassSpaceMatrix(ox, oy, spaceScale) } : {}),
+        ...(content.length > 0 ? { content } : {}),
+      });
+    });
+
     backdropPlate = LimNode({
       style: plateStyle,
       visual: plateVisual,
+    });
+
+    rimPlate = LimNode({
+      style: plateStyle,
+      visual: staticRimVisual,
     });
   }
 
@@ -961,6 +1035,7 @@ export function GlassSurface(
     },
     shadowNode,
     backdropPlate,
+    rimPlate,
     ...children,
   );
 }

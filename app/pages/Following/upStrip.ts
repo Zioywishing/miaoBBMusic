@@ -463,10 +463,14 @@ export function FollowingUpStrip(scope: Scope, props: FollowingUpStripProps): Li
   const softColor = computed(() => color4f(props.palette().soft));
 
   const leftFadeSlot = createSlot(scope, SlotKind.Scalar, 0);
+  const rightFadeSlot = createSlot(scope, SlotKind.Scalar, 0);
   let leftFadeBinding: DerivedRampBindingHandle | null = null;
+  let rightFadeBinding: DerivedRampBindingHandle | null = null;
   scope.onCleanup(() => {
     leftFadeBinding?.dispose();
     leftFadeBinding = null;
+    rightFadeBinding?.dispose();
+    rightFadeBinding = null;
   });
 
   watch(scope, edgeFadeWidth, (nextFadeW) => {
@@ -502,6 +506,8 @@ export function FollowingUpStrip(scope: Scope, props: FollowingUpStripProps): Li
             0,
             untrack(edgeFadeWidth),
           );
+          rightFadeBinding?.dispose();
+          rightFadeBinding = ctrl.bindScrollRamp(rightFadeSlot.handle, 'remainingX', 0, 1, 0, 16);
           props.onScrollController?.(ctrl);
         },
       },
@@ -612,7 +618,7 @@ export function FollowingUpStrip(scope: Scope, props: FollowingUpStripProps): Li
         };
       },
     }),
-    // Right 20dp/24dp edge fade mask (`palette.bg` alpha 0 -> 1)
+    // Right 20dp/24dp edge fade mask (`palette.bg` alpha 0 -> 1, 120Hz `remainingX` ramp 0..16)
     LimNode({
       style: computed<TaffyStyle>(() => ({
         position: t.Position.Absolute,
@@ -630,6 +636,7 @@ export function FollowingUpStrip(scope: Scope, props: FollowingUpStripProps): Li
         const w = edgeFadeWidth();
         return {
           hit: HitMode.IgnoreSubtree,
+          layer: { opacity: rightFadeSlot.handle },
           underlay: [
             {
               op: 'shape',

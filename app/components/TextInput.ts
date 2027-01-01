@@ -418,6 +418,8 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
 
   const isReadOnly = (): boolean => resolveMaybeProp(props.readOnly) ?? false;
   const isDisabled = (): boolean => resolveMaybeProp(props.disabled) ?? false;
+  const isSending = (): boolean => resolveMaybeProp(props.sending) === true;
+  const isEditLocked = (): boolean => isReadOnly() || isDisabled() || isSending();
   const staticReadOnly = !isReactiveAccessor(props.readOnly) && untrack(isReadOnly);
 
   const controller = createTextInputController(scope, {
@@ -597,11 +599,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
 
   const syncCaretOpacity = (): void => {
     const show =
-      !nativeOverlayOwnsText() &&
-      isFocused() &&
-      !isReadOnly() &&
-      !isDisabled() &&
-      isSelectionCollapsed();
+      !nativeOverlayOwnsText() && isFocused() && !isEditLocked() && isSelectionCollapsed();
     if (!show) {
       caretOpacitySlot.set(0);
       return;
@@ -616,7 +614,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
       search: props.imeAction === 'search',
       suppressSoftKeyboard: resolveMaybeProp(props.suppressSoftKeyboard) === true,
       richEmotes: resolveMaybeProp(props.richEmotes) === true,
-      sending: resolveMaybeProp(props.sending) === true,
+      sending: isSending(),
       placeholder: resolveMaybeProp(props.placeholder) ?? '',
       fontSize: resolvedFontSize(),
       inkArgb: hexToArgbInt(palette.ink),
@@ -657,6 +655,24 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
   if (controller.id !== null) {
     unregisterHostListener = registerTextInputHostListener(controller.id, {
       onHostImeSync: () => {
+        if (isEditLocked()) {
+          const expected = untrack(props.value);
+          const live = controller.value();
+          if (live.text !== expected) {
+            const prevSource = syncSource;
+            syncSource = 'programmatic';
+            try {
+              controller.setText(expected);
+              refreshSnapshotAndScroll(true);
+              if (hostFocused) {
+                controller.notifyProgrammaticSync();
+              }
+            } finally {
+              syncSource = prevSource;
+            }
+          }
+          return;
+        }
         const prevSource = syncSource;
         syncSource = 'host';
         try {
@@ -670,7 +686,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
         }
       },
       onHostSubmit: () => {
-        if (!isReadOnly() && !isDisabled()) {
+        if (!isEditLocked()) {
           props.onSubmit?.(untrack(snapshot).text);
         }
       },
@@ -697,7 +713,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     detachHostNow();
   });
 
-  // Keep caretOpacitySlot synced with focus, native overlay ownership, selection, blink, and reducedMotion.
+  // Keep caretOpacitySlot synced with focus, native overlay ownership, sending, selection, blink, and reducedMotion.
   watch(
     scope,
     () =>
@@ -706,6 +722,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
         isFocused(),
         isReadOnly(),
         isDisabled(),
+        isSending(),
         isSelectionCollapsed(),
         caretBlinkVisible(),
         props.reduced(),
@@ -834,7 +851,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     composingEnd: number | null,
     affinity: TextAffinity = 'downstream',
   ): TextEditEffects => {
-    if (isReadOnly() || isDisabled()) {
+    if (isEditLocked()) {
       return EMPTY_TEXT_EDIT_EFFECTS;
     }
     const fx = controller.applyImeValue(text, base, extent, affinity, composingStart, composingEnd);
@@ -855,25 +872,25 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     if (isDisabled()) {
       return EMPTY_TEXT_EDIT_EFFECTS;
     }
-    const ro = isReadOnly();
+    const locked = isReadOnly() || isSending();
     if (
       !multiline &&
       action === 'insertText' &&
       (payload === '\n' || payload === '\r' || payload === '\r\n')
     ) {
-      if (!ro) {
+      if (!locked) {
         props.onSubmit?.(untrack(snapshot).text);
       }
       return EMPTY_TEXT_EDIT_EFFECTS;
     }
-    if (ro && !READ_ONLY_ALLOWED_ACTIONS.has(action)) {
+    if (locked && !READ_ONLY_ALLOWED_ACTIONS.has(action)) {
       return EMPTY_TEXT_EDIT_EFFECTS;
     }
     const prev = untrack(snapshot).text;
     const fx = controller.applyAction(action, payload);
     const next = refreshSnapshotAndScroll(true);
-    const changed = fx.textChanged || next.text !== prev || (!ro && fx.syncToIme);
-    if (!ro && changed && hostFocused && syncSource !== 'host') {
+    const changed = fx.textChanged || next.text !== prev || (!locked && fx.syncToIme);
+    if (!locked && changed && hostFocused && syncSource !== 'host') {
       const prevSource = syncSource;
       syncSource = 'programmatic';
       try {
@@ -885,7 +902,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     if (fx.textChanged) {
       props.onChange(next.text, 'programmatic');
     }
-    return ro && fx.syncToIme ? { ...fx, syncToIme: false } : fx;
+    return locked && fx.syncToIme ? { ...fx, syncToIme: false } : fx;
   };
 
   const setCaretVisible = (visible: boolean): void => {
@@ -894,7 +911,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
   };
 
   const handleClear = (): void => {
-    if (isReadOnly() || isDisabled()) return;
+    if (isEditLocked()) return;
     const prev = untrack(snapshot).text;
     const fx = controller.setText('');
     const next = refreshSnapshotAndScroll(true);
@@ -1221,8 +1238,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     const active =
       !nativeOverlayOwnsText() &&
       isFocused() &&
-      !isReadOnly() &&
-      !isDisabled() &&
+      !isEditLocked() &&
       snap.selectionBase === snap.selectionExtent;
     if (!active) {
       return {
@@ -1306,10 +1322,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
 
   const showClearButton = computed<boolean>(
     () =>
-      (resolveMaybeProp(props.clearable) ?? false) &&
-      snapshot().text.length > 0 &&
-      !isReadOnly() &&
-      !isDisabled(),
+      (resolveMaybeProp(props.clearable) ?? false) && snapshot().text.length > 0 && !isEditLocked(),
   );
 
   const textWrapperStyle = fixed<TaffyStyle>(

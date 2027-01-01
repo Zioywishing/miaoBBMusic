@@ -22,8 +22,16 @@ import {
   type PointerDetail,
 } from '@lim/signals-widgets';
 import { createStrictMockLimCore } from '../../lim/bindings/js/signals-runtime/tests/mockLimCore';
+import type { DiscussionProjection } from '../contracts/discussion';
+import {
+  eraseActiveCommentComposerEmote,
+  insertActiveCommentComposerEmote,
+  openCommentComposer,
+} from '../features/discussion/CommentComposer';
 import { createAppInteractions } from '../native/interactions';
 import { observedLayoutCount } from '../native/layoutMeasure';
+import { createDiscussionStore } from '../stores/discussion';
+import { createTsOverlayStore } from '../stores/overlay';
 import {
   EMPTY_TEXT_EDIT_EFFECTS,
   clearTextInputHostListeners,
@@ -1082,6 +1090,79 @@ function createMockHostTextInput(startId = 1): MockHostTextInputHarness {
           syncToIme: true,
         };
       }
+      if (action === 'paste' && typeof payload === 'string') {
+        const nextText = prev.text + payload;
+        snapshots.set(id, {
+          ...prev,
+          text: nextText,
+          selectionBase: nextText.length,
+          selectionExtent: nextText.length,
+          composingStart: null,
+          composingEnd: null,
+          revision: prev.revision + 1,
+        });
+        return {
+          ...EMPTY_TEXT_EDIT_EFFECTS,
+          textChanged: true,
+          selectionChanged: true,
+          syncToIme: true,
+        };
+      }
+      if (action === 'deleteBackward' && prev.text.length > 0) {
+        const nextText = prev.text.slice(0, -1);
+        snapshots.set(id, {
+          ...prev,
+          text: nextText,
+          selectionBase: nextText.length,
+          selectionExtent: nextText.length,
+          composingStart: null,
+          composingEnd: null,
+          revision: prev.revision + 1,
+        });
+        return {
+          ...EMPTY_TEXT_EDIT_EFFECTS,
+          textChanged: true,
+          selectionChanged: true,
+          syncToIme: true,
+        };
+      }
+      if (action === 'cut') {
+        const lo = Math.min(prev.selectionBase, prev.selectionExtent);
+        const hi = Math.max(prev.selectionBase, prev.selectionExtent);
+        if (lo < hi) {
+          const cutText = prev.text.slice(lo, hi);
+          const nextText = prev.text.slice(0, lo) + prev.text.slice(hi);
+          snapshots.set(id, {
+            ...prev,
+            text: nextText,
+            selectionBase: lo,
+            selectionExtent: lo,
+            composingStart: null,
+            composingEnd: null,
+            revision: prev.revision + 1,
+          });
+          return {
+            ...EMPTY_TEXT_EDIT_EFFECTS,
+            textChanged: true,
+            selectionChanged: true,
+            syncToIme: true,
+            clipboardWrite: cutText,
+          };
+        }
+        return EMPTY_TEXT_EDIT_EFFECTS;
+      }
+      if (action === 'selectAll') {
+        snapshots.set(id, {
+          ...prev,
+          selectionBase: 0,
+          selectionExtent: prev.text.length,
+          revision: prev.revision + 1,
+        });
+        return {
+          ...EMPTY_TEXT_EDIT_EFFECTS,
+          selectionChanged: true,
+        };
+      }
       if (action === 'copy') {
         const lo = Math.min(prev.selectionBase, prev.selectionExtent);
         const hi = Math.max(prev.selectionBase, prev.selectionExtent);
@@ -2015,6 +2096,195 @@ describe('TextInput host focus/IME bridge', () => {
     expect(host.focusCalls).toHaveLength(3);
 
     app.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
+  });
+
+  test('C2-17: entering sending=true keeps host editor focused with { sending: true, richEmotes: true } and intercepts all draft mutations (TextInput & CommentComposer)', () => {
+    const { mock, root } = setupMockCore();
+    const host = createMockHostTextInput(70);
+    g.__lim_text_input = host.api;
+    const interactions = createAppInteractions();
+
+    // 1. Direct <TextInput>: sending=true keeps focus/mount, passes sending+richEmotes, blocks edits.
+    const valueSig = signal('草稿 [doge]');
+    const focusedSig = signal(true);
+    const sendingSig = signal(false);
+    const paletteSig = signal<ThemePalette>(LIGHT_PALETTE);
+    const reducedSig = signal(true);
+    const changes: string[] = [];
+    const submits: string[] = [];
+    let instance: TextInputInstance | null = null;
+
+    const app = mountLimApp(
+      (s) =>
+        TextInput(s, {
+          value: valueSig,
+          onChange: (v) => {
+            changes.push(v);
+            valueSig(v);
+          },
+          onSubmit: (v) => submits.push(v),
+          focused: focusedSig,
+          multiline: true,
+          clearable: true,
+          richEmotes: fixed(true),
+          sending: sendingSig,
+          placeholder: '写评论',
+          palette: paletteSig,
+          interactions: interactions.registry,
+          reduced: reducedSig,
+          onController: (h) => {
+            instance = h;
+          },
+        }),
+      { viewport: 0, root },
+    );
+    flushAll();
+
+    const id = instance!.controller.id!;
+    expect(host.focusCalls).toHaveLength(1);
+    expect(host.blurCalls).toEqual([]);
+    expect(host.focusCalls[0]!.options).toMatchObject({ sending: false, richEmotes: true });
+
+    // Switch to sending=true: host MUST NOT blur or detach; metadata refreshes in-place.
+    sendingSig(true);
+    flushAll();
+    expect(host.blurCalls).toEqual([]);
+    expect(host.detachCalls).toEqual([]);
+    expect(host.focusCalls).toHaveLength(2);
+    expect(host.focusCalls[1]!.options).toMatchObject({ sending: true, richEmotes: true });
+
+    // Every mutating input path (typing, paste, backspace, cut, IME, host imeSync, host submit) is blocked.
+    expect(instance!.applyAction('insertText', '篡改')).toEqual(EMPTY_TEXT_EDIT_EFFECTS);
+    expect(instance!.applyAction('paste', '粘贴')).toEqual(EMPTY_TEXT_EDIT_EFFECTS);
+    expect(instance!.applyAction('deleteBackward')).toEqual(EMPTY_TEXT_EDIT_EFFECTS);
+    instance!.applyAction('selectAll');
+    expect(instance!.applyAction('copy').clipboardWrite).toBe('草稿 [doge]');
+    expect(instance!.applyAction('cut')).toEqual(EMPTY_TEXT_EDIT_EFFECTS);
+    expect(instance!.applyIme('被改了', 3, 3, null, null)).toEqual(EMPTY_TEXT_EDIT_EFFECTS);
+    expect(valueSig()).toBe('草稿 [doge]');
+    expect(changes).toEqual([]);
+
+    // Racing native imeSync mutation while sending is rejected and draft is restored back to host.
+    host.setHostSnapshot(id, { text: '草稿 [doge]x', selectionBase: 10, selectionExtent: 10 });
+    expect(dispatchTextInputHostEvent({ kind: 'imeSync', controllerId: id })).toBe(true);
+    flushAll();
+    expect(valueSig()).toBe('草稿 [doge]');
+    expect(changes).toEqual([]);
+    expect(host.getSnapshot(id).text).toBe('草稿 [doge]');
+    expect(host.programmaticSyncCalls).toContain(id);
+
+    // Host submit is ignored while sending.
+    expect(dispatchTextInputHostEvent({ kind: 'submit', controllerId: id })).toBe(true);
+    expect(submits).toEqual([]);
+
+    // Switching sending back to false restores editing cleanly.
+    sendingSig(false);
+    flushAll();
+    expect(host.focusCalls).toHaveLength(3);
+    expect(host.focusCalls[2]!.options).toMatchObject({ sending: false, richEmotes: true });
+    instance!.applyAction('insertText', '!');
+    flushAll();
+    expect(valueSig()).toBe('草稿 [doge]!');
+
+    app.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
+
+    // 2. End-to-end CommentComposer: postStatus='sending' must NOT blur host editor (was broken by disabled: isSending).
+    const host2 = createMockHostTextInput(80);
+    g.__lim_text_input = host2.api;
+    const overlay = createTsOverlayStore(() => ({ ok: true }));
+    const discussion = createDiscussionStore({
+      emitIntent: () => ({ ok: true }),
+      overlay,
+    });
+    const baseProj = (postStatus: DiscussionProjection['postStatus']): DiscussionProjection => ({
+      frame: { x: 0, y: 0, width: 390, height: 844, top: 44, bottom: 0 },
+      targetKey: 'video:BV1SEND',
+      authenticated: true,
+      showCommentBadges: true,
+      sort: 'hot',
+      total: 0,
+      closed: false,
+      commentsError: null,
+      commentsMoreError: null,
+      pinned: null,
+      items: [],
+      loading: false,
+      pending: false,
+      appending: false,
+      hasMore: false,
+      focused: null,
+      thread: null,
+      emotes: { packages: [], recent: [], loading: false, error: false },
+      postStatus,
+      postSeq: 0,
+      issues: [],
+    });
+    discussion.sync(baseProj('idle'));
+    discussion.setDraft('video:BV1SEND', '你好 [doge]');
+
+    openCommentComposer({
+      overlay,
+      store: discussion,
+      target: { targetKey: 'video:BV1SEND' },
+      palette: paletteSig,
+      reduced: reducedSig,
+      coarse: () => true,
+      interactions: interactions.registry,
+    });
+    const activeOverlay = overlay.active();
+    expect(activeOverlay?.kind).toBe('composer');
+    if (activeOverlay?.kind !== 'composer') {
+      throw new Error('expected composer overlay');
+    }
+
+    const composerApp = mountLimApp((s) => activeOverlay.render(s, () => overlay.dismiss()), {
+      viewport: 0,
+      root,
+    });
+    flushAll();
+
+    expect(host2.focusCalls).toHaveLength(1);
+    expect(host2.focusCalls[0]!.options).toMatchObject({
+      multiline: true,
+      richEmotes: true,
+      sending: false,
+    });
+    expect(host2.blurCalls).toEqual([]);
+
+    // Transition to postStatus='sending': host editor MUST stay focused and receive sending=true + richEmotes=true!
+    const detachBeforeSend = host2.detachCalls.length;
+    discussion.sync(baseProj('sending'));
+    flushAll();
+    expect(host2.blurCalls).toEqual([]);
+    expect(host2.detachCalls).toHaveLength(detachBeforeSend);
+    expect(host2.focusCalls).toHaveLength(2);
+    expect(host2.focusCalls[1]!.options).toMatchObject({
+      multiline: true,
+      richEmotes: true,
+      sending: true,
+    });
+
+    // Emote insert & erase callbacks are blocked while sending.
+    insertActiveCommentComposerEmote('[滑稽]');
+    eraseActiveCommentComposerEmote();
+    flushAll();
+    expect(discussion.getDraft('video:BV1SEND')).toBe('你好 [doge]');
+
+    // Failure returns sending=false without losing focus or draft.
+    discussion.sync(baseProj('failed'));
+    flushAll();
+    expect(host2.blurCalls).toEqual([]);
+    expect(host2.focusCalls).toHaveLength(3);
+    expect(host2.focusCalls[2]!.options).toMatchObject({
+      richEmotes: true,
+      sending: false,
+    });
+
+    composerApp.unmount();
     flushDeferredDisposals();
     assertZeroLeaks(mock);
   });

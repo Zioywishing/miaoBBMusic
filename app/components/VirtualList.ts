@@ -342,10 +342,14 @@ export function VirtualList<T>(scope: Scope, props: VirtualListProps<T>): LimChi
 
   const offsetSig = signal(initialY);
   const headerHeightSig = signal(0);
+  const measuredVersionSig = signal(0);
+  const measuredHeights = new Map<string | number, number>();
+  let lastMeasuredWidth: number | null = null;
   let unobserveHeader: (() => void) | null = null;
   let nativeCtrl: ScrollControllerHandle | null = null;
   let detachScrollObserver: (() => void) | null = null;
   let nativeMaxOffsetY: number | null = null;
+  let hasLiveNativeScroll = false;
   let notifiedController = false;
   let endReachedFired = false;
 
@@ -387,10 +391,15 @@ export function VirtualList<T>(scope: Scope, props: VirtualListProps<T>): LimChi
   const variableOffsets =
     variableHeightFn !== null
       ? computed(() => {
+          measuredVersionSig();
           const list = props.items();
           return buildPrefixOffsets(
             list.length,
-            (idx) => variableHeightFn(list[idx]!, idx),
+            (idx) => {
+              const item = list[idx]!;
+              const measured = measuredHeights.get(props.keyOf(item, idx));
+              return measured !== undefined ? measured : variableHeightFn(item, idx);
+            },
             resolvedGap(),
           );
         })
@@ -468,13 +477,28 @@ export function VirtualList<T>(scope: Scope, props: VirtualListProps<T>): LimChi
     return slice;
   });
 
-  // Reset end-reached deduplication and stale native maxOffset whenever list length changes.
+  // Reset end-reached deduplication, stale native maxOffset, and removed measured item keys when items change.
   watch(
     scope,
-    () => props.items().length,
-    () => {
+    () => props.items(),
+    (list) => {
       endReachedFired = false;
       nativeMaxOffsetY = null;
+      if (variableHeightFn !== null && measuredHeights.size > 0) {
+        if (list.length === 0) {
+          measuredHeights.clear();
+        } else {
+          const liveKeys = new Set<string | number>();
+          for (let i = 0; i < list.length; i++) {
+            liveKeys.add(props.keyOf(list[i]!, i));
+          }
+          for (const key of measuredHeights.keys()) {
+            if (!liveKeys.has(key)) {
+              measuredHeights.delete(key);
+            }
+          }
+        }
+      }
     },
   );
 
@@ -530,6 +554,7 @@ export function VirtualList<T>(scope: Scope, props: VirtualListProps<T>): LimChi
   };
 
   const syncScrollOffset = (rawY: number): void => {
+    hasLiveNativeScroll = false;
     const y = sanitizeNonNegative(rawY);
     const prev = untrack(offsetSig);
     if (y !== prev) {
@@ -540,6 +565,7 @@ export function VirtualList<T>(scope: Scope, props: VirtualListProps<T>): LimChi
   };
 
   const handleScrollEvent = (event: ScrollStateEvent): void => {
+    hasLiveNativeScroll = true;
     if (event.content[1] > 0 && Number.isFinite(event.maxOffset[1])) {
       nativeMaxOffsetY = Math.max(0, event.maxOffset[1]);
     } else if (event.reason === 'bounds' || event.reason === 'restore') {
@@ -556,6 +582,101 @@ export function VirtualList<T>(scope: Scope, props: VirtualListProps<T>): LimChi
       }
     }
     checkEndReached(y);
+  };
+
+  const recordMeasuredItemHeight = (
+    key: string | number,
+    hintedIndex: number,
+    rawWidth: number,
+    rawHeight: number,
+  ): void => {
+    if (variableHeightFn === null || variableOffsets === null) return;
+    if (!Number.isFinite(rawHeight) || rawHeight <= 0) return;
+
+    const nextH = rawHeight;
+    if (Number.isFinite(rawWidth) && rawWidth > 0) {
+      if (lastMeasuredWidth !== null && Math.abs(rawWidth - lastMeasuredWidth) > 1) {
+        measuredHeights.clear();
+      }
+      lastMeasuredWidth = rawWidth;
+    }
+
+    const list = untrack(props.items);
+    const count = list.length;
+    if (count === 0) return;
+
+    let idx = -1;
+    if (
+      hintedIndex >= 0 &&
+      hintedIndex < count &&
+      props.keyOf(list[hintedIndex]!, hintedIndex) === key
+    ) {
+      idx = hintedIndex;
+    } else {
+      for (let i = 0; i < count; i++) {
+        if (props.keyOf(list[i]!, i) === key) {
+          idx = i;
+          break;
+        }
+      }
+    }
+    if (idx < 0) return;
+
+    const prevMeasured = measuredHeights.get(key);
+    const prevH =
+      prevMeasured !== undefined
+        ? prevMeasured
+        : sanitizeNonNegative(variableHeightFn(list[idx]!, idx));
+    if (Math.abs(nextH - prevH) <= 0.5) return;
+
+    const curScrollY =
+      hasLiveNativeScroll && nativeCtrl !== null
+        ? sanitizeNonNegative(nativeCtrl.offset()[1])
+        : untrack(offsetSig);
+    const originY = untrack(listOriginY);
+    const localScrollTop = curScrollY - originY;
+    let delta = 0;
+    if (localScrollTop > 0) {
+      const oldOffsets = untrack(variableOffsets);
+      const gap = untrack(resolvedGap);
+      const totalH = oldOffsets[count]!;
+      let lo = 0;
+      let hi = count;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        const bottomMid = mid + 1 < count ? oldOffsets[mid + 1]! - gap : totalH;
+        if (bottomMid > localScrollTop) {
+          hi = mid;
+        } else {
+          lo = mid + 1;
+        }
+      }
+      const anchorIdx = Math.min(count, lo);
+      if (idx < anchorIdx) {
+        delta = nextH - prevH;
+      }
+    }
+
+    measuredHeights.set(key, nextH);
+    measuredVersionSig(untrack(measuredVersionSig) + 1);
+
+    if (Math.abs(delta) > 0.5) {
+      const nextY = sanitizeNonNegative(curScrollY + delta);
+      if (nativeCtrl !== null) {
+        const prevNativeY = sanitizeNonNegative(nativeCtrl.offset()[1]);
+        nativeCtrl.scrollTo([0, nextY]);
+        const afterNativeY = sanitizeNonNegative(nativeCtrl.offset()[1]);
+        const appliedY =
+          afterNativeY !== prevNativeY || prevNativeY === nextY ? afterNativeY : nextY;
+        if (untrack(offsetSig) !== appliedY) {
+          offsetSig(appliedY);
+          notifyOffsetChange(appliedY);
+        }
+      } else if (untrack(offsetSig) !== nextY) {
+        offsetSig(nextY);
+        notifyOffsetChange(nextY);
+      }
+    }
   };
 
   const scrollToOffset = (rawY: number, animated = false): void => {
@@ -616,6 +737,9 @@ export function VirtualList<T>(scope: Scope, props: VirtualListProps<T>): LimChi
     unobserveHeader?.();
     unobserveHeader = null;
     headerHeightSig(0);
+    measuredHeights.clear();
+    lastMeasuredWidth = null;
+    hasLiveNativeScroll = false;
     detachScrollObserver?.();
     detachScrollObserver = null;
     nativeCtrl = null;
@@ -669,7 +793,34 @@ export function VirtualList<T>(scope: Scope, props: VirtualListProps<T>): LimChi
         children: (itemScope, entry) => {
           const itemAccessor = computed(() => entry().item);
           const indexAccessor = computed(() => entry().index);
-          return props.renderItem(itemScope, itemAccessor, indexAccessor);
+          const rendered = props.renderItem(itemScope, itemAccessor, indexAccessor);
+          if (variableHeightFn === null) {
+            return rendered;
+          }
+          let unobserveItem: (() => void) | null = null;
+          const stopObserving = (): void => {
+            unobserveItem?.();
+            unobserveItem = null;
+          };
+          itemScope.onCleanup(stopObserving);
+          return LimNode(
+            {
+              style: fixed(buildHeaderWrapperStyle()),
+              visual: fixed({ hit: HitMode.PassThroughSelf }),
+              onMountNode: (handle) => {
+                stopObserving();
+                let registering = true;
+                unobserveItem = observeNodeLayout(handle, (box) => {
+                  if (registering) return;
+                  const cur = untrack(entry);
+                  recordMeasuredItemHeight(cur.key, cur.index, box.width, box.height);
+                });
+                registering = false;
+              },
+              onUnmountNode: stopObserving,
+            },
+            rendered,
+          );
         },
       }),
     ),
@@ -683,6 +834,7 @@ export function VirtualList<T>(scope: Scope, props: VirtualListProps<T>): LimChi
       detachScrollObserver = null;
       nativeCtrl = ctrl;
       nativeMaxOffsetY = null;
+      hasLiveNativeScroll = false;
       if (ctrl !== null) {
         const curY = sanitizeNonNegative(ctrl.offset()[1]);
         if (untrack(offsetSig) !== curY) {

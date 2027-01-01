@@ -79,9 +79,10 @@ pub(super) struct LeavingSearchOverlay {
     pub rect: Rect,
     pub mode: &'static str,
     pub draft: String,
-    pub placeholder: Option<String>,
-    pub leaving_discovery: Option<Value>,
-    pub leaving_results_summary: Option<Value>,
+    pub snapshot: Option<sk::Image>,
+    pub bg_alpha_start: f32,
+    pub body_alpha_start: f32,
+    pub chrome_alpha_start: f32,
 }
 
 /// Stable transition playback between structural changes. Intermediate frames
@@ -91,7 +92,8 @@ pub(super) struct Animation {
     playback: super::transition_motion::TransitionPlayback,
     start_image: Option<sk::Image>,
     cover_image: Option<sk::Image>,
-    cover_url: Option<String>,
+    pub(super) cover_image_is_fallback: bool,
+    pub(super) cover_url: Option<String>,
     card_size: Option<[f32; 2]>,
     last_cover_sample: Option<super::transition_motion::CoverOverlaySample>,
     composite: Option<super::cover::CompositeDraw>,
@@ -106,14 +108,23 @@ impl Animation {
         &mut self,
         engine: &mut UiEngine,
         scene: &mut Scene,
+        live_frame: Option<&sk::Image>,
     ) -> Option<super::transition_motion::CoverResume> {
         let resume = self
             .last_cover_sample
             .as_ref()
             .and_then(|sample| {
-                super::transition_motion::CoverResume::from_motion_with_overlay(
+                let start_img = if sample.live_handed_off {
+                    live_frame.cloned().or_else(|| self.start_image.clone())
+                } else {
+                    self.start_image.clone()
+                };
+                super::transition_motion::CoverResume::from_motion_with_overlay_and_images(
                     &self.motion,
                     sample,
+                    start_img,
+                    self.cover_image.clone(),
+                    sample.live_handed_off,
                 )
             })
             .or_else(|| super::transition_motion::CoverResume::from_motion(&self.motion))?;
@@ -124,6 +135,7 @@ impl Animation {
         Some(resume)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_overlay(
         &mut self,
         engine: &mut UiEngine,
@@ -131,6 +143,8 @@ impl Animation {
         elapsed_ms: f64,
         hidden: bool,
         live_frame: Option<&sk::Image>,
+        stage_aspect: &str,
+        stage_mirror: bool,
     ) -> Result<()> {
         let Some(slots) = scene.script.cover_overlay_slots() else {
             return Ok(());
@@ -152,6 +166,8 @@ impl Animation {
                 start_image: start_img,
                 cover_image: self.cover_image.as_ref(),
                 card_size: self.card_size,
+                stage_aspect,
+                stage_mirror,
             };
             let sample = self.playback.apply_cover_overlay_slots(
                 engine,
@@ -922,8 +938,6 @@ impl App {
                 .flatten();
             let leaving_rect =
                 leaving.map(|l| [l.rect.left, l.rect.top, l.rect.width(), l.rect.height()]);
-            let has_frozen_results = leaving.is_some_and(|l| l.mode == "results")
-                && self.outgoing.is_some();
             json!({
                 "active": returning_search,
                 "rect": [button.left, button.top, button.width(), button.height()],
@@ -932,13 +946,6 @@ impl App {
                 "query": query,
                 "mode": leaving.map(|l| l.mode),
                 "draft": leaving.map(|l| l.draft.as_str()),
-                "placeholder": leaving.and_then(|l| l.placeholder.as_deref()),
-                "leavingDiscovery": leaving.and_then(|l| l.leaving_discovery.as_ref()),
-                "leavingResultsSummary": if has_frozen_results {
-                    None
-                } else {
-                    leaving.and_then(|l| l.leaving_results_summary.as_ref())
-                },
             })
         };
         let mut state = json!({
@@ -1409,11 +1416,14 @@ impl App {
                     &mut store,
                 )
             });
+            let fullscreen_transitioning =
+                matches!(self.media.transition, Some(Transition::Full { .. }));
             let watch_data = matches!(route.name, "detail" | "player").then(|| {
                 let mut store = self.scene.script.media_images().borrow_mut();
                 let stage_json =
                     self.build_stage_projection(&route, &page, in_stage, full, w, &mut store);
-                let disc_json = (!full).then(|| {
+                let keep_reading = !full || fullscreen_transitioning;
+                let disc_json = keep_reading.then(|| {
                     let disc_input = self.discussion.ts_snapshot_input();
                     crate::projections::discussion::discussion_projection(
                         &route,
@@ -1430,7 +1440,7 @@ impl App {
                         &mut store,
                     )
                 });
-                let tracks_json = (!full)
+                let tracks_json = keep_reading
                     .then(|| crate::projections::drawer::tracks_panel_projection(&self.tracks));
                 crate::projections::watch::watch_projection(
                     &route,
@@ -1530,6 +1540,7 @@ impl App {
                 "dpr": self.dpr,
                 "coarse": self.coarse,
                 "fullscreen": full,
+                "fullscreenTransitioning": fullscreen_transitioning,
                 "pip": self.pip,
                 "reduced": self.reduced,
                 "top": top,
@@ -1574,6 +1585,20 @@ impl App {
             };
 
             let backdrop_layer = self.scene.layer(engine, plan.backdrop, w, h);
+            let search_backdrop_parent = if route.name == "search" {
+                self.scene.add(
+                    engine,
+                    backdrop_layer,
+                    Rect::from_wh(w, h),
+                    VisualSpec {
+                        hit: HitMode::PassThroughSelf,
+                        transform: Prop::Slot(self.scene.backdrop_capture_hide),
+                        ..Default::default()
+                    },
+                )
+            } else {
+                backdrop_layer
+            };
             let active_search_bg = if route.name == "search" {
                 self.search_background.as_ref().or_else(|| {
                     self.previous
@@ -1643,7 +1668,7 @@ impl App {
             if opening_idle_search && let Some(sharp) = &self.outgoing {
                 self.scene.add(
                     engine,
-                    backdrop_layer,
+                    search_backdrop_parent,
                     Rect::from_wh(w, h),
                     VisualSpec {
                         hit: HitMode::IgnoreSubtree,
@@ -1661,7 +1686,7 @@ impl App {
                 mount_search_bg(
                     &mut self.scene,
                     engine,
-                    backdrop_layer,
+                    search_backdrop_parent,
                     background,
                     *ready,
                     &self.search_bg_draw,
@@ -1671,77 +1696,20 @@ impl App {
             }
 
             let fg_layer = self.scene.layer(engine, plan.foreground, w, h);
-            if route.name != "search" && self.previous.is_some() {
-                if let Some((background, ready)) = &self.leaving_search_bg {
-                    mount_search_bg(
-                        &mut self.scene,
-                        engine,
-                        fg_layer,
-                        background,
-                        *ready,
-                        &self.search_bg_draw,
-                        &mut self.search_bg_node,
-                        &mut self.pending_search_soften,
-                    );
-                } else if let Some(leaving) = &self.leaving_search_overlay
-                    && leaving.mode == "results"
-                    && let Some(pic) = &self.outgoing
-                {
-                    // Fade the frozen Results body out smoothly beneath the flying TS
-                    // SearchTransitionOverlay while masking only the header strip owned
-                    // by the flying bar (zero PictureRecorder allocation).
-                    let split_y = (leaving.rect.bottom + 6.).clamp(0., h);
-                    let fade_wrap = self.scene.add(
-                        engine,
-                        fg_layer,
-                        Rect::from_wh(w, h),
-                        VisualSpec {
-                            hit: HitMode::IgnoreSubtree,
-                            layer: Some(SaveLayerSpec {
-                                opacity: Prop::Slot(self.scene.search_bg_alpha),
-                                ..Default::default()
-                            }),
-                            ..Default::default()
-                        },
-                    );
-                    let mut bg_paint = sk::Paint::default();
-                    bg_paint.set_color(bg);
-                    self.scene.add(
-                        engine,
-                        fade_wrap,
-                        Rect::from_xywh(0., 0., w, split_y),
-                        VisualSpec {
-                            hit: HitMode::IgnoreSubtree,
-                            content: vec![DrawOp::Shape {
-                                geometry: None,
-                                paint: Reactive::Static(bg_paint),
-                                bounds: BoundsPolicy::Auto,
-                            }],
-                            ..Default::default()
-                        },
-                    );
-                    if split_y < h {
-                        self.scene.add(
-                            engine,
-                            fade_wrap,
-                            Rect::from_wh(w, h),
-                            VisualSpec {
-                                hit: HitMode::IgnoreSubtree,
-                                shape: Reactive::Static(lim_ui_core::NodeShape::Rect(Rect::new(
-                                    0., split_y, w, h,
-                                ))),
-                                clip: lim_ui_core::ClipScope::Content,
-                                content: vec![DrawOp::Picture {
-                                    picture: Reactive::Static(pic.clone()),
-                                    matrix: None,
-                                    paint: None,
-                                    bounds: BoundsPolicy::Envelope(Rect::from_wh(w, h)),
-                                }],
-                                ..Default::default()
-                            },
-                        );
-                    }
-                }
+            if route.name != "search"
+                && self.previous.is_some()
+                && let Some((background, ready)) = &self.leaving_search_bg
+            {
+                mount_search_bg(
+                    &mut self.scene,
+                    engine,
+                    fg_layer,
+                    background,
+                    *ready,
+                    &self.search_bg_draw,
+                    &mut self.search_bg_node,
+                    &mut self.pending_search_soften,
+                );
             }
             if route.name == "search" {
                 let idle = s(&route.params["query"]).is_empty()
@@ -1766,6 +1734,7 @@ impl App {
             let mut composite_handle: Option<super::cover::CompositeDraw> = None;
             let mut cover_start_image: Option<sk::Image> = None;
             let mut cover_target_image: Option<sk::Image> = None;
+            let mut cover_image_is_fallback = false;
             let mut cover_target_url: Option<String> = None;
             let mut cover_card_size: Option<[f32; 2]> = None;
             let mut cover_overlay_keys: Option<Vec<String>> = None;
@@ -1840,8 +1809,10 @@ impl App {
                                 resume,
                                 stage_snapshot,
                             } => {
-                                cover_start_image = stage_snapshot.clone();
-                                (1., None, *live, *resume)
+                                cover_start_image = stage_snapshot.clone().or_else(|| {
+                                    resume.as_ref().and_then(|r| r.start_image.clone())
+                                });
+                                (1., None, *live, resume.clone())
                             }
                         };
                         let bar_h = chrome::metrics(w, h, &route, &settings).0;
@@ -1877,16 +1848,13 @@ impl App {
                                     self.media.clicked_media_instance.as_deref(),
                                 )
                                 .map(|hit| {
-                                    let target_cover = hit
-                                        .image
-                                        .clone()
-                                        .or_else(|| {
-                                            (!hit.card.cover.is_empty())
-                                                .then(|| {
-                                                    self.images.request(&hit.card.cover, false)
-                                                })
-                                                .flatten()
-                                        })
+                                    let real_target_cover = hit.image.clone().or_else(|| {
+                                        (!hit.card.cover.is_empty())
+                                            .then(|| self.images.request(&hit.card.cover, false))
+                                            .flatten()
+                                    });
+                                    cover_image_is_fallback = real_target_cover.is_none();
+                                    let target_cover = real_target_cover
                                         .or_else(|| self.media.poster.clone())
                                         .or_else(|| Some(img.clone()));
                                     cover_target_image = target_cover;
@@ -2023,7 +1991,7 @@ impl App {
                                 to_anchor.radius,
                                 from_player || from_live,
                                 to_player || live_target,
-                                resume,
+                                resume.clone(),
                             ));
                             json!({
                                 "kind": if reverse { "cover-out" } else { "cover-in" },
@@ -2155,6 +2123,7 @@ impl App {
                 playback,
                 start_image: cover_start_image,
                 cover_image: cover_target_image,
+                cover_image_is_fallback,
                 cover_url: cover_target_url,
                 card_size: cover_card_size,
                 last_cover_sample: None,
@@ -2369,15 +2338,22 @@ impl App {
                 let has_leaving_results_bg = self
                     .leaving_search_overlay
                     .as_ref()
-                    .is_some_and(|l| l.mode == "results")
-                    && self.outgoing.is_some();
+                    .is_some_and(|l| l.mode == "results" && l.snapshot.is_some());
+                let (bg_start, body_start, chrome_start) = self
+                    .leaving_search_overlay
+                    .as_ref()
+                    .map_or((1.0, 1.0, 1.0), |l| {
+                        (l.bg_alpha_start, l.body_alpha_start, l.chrome_alpha_start)
+                    });
                 search_bg_alpha = if self.leaving_search_bg.is_some() || has_leaving_results_bg {
-                    crate::motion::smooth(1. - tp)
+                    bg_start * crate::motion::smooth(1. - tp)
                 } else {
                     0.
                 };
-                search_chrome_alpha = crate::motion::smooth((1. - tp / 0.70).clamp(0., 1.));
-                search_body_alpha = crate::motion::smooth((1. - tp / 0.60).clamp(0., 1.));
+                search_chrome_alpha =
+                    chrome_start * crate::motion::smooth((1. - tp / 0.70).clamp(0., 1.));
+                search_body_alpha =
+                    body_start * crate::motion::smooth((1. - tp / 0.60).clamp(0., 1.));
                 body_motion = sk::Matrix::translate((0., 16. * p));
                 if let Some(leaving) = &self.leaving_search_overlay {
                     let lr = leaving.rect;
@@ -2465,6 +2441,7 @@ impl App {
         engine.set_slot(self.scene.search_chrome_alpha, search_chrome_alpha)?;
         engine.set_slot(self.scene.search_chrome_shift, search_chrome_shift)?;
         engine.set_slot(self.scene.search_body_alpha, search_body_alpha)?;
+        self.last_search_alphas = [search_bg_alpha, search_body_alpha, search_chrome_alpha];
         {
             let returning = chrome::primary(&self.screen.route)
                 && self
@@ -2472,6 +2449,20 @@ impl App {
                     .as_ref()
                     .is_some_and(|(from, _)| from.name == "search")
                 && flight_active;
+            if let Some(slot) = self.scene.script.search_leaving_snapshot_slot() {
+                let desired = if returning {
+                    self.leaving_search_overlay
+                        .as_ref()
+                        .and_then(|l| l.snapshot.as_ref())
+                } else {
+                    None
+                };
+                let desired_id = desired.map(sk::Image::unique_id);
+                if self.last_search_snapshot_id != desired_id {
+                    engine.set_slot(slot, desired.cloned())?;
+                    self.last_search_snapshot_id = desired_id;
+                }
+            }
             let active = self.screen.route.name == "search" && flight_active;
             let search_sample = SearchFlightSample {
                 active,
@@ -2484,6 +2475,7 @@ impl App {
                 text_motion,
                 body_motion,
                 search_body_alpha,
+                search_bg_alpha,
                 search_chrome_shift,
                 search_chrome_alpha,
             };
@@ -2615,15 +2607,26 @@ impl App {
         let live_frame = (self.player.status.video_ready && !self.player.status.audio_only)
             .then_some(self.media.frame.as_ref())
             .flatten();
+        let stage_aspect = s(&self.tray_view["aspectRatio"]).to_owned();
+        let stage_mirror = self.tray_view["mirrorHorizontal"] == true;
         if let Some(a) = self.animation.as_mut() {
-            if a.cover_image.is_none()
+            if (a.cover_image.is_none() || a.cover_image_is_fallback)
                 && let Some(url) = a.cover_url.as_deref()
                 && let Some(img) = self.images.request(url, false)
             {
                 a.cover_image = Some(img);
+                a.cover_image_is_fallback = false;
             }
             let elapsed_ms = crate::motion::elapsed(&a.start).as_secs_f64() * 1000.;
-            a.apply_overlay(engine, &self.scene, elapsed_ms, has_modal, live_frame)?;
+            a.apply_overlay(
+                engine,
+                &self.scene,
+                elapsed_ms,
+                has_modal,
+                live_frame,
+                &stage_aspect,
+                stage_mirror,
+            )?;
         } else if let Some(slots) = self.scene.script.cover_overlay_slots() {
             super::transition_motion::TransitionPlayback::clear_cover_overlay_slots(
                 engine, &slots,
@@ -2652,6 +2655,9 @@ impl App {
             .take_status_invalidation()
         {
             self.invalidate();
+        }
+        if let Some(msg) = self.scene.script.take_pending_toast() {
+            self.notify(msg);
         }
         self.acknowledge_visible_messages();
         Ok(())
@@ -2683,7 +2689,17 @@ impl App {
                         a.playback.set_to_live(true);
                     }
                     let elapsed_ms = crate::motion::elapsed(&a.start).as_secs_f64() * 1000.;
-                    a.apply_overlay(engine, &self.scene, elapsed_ms, has_modal, live_frame)?;
+                    let stage_aspect = s(&self.tray_view["aspectRatio"]).to_owned();
+                    let stage_mirror = self.tray_view["mirrorHorizontal"] == true;
+                    a.apply_overlay(
+                        engine,
+                        &self.scene,
+                        elapsed_ms,
+                        has_modal,
+                        live_frame,
+                        &stage_aspect,
+                        stage_mirror,
+                    )?;
                 }
             }
         }
@@ -2823,6 +2839,8 @@ impl App {
         self.search_background = None;
         self.leaving_search_bg = None;
         self.leaving_search_overlay = None;
+        self.last_search_snapshot_id = None;
+        self.interrupted_search_rect = None;
         self.previous = None;
         self.leaving_dialog = None;
         self.pending_search_soften = None;

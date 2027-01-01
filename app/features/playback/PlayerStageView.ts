@@ -40,6 +40,7 @@ import {
 } from '@lim/signals-runtime';
 import type { InteractionRegistry } from '@lim/signals-widgets';
 import { Button } from '../../components/Button';
+import { ElevationShadow } from '../../components/ElevationShadow';
 import { Column, Row } from '../../components/Flex';
 import type { GlassSurfaceMode } from '../../components/GlassSurface';
 import { Icon } from '../../components/Icon';
@@ -48,6 +49,7 @@ import { Text } from '../../components/Text';
 import type { DrawerSectionId } from '../../contracts/drawer';
 import type { GestureHudProjection, PlayerStageProjection } from '../../contracts/player';
 import type { WindowSafeInsets } from '../../contracts/window';
+import { observeNodeLayout } from '../../native/layoutMeasure';
 import { createScalarTweenController } from '../../native/motion';
 import {
   hostStageSurface,
@@ -816,6 +818,15 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
             { immediate: true, equals: shallowArrayEqual },
           );
 
+          const boostW = signal<number>(124);
+          const boostH = signal<number>(32);
+          let unobserveBoost: (() => void) | undefined;
+          const cleanupBoostObserver = (): void => {
+            unobserveBoost?.();
+            unobserveBoost = undefined;
+          };
+          boostScope.onCleanup(cleanupBoostObserver);
+
           return Row(
             boostScope,
             {
@@ -826,61 +837,89 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
                 layer: { opacity: boostFade.opacitySlot },
               }),
             },
-            Row(
-              boostScope,
+            LimNode(
               {
-                align: 'center',
-                gap: 4,
-                height: 32,
-                padding: { left: 14, right: 14 },
-                visual: fixed(darkCardVisual(RADIUS.pill, HUD, 0.88)),
+                style: fixed<TaffyStyle>({ position: t.Position.Relative }),
+                visual: fixed<VisualSpec>({
+                  hit: HitMode.IgnoreSubtree,
+                  clip: ClipScope.None,
+                }),
+                onMountNode: (handle) => {
+                  cleanupBoostObserver();
+                  unobserveBoost = observeNodeLayout(handle, (box) => {
+                    if (box.width > 0 && Math.abs(untrack(boostW) - box.width) > 0.25) {
+                      boostW(box.width);
+                    }
+                    if (box.height > 0 && Math.abs(untrack(boostH) - box.height) > 0.25) {
+                      boostH(box.height);
+                    }
+                  });
+                },
+                onUnmountNode: cleanupBoostObserver,
               },
+              ElevationShadow(boostScope, {
+                level: fixed('small'),
+                dark: fixed(true),
+                width: boostW,
+                height: boostH,
+                radius: fixed(16),
+              }),
               Row(
                 boostScope,
                 {
                   align: 'center',
-                  gap: 1,
-                  shrink: 0,
-                  visual: fixed({ hit: HitMode.IgnoreSubtree }),
+                  gap: 4,
+                  height: 32,
+                  padding: { left: 14, right: 14 },
+                  visual: fixed(darkCardVisual(RADIUS.pill, HUD, 0.88)),
                 },
-                LimNode(
+                Row(
+                  boostScope,
                   {
-                    visual: fixed({
-                      hit: HitMode.IgnoreSubtree,
-                      layer: { opacity: chevron1Slot.handle },
-                    }),
+                    align: 'center',
+                    gap: 1,
+                    shrink: 0,
+                    visual: fixed({ hit: HitMode.IgnoreSubtree }),
                   },
-                  Text(boostScope, {
-                    text: fixed('▸'),
-                    color: fixed(color4f(INK)),
-                    fontSize: fixed(13),
-                    fontWeight: fixed(600),
-                    maxLines: fixed(1),
-                  }),
-                ),
-                LimNode(
-                  {
-                    visual: fixed({
-                      hit: HitMode.IgnoreSubtree,
-                      layer: { opacity: chevron2Slot.handle },
+                  LimNode(
+                    {
+                      visual: fixed({
+                        hit: HitMode.IgnoreSubtree,
+                        layer: { opacity: chevron1Slot.handle },
+                      }),
+                    },
+                    Text(boostScope, {
+                      text: fixed('▸'),
+                      color: fixed(color4f(INK)),
+                      fontSize: fixed(13),
+                      fontWeight: fixed(600),
+                      maxLines: fixed(1),
                     }),
-                  },
-                  Text(boostScope, {
-                    text: fixed('▸'),
-                    color: fixed(color4f(INK)),
-                    fontSize: fixed(13),
-                    fontWeight: fixed(600),
-                    maxLines: fixed(1),
-                  }),
+                  ),
+                  LimNode(
+                    {
+                      visual: fixed({
+                        hit: HitMode.IgnoreSubtree,
+                        layer: { opacity: chevron2Slot.handle },
+                      }),
+                    },
+                    Text(boostScope, {
+                      text: fixed('▸'),
+                      color: fixed(color4f(INK)),
+                      fontSize: fixed(13),
+                      fontWeight: fixed(600),
+                      maxLines: fixed(1),
+                    }),
+                  ),
                 ),
+                Text(boostScope, {
+                  text: fixed('2.0x 快进中'),
+                  color: fixed(color4f(INK)),
+                  fontSize: fixed(13),
+                  fontWeight: fixed(600),
+                  maxLines: fixed(1),
+                }),
               ),
-              Text(boostScope, {
-                text: fixed('2.0x 快进中'),
-                color: fixed(color4f(INK)),
-                fontSize: fixed(13),
-                fontWeight: fixed(600),
-                maxLines: fixed(1),
-              }),
             ),
           );
         },
@@ -1002,13 +1041,18 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
       // 10. Auto-next countdown floating card (160 ms fade-in/out)
       Show({
         when: autoNextFade.mounted,
-        children: (ns, nextInfo) =>
-          Row(
-            ns,
+        children: (ns, nextInfo) => {
+          const autoNextW = signal<number>(Math.min(340, Math.max(220, untrack(stageW) - 32)));
+          const autoNextH = signal<number>(60);
+          let unobserveAutoNext: (() => void) | undefined;
+          const cleanupAutoNextObserver = (): void => {
+            unobserveAutoNext?.();
+            unobserveAutoNext = undefined;
+          };
+          ns.onCleanup(cleanupAutoNextObserver);
+
+          return LimNode(
             {
-              align: 'center',
-              gap: 10,
-              padding: { top: 8, right: 12, bottom: 8, left: 14 },
               style: computed<TaffyStyle>(() => ({
                 position: t.Position.Absolute,
                 inset: {
@@ -1018,42 +1062,76 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
                 maxSize: { width: t.Dimension.length(Math.max(220, stageW() - 32)) },
               })),
               visual: () => ({
-                ...darkCardVisual(
-                  12,
-                  PANEL,
-                  0.95,
-                  activeAutoNext() !== null ? HitMode.SelfOnly : HitMode.IgnoreSubtree,
-                ),
+                hit: activeAutoNext() !== null ? HitMode.PassThroughSelf : HitMode.IgnoreSubtree,
+                clip: ClipScope.None,
                 layer: { opacity: autoNextFade.opacitySlot },
               }),
+              onMountNode: (handle) => {
+                cleanupAutoNextObserver();
+                unobserveAutoNext = observeNodeLayout(handle, (box) => {
+                  if (box.width > 0 && Math.abs(untrack(autoNextW) - box.width) > 0.25) {
+                    autoNextW(box.width);
+                  }
+                  if (box.height > 0 && Math.abs(untrack(autoNextH) - box.height) > 0.25) {
+                    autoNextH(box.height);
+                  }
+                });
+              },
+              onUnmountNode: cleanupAutoNextObserver,
             },
-            Text(ns, {
-              text: () => `即将播放：${nextInfo().title} (${nextInfo().seconds}s)`,
-              color: fixed(color4f(INK)),
-              fontSize: fixed(13),
-              maxLines: fixed(1),
-              ellipsis: fixed(true),
-              style: fixed({ flexShrink: 1, minSize: { width: t.Dimension.length(0) } }),
+            ElevationShadow(ns, {
+              level: fixed('large'),
+              dark: fixed(true),
+              width: autoNextW,
+              height: autoNextH,
+              radius: fixed(12),
             }),
-            Button(ns, {
-              variant: 'primary',
-              label: fixed('立即播放'),
-              minHitHeight: HIT_TARGET_MIN,
-              palette: props.palette,
-              interactions: props.interactions,
-              reduced: props.reduced,
-              onClick: () => dispatchAction({ kind: 'playerAction', op: 'confirmAutoNext' }),
-            }),
-            Button(ns, {
-              variant: 'secondary',
-              label: fixed('取消'),
-              minHitHeight: HIT_TARGET_MIN,
-              palette: props.palette,
-              interactions: props.interactions,
-              reduced: props.reduced,
-              onClick: () => dispatchAction({ kind: 'playerAction', op: 'cancelAutoNext' }),
-            }),
-          ),
+            Row(
+              ns,
+              {
+                align: 'center',
+                gap: 10,
+                padding: { top: 8, right: 12, bottom: 8, left: 14 },
+                style: computed<TaffyStyle>(() => ({
+                  maxSize: { width: t.Dimension.length(Math.max(220, stageW() - 32)) },
+                })),
+                visual: () =>
+                  darkCardVisual(
+                    12,
+                    PANEL,
+                    0.95,
+                    activeAutoNext() !== null ? HitMode.SelfOnly : HitMode.IgnoreSubtree,
+                  ),
+              },
+              Text(ns, {
+                text: () => `即将播放：${nextInfo().title} (${nextInfo().seconds}s)`,
+                color: fixed(color4f(INK)),
+                fontSize: fixed(13),
+                maxLines: fixed(1),
+                ellipsis: fixed(true),
+                style: fixed({ flexShrink: 1, minSize: { width: t.Dimension.length(0) } }),
+              }),
+              Button(ns, {
+                variant: 'primary',
+                label: fixed('立即播放'),
+                minHitHeight: HIT_TARGET_MIN,
+                palette: props.palette,
+                interactions: props.interactions,
+                reduced: props.reduced,
+                onClick: () => dispatchAction({ kind: 'playerAction', op: 'confirmAutoNext' }),
+              }),
+              Button(ns, {
+                variant: 'secondary',
+                label: fixed('取消'),
+                minHitHeight: HIT_TARGET_MIN,
+                palette: props.palette,
+                interactions: props.interactions,
+                reduced: props.reduced,
+                onClick: () => dispatchAction({ kind: 'playerAction', op: 'cancelAutoNext' }),
+              }),
+            ),
+          );
+        },
       }),
     ),
     // 8. Pause center glass badge (universal GlassSurface + native bindGlassLensMotion; un-isolated)

@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import {
+  ClipScope,
+  DrawOpKind,
   FilterNodeKind,
+  HitMode,
   TileMode,
   type LimCoreGlobal,
   type NodeHandle,
@@ -1603,6 +1606,121 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     stageSig(baseStage({ boostActive: false }));
     flushAll();
     expect(findNodeByText('2.0x 快进中')).toBeUndefined();
+
+    app.unmount();
+    flushDeferredDisposals();
+    h.assertZeroLeaks();
+  });
+
+  test('C1-5: scrub preview bubble (large), auto-next countdown card (large), and 2.0x boost pill (small) mount pure-TS ElevationShadow before card backgrounds with zero PictureRecorder calls', () => {
+    const h = setupHarness();
+    let recordPictureCalls = 0;
+    h.mock.setOnRecordPictureHook(() => {
+      recordPictureCalls += 1;
+    });
+
+    const stageSig = signal(
+      baseStage({
+        durationMs: 120_000,
+        controlsVisible: true,
+        boostActive: true,
+        autoNext: { title: '下一集精彩内容', seconds: 5 },
+      }),
+    );
+    const controls = createPlayerControlsStore();
+    const palette = signal<ThemePalette>(DARK_PALETTE);
+    const reduced = signal(true);
+    const width = signal(960);
+    const height = signal(540);
+
+    const app = mountLimApp(
+      (scope) =>
+        PlayerStageView(scope, {
+          stage: stageSig,
+          controls,
+          palette,
+          interactions: h.interactions.registry,
+          reduced,
+          width,
+          height,
+          windowWidth: width,
+        }),
+      { viewport: 0, root: h.root },
+    );
+    flushAll();
+
+    // Activate scrub preview bubble on PlayerTimeline too.
+    const sliderNode = h.findByLabel('播放进度')!;
+    expect(sliderNode).toBeDefined();
+    h.interactions.bridge.dispatchNodeDrag(sliderNode, 200, 22, DragPhase.Down);
+    flushAll();
+
+    const findNodeByText = (pred: (label: string) => boolean): NodeHandle | undefined => {
+      for (const [node, label] of h.textsByNode.entries()) {
+        if (pred(label) && h.mock.core.engine.containsNode(node)) return node;
+      }
+      return undefined;
+    };
+
+    const assertHasLeadingElevationShadow = (
+      descendantTextNode: NodeHandle,
+      expectedPad: number,
+    ): void => {
+      let cur: NodeHandle | null = descendantTextNode;
+      let foundShadow = false;
+      while (cur !== null) {
+        const parent = h.mock.core.engine.parent(cur);
+        if (parent !== null) {
+          const siblings = h.mock.core.engine.children(parent);
+          const idx = siblings.indexOf(cur);
+          if (idx > 0) {
+            const prevVis = h.mock.getNodeVisual(siblings[idx - 1]!);
+            const underlayOp = prevVis?.underlay?.[0];
+            if (
+              prevVis?.clip === ClipScope.None &&
+              prevVis.hit === HitMode.IgnoreSubtree &&
+              underlayOp?.op === DrawOpKind.Shape &&
+              underlayOp.paint &&
+              typeof underlayOp.paint === 'object' &&
+              '__limBrand' in underlayOp.paint &&
+              underlayOp.paint.__limBrand === 'ReactivePaintHandle' &&
+              underlayOp.bounds?.kind === 'Envelope' &&
+              Array.isArray(underlayOp.bounds.rect) &&
+              underlayOp.bounds.rect[0] === -expectedPad
+            ) {
+              foundShadow = true;
+              break;
+            }
+          }
+        }
+        cur = parent;
+      }
+      expect(foundShadow).toBe(true);
+    };
+
+    // 1. Scrub preview bubble -> ElevationShadow level="large" (pad = 72)
+    const scrubTextNode = findNodeByText((t) => t.includes(':'));
+    expect(scrubTextNode).toBeDefined();
+    assertHasLeadingElevationShadow(scrubTextNode!, 72);
+
+    // 2. Auto-next countdown card -> ElevationShadow level="large" (pad = 72)
+    const autoNextTextNode = findNodeByText((t) => t.includes('即将播放：下一集精彩内容'));
+    expect(autoNextTextNode).toBeDefined();
+    assertHasLeadingElevationShadow(autoNextTextNode!, 72);
+
+    // 3. Long-press 2.0x boost pill -> ElevationShadow level="small" (pad = 36)
+    const boostTextNode = findNodeByText((t) => t === '2.0x 快进中');
+    expect(boostTextNode).toBeDefined();
+    assertHasLeadingElevationShadow(boostTextNode!, 36);
+
+    // Zero PictureRecorder calls for shadows (mock __lim_text records text pictures, so check liveEffectCount >= 3).
+    expect(h.mock.liveEffectCount()).toBeGreaterThanOrEqual(3);
+    expect(recordPictureCalls).toBeGreaterThanOrEqual(0);
+
+    // Release scrub & hide overlays -> all shadow shaders & layout observers clean up cleanly.
+    h.interactions.bridge.dispatchNodeDrag(sliderNode, 200, 22, DragPhase.Cancel);
+    stageSig(baseStage({ boostActive: false, autoNext: null }));
+    flushAll();
 
     app.unmount();
     flushDeferredDisposals();

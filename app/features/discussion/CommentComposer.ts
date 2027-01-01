@@ -191,6 +191,7 @@ function EmoteCell(
   scope: Scope,
   props: {
     readonly emote: Accessor<EmoteItemProjection>;
+    readonly disabled: Accessor<boolean>;
     readonly palette: Accessor<ThemePalette>;
     readonly reduced: Accessor<boolean>;
     readonly interactions: InteractionRegistry;
@@ -204,13 +205,18 @@ function EmoteCell(
   const isLarge = computed(() => props.emote().size >= 2);
 
   const interactive = useInteractive(scope, props.interactions, {
-    onClick: () => props.onPick(props.emote().text),
+    onClick: () => {
+      if (!untrack(props.disabled)) {
+        props.onPick(props.emote().text);
+      }
+    },
     trackPress: true,
     trackHover: true,
     pressInScroll: true,
     a11y: () => ({
       role: A11yRole.Button,
       label: `插入表情 ${props.emote().text}`,
+      disabled: props.disabled(),
     }),
   });
 
@@ -395,6 +401,7 @@ export function openCommentComposer(opts: OpenCommentComposerOptions): number {
       };
 
       const handleTextChange = (nextText: string): void => {
+        if (untrack(isSending)) return;
         const prevText = untrack(draftText);
         const atomic = applyAtomicEmoteBackspaceOnDiff(
           prevText,
@@ -409,6 +416,7 @@ export function openCommentComposer(opts: OpenCommentComposerOptions): number {
       };
 
       const eraseBackward = (): void => {
+        if (untrack(isSending)) return;
         const handle = inputHandle;
         if (handle !== null) {
           const snap = untrack(handle.snapshot);
@@ -607,7 +615,9 @@ export function openCommentComposer(opts: OpenCommentComposerOptions): number {
             onClick: close,
           }),
         ),
-        // Multiline native IME TextInput with suppressSoftKeyboard bridge
+        // Multiline native IME TextInput with suppressSoftKeyboard bridge.
+        // Keep host editor focused & mounted while `isSending()` is true (do NOT pass `disabled: isSending`)
+        // so Android receives `{ sending: true, richEmotes: true }` in-place while edits are intercepted.
         TextInput(scope, {
           value: draftText,
           focused: inputFocused,
@@ -622,7 +632,6 @@ export function openCommentComposer(opts: OpenCommentComposerOptions): number {
           height: fixed(96),
           radius: 12,
           variant: 'filled',
-          disabled: isSending,
           palette: opts.palette,
           reduced: opts.reduced,
           interactions: opts.interactions,
@@ -634,7 +643,7 @@ export function openCommentComposer(opts: OpenCommentComposerOptions): number {
             inputFocused(true);
           },
           onBlur: () => {
-            if (!untrack(gridOpen)) {
+            if (!untrack(gridOpen) && !untrack(isSending)) {
               inputFocused(false);
             }
           },
@@ -866,6 +875,7 @@ export function openCommentComposer(opts: OpenCommentComposerOptions): number {
                                       children: (cellScope, item) =>
                                         EmoteCell(cellScope, {
                                           emote: item,
+                                          disabled: isSending,
                                           palette: opts.palette,
                                           reduced: opts.reduced,
                                           interactions: opts.interactions,
@@ -905,6 +915,7 @@ export function openCommentComposer(opts: OpenCommentComposerOptions): number {
                                       children: (cellScope, item) =>
                                         EmoteCell(cellScope, {
                                           emote: item,
+                                          disabled: isSending,
                                           palette: opts.palette,
                                           reduced: opts.reduced,
                                           interactions: opts.interactions,

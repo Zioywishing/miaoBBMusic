@@ -1536,4 +1536,157 @@ describe('Expired runId settled completion immunity', () => {
     uninstallInteractions();
     assertZeroLeaks(mock);
   });
+
+  test('C1-6: ToastLayer tracks isClosing() accurately across 0-frame cancel, continuous mid-flight exit, mid-exit reopen, stale close runId, and reducedMotion', async () => {
+    const { mock, root, uninstallInteractions } = setupMockCore(1280, 800);
+    const { ToastLayer } = await import('./ToastLayer');
+
+    // 1. Mock-tween continuous exit + 0-frame cancel (zero 0.01 alpha jump) + reducedMotion mid-exit.
+    const textSig = signal<string | false>(false);
+    const reducedSig = signal(false);
+    let handle!: ReturnType<typeof ToastLayer>;
+
+    const app = mountLimApp(
+      (s) => {
+        handle = ToastLayer(s, {
+          text: textSig,
+          width: always(400),
+          bottom: always(16),
+          dark: always(false),
+          reduced: reducedSig,
+        });
+        return handle.node;
+      },
+      { viewport: 0, root },
+    );
+
+    expect(handle.isClosing()).toBe(false);
+    expect(handle.active()).toBe(false);
+
+    // 0-frame cancel: mounts at alpha=0, immediate clear snaps to closed with strictly 0 alpha (no 0.01 flash).
+    textSig('0帧提示');
+    flushAll();
+    const toastWrap0 = mock.core.engine.children(root)[0]!;
+    const toastCard0 = mock.core.engine.children(toastWrap0)[0]!;
+    const alphaSlot = mock.getNodeVisual(toastCard0)?.layer?.opacity as never;
+    const shiftSlot = mock.getNodeVisual(toastCard0)?.transform as never;
+    expect(mock.core.engine.getSlot(alphaSlot)).toBe(0);
+    expect((mock.core.engine.getSlot(shiftSlot) as Matrix3)[5]).toBe(8);
+    expect(handle.isClosing()).toBe(false);
+
+    textSig(false);
+    flushAll();
+    expect(mock.core.engine.getSlot(alphaSlot)).toBe(0);
+    expect((mock.core.engine.getSlot(shiftSlot) as Matrix3)[5]).toBe(8);
+    expect(handle.isClosing()).toBe(false);
+    expect(handle.active()).toBe(false);
+    expect(mock.core.engine.children(root)).toHaveLength(0);
+
+    // Non-zero frame open -> mid-flight close -> continuous alpha/dy exit with isClosing()===true until settled.
+    textSig('已复制链接');
+    flushAll();
+    expect(stepMockTweens(0.04)).toBe(true);
+    const midAlpha = mock.core.engine.getSlot(alphaSlot) as number;
+    const midTy = (mock.core.engine.getSlot(shiftSlot) as Matrix3)[5];
+    expect(midAlpha).toBeCloseTo(easeCurve(40 / 120), 5);
+    expect(midTy).toBeCloseTo(8 * (1 - easeCurve(40 / 120)), 4);
+
+    textSig(false);
+    flushAll();
+    expect(handle.isClosing()).toBe(true);
+    expect(handle.active()).toBe(true);
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+    // Starting frame of exit keeps exact live alpha & dy with zero jump.
+    expect(mock.core.engine.getSlot(alphaSlot) as number).toBeCloseTo(midAlpha, 5);
+    expect((mock.core.engine.getSlot(shiftSlot) as Matrix3)[5]).toBeCloseTo(midTy, 4);
+
+    // Halfway through 120ms exit: still closing, smoothly descending toward alpha=0 and dy=8.
+    expect(stepMockTweens(0.06)).toBe(true);
+    expect(handle.isClosing()).toBe(true);
+    const halfExitAlpha = mock.core.engine.getSlot(alphaSlot) as number;
+    const halfExitTy = (mock.core.engine.getSlot(shiftSlot) as Matrix3)[5];
+    expect(halfExitAlpha).toBeCloseTo(midAlpha * (1 - easeCurve(0.5)), 5);
+    expect(halfExitTy).toBeCloseTo(midTy + (8 - midTy) * easeCurve(0.5), 4);
+
+    // Complete remaining 60ms: settles to closed, isClosing() flips false, unmounts cleanly.
+    expect(stepMockTweens(0.06)).toBe(false);
+    flushAll();
+    expect(handle.isClosing()).toBe(false);
+    expect(handle.active()).toBe(false);
+    expect(mock.core.engine.getSlot(alphaSlot)).toBe(0);
+    expect(mock.core.engine.children(root)).toHaveLength(0);
+
+    // Toggling reducedMotion mid-exit immediately clears isClosing() and unmounts.
+    textSig('收藏成功');
+    flushAll();
+    stepMockTweens(0.12);
+    textSig(false);
+    flushAll();
+    expect(handle.isClosing()).toBe(true);
+    reducedSig(true);
+    flushAll();
+    expect(handle.isClosing()).toBe(false);
+    expect(handle.active()).toBe(false);
+    expect(mock.core.engine.children(root)).toHaveLength(0);
+
+    app.unmount();
+    flushDeferredDisposals();
+
+    // 2. Host motion stale close runId immunity when reopened mid-close.
+    const fakeMotion = installFakeHostMotion();
+    const hostText = signal<string | false>('第一条');
+    let hostHandle!: ReturnType<typeof ToastLayer>;
+    const hostApp = mountLimApp(
+      (s) => {
+        hostHandle = ToastLayer(s, {
+          text: hostText,
+          width: always(400),
+          bottom: always(16),
+          dark: always(true),
+          reduced: always(false),
+        });
+        return hostHandle.node;
+      },
+      { viewport: 0, root },
+    );
+
+    const openRun = fakeMotion.startedScalarRuns[fakeMotion.startedScalarRuns.length - 1]!;
+    fakeMotion.settleScalar(openRun.controllerId, openRun.runId);
+    expect(hostHandle.isClosing()).toBe(false);
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+
+    hostText(false);
+    flushAll();
+    const staleClose = fakeMotion.startedScalarRuns[fakeMotion.startedScalarRuns.length - 1]!;
+    expect(staleClose.target).toBe(0);
+    expect(hostHandle.isClosing()).toBe(true);
+
+    // Reopen before exit settles -> isClosing() returns false; stale close event MUST NOT unmount!
+    hostText('第二条');
+    flushAll();
+    expect(hostHandle.isClosing()).toBe(false);
+    dispatchMotionSettledEvents([
+      { controllerId: staleClose.controllerId, runId: staleClose.runId },
+    ]);
+    flushAll();
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+    expect(hostHandle.isClosing()).toBe(false);
+
+    // Final close settles cleanly.
+    const reopenRun = fakeMotion.startedScalarRuns[fakeMotion.startedScalarRuns.length - 1]!;
+    fakeMotion.settleScalar(reopenRun.controllerId, reopenRun.runId);
+    hostText(false);
+    flushAll();
+    expect(hostHandle.isClosing()).toBe(true);
+    const finalClose = fakeMotion.startedScalarRuns[fakeMotion.startedScalarRuns.length - 1]!;
+    fakeMotion.settleScalar(finalClose.controllerId, finalClose.runId);
+    flushAll();
+    expect(hostHandle.isClosing()).toBe(false);
+    expect(mock.core.engine.children(root)).toHaveLength(0);
+
+    hostApp.unmount();
+    flushDeferredDisposals();
+    uninstallInteractions();
+    assertZeroLeaks(mock);
+  });
 });

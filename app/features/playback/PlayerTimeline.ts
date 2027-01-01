@@ -12,6 +12,7 @@
  */
 
 import {
+  ClipScope,
   HitMode,
   SlotKind,
   skia,
@@ -45,6 +46,7 @@ import {
   useInteractive,
   type InteractionRegistry,
 } from '@lim/signals-widgets';
+import { ElevationShadow } from '../../components/ElevationShadow';
 import { Column } from '../../components/Flex';
 import { Image } from '../../components/Image';
 import { Text } from '../../components/Text';
@@ -630,12 +632,8 @@ export function PlayerTimeline(scope: Scope, props: PlayerTimelineProps): LimChi
           return Math.max(0, Math.min(Math.max(0, w - bw), raw));
         });
 
-        return Column(
-          bubbleScope,
+        return LimNode(
           {
-            align: 'center',
-            gap: 4,
-            padding: 6,
             style: computed<TaffyStyle>(() => ({
               position: t.Position.Absolute,
               inset: {
@@ -649,43 +647,68 @@ export function PlayerTimeline(scope: Scope, props: PlayerTimelineProps): LimChi
             })),
             visual: fixed<VisualSpec>({
               hit: HitMode.IgnoreSubtree,
-              shape: { kind: 'SelfRRect', radius: 10 },
-              underlay: [
-                { op: 'shape', paint: { color: color4f(HUD_HEX, 0.94), antiAlias: true } },
-                {
-                  op: 'shape',
-                  geometry: { kind: 'SelfRRect', radius: 10, inset: 0.5 },
-                  paint: {
-                    style: 'Stroke',
-                    strokeWidth: 1,
-                    color: color4f('#ffffff', 0.16),
-                    antiAlias: true,
-                  },
-                },
-              ],
+              clip: ClipScope.None,
             }),
           },
-          Show({
-            when: hasThumb,
-            children: (imgScope) =>
-              Image(imgScope, {
-                assetKey: () => preview().thumbAsset,
-                role: fixed('scrub'),
-                width: thumbW,
-                height: thumbH,
-                radius: fixed(6),
-                fit: fixed('cover'),
+          ElevationShadow(bubbleScope, {
+            level: fixed('large'),
+            dark: fixed(true),
+            width: bubbleW,
+            height: bubbleH,
+            radius: fixed(10),
+          }),
+          Column(
+            bubbleScope,
+            {
+              align: 'center',
+              gap: 4,
+              padding: 6,
+              style: computed<TaffyStyle>(() => ({
+                size: {
+                  width: t.Dimension.length(bubbleW()),
+                  height: t.Dimension.length(bubbleH()),
+                },
+              })),
+              visual: fixed<VisualSpec>({
+                hit: HitMode.IgnoreSubtree,
+                shape: { kind: 'SelfRRect', radius: 10 },
+                underlay: [
+                  { op: 'shape', paint: { color: color4f(HUD_HEX, 0.94), antiAlias: true } },
+                  {
+                    op: 'shape',
+                    geometry: { kind: 'SelfRRect', radius: 10, inset: 0.5 },
+                    paint: {
+                      style: 'Stroke',
+                      strokeWidth: 1,
+                      color: color4f('#ffffff', 0.16),
+                      antiAlias: true,
+                    },
+                  },
+                ],
               }),
-          }),
-          Text(bubbleScope, {
-            text: () => preview().label,
-            color: fixed(color4f(INK_HEX)),
-            fontSize: fixed(12),
-            fontWeight: fixed(550),
-            maxLines: fixed(1),
-            ellipsis: fixed(true),
-            align: fixed('center'),
-          }),
+            },
+            Show({
+              when: hasThumb,
+              children: (imgScope) =>
+                Image(imgScope, {
+                  assetKey: () => preview().thumbAsset,
+                  role: fixed('scrub'),
+                  width: thumbW,
+                  height: thumbH,
+                  radius: fixed(6),
+                  fit: fixed('cover'),
+                }),
+            }),
+            Text(bubbleScope, {
+              text: () => preview().label,
+              color: fixed(color4f(INK_HEX)),
+              fontSize: fixed(12),
+              fontWeight: fixed(550),
+              maxLines: fixed(1),
+              ellipsis: fixed(true),
+              align: fixed('center'),
+            }),
+          ),
         );
       },
     }),

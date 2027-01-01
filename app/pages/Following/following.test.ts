@@ -1051,4 +1051,144 @@ describe('FollowingView & mountFollowingPage', () => {
     flushAll();
     expect(intents).toEqual([{ kind: 'followingAction', op: 'refresh' }]);
   });
+
+  test('C2-7: FollowingUpStrip binds right edge fade mask to remainingX ramp (0..16) and stays 0 when non-scrollable or at right end', () => {
+    const h = setupHarness(1280, 800);
+    activeHarness = h;
+    const overlay = createTsOverlayStore(() => {});
+    const store = createFollowingStore({
+      emitIntent: () => {},
+      overlay,
+      queueVisible: () => false,
+    });
+
+    // Use pure JS fallback scroll (__lim_scroll absent) to verify real remainingX ramp evaluation
+    // AND verify native bindScrollRamp registration arguments in a second pass.
+    const rampBindings: Array<{
+      id: number;
+      slot: SlotHandle<'scalar'>;
+      source: string;
+      from: number;
+      to: number;
+      start: number;
+      end: number;
+    }> = [];
+    const origScroll = g.__lim_scroll!;
+    g.__lim_scroll = {
+      ...origScroll,
+      bindScrollRamp(id, slot, source, from, to, start, end) {
+        rampBindings.push({ id, slot, source, from, to, start, end });
+        return rampBindings.length;
+      },
+      updateScrollRamp() {},
+      bindScrollTransform() {
+        return 1;
+      },
+      unbindDerived() {},
+    };
+
+    store.sync(makeProjection({ feedType: 'video', loading: false }));
+
+    activeApp = mountLimApp(
+      (scope) =>
+        FollowingView(scope, {
+          width: () => 1280,
+          height: () => 800,
+          viewportHeight: () => 800,
+          frame: () => makeFrame(1280, 800),
+          dark: () => false,
+          reduced: () => true,
+          store,
+          interactions: h.interactions,
+        }),
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    // 1. Right fade mask MUST bind native `remainingX` ramp (0 -> 1 over 0..16)
+    const rightBinding = rampBindings.find((r) => r.source === 'remainingX');
+    expect(rightBinding).toBeDefined();
+    expect(rightBinding).toMatchObject({
+      source: 'remainingX',
+      from: 0,
+      to: 1,
+      start: 0,
+      end: 16,
+    });
+
+    const walk = (n: NodeHandle): NodeHandle[] => {
+      const out: NodeHandle[] = [n];
+      for (const c of h.mock.core.engine.children(n)) out.push(...walk(c));
+      return out;
+    };
+    const rightMaskNode = walk(h.root).find(
+      (n) => h.mock.getNodeVisual(n)?.layer?.opacity === rightBinding!.slot,
+    );
+    expect(rightMaskNode).toBeDefined();
+
+    activeApp.unmount();
+    activeApp = null;
+    flushAll();
+    flushDeferredDisposals();
+
+    // 2. Fallback scroll verification: short non-scrollable list -> 0, scrollable -> 1, at right end -> 0
+    g.__lim_scroll = undefined;
+    let stripCtrl: import('../../native/scroll').ScrollControllerHandle | null = null;
+    const { FollowingUpStrip } = require('./upStrip') as typeof import('./upStrip');
+    const { LIGHT_PALETTE } = require('../../theme/tokens') as typeof import('../../theme/tokens');
+
+    activeApp = mountLimApp(
+      (scope) =>
+        FollowingUpStrip(scope, {
+          creators: () => [makeCreator({ mid: '10001' })],
+          activeHostMid: () => '',
+          portalLoading: () => false,
+          width: () => 390,
+          narrow: () => true,
+          palette: () => LIGHT_PALETTE,
+          reduced: () => true,
+          interactions: h.interactions,
+          onOpenRelations: () => {},
+          onOpenAuthor: () => {},
+          onScrollController: (ctrl) => {
+            stripCtrl = ctrl;
+          },
+        }),
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+    expect(stripCtrl).not.toBeNull();
+
+    const fadeNodes = walk(h.root).filter((n) => {
+      const op = h.mock.getNodeVisual(n)?.underlay?.[0];
+      return (
+        op?.op === 'shape' &&
+        typeof op.paint === 'object' &&
+        op.paint !== null &&
+        'gradient' in op.paint &&
+        op.paint.gradient?.kind === 'linear'
+      );
+    });
+    expect(fadeNodes).toHaveLength(2);
+    const rightOpacitySlot = h.mock.getNodeVisual(fadeNodes[1]!)?.layer?.opacity as
+      | SlotHandle<'scalar'>
+      | undefined;
+    expect(rightOpacitySlot).toBeDefined();
+
+    // Short non-scrollable list (content 200 <= viewport 390): remainingX = 0 -> opacity strictly 0
+    stripCtrl!.setBounds([390, 84], [200, 84]);
+    expect(h.mock.core.engine.getSlot(rightOpacitySlot!)).toBe(0);
+
+    // Long scrollable list (content 600 > viewport 390, maxOffsetX = 210): at x=0 -> remainingX=210 -> opacity 1
+    stripCtrl!.setBounds([390, 84], [600, 84]);
+    expect(h.mock.core.engine.getSlot(rightOpacitySlot!)).toBe(1);
+
+    // Near right end (x = 202 -> remainingX = 8): opacity = 0.5
+    stripCtrl!.scrollTo([202, 0]);
+    expect(h.mock.core.engine.getSlot(rightOpacitySlot!)).toBe(0.5);
+
+    // Scrolled all the way to right end (x = 210 -> remainingX = 0): opacity strictly 0
+    stripCtrl!.scrollTo([210, 0]);
+    expect(h.mock.core.engine.getSlot(rightOpacitySlot!)).toBe(0);
+  });
 });

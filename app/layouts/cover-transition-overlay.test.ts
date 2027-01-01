@@ -23,6 +23,7 @@ import { clearCoverDecorRegistry, registerCoverDecorSpec } from '../native/media
 import { DARK_PALETTE, LIGHT_PALETTE, RADIUS, color4f } from '../theme/tokens';
 import {
   CoverTransitionOverlay,
+  sampleCoverOutAlphas,
   type CoverTransitionOverlayHandle,
 } from './CoverTransitionOverlay';
 
@@ -231,6 +232,77 @@ describe('CoverTransitionOverlay (P0-06 / P0-07)', () => {
     expect(h.mock.core.engine.getSlot(handle.slots.coverAlphaSlot)).toBe(0);
 
     unregister();
+    app.unmount();
+    flushDeferredDisposals();
+    h.assertZeroLeaks();
+  });
+
+  test('C2-8: cover-out keeps lower coverImageSlot strictly below upper startImageSlot with coverAlpha=1.0 and 0<startAlpha<1 at 40ms (zero dark dip)', () => {
+    const h = setupHarness();
+    let handle!: CoverTransitionOverlayHandle;
+
+    const app = mountLimApp(
+      (s) => {
+        handle = CoverTransitionOverlay(s, {
+          width: () => 1138,
+          height: () => 711,
+          palette: () => LIGHT_PALETTE,
+        });
+        return handle.node;
+      },
+      { viewport: 0, root: h.root },
+    );
+
+    // Verify exact painter order inside frameNode: black underlay -> [0] coverImage (lower) -> [1] startImage (upper).
+    const outerClip = h.mock.core.engine.children(h.root)[0]!;
+    const frameNode = h.mock.core.engine.children(outerClip)[0]!;
+    const frameChildren = h.mock.core.engine.children(frameNode);
+    expect(frameChildren).toHaveLength(2);
+    const lowerVis = h.mock.getNodeVisual(frameChildren[0]!)!;
+    const upperVis = h.mock.getNodeVisual(frameChildren[1]!)!;
+    expect(lowerVis.content?.[0]).toMatchObject({
+      op: 'image',
+      source: handle.slots.coverImageSlot,
+    });
+    expect(lowerVis.layer).toEqual({ opacity: handle.slots.coverAlphaSlot });
+    expect(upperVis.content?.[0]).toMatchObject({
+      op: 'image',
+      source: handle.slots.startImageSlot,
+    });
+    expect(upperVis.layer).toEqual({ opacity: handle.slots.startAlphaSlot });
+
+    // At 40ms into cover-out: coverAlpha stays 1.0 throughout while upper startAlpha fades 1 -> 0 over 120ms.
+    const at0 = sampleCoverOutAlphas(0);
+    expect(at0.coverAlpha).toBe(1);
+    expect(at0.startAlpha).toBe(1);
+
+    const at40 = sampleCoverOutAlphas(40);
+    expect(at40.coverAlpha).toBe(1);
+    expect(at40.startAlpha).toBeGreaterThan(0);
+    expect(at40.startAlpha).toBeLessThan(1);
+    expect(at40.startAlpha).toBeCloseTo(20 / 27, 5);
+
+    // Composite white departing stage (1.0) over white target cover (1.0) over black backdrop (0.0) -> strictly 1.0 (0% dark dip).
+    const compositeLuminance =
+      at40.startAlpha * 1.0 + (1 - at40.startAlpha) * (at40.coverAlpha * 1.0);
+    expect(compositeLuminance).toBeCloseTo(1.0, 6);
+
+    // Apply sampled alphas to overlay slots and verify slot values match.
+    h.mock.core.engine.setSlot(handle.slots.coverAlphaSlot, at40.coverAlpha);
+    h.mock.core.engine.setSlot(handle.slots.startAlphaSlot, at40.startAlpha);
+    expect(h.mock.core.engine.getSlot(handle.slots.coverAlphaSlot)).toBe(1);
+    expect(h.mock.core.engine.getSlot(handle.slots.startAlphaSlot)).toBeCloseTo(20 / 27, 5);
+
+    // At 120ms: startAlpha settles to 0.0 while coverAlpha remains 1.0.
+    const at120 = sampleCoverOutAlphas(120);
+    expect(at120.coverAlpha).toBe(1);
+    expect(at120.startAlpha).toBe(0);
+
+    // Resumed cover-out with partial startAlpha (e.g. 0.6) continues smoothly without dropping coverAlpha.
+    const resumed40 = sampleCoverOutAlphas(40, { resumeStartAlpha: 0.6 });
+    expect(resumed40.coverAlpha).toBe(1);
+    expect(resumed40.startAlpha).toBeCloseTo(0.6 * (20 / 27), 5);
+
     app.unmount();
     flushDeferredDisposals();
     h.assertZeroLeaks();
