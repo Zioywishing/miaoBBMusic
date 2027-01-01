@@ -383,13 +383,21 @@ function sampleMotion(state: ShellState, request: Transition, origin: Origin | u
     const rect = interpolate(from, to, p);
     // The reference stage animates layout lengths at 1/64 px precision.
     const unit = (v: number) => Math.trunc(v * 64) / 64;
+    const fromRadius =
+      typeof request.fromRadius === 'number' && Number.isFinite(request.fromRadius)
+        ? request.fromRadius
+        : 0;
+    const toRadius =
+      typeof request.toRadius === 'number' && Number.isFinite(request.toRadius)
+        ? request.toRadius
+        : 0;
     return {
       ...still,
       kind,
       back,
       alpha: 1,
       fullscreenProgress: p,
-      radius: 4 * (back ? p : 1 - p),
+      radius: mix(fromRadius, toRadius, p),
       rect: [unit(rect[0]), unit(rect[1]), unit(rect[2]), unit(rect[3])],
       clip: [0, 0, w, h],
     };

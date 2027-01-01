@@ -26,6 +26,7 @@ import {
   skia,
   taffy,
   type NodeHandle,
+  type SlotHandle,
   type TaffyStyle,
   type VisualSpec,
 } from '@lim/ui-core';
@@ -50,9 +51,11 @@ import {
   IconActionButton,
   RetryState,
   Row,
+  ScrollView,
   Text,
   type GlassSurfaceMode,
 } from '../../components';
+import type { VirtualListExternalScroll } from '../../components/VirtualList';
 import { normalizeLoadFailure, type LoadFailure } from '../../contracts/loadFailure';
 import type { PageFrame } from '../../contracts/page';
 import type { PlayerStageProjection } from '../../contracts/player';
@@ -63,16 +66,30 @@ import {
   resolveWindowSafeInsets,
   type WindowSafeInsets,
 } from '../../contracts/window';
+import {
+  COMMENT_COMPOSER_BAR_HEIGHT,
+  CommentComposerTriggerBar,
+  isDiscussionClosed,
+} from '../../features/discussion/CommentListPanel';
+import { CommentThreadPanel } from '../../features/discussion/CommentThreadPanel';
+import { computePauseBadgeDiameter } from '../../features/playback/PlayerControls';
 import { PlayerStageView } from '../../features/playback/PlayerStageView';
 import { computeLocalStageSafeArea, type StageRect } from '../../features/playback/stageSafeArea';
 import { syncFeedCardMenuFacts } from '../../features/videoCard/feedMenu';
-import { observeNodeLayout } from '../../native/layoutMeasure';
+import { markObservedLayoutsDirty, observeNodeLayout } from '../../native/layoutMeasure';
+import { createMatrixTweenController, createScalarTweenController } from '../../native/motion';
+import type {
+  DerivedRampBindingHandle,
+  DerivedStickyBindingHandle,
+  ScrollControllerHandle,
+} from '../../native/scroll';
 import { emitUiIntent } from '../../native/uiIntents';
 import type { DiscussionStore } from '../../stores/discussion';
 import type { DomainStores } from '../../stores/domains';
 import type { TsOverlayStore } from '../../stores/overlay';
 import type { PlayerControlsStore } from '../../stores/player/controls';
 import type { WatchStore } from '../../stores/watch';
+import { DURATION } from '../../theme/motion';
 import {
   HIT_TARGET_MIN,
   NARROW_BREAKPOINT,
@@ -84,7 +101,7 @@ import {
 } from '../../theme/tokens';
 import { sanitizeNonNegative } from '../../utils/collections';
 import { WatchInfoHeader } from './infoHeader';
-import { WatchReadingTabs } from './readingTabs';
+import { WATCH_TAB_BAR_HEIGHT, WatchReadingTabs } from './readingTabs';
 
 export type WatchLayoutMode = 'fullscreen' | 'narrow' | 'medium' | 'wide';
 
@@ -124,6 +141,7 @@ export type WatchPageAddress = Omit<PageInput, 'snapshot'> & {
   readonly viewportHeight: number;
   readonly failed: boolean;
   readonly generation: string;
+  readonly fullscreenTransitioning?: boolean | Accessor<boolean> | undefined;
 };
 
 export interface VideoDetailPageContext {
@@ -131,6 +149,8 @@ export interface VideoDetailPageContext {
   readonly dark: Accessor<boolean>;
   readonly reduced: Accessor<boolean>;
   readonly interactions: InteractionRegistry;
+  readonly readingAlphaSlot?: SlotHandle<'scalar'> | undefined;
+  readonly fullscreenTransitioning?: boolean | Accessor<boolean> | undefined;
   readonly stores: Pick<DomainStores, 'discussion' | 'overlay'> & {
     readonly watch: WatchStore;
     readonly playerControls: PlayerControlsStore;
@@ -150,6 +170,8 @@ export interface VideoDetailViewProps {
   readonly safeInsets?: Accessor<WindowSafeInsets> | undefined;
   readonly dpr?: Accessor<number> | undefined;
   readonly glassMode?: Accessor<GlassSurfaceMode> | undefined;
+  readonly readingAlphaSlot?: SlotHandle<'scalar'> | undefined;
+  readonly fullscreenTransitioning?: boolean | Accessor<boolean> | undefined;
   readonly coarse: Accessor<boolean>;
   readonly dark: Accessor<boolean>;
   readonly reduced: Accessor<boolean>;
@@ -227,12 +249,21 @@ const DEFAULT_STAGE_PROJECTION: PlayerStageProjection = Object.freeze({
 const SPLIT_DRAWER_WIDTH = 360;
 const SPLIT_DRAWER_MIN_VIEWPORT = 960;
 const DEFAULT_INFO_HEADER_ESTIMATE = 178;
+const STICKY_CORNER_RADIUS_DP = 20;
+const WIDE_TOP_FADE_MAX_HEIGHT = 6;
 
-/** Exact `6d8dfca:src/watch/rail.rs:106-109` corner radius easing (`20dp -> 0dp` over final 20dp of fold). */
+function readFullscreenTransitioning(value: boolean | Accessor<boolean> | undefined): boolean {
+  return typeof value === 'function' ? value() === true : value === true;
+}
+
+/** Smooth top-corner radius ramp (`20dp -> 0dp` over final 20dp of header fold). */
 export function computeStickyCornerRadius(foldY: number, headerH: number): number {
   const safeH = Math.max(0, headerH);
-  const delta = Math.max(0, foldY) - safeH;
-  return Math.max(0, Math.min(1, -delta / 20)) * 20;
+  const start = Math.max(0, safeH - 20);
+  const span = safeH - start;
+  if (span <= 1e-6) return foldY >= safeH ? 0 : STICKY_CORNER_RADIUS_DP;
+  const t = Math.max(0, Math.min(1, (Math.max(0, foldY) - start) / span));
+  return STICKY_CORNER_RADIUS_DP * (1 - t);
 }
 
 /** Pure three-breakpoint responsive layout calculator for `VideoDetail` / `Player` (`0.4.0` parity). */
@@ -270,10 +301,7 @@ export function computeWatchLayout(input: WatchLayoutInput): WatchLayoutMetrics 
 
   const availableHeight = Math.max(1, viewportHeight - safeTop);
   if (width <= NARROW_BREAKPOINT) {
-    const stageHeight = Math.max(
-      1,
-      Math.min(Math.floor((width * 9) / 16), Math.floor(availableHeight * 0.52)),
-    );
+    const stageHeight = Math.max(1, Math.min((width * 9) / 16, availableHeight * 0.52));
     return {
       mode: 'narrow',
       wide: false,
@@ -472,6 +500,18 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
     });
   });
 
+  const nonFullscreenLayout = computed<WatchLayoutMetrics>(() => {
+    const safe = rawSafeInsets();
+    return computeWatchLayout({
+      width: props.width(),
+      viewportHeight: props.viewportHeight(),
+      safeTop: safe.top,
+      safeBottom: safe.bottom,
+      fullscreen: false,
+      pip: false,
+    });
+  });
+
   const localStageSafeArea = computed<WindowSafeInsets>(() =>
     computeLocalStageSafeArea(
       layout().stageRect,
@@ -484,8 +524,17 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
   const stageProj = computed<PlayerStageProjection>(
     () => proj()?.stage ?? DEFAULT_STAGE_PROJECTION,
   );
-  const narrow = computed(() => !layout().wide);
   const isFullscreen = computed(() => layout().mode === 'fullscreen');
+  const isFsTransitioning = computed(() =>
+    readFullscreenTransitioning(props.fullscreenTransitioning),
+  );
+  const enteringFullscreenFlight = computed(
+    () => proj()?.fullscreen === true && proj()?.pip !== true && isFsTransitioning(),
+  );
+  const readingLayout = computed<WatchLayoutMetrics>(() =>
+    enteringFullscreenFlight() ? nonFullscreenLayout() : layout(),
+  );
+  const narrow = computed(() => !readingLayout().wide);
   const blockingError = computed<WatchErrorState | null>(() => props.watchStore.errorState());
 
   const refreshFailure = computed<LoadFailure | null>(() => {
@@ -493,34 +542,26 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
     return f !== null && f.phase === 'refresh' && proj()?.detail !== null ? f : null;
   });
 
-  // Naturally measured collapsible WatchInfoHeader height (shared across narrow and wide rail).
-  // Shared fold progress (`foldY`) and per-tab reading offsets (`readingScrollByTab`) stay decoupled
-  // from Taffy styles so scrolling performs ZERO layout mutations (`6d8dfca:src/watch/rail.rs`).
+  // Naturally measured WatchInfoHeader height (`H`) inside the single primary ScrollView.
   const measuredInfoHeight = signal<number | null>(null);
-  let foldY = 0;
-  const readingScrollByTab = new Map<string, number>();
   let unobserveInfoHeader: (() => void) | undefined;
   const cleanupInfoObserver = (): void => {
     unobserveInfoHeader?.();
     unobserveInfoHeader = undefined;
   };
-  scope.onCleanup(cleanupInfoObserver);
+  let viewDisposed = false;
+  scope.onCleanup(() => {
+    viewDisposed = true;
+    cleanupInfoObserver();
+  });
 
-  const readingBodyHeight = computed(() => Math.max(160, layout().readingHeight));
+  const topFadeSlot = createSlot(scope, SlotKind.Scalar, 0);
+  const readingBodyHeight = computed(() => Math.max(160, readingLayout().readingHeight));
 
   const naturalInfoHeight = computed(() => {
     const m = measuredInfoHeight();
-    const raw = m !== null && m > 0 ? m : DEFAULT_INFO_HEADER_ESTIMATE;
-    const cap = Math.max(
-      120,
-      Math.floor(readingBodyHeight() * (props.watchStore.infoExpanded() ? 0.65 : 0.6)),
-    );
-    return Math.min(raw, cap);
+    return m !== null && m > 0 ? m : DEFAULT_INFO_HEADER_ESTIMATE;
   });
-
-  const readingTabsHeight = computed(() =>
-    Math.max(160, readingBodyHeight() - layout().safeBottom),
-  );
 
   // UNIQUE STABLE PlayerStageView mounted ONCE — NEVER destroyed/recreated on fullscreen or breakpoint changes!
   const stageNode = PlayerStageView(scope, {
@@ -654,7 +695,12 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
         underlay: [
           {
             op: 'shape',
-            paint: { color: color4f(isFullscreen() ? '#000000' : palette().bg), antiAlias: true },
+            paint: {
+              color: color4f(
+                isFullscreen() && !enteringFullscreenFlight() ? '#000000' : palette().bg,
+              ),
+              antiAlias: true,
+            },
           },
         ],
       }),
@@ -665,14 +711,14 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
     LimNode(
       {
         style: computed<TaffyStyle>(() => {
-          const l = layout();
-          if (l.wide && !isFullscreen()) {
+          const rl = readingLayout();
+          if (rl.wide && (!isFullscreen() || enteringFullscreenFlight())) {
             return {
               position: t.Position.Relative,
               display: t.Display.Grid,
-              gridTemplateColumns: [t.TrackSizing.fr(1), t.TrackSizing.length(l.railWidth)],
+              gridTemplateColumns: [t.TrackSizing.fr(1), t.TrackSizing.length(rl.railWidth)],
               gridTemplateRows: [t.TrackSizing.fr(1)],
-              padding: { top: t.LengthPercentage.length(l.safeTop) },
+              padding: { top: t.LengthPercentage.length(rl.safeTop) },
               size: {
                 width: t.Dimension.percent(1),
                 height: t.Dimension.percent(1),
@@ -691,16 +737,19 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
         }),
         visual: fixed({ hit: HitMode.PassThroughSelf, clip: ClipScope.None }),
       },
-      // Narrow black top safe-area filler (ONLY when `safeTop > 0` in narrow non-fullscreen)
+      // Narrow black top safe-area filler (ONLY when `safeTop > 0` in narrow non-fullscreen / enter flight)
       Show({
-        when: () => !isFullscreen() && !layout().wide && layout().stageTopInset > 0,
+        when: () =>
+          (!isFullscreen() || enteringFullscreenFlight()) &&
+          !readingLayout().wide &&
+          readingLayout().stageTopInset > 0,
         children: () =>
           LimNode({
             style: () => ({
               flexShrink: 0,
               size: {
                 width: t.Dimension.percent(1),
-                height: t.Dimension.length(layout().stageTopInset),
+                height: t.Dimension.length(readingLayout().stageTopInset),
               },
             }),
             visual: fixed({
@@ -709,65 +758,206 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
             }),
           }),
       }),
-      // Sibling reading column FIRST in DOM order (Grid col 2 in wide; offset by stageHeight in narrow)
+      // Wide right-rail top fade strictly inside the final `min(safeTop, 6)` of the `safeTop` safe area
+      // (never overlaps the reading area or occludes the sticky tab bar)
       Show({
-        when: () => !isFullscreen() && blockingError() === null,
+        when: () =>
+          !isFullscreen() && layout().wide && layout().safeTop > 0 && blockingError() === null,
+        children: () =>
+          LimNode({
+            style: computed<TaffyStyle>(() => {
+              const l = layout();
+              const fadeH = Math.min(l.safeTop, WIDE_TOP_FADE_MAX_HEIGHT);
+              return {
+                position: t.Position.Absolute,
+                inset: {
+                  right: t.LengthPercentageAuto.length(0),
+                  top: t.LengthPercentageAuto.length(l.safeTop - fadeH),
+                },
+                size: {
+                  width: t.Dimension.length(l.readingWidth),
+                  height: t.Dimension.length(fadeH),
+                },
+              };
+            }),
+            visual: (): VisualSpec => {
+              const bgHex = palette().bg;
+              const fadeH = Math.min(layout().safeTop, WIDE_TOP_FADE_MAX_HEIGHT);
+              return {
+                hit: HitMode.IgnoreSubtree,
+                layer: { opacity: topFadeSlot.handle },
+                underlay: [
+                  {
+                    op: 'shape',
+                    paint: {
+                      gradient: {
+                        kind: 'linear',
+                        start: [0, 0],
+                        end: [0, fadeH],
+                        colors: [color4f(bgHex, 1), color4f(bgHex, 0)],
+                        positions: [0, 1],
+                      },
+                    },
+                  },
+                ],
+              };
+            },
+          }),
+      }),
+      // Sibling reading column FIRST in DOM order (Grid col 2 in wide; offset by stageHeight in narrow).
+      // Stays mounted at non-fullscreen geometry during fullscreen enter flight so readingAlphaSlot fades 1 -> 0.
+      Show({
+        when: () => (!isFullscreen() || enteringFullscreenFlight()) && blockingError() === null,
         children: (readScope) => {
-          const headerShiftSlot = createSlot(
+          type ThreadPhase = 'closed' | 'opening' | 'open' | 'closing';
+          const inThread = computed(
+            () =>
+              props.watchStore.activeTab() === 'comments' &&
+              props.discussionStore.data()?.thread !== null,
+          );
+          const commentsClosed = computed(() => isDiscussionClosed(props.discussionStore.data()));
+          const showOuterComposer = computed(
+            () => props.watchStore.activeTab() === 'comments' && !commentsClosed(),
+          );
+          const activeScrollTabKey = computed(() => {
+            const tab = props.watchStore.activeTab();
+            return tab === 'queue' ? `queue:${props.watchStore.activeEpisodeList()}` : tab;
+          });
+
+          const threadDurationSecs = DURATION.standard / 1000;
+          const initialThreadOpen = untrack(inThread);
+          const threadPhase = signal<ThreadPhase>(initialThreadOpen ? 'open' : 'closed');
+          const threadMatrixSlot = createSlot(
             readScope,
             SlotKind.Matrix,
-            skia().Matrix.translate(0, -foldY),
+            initialThreadOpen ? skia().Matrix.identity() : skia().Matrix.translate(20, 0),
           );
-          const composerShiftSlot = createSlot(
+          const threadAlphaSlot = createSlot(readScope, SlotKind.Scalar, initialThreadOpen ? 1 : 0);
+          const threadMatrixTween = createMatrixTweenController(
             readScope,
-            SlotKind.Matrix,
-            skia().Matrix.translate(0, -(untrack(naturalInfoHeight) - foldY)),
+            threadMatrixSlot.handle,
+            {
+              pivot: [0, 0],
+              initial: initialThreadOpen ? [1, 1, 0, 0] : [1, 1, 20, 0],
+              durationSecs: threadDurationSecs,
+              curve: 'ease',
+            },
           );
-          const sheetClipRectSlot = createSlot(readScope, SlotKind.Vec4, [
-            0,
-            0,
-            untrack(() => layout().readingWidth),
-            untrack(readingTabsHeight) + 24,
-          ]);
-          const sheetCornerRadiusSlot = createSlot(
+          const threadAlphaTween = createScalarTweenController(readScope, threadAlphaSlot.handle, {
+            initial: initialThreadOpen ? 1 : 0,
+            durationSecs: threadDurationSecs,
+            curve: 'ease',
+          });
+          let threadRunGen = 0;
+
+          watch(
             readScope,
-            SlotKind.Scalar,
-            computeStickyCornerRadius(foldY, untrack(naturalInfoHeight)),
+            () => [inThread(), props.reduced()] as const,
+            ([open, isReduced]) => {
+              const cur = untrack(threadPhase);
+              if (open) {
+                if (isReduced) {
+                  threadRunGen++;
+                  threadPhase('open');
+                  threadMatrixTween.snap([1, 1, 0, 0]);
+                  threadAlphaTween.snap(1);
+                  return;
+                }
+                if (cur === 'closed') {
+                  const gen = ++threadRunGen;
+                  threadPhase('opening');
+                  threadMatrixTween.start([1, 1, 0, 0], {
+                    from: [1, 1, 20, 0],
+                    durationSecs: threadDurationSecs,
+                    curve: 'ease',
+                  });
+                  threadAlphaTween.start(
+                    1,
+                    {
+                      from: 0.15,
+                      durationSecs: threadDurationSecs,
+                      curve: 'ease',
+                    },
+                    () => {
+                      if (gen === threadRunGen && untrack(inThread)) {
+                        threadPhase('open');
+                      }
+                    },
+                  );
+                } else if (cur === 'closing') {
+                  const gen = ++threadRunGen;
+                  threadPhase('opening');
+                  threadMatrixTween.start([1, 1, 0, 0], {
+                    durationSecs: threadDurationSecs,
+                    curve: 'ease',
+                  });
+                  threadAlphaTween.start(
+                    1,
+                    {
+                      durationSecs: threadDurationSecs,
+                      curve: 'ease',
+                    },
+                    () => {
+                      if (gen === threadRunGen && untrack(inThread)) {
+                        threadPhase('open');
+                      }
+                    },
+                  );
+                }
+                return;
+              }
+              if (cur === 'closed') return;
+              if (isReduced) {
+                threadRunGen++;
+                threadPhase('closed');
+                threadMatrixTween.snap([1, 1, 20, 0]);
+                threadAlphaTween.snap(0);
+                return;
+              }
+              if (cur !== 'closing') {
+                const gen = ++threadRunGen;
+                threadPhase('closing');
+                threadMatrixTween.start([1, 1, -16, 0], {
+                  durationSecs: threadDurationSecs,
+                  curve: 'ease',
+                });
+                threadAlphaTween.start(
+                  0,
+                  {
+                    durationSecs: threadDurationSecs,
+                    curve: 'ease',
+                  },
+                  () => {
+                    if (gen === threadRunGen && !untrack(inThread)) {
+                      threadPhase('closed');
+                    }
+                  },
+                );
+              }
+            },
+            { equals: shallowArrayEqual },
           );
 
-          const syncHeaderSlots = (): void => {
-            const headerH = untrack(naturalInfoHeight);
-            foldY = Math.max(0, Math.min(headerH, foldY));
-            headerShiftSlot.set(skia().Matrix.translate(0, -foldY));
-            composerShiftSlot.set(skia().Matrix.translate(0, -(headerH - foldY)));
-            sheetCornerRadiusSlot.set(computeStickyCornerRadius(foldY, headerH));
-          };
+          const mainBranchMounted = computed(() => threadPhase() !== 'open');
+          const threadBranchMounted = computed(() => threadPhase() !== 'closed');
 
           watch(
             readScope,
             () => props.watchStore.projection()?.detail?.videoId ?? '',
-            () => {
-              foldY = 0;
-              readingScrollByTab.clear();
-              measuredInfoHeight(null);
-              syncHeaderSlots();
+            (nextId, prevId) => {
+              if (prevId === undefined || nextId === prevId) return;
+              if (unobserveInfoHeader !== undefined) {
+                markObservedLayoutsDirty();
+              } else {
+                measuredInfoHeight(null);
+              }
             },
-          );
-
-          watch(
-            readScope,
-            () => [naturalInfoHeight(), layout().readingWidth, readingTabsHeight()] as const,
-            ([_headerH, w, sheetH]) => {
-              sheetClipRectSlot.set([0, 0, w, sheetH + 24]);
-              syncHeaderSlots();
-            },
-            { equals: shallowArrayEqual },
           );
 
           return LimNode(
             {
               style: computed<TaffyStyle>(() => {
-                const l = layout();
+                const l = readingLayout();
                 return {
                   position: t.Position.Relative,
                   display: t.Display.Flex,
@@ -794,200 +984,461 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
                 };
               }),
               visual: () => ({
-                hit: HitMode.PassThroughSelf,
+                hit: isFsTransitioning() ? HitMode.IgnoreSubtree : HitMode.PassThroughSelf,
                 clip: ClipScope.Children,
+                ...(props.readingAlphaSlot !== undefined
+                  ? { layer: { opacity: props.readingAlphaSlot } }
+                  : {}),
                 underlay: [
                   { op: 'shape', paint: { color: color4f(palette().bg), antiAlias: false } },
                 ],
               }),
             },
-            // Optional refresh failure banner
+            // Main single-scroll reading branch (mounted when not fully inside Reply Thread Detail)
             Show({
-              when: () => refreshFailure() !== null,
-              children: (rfScope) =>
-                Column(
-                  rfScope,
-                  {
-                    width: '100%',
-                    shrink: 0,
-                    padding: () => ({
-                      left: layout().infoPadding,
-                      right: layout().infoPadding,
-                      top: SPACING.xs,
-                    }),
-                  },
-                  RetryState(rfScope, {
-                    failure: refreshFailure,
-                    onRetry: () => props.watchStore.retry('refresh'),
-                    palette,
-                    interactions: props.interactions,
-                    reduced: props.reduced,
-                  }),
-                ),
-            }),
-            // Sticky header & continuous white reading sheet driven purely via `Slot<Matrix>` + `SlotRRect`
-            LimNode(
-              {
-                style: computed<TaffyStyle>(() => ({
-                  position: t.Position.Relative,
-                  display: t.Display.Flex,
-                  flexDirection: t.FlexDirection.Column,
-                  flexGrow: 1,
-                  flexShrink: 1,
-                  minSize: { height: t.Dimension.length(0) },
-                  size: {
-                    width: t.Dimension.percent(1),
-                    height: t.Dimension.length(readingBodyHeight()),
-                  },
-                })),
-                visual: fixed({ hit: HitMode.PassThroughSelf, clip: ClipScope.Children }),
-              },
-              // Naturally measured WatchInfoHeader (ZERO scroll Taffy mutations; translated via `headerShiftSlot`)
-              LimNode(
-                {
-                  style: computed<TaffyStyle>(() => {
-                    const maxAllowed = Math.max(
-                      120,
-                      Math.floor(
-                        readingBodyHeight() * (props.watchStore.infoExpanded() ? 0.65 : 0.6),
-                      ),
+              when: mainBranchMounted,
+              children: (mainScope) => {
+                const mainScrollSlot = createSlot(mainScope, SlotKind.Vec2, [0, 0]);
+                const stickyTabSlot = createSlot(
+                  mainScope,
+                  SlotKind.Matrix,
+                  skia().Matrix.identity(),
+                );
+                const sheetCornerSlot = createSlot(
+                  mainScope,
+                  SlotKind.Scalar,
+                  STICKY_CORNER_RADIUS_DP,
+                );
+                const mainScrollCtrlSig = signal<ScrollControllerHandle | null>(null);
+
+                let stickyBinding: DerivedStickyBindingHandle | null = null;
+                let cornerRampBinding: DerivedRampBindingHandle | null = null;
+                let topFadeBinding: DerivedRampBindingHandle | null = null;
+                let scrollUnsub: (() => void) | null = null;
+                let restoringScroll = false;
+                let suppressProgrammaticJump = false;
+                let pendingRestore: { readonly tabKey: string; readonly targetY: number } | null =
+                  null;
+                let anchoredInitialScroll: {
+                  readonly tabKey: string;
+                  readonly scrollY: number;
+                } | null = null;
+
+                const disposeBindings = (): void => {
+                  scrollUnsub?.();
+                  scrollUnsub = null;
+                  stickyBinding?.dispose();
+                  stickyBinding = null;
+                  cornerRampBinding?.dispose();
+                  cornerRampBinding = null;
+                  topFadeBinding?.dispose();
+                  topFadeBinding = null;
+                  if (!viewDisposed) {
+                    try {
+                      topFadeSlot.set(0);
+                    } catch {
+                      // Slot may already be torn down on root unmount.
+                    }
+                  }
+                };
+
+                mainScope.onCleanup(() => {
+                  disposeBindings();
+                  cleanupInfoObserver();
+                  mainScrollCtrlSig(null);
+                });
+
+                const scrollViewportHeight = computed(() => {
+                  const base = readingBodyHeight();
+                  const composerReserve = showOuterComposer()
+                    ? COMMENT_COMPOSER_BAR_HEIGHT + 1 + readingLayout().safeBottom
+                    : 0;
+                  return Math.max(120, base - composerReserve);
+                });
+
+                const applyScrollTarget = (
+                  tabKey: string,
+                  rawTargetY: number,
+                  headerH: number,
+                  anchorInitial: boolean,
+                ): void => {
+                  const targetY = Math.max(0, Number.isFinite(rawTargetY) ? rawTargetY : 0);
+                  if (anchorInitial) {
+                    props.watchStore.recordReadingScroll(tabKey, targetY, headerH);
+                    anchoredInitialScroll = targetY > 0 ? { tabKey, scrollY: targetY } : null;
+                  }
+                  const ctrl = untrack(mainScrollCtrlSig);
+                  if (ctrl === null) {
+                    pendingRestore = targetY > 0 ? { tabKey, targetY } : null;
+                    return;
+                  }
+                  const snap = ctrl.state();
+                  pendingRestore =
+                    targetY > 0 && snap.maxOffset[1] + 0.5 < targetY ? { tabKey, targetY } : null;
+                  suppressProgrammaticJump = true;
+                  restoringScroll = true;
+                  try {
+                    ctrl.scrollTo([0, targetY]);
+                  } finally {
+                    restoringScroll = false;
+                  }
+                };
+
+                const restoreScrollFor = (tabKey: string, headerH: number): void => {
+                  const targetY = props.watchStore.computeRestoreScrollY(tabKey, headerH);
+                  applyScrollTarget(tabKey, targetY, headerH, false);
+                };
+
+                watch(mainScope, activeScrollTabKey, (nextTabKey, prevTabKey) => {
+                  if (prevTabKey === undefined || nextTabKey === prevTabKey) return;
+                  if (
+                    anchoredInitialScroll !== null &&
+                    anchoredInitialScroll.tabKey !== nextTabKey
+                  ) {
+                    anchoredInitialScroll = null;
+                  }
+                  restoreScrollFor(nextTabKey, untrack(naturalInfoHeight));
+                });
+
+                watch(mainScope, naturalInfoHeight, (nextH, prevH) => {
+                  if (prevH === undefined || Math.abs(nextH - prevH) <= 0.5) return;
+                  stickyBinding?.update(nextH);
+                  cornerRampBinding?.update(
+                    STICKY_CORNER_RADIUS_DP,
+                    0,
+                    Math.max(0, nextH - 20),
+                    nextH,
+                  );
+                  const tabKey = untrack(activeScrollTabKey);
+                  if (anchoredInitialScroll !== null && anchoredInitialScroll.tabKey === tabKey) {
+                    props.watchStore.recordReadingScroll(
+                      tabKey,
+                      anchoredInitialScroll.scrollY,
+                      nextH,
                     );
-                    return {
+                  }
+                  const ctrl = untrack(mainScrollCtrlSig);
+                  if (ctrl === null) return;
+                  const snap = ctrl.state();
+                  if (snap.dragging) return;
+                  const targetY = props.watchStore.computeRestoreScrollY(tabKey, nextH);
+                  if (pendingRestore !== null && pendingRestore.tabKey === tabKey) {
+                    pendingRestore =
+                      targetY > 0 && snap.maxOffset[1] + 0.5 < targetY ? { tabKey, targetY } : null;
+                  }
+                  if (Math.abs(snap.offset[1] - targetY) > 0.5) {
+                    restoreScrollFor(tabKey, nextH);
+                  }
+                });
+
+                watch(
+                  mainScope,
+                  () =>
+                    [
+                      props.watchStore.projection()?.detail?.videoId ?? '',
+                      props.watchStore.initialScrollSeq(),
+                    ] as const,
+                  ([nextId, nextSeq], prev) => {
+                    if (prev === undefined) return;
+                    const [prevId, prevSeq] = prev;
+                    if (nextId === prevId && nextSeq === prevSeq) return;
+                    const tabKey = untrack(activeScrollTabKey);
+                    const headerH = untrack(naturalInfoHeight);
+                    const consumed = props.watchStore.consumeInitialScrollY(tabKey, headerH);
+                    if (consumed !== null) {
+                      applyScrollTarget(tabKey, consumed, headerH, true);
+                      return;
+                    }
+                    if (nextId !== prevId) {
+                      anchoredInitialScroll = null;
+                      props.watchStore.resetFoldState();
+                      applyScrollTarget(tabKey, 0, headerH, false);
+                    }
+                  },
+                  { equals: shallowArrayEqual },
+                );
+
+                const initialTabKey = untrack(activeScrollTabKey);
+                const initialHeaderH = untrack(naturalInfoHeight);
+                const consumedInitialY = props.watchStore.consumeInitialScrollY(
+                  initialTabKey,
+                  initialHeaderH,
+                );
+                const initialY =
+                  consumedInitialY !== null
+                    ? consumedInitialY
+                    : untrack(() =>
+                        props.watchStore.computeRestoreScrollY(initialTabKey, initialHeaderH),
+                      );
+                if (consumedInitialY !== null && consumedInitialY > 0) {
+                  anchoredInitialScroll = { tabKey: initialTabKey, scrollY: consumedInitialY };
+                  pendingRestore = { tabKey: initialTabKey, targetY: consumedInitialY };
+                }
+
+                const externalScroll: VirtualListExternalScroll = {
+                  controller: mainScrollCtrlSig,
+                  scrollSlot: mainScrollSlot.handle,
+                  contentTopOffset: () => naturalInfoHeight() + WATCH_TAB_BAR_HEIGHT,
+                  viewportHeight: scrollViewportHeight,
+                };
+
+                return LimNode(
+                  {
+                    style: fixed<TaffyStyle>({
+                      position: t.Position.Relative,
                       display: t.Display.Flex,
                       flexDirection: t.FlexDirection.Column,
-                      flexShrink: 0,
-                      size: { width: t.Dimension.percent(1), height: t.Dimension.auto() },
-                      maxSize: { height: t.Dimension.length(maxAllowed) },
-                    };
+                      flexGrow: 1,
+                      flexShrink: 1,
+                      minSize: { height: t.Dimension.length(0) },
+                      size: { width: t.Dimension.percent(1), height: t.Dimension.percent(1) },
+                    }),
+                    visual: fixed({ hit: HitMode.PassThroughSelf }),
+                  },
+                  // Optional refresh failure banner
+                  Show({
+                    when: () => refreshFailure() !== null,
+                    children: (rfScope) =>
+                      Column(
+                        rfScope,
+                        {
+                          width: '100%',
+                          shrink: 0,
+                          padding: () => ({
+                            left: readingLayout().infoPadding,
+                            right: readingLayout().infoPadding,
+                            top: SPACING.xs,
+                          }),
+                        },
+                        RetryState(rfScope, {
+                          failure: refreshFailure,
+                          onRetry: () => props.watchStore.retry('refresh'),
+                          palette,
+                          interactions: props.interactions,
+                          reduced: props.reduced,
+                        }),
+                      ),
                   }),
-                  visual: fixed({
-                    hit: HitMode.PassThroughSelf,
-                    transform: headerShiftSlot.handle,
-                  }),
-                  onMountNode: (h: NodeHandle) => {
-                    cleanupInfoObserver();
-                    unobserveInfoHeader = observeNodeLayout(h, (box) => {
-                      if (box.height > 0) {
-                        const prev = untrack(measuredInfoHeight);
-                        if (prev === null || Math.abs(prev - box.height) > 0.5) {
-                          measuredInfoHeight(box.height);
+                  // Single primary ScrollView containing WatchInfoHeader -> Sheet (SelfRRect 20->0) -> Sticky Tabs -> Embedded Tab Content
+                  ScrollView(
+                    mainScope,
+                    {
+                      axes: 'vertical',
+                      primary: true,
+                      scrollSlot: mainScrollSlot.handle,
+                      width: fixed('100%'),
+                      height: scrollViewportHeight,
+                      ...(initialY > 0 ? { initialOffset: [0, initialY] as const } : {}),
+                      style: fixed<TaffyStyle>({
+                        flexGrow: 1,
+                        flexShrink: 1,
+                        minSize: { height: t.Dimension.length(0) },
+                      }),
+                      onScrollController: (ctrl) => {
+                        disposeBindings();
+                        const H = untrack(naturalInfoHeight);
+                        stickyBinding = ctrl.bindStickyTransform(stickyTabSlot.handle, 'y', H);
+                        cornerRampBinding = ctrl.bindScrollRamp(
+                          sheetCornerSlot.handle,
+                          'y',
+                          STICKY_CORNER_RADIUS_DP,
+                          0,
+                          Math.max(0, H - 20),
+                          H,
+                        );
+                        topFadeBinding = ctrl.bindScrollRamp(topFadeSlot.handle, 'y', 0, 1, 0, 16);
+                        scrollUnsub = ctrl.subscribe((ev) => {
+                          if (restoringScroll) return;
+                          if (ev.reason === 'bounds' || ev.reason === 'restore') {
+                            if (
+                              pendingRestore !== null &&
+                              pendingRestore.tabKey === untrack(activeScrollTabKey)
+                            ) {
+                              const desired = pendingRestore.targetY;
+                              const clamped = Math.min(desired, ev.maxOffset[1]);
+                              if (ev.maxOffset[1] + 0.5 >= desired) {
+                                pendingRestore = null;
+                              }
+                              if (Math.abs(ev.offset[1] - clamped) > 0.5) {
+                                suppressProgrammaticJump = true;
+                                restoringScroll = true;
+                                try {
+                                  ctrl.scrollTo([0, clamped]);
+                                } finally {
+                                  restoringScroll = false;
+                                }
+                              }
+                            }
+                            return;
+                          }
+                          if (ev.reason === 'jump' && suppressProgrammaticJump) {
+                            suppressProgrammaticJump = false;
+                            return;
+                          }
+                          if (ev.reason === 'drag' || ev.reason === 'wheel') {
+                            pendingRestore = null;
+                            anchoredInitialScroll = null;
+                            suppressProgrammaticJump = false;
+                          } else if (ev.reason === 'jump') {
+                            pendingRestore = null;
+                          } else if (ev.reason === 'animation' && pendingRestore !== null) {
+                            return;
+                          }
+                          if (
+                            ev.reason === 'drag' ||
+                            ev.reason === 'wheel' ||
+                            ev.reason === 'animation' ||
+                            ev.reason === 'jump'
+                          ) {
+                            props.watchStore.recordReadingScroll(
+                              untrack(activeScrollTabKey),
+                              ev.offset[1],
+                              untrack(naturalInfoHeight),
+                            );
+                          }
+                        }, 16);
+                        mainScrollCtrlSig(ctrl);
+                        if (
+                          pendingRestore !== null &&
+                          pendingRestore.tabKey === untrack(activeScrollTabKey)
+                        ) {
+                          const desired = pendingRestore.targetY;
+                          const snap = ctrl.state();
+                          if (snap.maxOffset[1] + 0.5 >= desired) {
+                            pendingRestore = null;
+                            if (Math.abs(snap.offset[1] - desired) > 0.5) {
+                              suppressProgrammaticJump = true;
+                              restoringScroll = true;
+                              try {
+                                ctrl.scrollTo([0, desired]);
+                              } finally {
+                                restoringScroll = false;
+                              }
+                            }
+                          }
                         }
-                      }
-                    });
-                  },
-                  onUnmountNode: () => {
-                    cleanupInfoObserver();
-                  },
-                },
-                WatchInfoHeader(readScope, {
-                  store: props.watchStore,
-                  overlay: props.overlayStore,
-                  width: () => layout().readingWidth,
-                  paddingX: () => layout().infoPadding,
-                  coarse: props.coarse,
-                  palette,
-                  reduced: props.reduced,
-                  interactions: props.interactions,
-                }),
-              ),
-              // Continuous white (`palette.surface`) WatchReadingTabs with native `SlotRRect` top corners (`20dp -> 0dp`)
-              LimNode(
-                {
-                  style: computed<TaffyStyle>(() => ({
-                    position: t.Position.Absolute,
-                    inset: {
-                      left: t.LengthPercentageAuto.length(0),
-                      top: t.LengthPercentageAuto.length(naturalInfoHeight()),
-                    },
-                    display: t.Display.Flex,
-                    flexDirection: t.FlexDirection.Column,
-                    size: {
-                      width: t.Dimension.percent(1),
-                      height: t.Dimension.length(readingTabsHeight()),
-                    },
-                    padding: { bottom: t.LengthPercentage.length(layout().safeBottom) },
-                  })),
-                  visual: (): VisualSpec => ({
-                    hit: HitMode.PassThroughSelf,
-                    transform: headerShiftSlot.handle,
-                    shape: {
-                      kind: 'SlotRRect',
-                      rect: sheetClipRectSlot.handle,
-                      radius: sheetCornerRadiusSlot.handle,
-                    },
-                    clip: ClipScope.Children,
-                    underlay: [
-                      {
-                        op: 'shape',
-                        paint: { color: color4f(palette().surface), antiAlias: true },
                       },
-                    ],
+                    },
+                    // 1. WatchInfoHeader directly in scroll flow (1:1 drag anywhere on header)
+                    LimNode(
+                      {
+                        style: fixed<TaffyStyle>({
+                          display: t.Display.Flex,
+                          flexDirection: t.FlexDirection.Column,
+                          flexShrink: 0,
+                          size: { width: t.Dimension.percent(1), height: t.Dimension.auto() },
+                        }),
+                        visual: fixed({ hit: HitMode.PassThroughSelf }),
+                        onMountNode: (h: NodeHandle) => {
+                          cleanupInfoObserver();
+                          unobserveInfoHeader = observeNodeLayout(h, (box) => {
+                            if (box.height > 0) {
+                              const prev = untrack(measuredInfoHeight);
+                              if (prev === null || Math.abs(prev - box.height) > 0.5) {
+                                measuredInfoHeight(box.height);
+                              }
+                            }
+                          });
+                        },
+                        onUnmountNode: () => {
+                          cleanupInfoObserver();
+                        },
+                      },
+                      WatchInfoHeader(mainScope, {
+                        store: props.watchStore,
+                        overlay: props.overlayStore,
+                        width: () => readingLayout().readingWidth,
+                        paddingX: () => readingLayout().infoPadding,
+                        coarse: props.coarse,
+                        palette,
+                        reduced: props.reduced,
+                        interactions: props.interactions,
+                      }),
+                    ),
+                    // 2. Continuous surface Sheet (SelfRRect 20->0) + Sticky 52dp Tab Bar + Embedded Tab Body
+                    WatchReadingTabs(mainScope, {
+                      store: props.watchStore,
+                      discussionStore: props.discussionStore,
+                      overlay: props.overlayStore,
+                      width: () => readingLayout().readingWidth,
+                      viewportHeight: scrollViewportHeight,
+                      headerHeight: naturalInfoHeight,
+                      paddingX: () => readingLayout().infoPadding,
+                      safeBottom: () => (showOuterComposer() ? 0 : readingLayout().safeBottom),
+                      narrow,
+                      coarse: props.coarse,
+                      palette,
+                      reduced: props.reduced,
+                      interactions: props.interactions,
+                      externalScroll,
+                      stickyTransformSlot: stickyTabSlot.handle,
+                      cornerRadiusSlot: sheetCornerSlot.handle,
+                    }),
+                  ),
+                  // Independent bottom CommentComposer trigger bar OUTSIDE ScrollView (`flexShrink: 0`)
+                  Show({
+                    when: showOuterComposer,
+                    children: (compScope) =>
+                      CommentComposerTriggerBar(compScope, {
+                        store: props.discussionStore,
+                        overlay: props.overlayStore,
+                        horizontalPad: () => readingLayout().infoPadding,
+                        safeBottom: () => readingLayout().safeBottom,
+                        coarse: props.coarse,
+                        palette,
+                        reduced: props.reduced,
+                        interactions: props.interactions,
+                      }),
                   }),
-                },
-                WatchReadingTabs(readScope, {
-                  store: props.watchStore,
-                  discussionStore: props.discussionStore,
-                  overlay: props.overlayStore,
-                  width: () => layout().readingWidth,
-                  height: readingTabsHeight,
-                  paddingX: () => layout().infoPadding,
-                  narrow,
-                  coarse: props.coarse,
-                  primary: true,
-                  palette,
-                  reduced: props.reduced,
-                  interactions: props.interactions,
-                  composerShiftSlot: composerShiftSlot.handle,
-                  onScrollOffsetChange: (y) => {
-                    const headerH = untrack(naturalInfoHeight);
-                    const clampedY = Math.max(0, y);
-                    const tabKey = untrack(props.watchStore.activeTab);
-                    foldY = Math.max(0, Math.min(headerH, clampedY));
-                    readingScrollByTab.set(tabKey, Math.max(0, clampedY - headerH));
-                    headerShiftSlot.set(skia().Matrix.translate(0, -foldY));
-                    composerShiftSlot.set(skia().Matrix.translate(0, -(headerH - foldY)));
-                    sheetCornerRadiusSlot.set(computeStickyCornerRadius(foldY, headerH));
-                  },
-                }),
-              ),
-            ),
-            // Wide right rail top fade edge (softly blends scrolled content under status bar)
+                );
+              },
+            }),
+            // Independent Reply Thread Detail branch (`160ms` `+20dp->0 / 0->-16dp` slide + `0.15->1` fade)
             Show({
-              when: () => layout().wide && layout().safeTop > 0,
-              children: () =>
-                LimNode({
-                  style: fixed<TaffyStyle>({
-                    position: t.Position.Absolute,
-                    inset: {
-                      left: t.LengthPercentageAuto.length(0),
-                      top: t.LengthPercentageAuto.length(0),
-                    },
-                    size: {
-                      width: t.Dimension.percent(1),
-                      height: t.Dimension.length(6),
-                    },
-                  }),
-                  visual: (): VisualSpec => {
-                    const bgHex = palette().bg;
-                    return {
-                      hit: HitMode.IgnoreSubtree,
+              when: threadBranchMounted,
+              children: (threadScope) =>
+                LimNode(
+                  {
+                    style: fixed<TaffyStyle>({
+                      position: t.Position.Absolute,
+                      inset: {
+                        left: t.LengthPercentageAuto.length(0),
+                        top: t.LengthPercentageAuto.length(0),
+                        right: t.LengthPercentageAuto.length(0),
+                        bottom: t.LengthPercentageAuto.length(0),
+                      },
+                      display: t.Display.Flex,
+                      flexDirection: t.FlexDirection.Column,
+                    }),
+                    visual: (): VisualSpec => ({
+                      hit: HitMode.SelfOnly,
+                      zIndex: 4,
+                      transform: threadMatrixSlot.handle,
+                      ...(threadPhase() !== 'open'
+                        ? { layer: { opacity: threadAlphaSlot.handle } }
+                        : {}),
                       underlay: [
                         {
                           op: 'shape',
-                          paint: {
-                            gradient: {
-                              kind: 'linear',
-                              start: [0, 0],
-                              end: [0, 6],
-                              colors: [color4f(bgHex, 1), color4f(bgHex, 0)],
-                              positions: [0, 1],
-                            },
-                          },
+                          paint: { color: color4f(palette().surface), antiAlias: true },
                         },
                       ],
-                    };
+                    }),
                   },
-                }),
+                  CommentThreadPanel(threadScope, {
+                    store: props.discussionStore,
+                    overlay: props.overlayStore,
+                    width: () => readingLayout().readingWidth,
+                    height: () => readingLayout().readingHeight,
+                    paddingX: () => readingLayout().infoPadding,
+                    safeBottom: () => readingLayout().safeBottom,
+                    coarse: props.coarse,
+                    palette,
+                    reduced: props.reduced,
+                    interactions: props.interactions,
+                    primary: true,
+                  }),
+                ),
             }),
           );
         },
@@ -998,6 +1449,19 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
         {
           style: computed<TaffyStyle>(() => {
             const l = layout();
+            if (enteringFullscreenFlight()) {
+              return {
+                position: t.Position.Absolute,
+                inset: {
+                  left: t.LengthPercentageAuto.length(0),
+                  top: t.LengthPercentageAuto.length(0),
+                },
+                size: {
+                  width: t.Dimension.length(l.stageWidth),
+                  height: t.Dimension.length(l.stageHeight),
+                },
+              };
+            }
             if (isFullscreen()) {
               return {
                 position: t.Position.Relative,
@@ -1037,10 +1501,16 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
               },
             };
           }),
-          visual: fixed({
+          visual: (): VisualSpec => ({
             hit: HitMode.PassThroughSelf,
             clip: ClipScope.None,
-            underlay: [{ op: 'shape', paint: { color: color4f('#000000'), antiAlias: false } }],
+            ...(!enteringFullscreenFlight()
+              ? {
+                  underlay: [
+                    { op: 'shape', paint: { color: color4f('#000000'), antiAlias: false } },
+                  ],
+                }
+              : {}),
           }),
         },
         stageNode,
@@ -1101,9 +1571,35 @@ export function mountVideoDetailPage(
     return Number.isFinite(raw) && raw > 0 ? raw : 1;
   });
   const glassMode = computed<GlassSurfaceMode>(() => {
+    const addr = ctx.address();
+    const safe = safeInsets();
+    const proj = ctx.stores.watch.projection();
+    const fullscreen = proj?.fullscreen === true || addr.fullscreen;
+    const pip = proj?.pip === true || addr.pip === true;
+    const viewportHeight = addr.viewportHeight > 0 ? addr.viewportHeight : addr.h;
+    const watchLayout = computeWatchLayout({
+      width: addr.w,
+      viewportHeight,
+      safeTop: safe.top,
+      safeBottom: safe.bottom,
+      fullscreen,
+      pip,
+      drawerSplit: proj?.stage.drawerSplit === true,
+    });
+    const diam = computePauseBadgeDiameter(
+      addr.w,
+      watchLayout.stageWidth,
+      watchLayout.stageHeight,
+      fullscreen,
+    );
     const d = dpr();
-    return resolveWindowGlassMode(ctx.address().chrome, 88 * d * (88 * d));
+    return resolveWindowGlassMode(addr.chrome, diam * d * (diam * d));
   });
+  const fullscreenTransitioning = computed<boolean>(
+    () =>
+      readFullscreenTransitioning(ctx.fullscreenTransitioning) ||
+      readFullscreenTransitioning(ctx.address().fullscreenTransitioning),
+  );
 
   const node = VideoDetailView(scope, {
     width: () => ctx.address().w,
@@ -1114,6 +1610,8 @@ export function mountVideoDetailPage(
     safeInsets,
     dpr,
     glassMode,
+    ...(ctx.readingAlphaSlot !== undefined ? { readingAlphaSlot: ctx.readingAlphaSlot } : {}),
+    fullscreenTransitioning,
     coarse: () => ctx.address().coarse === true,
     dark: ctx.dark,
     reduced: ctx.reduced,

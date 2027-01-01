@@ -25,14 +25,12 @@ import {
   Button,
   Card,
   Column,
-  CoverOverlayBadge,
   EmptyState,
   Flex,
   Grid,
   Icon,
   IconActionButton,
   Image,
-  ProgressBar,
   Row,
   ScrollView,
   Skeleton,
@@ -42,11 +40,17 @@ import {
   type TabItem,
   type VirtualListController,
 } from '../../components';
+import {
+  COVER_DECOR_DEFAULT_PROGRESS_TRACK,
+  CoverOverlayDecor,
+  resolveCoverHairlineBorder,
+  type CoverOverlayDecorSpec,
+} from '../../components/CoverOverlayDecor';
 import type { LoadFailure } from '../../contracts/loadFailure';
 import type { PageFrame } from '../../contracts/page';
 import type { PageInput } from '../../contracts/sections';
 import { measureAnchorBox } from '../../native/measureAnchor';
-import type { MediaCoverDecorSpec } from '../../native/mediaImage';
+import { bindCoverDecorSpec } from '../../native/mediaImage';
 import { createTactileScale } from '../../native/motion';
 import type { AnchorBoxTuple } from '../../native/uiIntents';
 import type {
@@ -615,14 +619,13 @@ export function LibraryVideoTile(scope: Scope, props: LibraryVideoTileProps): Li
   const coverHeight = computed(() => quantizeDp(coverWidth() * FAVORITES_VIDEO_ASPECT_RATIO));
   const coverRadius = computed(() => (isMobile() ? 8 : 12));
   const progressRatio = computed<number | null>(() => props.item().progress);
-  const badgeBottomInset = computed(() => (progressRatio() !== null ? 9 : 6));
   const actionBtnVisualSize = computed(() => (touchControls() ? HIT_TARGET_MIN : 30));
-  const coverDecor = computed<MediaCoverDecorSpec>(() => {
+  const coverDecorSpec = computed<CoverOverlayDecorSpec>(() => {
     const cur = props.item();
     const dur = !cur.unavailable && cur.durationText.length > 0 ? cur.durationText : '';
     const prog = progressRatio();
     return {
-      ...(dur.length > 0 ? { rightText: dur } : {}),
+      ...(dur.length > 0 ? { durationText: dur, rightText: dur } : {}),
       badgeInset: 6,
       badgeRadius: 6,
       badgeFontSize: 11,
@@ -630,15 +633,31 @@ export function LibraryVideoTile(scope: Scope, props: LibraryVideoTileProps): Li
         ? {
             progress: prog,
             progressColor: color4f(props.palette().accent),
+            progressTrackColor: COVER_DECOR_DEFAULT_PROGRESS_TRACK,
             progressHeight: 3,
             progressInsetX: 0,
             progressBottom: 0,
             progressRadius: 0,
           }
         : {}),
-      borderColor: resolveInnerBorderColor(props.palette()),
+      borderColor: resolveCoverHairlineBorder(props.palette()),
     };
   });
+
+  bindCoverDecorSpec(
+    scope,
+    () => {
+      const cur = props.item();
+      if (cur.unavailable) return [];
+      return [
+        `favorites:${props.scopeKind}:${cur.index}:${cur.mediaKey}`,
+        cur.mediaKey,
+        cur.coverAsset,
+      ];
+    },
+    coverDecorSpec,
+    () => ({ width: coverWidth(), height: coverHeight(), radius: coverRadius() }),
+  );
 
   let cardHandle: NodeHandle | null = null;
   let cancelledByScroll = false;
@@ -726,8 +745,8 @@ export function LibraryVideoTile(scope: Scope, props: LibraryVideoTileProps): Li
       r > 0
         ? { kind: 'RRect', rect: { x: 0, y: 0, width: w, height: h }, radius: r }
         : { kind: 'SelfBox' };
-    const overlay: DrawOp[] =
-      w > 1 && h > 1
+    const unavailableOverlay: DrawOp[] =
+      isUnavailable() && w > 1 && h > 1
         ? [
             {
               op: 'shape',
@@ -742,7 +761,7 @@ export function LibraryVideoTile(scope: Scope, props: LibraryVideoTileProps): Li
               paint: {
                 style: 'Stroke',
                 strokeWidth: 1,
-                color: resolveInnerBorderColor(props.palette()),
+                color: resolveCoverHairlineBorder(props.palette()),
                 antiAlias: true,
               },
             },
@@ -754,7 +773,7 @@ export function LibraryVideoTile(scope: Scope, props: LibraryVideoTileProps): Li
       hit: HitMode.IgnoreSubtree,
       transform: tactileScale.handle,
       underlay: [{ op: 'shape', paint: { color: color4f(props.palette().soft), antiAlias: true } }],
-      ...(overlay.length > 0 ? { overlay } : {}),
+      ...(unavailableOverlay.length > 0 ? { overlay: unavailableOverlay } : {}),
     };
   });
 
@@ -765,7 +784,7 @@ export function LibraryVideoTile(scope: Scope, props: LibraryVideoTileProps): Li
     },
     Show({
       when: isUnavailable,
-      fallback: (imgScope) =>
+      fallback: (imgScope) => [
         Image(imgScope, {
           assetKey: () => props.item().coverAsset,
           role: fixed('cover'),
@@ -779,47 +798,16 @@ export function LibraryVideoTile(scope: Scope, props: LibraryVideoTileProps): Li
             const cur = props.item();
             return `favorites:${props.scopeKind}:${cur.index}:${cur.mediaKey}`;
           },
-          coverDecor,
         }),
+        CoverOverlayDecor(imgScope, {
+          width: coverWidth,
+          height: coverHeight,
+          radius: coverRadius,
+          spec: coverDecorSpec,
+          palette: props.palette,
+        }),
+      ],
       children: (unavailScope) => UnavailableBadge(unavailScope, props.palette),
-    }),
-    Show({
-      when: () => {
-        const cur = props.item();
-        return !cur.unavailable && cur.durationText.length > 0 ? cur.durationText : null;
-      },
-      children: (durScope, dur) =>
-        CoverOverlayBadge(durScope, {
-          text: dur,
-          tone: fixed('dark'),
-          palette: props.palette,
-          style: () => ({
-            position: t.Position.Absolute,
-            inset: {
-              right: t.LengthPercentageAuto.length(6),
-              bottom: t.LengthPercentageAuto.length(badgeBottomInset()),
-            },
-          }),
-        }),
-    }),
-    Show({
-      when: progressRatio,
-      children: (progScope, ratio) =>
-        ProgressBar(progScope, {
-          progress: ratio,
-          height: fixed(3),
-          radius: fixed(0),
-          tone: fixed('overlay'),
-          palette: props.palette,
-          style: fixed<TaffyStyle>({
-            position: t.Position.Absolute,
-            inset: {
-              left: t.LengthPercentageAuto.length(0),
-              right: t.LengthPercentageAuto.length(0),
-              bottom: t.LengthPercentageAuto.length(0),
-            },
-          }),
-        }),
     }),
   );
 
@@ -1395,6 +1383,17 @@ export interface PosterFrameProps {
 export function PosterFrame(scope: Scope, props: PosterFrameProps): LimChild {
   const t = taffy();
 
+  const decorSpec = computed<CoverOverlayDecorSpec>(() => ({
+    borderColor: resolveCoverHairlineBorder(props.palette()),
+  }));
+
+  bindCoverDecorSpec(
+    scope,
+    () => [props.mediaKey(), props.assetKey()],
+    decorSpec,
+    () => ({ width: props.width(), height: props.height(), radius: props.radius }),
+  );
+
   const style = computed<TaffyStyle>(() => ({
     display: t.Display.Flex,
     position: t.Position.Relative,
@@ -1413,32 +1412,10 @@ export function PosterFrame(scope: Scope, props: PosterFrameProps): LimChild {
       r > 0
         ? { kind: 'RRect', rect: { x: 0, y: 0, width: w, height: h }, radius: r }
         : { kind: 'SelfBox' };
-    const overlay: DrawOp[] =
-      w > 1 && h > 1
-        ? [
-            {
-              op: 'shape',
-              geometry:
-                r > 0
-                  ? {
-                      kind: 'RRect',
-                      rect: { x: 0.5, y: 0.5, width: w - 1, height: h - 1 },
-                      radius: Math.max(0, r - 0.5),
-                    }
-                  : { kind: 'Rect', rect: { x: 0.5, y: 0.5, width: w - 1, height: h - 1 } },
-              paint: {
-                style: 'Stroke',
-                strokeWidth: 1,
-                color: resolveInnerBorderColor(props.palette()),
-                antiAlias: true,
-              },
-            },
-          ]
-        : [];
     return {
       shape,
+      clip: ClipScope.Children,
       hit: HitMode.IgnoreSubtree,
-      ...(overlay.length > 0 ? { overlay } : {}),
     };
   });
 
@@ -1453,7 +1430,13 @@ export function PosterFrame(scope: Scope, props: PosterFrameProps): LimChild {
       backdrop: () => color4f(props.palette().soft),
       mediaKey: props.mediaKey,
       mediaTitle: props.mediaTitle,
-      coverDecor: () => ({ borderColor: resolveInnerBorderColor(props.palette()) }),
+    }),
+    CoverOverlayDecor(scope, {
+      width: props.width,
+      height: props.height,
+      radius: fixed(props.radius),
+      spec: decorSpec,
+      palette: props.palette,
     }),
   );
 }

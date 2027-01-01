@@ -7,9 +7,14 @@ import {
   type MountedLimApp,
 } from '@lim/signals-runtime';
 import {
+  ClipScope,
+  DrawOpKind,
   FilterNodeKind,
+  NodeShapeKind,
+  SlotKind,
   TileMode,
   type Dim,
+  type ImageHandle,
   type LimCoreGlobal,
   type Matrix3,
   type NativePictureCmd,
@@ -105,7 +110,10 @@ import {
   estimateSearchPgcRowHeight,
   estimateSearchUserRowHeight,
 } from './resultCards';
+import { SEARCH_MAGNIFIER_SVG } from '../../components/SearchMagnifier';
 import {
+  SEARCH_BAR_BACK_OFFSET_X,
+  SEARCH_BAR_FONT_SIZE,
   SEARCH_BAR_IDLE_HEIGHT,
   SEARCH_BAR_MAX_WIDTH,
   SEARCH_BAR_RESULTS_HEIGHT,
@@ -115,6 +123,7 @@ import {
   SEARCH_HOT_HEADING,
   SEARCH_PLACEHOLDER,
   SearchView,
+  computeSearchBarPillWidth,
   mountSearchPage,
   type SearchPageAddress,
 } from './view';
@@ -344,6 +353,7 @@ interface TestHarness {
   findA11yNodes(predicate: (spec: LimA11yNodeSpec) => boolean): NodeHandle[];
   walkSubtree(node: NodeHandle): NodeHandle[];
   collectTexts(node?: NodeHandle): string[];
+  findDrawTextFontSize(text: string, node?: NodeHandle): number | undefined;
   assertZeroLeaks(): void;
   cleanup(): void;
 }
@@ -621,6 +631,24 @@ function setupHarness(width = 390, height = 844): TestHarness {
     return matches;
   }
 
+  function findDrawTextFontSize(targetText: string, node: NodeHandle = root): number | undefined {
+    for (const h of walkSubtree(node)) {
+      const visual = mock.getNodeVisual(h);
+      if (!visual?.content) continue;
+      for (const op of visual.content) {
+        if (op.op !== 'picture') continue;
+        const cmds = pictureCommands.get(op.handle as PictureHandle);
+        if (!cmds) continue;
+        for (const cmd of cmds) {
+          if (cmd.op === 'drawText' && cmd.text === targetText) {
+            return cmd.fontSize;
+          }
+        }
+      }
+    }
+    return undefined;
+  }
+
   function collectTexts(node: NodeHandle = root): string[] {
     const texts: string[] = [];
     for (const h of walkSubtree(node)) {
@@ -714,6 +742,7 @@ function setupHarness(width = 390, height = 844): TestHarness {
     findA11yNodes,
     walkSubtree,
     collectTexts,
+    findDrawTextFontSize,
     assertZeroLeaks,
     cleanup,
   };
@@ -1340,7 +1369,13 @@ describe('SearchView idle state, TextInput & IME avoidance', () => {
     // Liquid glass effects compiled for search pill + circular close button
     expect(h.activeLiquidEffects.size).toBeGreaterThanOrEqual(2);
 
-    // Search bar idle height = 52dp, centered max width <= 672dp
+    // Search bar idle height = 52dp, centered max width <= 640dp (0.4.0 baseline)
+    expect(SEARCH_BAR_MAX_WIDTH).toBe(640);
+    expect(SEARCH_BAR_FONT_SIZE).toBe(16);
+    expect(SEARCH_BAR_BACK_OFFSET_X).toBe(-6);
+    expect(computeSearchBarPillWidth(120, true)).toBe(56);
+    expect(computeSearchBarPillWidth(120, false)).toBe(76);
+    expect(computeSearchBarPillWidth(40, true)).toBe(1);
     const barWrapper = h.mock.core.engine.children(pageRoot)[0]!;
     const barWrapperStyle = h.mock.getNodeStyle(barWrapper) as TaffyStyle;
     const expectedIdlePad = 24 + computeSearchIdlePadding(768, 24);
@@ -1905,9 +1940,12 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
     );
     flushAll();
 
-    // Results root paints opaque light theme canvas bg
+    // Results canvas backdrop paints light theme canvas bg on opacity-animated backdrop child
+    // (root itself stays transparent so Idle -> Results leaving_search_bg fades smoothly behind pill).
     const pageRoot = h.mock.core.engine.children(h.root)[0]!;
-    const lightUnderlay = h.mock.getNodeVisual(pageRoot)?.underlay;
+    expect(h.mock.getNodeVisual(pageRoot)?.underlay).toBeUndefined();
+    const bgChild = h.mock.core.engine.children(pageRoot)[0]!;
+    const lightUnderlay = h.mock.getNodeVisual(bgChild)?.underlay;
     expect(lightUnderlay).toBeDefined();
     expect(lightUnderlay?.[0]?.op === 'shape' && lightUnderlay[0].paint).toMatchObject({
       color: color4f(LIGHT_PALETTE.bg),
@@ -1916,13 +1954,13 @@ describe('SearchView 5 result tabs, cards, dark/light themes & viewports', () =>
     // Dark theme switch updates canvas bg to DARK_PALETTE.bg
     dark(true);
     flushAll();
-    const darkUnderlay = h.mock.getNodeVisual(pageRoot)?.underlay;
+    const darkUnderlay = h.mock.getNodeVisual(bgChild)?.underlay;
     expect(darkUnderlay?.[0]?.op === 'shape' && darkUnderlay[0].paint).toMatchObject({
       color: color4f(DARK_PALETTE.bg),
     });
 
-    // Results search bar has height 48dp and back button -> cancel
-    const barWrapper = h.mock.core.engine.children(pageRoot)[0]!;
+    // Results search bar has height 48dp and back button -> cancel (child 0 is the backdrop node)
+    const barWrapper = h.mock.core.engine.children(pageRoot)[1]!;
     const barRow = h.mock.core.engine.children(barWrapper)[0]!;
     expect(dimLength((h.mock.getNodeStyle(barRow) as TaffyStyle).size?.height)).toBe(
       SEARCH_BAR_RESULTS_HEIGHT,
@@ -3331,6 +3369,683 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     expect(h.mock.core.engine.getSlot(resultsVisual!.transform as SlotHandle<'matrix'>)).toEqual(
       midFlight,
     );
+
+    activeApp.unmount();
+    activeApp = null;
+    h.assertZeroLeaks();
+  });
+
+  test('P0-09 & P1-02: SearchView uses 640dp/16dp/-6dp back offset, unified SearchMagnifier, iconScale/toneAlpha slots, and SearchTransitionOverlay separates Idle vs Results exit cleanly', () => {
+    const h = setupHarness(1024, 768);
+    activeHarness = h;
+
+    const boundFlights = new Map<
+      number,
+      { slots: SearchGlassFlightSlots; spec: SearchGlassFlightSpec }
+    >();
+    let nextId = 1;
+    g.__lim_glass_motion = {
+      bindLens: () => ({ id: 999 }),
+      updateLens: () => true,
+      unbindLens: () => true,
+      bindSearchFlight(slots, spec) {
+        const id = nextId++;
+        boundFlights.set(id, { slots, spec });
+        return { id };
+      },
+      updateSearchFlight(id, spec) {
+        const rec = boundFlights.get(id);
+        if (!rec) return false;
+        rec.spec = spec;
+        return true;
+      },
+      unbindSearchFlight(id) {
+        return boundFlights.delete(id);
+      },
+    };
+
+    // 1) Active SearchView in Results mode verifies 640dp width, 16dp input font, -6dp back offset,
+    //    unified SearchMagnifier path, and iconScale/toneAlpha/navLight flight slot wiring.
+    const store = createSearchStore(
+      makeProjection({
+        query: '鬼畜',
+        draft: '鬼畜',
+        activeTab: 'video',
+        videos: makeVideos(2),
+        total: 2,
+      }),
+      (intent) => h.intents.push(intent),
+    );
+    const frame = makeFrame(1024, 768, 24);
+    const chromeStore = createChromeStore({
+      width: 390,
+      height: 844,
+      dpr: 2,
+      safeTop: 44,
+      safeRight: 0,
+      safeBottom: 16,
+      safeLeft: 0,
+      dark: false,
+      reduced: false,
+      gpu: true,
+      glassMode: 'liquid',
+      route: 'home',
+      fromRoute: null,
+      fullscreen: false,
+      unread: 0,
+      pageScrollable: true,
+      mini: null,
+      nowMs: 0,
+    });
+    // Phone scrollable home has dark glass navLight=false; opening search passes navLight=false, searchLight=true!
+    expect(chromeStore.navLight()).toBe(false);
+
+    const addrSig = signal<SearchPageAddress>({
+      route: 'search',
+      w: 1024,
+      h: 768,
+      viewportHeight: 768,
+      dpr: 2,
+      top: 24,
+      bottom: 24,
+      mini: 0,
+      safeLeft: 0,
+      safeRight: 0,
+      safeInsets: { top: 24, right: 0, bottom: 0, left: 0 },
+      chrome: { glassMode: 'liquid', gpu: true },
+      params: { query: '鬼畜' },
+      settings: null,
+      systemDark: false,
+      fullscreen: false,
+      reduced: false,
+      loading: false,
+      coarse: false,
+      failed: false,
+      generation: 'g-p09',
+      snapshot: {
+        frame,
+        searchData: makeProjection({
+          query: '鬼畜',
+          draft: '鬼畜',
+          activeTab: 'video',
+          videos: makeVideos(2),
+          total: 2,
+        }),
+        empty: false,
+        hasGrid: true,
+        next: false,
+        pending: false,
+        authenticated: true,
+        userId: '1',
+      },
+    });
+
+    activeApp = mountLimApp(
+      (scope) =>
+        mountSearchPage(scope, {
+          address: addrSig,
+          dark: signal(false),
+          reduced: signal(false),
+          interactions: h.interactions,
+          stores: { search: store, chrome: chromeStore },
+        }).node,
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    const activeFlight = boundFlights.get(1)!;
+    expect(activeFlight.spec.role).toBe('active');
+    expect(activeFlight.spec.navLight).toBe(false);
+    expect(activeFlight.spec.searchLight).toBe(true);
+    expect(activeFlight.spec.iconBaseSize).toBe(20);
+    expect(activeFlight.slots.iconScale).toBeDefined();
+    expect(activeFlight.slots.toneAlpha).toBeDefined();
+
+    // Expected 640dp centered bar on 976dp content frame -> fieldX = 24 + (976 - 640) / 2 = 192.
+    const expectedFieldX = frame.x + (frame.width - 640) * 0.5;
+    expect(activeFlight.spec.destRect[0]).toBeCloseTo(expectedFieldX + 44, 2);
+    expect(activeFlight.spec.destRect[2]).toBeCloseTo(640 - 44, 2);
+
+    // Results back button wrapper sits at `fieldX - 6` (`SEARCH_BAR_BACK_OFFSET_X`).
+    const backBtn = h.findA11yNodes((s) => s.label === '返回')[0]!;
+    const backWrapper = h.mock.core.engine.parent(backBtn)!;
+    expect(lpLength(h.mock.getNodeStyle(backWrapper)?.inset?.left)).toBeCloseTo(
+      expectedFieldX - 6,
+      2,
+    );
+
+    // Input text uses 16dp font size.
+    expect(h.findDrawTextFontSize('鬼畜')).toBe(16);
+
+    // Unified SearchMagnifier SVG path is mounted inside SearchBarSection.
+    const allSearchNodes = h.walkSubtree(h.root);
+    expect(
+      allSearchNodes.some((n) =>
+        (h.mock.getNodeVisual(n)?.content ?? []).some(
+          (op) =>
+            op.op === 'shape' &&
+            op.geometry !== undefined &&
+            op.geometry !== null &&
+            op.geometry.kind === 'Path' &&
+            'svg' in op.geometry &&
+            op.geometry.svg === SEARCH_MAGNIFIER_SVG,
+        ),
+      ),
+    ).toBe(true);
+
+    activeApp.unmount();
+    activeApp = null;
+    h.assertZeroLeaks();
+
+    // 2) SearchTransitionOverlay: Idle close retains 16dp placeholder, right × glass button + shadow,
+    //    leavingDiscovery snapshot, and zero left back button; Results close retains left ← back at -6dp
+    //    and NEVER renders right × glass button!
+    boundFlights.clear();
+    nextId = 1;
+    chromeStore.sync({
+      width: 390,
+      height: 844,
+      dpr: 2,
+      safeTop: 44,
+      safeRight: 0,
+      safeBottom: 16,
+      safeLeft: 0,
+      dark: false,
+      reduced: false,
+      gpu: true,
+      glassMode: 'liquid',
+      route: 'home',
+      fromRoute: 'search',
+      fullscreen: false,
+      unread: 0,
+      pageScrollable: true,
+      mini: null,
+      returningSearch: {
+        active: true,
+        mode: 'idle',
+        rect: [314, 748, 60, 60],
+        leavingRect: [16, 200, 294, 52],
+        light: false,
+        query: '',
+        draft: '',
+        placeholder: SEARCH_PLACEHOLDER,
+        leavingDiscovery: {
+          history: ['离场历史项'],
+          hot: [{ rank: 1, keyword: '离场热搜一', showName: '离场热搜一' }],
+        },
+      },
+      nowMs: 16,
+    });
+
+    let navHandle!: ReturnType<typeof NavigationBar>;
+    activeApp = mountLimApp(
+      (scope) => {
+        navHandle = NavigationBar(scope, {
+          store: chromeStore,
+          interactions: h.interactions,
+        });
+        const overlay = SearchTransitionOverlay(scope, {
+          store: chromeStore,
+          navSearchHideSlot: navHandle.searchShiftSlot,
+          interactions: h.interactions,
+        });
+        return [navHandle.node, overlay.node];
+      },
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    const retFlight = boundFlights.get(1)!;
+    expect(retFlight.spec.role).toBe('returning');
+    expect(retFlight.spec.navLight).toBe(false);
+    expect(retFlight.spec.searchLight).toBe(true);
+    expect(retFlight.spec.iconBaseSize).toBe(25);
+    expect(retFlight.slots.iconScale).toBeDefined();
+    expect(retFlight.slots.toneAlpha).toBeDefined();
+
+    // Idle exit displays 16dp placeholder + leaving history & hot discovery snapshot!
+    const idleTexts = h.collectTexts();
+    expect(idleTexts).toContain(SEARCH_PLACEHOLDER);
+    expect(idleTexts).toContain('离场历史项');
+    expect(idleTexts).toContain('离场热搜一');
+    expect(h.findDrawTextFontSize(SEARCH_PLACEHOLDER)).toBe(16);
+
+    // Idle exit has right × glass button at x = 16 + 294 + 12 = 322, NO left ← back button at x = 16 - 50!
+    const overlayRoot = h.mock.core.engine.children(h.root)[1]!;
+    const idleNodes = h.walkSubtree(overlayRoot);
+    expect(
+      idleNodes.some((n) => lpLength(h.mock.getNodeStyle(n)?.inset?.left) === 16 + 294 + 12),
+    ).toBe(true);
+    expect(idleNodes.some((n) => lpLength(h.mock.getNodeStyle(n)?.inset?.left) === 16 - 50)).toBe(
+      false,
+    );
+
+    // Switch returningSearch to Results mode: renders left ← back at lr.x - 50 (-6dp offset),
+    // real 16dp query, leavingResultsSummary, and NEVER renders right × button at lr.x + lr.w + 12!
+    chromeStore.sync({
+      width: 390,
+      height: 844,
+      dpr: 2,
+      safeTop: 44,
+      safeRight: 0,
+      safeBottom: 16,
+      safeLeft: 0,
+      dark: false,
+      reduced: false,
+      gpu: true,
+      glassMode: 'liquid',
+      route: 'home',
+      fromRoute: 'search',
+      fullscreen: false,
+      unread: 0,
+      pageScrollable: true,
+      mini: null,
+      returningSearch: {
+        active: true,
+        mode: 'results',
+        rect: [314, 748, 60, 60],
+        leavingRect: [60, 60, 314, 48],
+        light: false,
+        query: '结果离场词',
+        leavingResultsSummary: {
+          activeTab: 'video',
+          tabs: [
+            { id: 'video', label: '视频', active: true },
+            { id: 'user', label: 'UP 主', active: false },
+          ],
+          statusText: '42 个结果',
+        },
+      },
+      nowMs: 32,
+    });
+    flushAll();
+
+    const resultsTexts = h.collectTexts();
+    expect(resultsTexts).toContain('结果离场词');
+    expect(resultsTexts).toContain('42 个结果');
+    expect(resultsTexts).not.toContain('离场历史项');
+
+    const resultsNodes = h.walkSubtree(overlayRoot);
+    // Left ← back button at leavingRect.x - 44 - 6 = 10dp!
+    expect(resultsNodes.some((n) => lpLength(h.mock.getNodeStyle(n)?.inset?.left) === 10)).toBe(
+      true,
+    );
+    // Right × close button MUST NOT exist in Results exit!
+    expect(
+      resultsNodes.some((n) => lpLength(h.mock.getNodeStyle(n)?.inset?.left) === 60 + 314 + 12),
+    ).toBe(false);
+
+    activeApp.unmount();
+    activeApp = null;
+    h.assertZeroLeaks();
+  });
+
+  test('C1-1 / C2-11: SearchTransitionOverlay renders pure-TS frozen leavingSnapshotSlot DrawOp::Image for Idle (+16dp clipped below bar) & Results (0..splitY bg mask + splitY..h snapshot under searchBgAlpha) with live searchStore draft and zero leaks', () => {
+    const h = setupHarness(390, 844);
+    activeHarness = h;
+
+    const boundFlights = new Map<
+      number,
+      { slots: SearchGlassFlightSlots; spec: SearchGlassFlightSpec }
+    >();
+    let nextId = 1;
+    g.__lim_glass_motion = {
+      bindLens: () => ({ id: 999 }),
+      updateLens: () => true,
+      unbindLens: () => true,
+      bindSearchFlight(slots, spec) {
+        const id = nextId++;
+        boundFlights.set(id, { slots, spec });
+        return { id };
+      },
+      updateSearchFlight(id, spec) {
+        const rec = boundFlights.get(id);
+        if (!rec) return false;
+        rec.spec = spec;
+        return true;
+      },
+      unbindSearchFlight(id) {
+        return boundFlights.delete(id);
+      },
+    };
+
+    const searchStore = createSearchStore(
+      makeProjection({ query: '', draft: '实时草稿关键词', editing: true }),
+      (intent) => h.intents.push(intent),
+    );
+    const chromeStore = createChromeStore({
+      width: 390,
+      height: 844,
+      dpr: 2,
+      safeTop: 44,
+      safeRight: 0,
+      safeBottom: 16,
+      safeLeft: 0,
+      dark: false,
+      reduced: false,
+      gpu: true,
+      glassMode: 'liquid',
+      route: 'home',
+      fromRoute: null,
+      fullscreen: false,
+      unread: 0,
+      pageScrollable: true,
+      mini: null,
+      returningSearch: {
+        active: false,
+        rect: [314, 748, 60, 60],
+        leavingRect: null,
+        light: false,
+        query: '',
+      },
+      nowMs: 0,
+    });
+
+    let navHandle!: ReturnType<typeof NavigationBar>;
+    let overlayHandle!: ReturnType<typeof SearchTransitionOverlay>;
+    activeApp = mountLimApp(
+      (scope) => {
+        navHandle = NavigationBar(scope, {
+          store: chromeStore,
+          interactions: h.interactions,
+        });
+        overlayHandle = SearchTransitionOverlay(scope, {
+          store: chromeStore,
+          navSearchHideSlot: navHandle.searchShiftSlot,
+          interactions: h.interactions,
+          searchStore,
+        });
+        return [navHandle.node, overlayHandle.node];
+      },
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    // 1. leavingSnapshotSlot MUST be allocated in outer scope immediately on mount (even while inactive!).
+    expect(overlayHandle.leavingSnapshotSlot).toBeDefined();
+    expect(overlayHandle.leavingSnapshotSlot.kind).toBe(SlotKind.Image);
+    expect(h.mock.core.engine.getSlot(overlayHandle.leavingSnapshotSlot)).toBeNull();
+
+    // Populate a frozen snapshot image handle before activating Idle returning flight.
+    const fakeSnapshot = Object.freeze({ __limBrand: 'ImageHandle' as const }) as ImageHandle;
+    h.mock.core.engine.setSlot(overlayHandle.leavingSnapshotSlot, fakeSnapshot);
+
+    chromeStore.sync({
+      width: 390,
+      height: 844,
+      dpr: 2,
+      safeTop: 44,
+      safeRight: 0,
+      safeBottom: 16,
+      safeLeft: 0,
+      dark: false,
+      reduced: false,
+      gpu: true,
+      glassMode: 'liquid',
+      route: 'home',
+      fromRoute: 'search',
+      fullscreen: false,
+      unread: 0,
+      pageScrollable: true,
+      mini: null,
+      returningSearch: {
+        active: true,
+        mode: 'idle',
+        rect: [314, 748, 60, 60],
+        leavingRect: [16, 200, 294, 52],
+        light: false,
+        query: '',
+        draft: '',
+        // Even if legacy leavingDiscovery is supplied, frozen snapshot MUST take precedence (no double draw).
+        leavingDiscovery: { history: ['不应双画的旧快照'] },
+      },
+      nowMs: 16,
+    });
+    flushAll();
+
+    const retFlight = boundFlights.get(1)!;
+    expect(retFlight.slots.searchBgAlpha).toBeDefined();
+    expect(retFlight.slots.searchBgAlpha?.kind).toBe(SlotKind.Scalar);
+
+    // Idle pill reads live draft from searchStore when current().draft is empty, and avoids legacy double-draw.
+    const idleTexts = h.collectTexts();
+    expect(idleTexts).toContain('实时草稿关键词');
+    expect(idleTexts).not.toContain('不应双画的旧快照');
+    expect(h.findDrawTextFontSize('实时草稿关键词')).toBe(16);
+
+    // Idle frozen snapshot node clips below leavingRect bottom (200 + 52 = 252) with searchBodyShift + searchBodyAlpha.
+    const overlayRoot = h.mock.core.engine.children(h.root)[1]!;
+    const idleNodes = h.walkSubtree(overlayRoot);
+    const idleFrozenNode = idleNodes.find((n) => {
+      const vis = h.mock.getNodeVisual(n);
+      const op = vis?.content?.[0];
+      return op?.op === DrawOpKind.Image && op.source === overlayHandle.leavingSnapshotSlot;
+    });
+    expect(idleFrozenNode).toBeDefined();
+    const idleFrozenVis = h.mock.getNodeVisual(idleFrozenNode!)!;
+    expect(idleFrozenVis.clip).toBe(ClipScope.Content);
+    expect(idleFrozenVis.transform).toBe(retFlight.slots.searchBodyShift);
+    expect(idleFrozenVis.layer?.opacity).toBe(retFlight.slots.searchBodyAlpha);
+    expect(idleFrozenVis.shape).toEqual({
+      kind: NodeShapeKind.Rect,
+      rect: { x: 0, y: 252, width: 390, height: 844 - 252 },
+    });
+
+    // 2. Switch to Results close: pure-TS 0..splitY palette().bg mask + splitY..h DrawOp::Image under searchBgAlpha.
+    chromeStore.sync({
+      width: 390,
+      height: 844,
+      dpr: 2,
+      safeTop: 44,
+      safeRight: 0,
+      safeBottom: 16,
+      safeLeft: 0,
+      dark: false,
+      reduced: false,
+      gpu: true,
+      glassMode: 'liquid',
+      route: 'home',
+      fromRoute: 'search',
+      fullscreen: false,
+      unread: 0,
+      pageScrollable: true,
+      mini: null,
+      returningSearch: {
+        active: true,
+        mode: 'results',
+        rect: [314, 748, 60, 60],
+        leavingRect: [60, 60, 314, 48],
+        light: false,
+        query: '冻结结果查询',
+      },
+      nowMs: 32,
+    });
+    flushAll();
+
+    const expectedSplitY = 60 + 48 + 6; // 114
+    const resultsNodes = h.walkSubtree(overlayRoot);
+    const resultsBgWrap = resultsNodes.find(
+      (n) => h.mock.getNodeVisual(n)?.layer?.opacity === retFlight.slots.searchBgAlpha,
+    );
+    expect(resultsBgWrap).toBeDefined();
+    const bgWrapChildren = h.mock.core.engine.children(resultsBgWrap!);
+    expect(bgWrapChildren).toHaveLength(2);
+    const [topMaskNode, frozenResultsNode] = bgWrapChildren;
+    expect(dimLength(h.mock.getNodeStyle(topMaskNode!)?.size?.height)).toBe(expectedSplitY);
+    expect(h.mock.getNodeVisual(topMaskNode!)?.content?.[0]).toMatchObject({
+      op: DrawOpKind.Shape,
+      paint: { color: color4f(LIGHT_PALETTE.bg) },
+    });
+    const frozenResultsVis = h.mock.getNodeVisual(frozenResultsNode!)!;
+    expect(frozenResultsVis.clip).toBe(ClipScope.Content);
+    expect(frozenResultsVis.shape).toEqual({
+      kind: NodeShapeKind.Rect,
+      rect: { x: 0, y: expectedSplitY, width: 390, height: 844 - expectedSplitY },
+    });
+    expect(frozenResultsVis.content?.[0]).toMatchObject({
+      op: DrawOpKind.Image,
+      source: overlayHandle.leavingSnapshotSlot,
+    });
+    // Results exit keeps left ← back button at 10dp and NEVER renders right × button at 386dp.
+    expect(resultsNodes.some((n) => lpLength(h.mock.getNodeStyle(n)?.inset?.left) === 10)).toBe(
+      true,
+    );
+    expect(
+      resultsNodes.some((n) => lpLength(h.mock.getNodeStyle(n)?.inset?.left) === 60 + 314 + 12),
+    ).toBe(false);
+
+    // 3. Deactivate returningSearch -> inner Show unmounts with zero SlotInUse while outer leavingSnapshotSlot stays valid!
+    chromeStore.sync({
+      width: 390,
+      height: 844,
+      dpr: 2,
+      safeTop: 44,
+      safeRight: 0,
+      safeBottom: 16,
+      safeLeft: 0,
+      dark: false,
+      reduced: false,
+      gpu: true,
+      glassMode: 'liquid',
+      route: 'home',
+      fromRoute: null,
+      fullscreen: false,
+      unread: 0,
+      pageScrollable: true,
+      mini: null,
+      returningSearch: {
+        active: false,
+        rect: [314, 748, 60, 60],
+        leavingRect: null,
+        light: false,
+        query: '',
+      },
+      nowMs: 320,
+    });
+    flushAll();
+    expect(overlayHandle.active()).toBe(false);
+    expect(h.mock.core.engine.getSlot(overlayHandle.leavingSnapshotSlot)).toBe(fakeSnapshot);
+
+    activeApp.unmount();
+    activeApp = null;
+    h.assertZeroLeaks();
+  });
+
+  test('C2-13: SearchTransitionOverlay resolves dynamic pill glass mode from max(destAreaPx, leavingAreaPx) envelope to prevent DPR=3 software tint->blur jump', () => {
+    const h = setupHarness(480, 844);
+    activeHarness = h;
+
+    // Software rendering at DPR=3:
+    // - destRect 60x60 => 60*60*9 = 32,400 px² (<= 180,000 => blur)
+    // - leavingRect 420x52 => 420*52*9 = 196,560 px² (> 180,000 => tint!)
+    // Pill MUST resolve 'tint' (zero DrawOp::Backdrop) so frame 0 matches SearchBarSection without tint->blur flash!
+    const chromeStore = createChromeStore({
+      width: 480,
+      height: 844,
+      dpr: 3,
+      safeTop: 44,
+      safeRight: 0,
+      safeBottom: 16,
+      safeLeft: 0,
+      dark: false,
+      reduced: false,
+      gpu: false,
+      glassMode: 'auto',
+      route: 'home',
+      fromRoute: 'search',
+      fullscreen: false,
+      unread: 0,
+      pageScrollable: true,
+      mini: null,
+      returningSearch: {
+        active: true,
+        mode: 'idle',
+        rect: [390, 748, 60, 60],
+        leavingRect: [16, 200, 420, 52],
+        light: false,
+        query: '',
+      },
+      nowMs: 16,
+    });
+
+    let navHandle!: ReturnType<typeof NavigationBar>;
+    activeApp = mountLimApp(
+      (scope) => {
+        navHandle = NavigationBar(scope, {
+          store: chromeStore,
+          interactions: h.interactions,
+        });
+        const overlay = SearchTransitionOverlay(scope, {
+          store: chromeStore,
+          navSearchHideSlot: navHandle.searchShiftSlot,
+          interactions: h.interactions,
+        });
+        return [navHandle.node, overlay.node];
+      },
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    const overlayRoot = h.mock.core.engine.children(h.root)[1]!;
+    // Find the pill GlassSurface container anchored at destRect (left = 390, top = 748)
+    const pillContainer = h
+      .walkSubtree(overlayRoot)
+      .find(
+        (n) =>
+          lpLength(h.mock.getNodeStyle(n)?.inset?.left) === 390 &&
+          lpLength(h.mock.getNodeStyle(n)?.inset?.top) === 748 &&
+          h.mock.core.engine.children(n).length >= 2,
+      );
+    expect(pillContainer).toBeDefined();
+    const pillHasBackdrop = h
+      .walkSubtree(pillContainer!)
+      .some((n) => h.mock.getNodeVisual(n)?.underlay?.some((op) => op.op === DrawOpKind.Backdrop));
+    expect(pillHasBackdrop).toBe(false);
+
+    // When leavingRect area at DPR=2 is small (294*52*4 = 61,152 <= 180,000), software auto cleanly uses blur!
+    chromeStore.sync({
+      width: 390,
+      height: 844,
+      dpr: 2,
+      safeTop: 44,
+      safeRight: 0,
+      safeBottom: 16,
+      safeLeft: 0,
+      dark: false,
+      reduced: false,
+      gpu: false,
+      glassMode: 'auto',
+      route: 'home',
+      fromRoute: 'search',
+      fullscreen: false,
+      unread: 0,
+      pageScrollable: true,
+      mini: null,
+      returningSearch: {
+        active: true,
+        mode: 'idle',
+        rect: [314, 748, 60, 60],
+        leavingRect: [16, 200, 294, 52],
+        light: false,
+        query: '',
+      },
+      nowMs: 32,
+    });
+    flushAll();
+
+    const smallPillContainer = h
+      .walkSubtree(overlayRoot)
+      .find(
+        (n) =>
+          lpLength(h.mock.getNodeStyle(n)?.inset?.left) === 314 &&
+          lpLength(h.mock.getNodeStyle(n)?.inset?.top) === 748 &&
+          h.mock.core.engine.children(n).length >= 2,
+      );
+    expect(smallPillContainer).toBeDefined();
+    const smallPillHasBackdrop = h
+      .walkSubtree(smallPillContainer!)
+      .some((n) => h.mock.getNodeVisual(n)?.underlay?.some((op) => op.op === DrawOpKind.Backdrop));
+    expect(smallPillHasBackdrop).toBe(true);
 
     activeApp.unmount();
     activeApp = null;

@@ -147,6 +147,17 @@ export function ActionBanner(
       }
 
       if (phase !== 'closing') {
+        const curAlpha = alphaTween.current();
+        if (curAlpha <= 1e-4) {
+          batch(() => {
+            phase = 'closed';
+            closingSig(false);
+            display(null);
+          });
+          alphaTween.snap(0);
+          shiftTween.snap(CLOSED_MATRIX);
+          return;
+        }
         phase = 'closing';
         closingSig(true);
         shiftTween.start(CLOSED_MATRIX, {
@@ -159,7 +170,6 @@ export function ActionBanner(
           {
             durationSecs: DURATION_SECS,
             curve: 'ease',
-            ...(alphaTween.current() <= 1e-4 ? { from: 0.01 } : {}),
             reducedMotion: false,
           },
           onCloseSettled,

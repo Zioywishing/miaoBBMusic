@@ -42,15 +42,14 @@ import {
 import type { LoadFailure, LoadFailurePhase } from '../../contracts/loadFailure';
 import type { PageFrame } from '../../contracts/page';
 import type { PageInput } from '../../contracts/sections';
+import type { ScrollControllerHandle } from '../../native/scroll';
 import {
   computeFeedGridMetrics,
   computeFeedPlaceholderCount,
-  createPullToRefresh,
   formatFeedCardDuration,
   type FeedCardProjection,
   type FeedGridMetrics,
   type FeedStore,
-  type PullToRefreshController,
 } from '../../stores/feed';
 import {
   NARROW_BREAKPOINT,
@@ -115,10 +114,7 @@ export interface FeedGridViewProps {
   readonly loadFailure?: Accessor<LoadFailure | null> | undefined;
   readonly onRetry?: ((phase: LoadFailurePhase) => void) | undefined;
   readonly enablePullToRefresh?: boolean | undefined;
-  readonly pullToRefresh?: PullToRefreshController | undefined;
   readonly onGridController?: ((ctrl: VirtualGridController) => void) | undefined;
-  readonly onPullController?: ((ctrl: PullToRefreshController) => void) | undefined;
-  readonly nowMs?: (() => number) | undefined;
 }
 
 const EMPTY_CARDS: readonly FeedCardProjection[] = Object.freeze([]);
@@ -287,73 +283,14 @@ export function FeedGridView(scope: Scope, props: FeedGridViewProps): LimChild {
   );
 
   const scrollOffsetSig = signal(untrack(props.store.initialScrollY));
+  const nativeScrollCtrlSig = signal<ScrollControllerHandle | null>(null);
   let gridCtrl: VirtualGridController | null = null;
+  const pullActiveEnabled = computed(() => pullEnabled && !props.store.loading());
 
-  const pull: PullToRefreshController =
-    props.pullToRefresh ??
-    createPullToRefresh({
-      enabled: () => pullEnabled,
-      reduced: props.reduced,
-      isFetching: () => props.store.loading(),
-      onRefresh: () => props.store.refresh(),
-      ...(props.nowMs !== undefined ? { nowMs: props.nowMs } : {}),
-    });
-  pull.setScrollState(untrack(scrollOffsetSig), false);
-
-  props.onPullController?.(pull);
-
-  // Passive pointer observer hooks host pointer events into the pure TS pull-to-refresh machine.
-  if (pullEnabled) {
-    let activePointerId: number | null = null;
-    const disposeObserver = props.interactions.observePointer(
-      (detail) => {
-        if (detail.secondary) return;
-        const tsMs =
-          props.nowMs !== undefined
-            ? props.nowMs()
-            : Number.isFinite(detail.timestampSecs)
-              ? detail.timestampSecs * 1000
-              : undefined;
-        if (detail.phase === 'down') {
-          if (activePointerId === null) {
-            const started = pull.onPointerDown(detail.viewportPos[1], {
-              isFetching: untrack(props.store.loading),
-              ...(tsMs !== undefined ? { nowMs: tsMs } : {}),
-            });
-            if (started) {
-              activePointerId = detail.pointerId;
-            }
-          }
-          return;
-        }
-        if (activePointerId !== detail.pointerId) return;
-        if (detail.phase === 'move') {
-          const res = pull.onPointerMove(
-            detail.viewportPos[1],
-            tsMs !== undefined ? { nowMs: tsMs } : undefined,
-          );
-          if (!res.consumed) {
-            activePointerId = null;
-          }
-        } else if (detail.phase === 'up') {
-          activePointerId = null;
-          pull.onPointerUp(detail.viewportPos[1], {
-            isFetching: untrack(props.store.loading),
-            ...(tsMs !== undefined ? { nowMs: tsMs } : {}),
-          });
-        } else if (detail.phase === 'cancel') {
-          activePointerId = null;
-          pull.onPointerCancel(tsMs);
-        }
-      },
-      { contact: true, move: true },
-    );
-    scope.onCleanup(() => {
-      activePointerId = null;
-      disposeObserver();
-      pull.reset();
-    });
-  }
+  scope.onCleanup(() => {
+    nativeScrollCtrlSig(null);
+    gridCtrl = null;
+  });
 
   // Repeat Home tap -> scroll back to top (`scrollResetToken` increment).
   // Already at top: preserve current recommendations and never trigger refresh.
@@ -449,6 +386,13 @@ export function FeedGridView(scope: Scope, props: FeedGridViewProps): LimChild {
       rowHeight: () => metrics().rowHeight,
       overscanRows: 1,
       primary: true,
+      ...(pullEnabled
+        ? {
+            pull: true,
+            pullEnabled: pullActiveEnabled,
+            onPullRefresh: () => props.store.refresh(),
+          }
+        : {}),
       width: props.width,
       viewportHeight: props.viewportHeight,
       padding: gridPadding,
@@ -459,10 +403,10 @@ export function FeedGridView(scope: Scope, props: FeedGridViewProps): LimChild {
       },
       onScrollOffsetChange: (y) => {
         scrollOffsetSig(y);
-        pull.setScrollState(y);
       },
       onController: (ctrl) => {
         gridCtrl = ctrl;
+        nativeScrollCtrlSig(ctrl.nativeController());
         props.onGridController?.(ctrl);
       },
       header: (headerScope) =>
@@ -725,9 +669,9 @@ export function FeedGridView(scope: Scope, props: FeedGridViewProps): LimChild {
     ...(pullEnabled
       ? [
           PullRefreshIndicator(scope, {
-            pull,
+            controller: nativeScrollCtrlSig,
             width: props.width,
-            safeTop: () => props.frame().top,
+            topOffset: () => props.frame().top,
             palette,
             reduced: props.reduced,
           }),

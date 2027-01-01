@@ -169,7 +169,11 @@ impl App {
             Effect::Close => self.close_modal(true),
             Effect::Focus => self.focus_search(),
             Effect::CancelSearch => {
+                let saved_draft = self.active_input_text().filter(|t| !t.is_empty());
                 self.blur();
+                if let Some(d) = saved_draft {
+                    self.ts_input_text_cache = Some(d);
+                }
                 if !self.back(engine) {
                     self.navigate(engine, Route::root("home"), true);
                 }

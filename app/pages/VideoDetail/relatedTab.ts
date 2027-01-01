@@ -29,11 +29,17 @@ import {
   Skeleton,
   Text,
   VirtualList,
+  type VirtualListExternalScroll,
 } from '../../components';
+import {
+  CoverOverlayDecor,
+  resolveCoverHairlineBorder,
+  type CoverOverlayDecorSpec,
+} from '../../components/CoverOverlayDecor';
 import type { LoadFailure } from '../../contracts/loadFailure';
 import type { WatchRelatedItem } from '../../contracts/watch';
 import { measureAnchorBox } from '../../native/measureAnchor';
-import type { MediaCoverDecorSpec } from '../../native/mediaImage';
+import { bindCoverDecorSpec } from '../../native/mediaImage';
 import type { TsOverlayStore } from '../../stores/overlay';
 import type { WatchStore } from '../../stores/watch';
 import { RADIUS, SPACING, TYPOGRAPHY, color4f, type ThemePalette } from '../../theme/tokens';
@@ -50,12 +56,11 @@ export interface RelatedTabProps {
   readonly palette: Accessor<ThemePalette>;
   readonly reduced: Accessor<boolean>;
   readonly interactions: InteractionRegistry;
+  readonly externalScroll?: VirtualListExternalScroll | undefined;
   readonly onScrollOffsetChange?: ((offsetY: number) => void) | undefined;
 }
 
 const SKELETON_ROWS = [0, 1, 2, 3, 4] as const;
-const DURATION_SHADE = color4f('#0e0f12', 199 / 255);
-const DURATION_INK = color4f('#ffffff');
 
 const RELATED_FAILURE: LoadFailure = Object.freeze({
   phase: 'initial',
@@ -136,16 +141,26 @@ function RelatedHorizontalRow(
     return ms > 0 ? formatDurationMs(ms) : '';
   });
 
-  const coverDecor = computed<MediaCoverDecorSpec>(() => {
+  const coverDecorSpec = computed<CoverOverlayDecorSpec>(() => {
     const dur = durationText();
     return {
-      ...(dur.length > 0 ? { rightText: dur } : {}),
-      badgeInset: 4.8,
+      ...(dur.length > 0 ? { durationText: dur, rightText: dur } : {}),
+      badgeInset: 5,
       badgeRadius: 5,
       badgeFontSize: 11,
-      borderColor: color4f(props.palette().line, 0.08),
+      borderColor: resolveCoverHairlineBorder(props.palette()),
     };
   });
+
+  bindCoverDecorSpec(
+    scope,
+    () => {
+      const cur = props.item();
+      return [`related:${cur.index}:${cur.videoId}`, cur.videoId, cur.coverAsset];
+    },
+    coverDecorSpec,
+    () => ({ width: props.coverW(), height: props.coverH(), radius: RADIUS.thumb }),
+  );
 
   let cancelledByScroll = false;
   const rowInteractive = useInteractive(scope, props.interactions, {
@@ -256,41 +271,13 @@ function RelatedHorizontalRow(
         mediaKey: () => props.item().videoId,
         mediaTitle: () => props.item().title,
         mediaInstanceKey: () => `related:${props.item().index}:${props.item().videoId}`,
-        coverDecor,
       }),
-      Show({
-        when: () => (durationText().length > 0 ? durationText() : null),
-        children: (durScope, durAcc) =>
-          LimNode(
-            {
-              style: fixed<TaffyStyle>({
-                position: t.Position.Absolute,
-                inset: {
-                  right: t.LengthPercentageAuto.length(5),
-                  bottom: t.LengthPercentageAuto.length(5),
-                },
-                padding: {
-                  left: t.LengthPercentage.length(5),
-                  right: t.LengthPercentage.length(5),
-                  top: t.LengthPercentage.length(1.5),
-                  bottom: t.LengthPercentage.length(1.5),
-                },
-              }),
-              visual: fixed({
-                hit: HitMode.IgnoreSubtree,
-                shape: { kind: 'SelfRRect', radius: 5 },
-                underlay: [{ op: 'shape', paint: { color: DURATION_SHADE, antiAlias: true } }],
-              }),
-            },
-            Text(durScope, {
-              text: durAcc,
-              fontSize: fixed(11),
-              fontWeight: fixed(500),
-              lineHeight: fixed(14),
-              color: fixed(DURATION_INK),
-              maxLines: fixed(1),
-            }),
-          ),
+      CoverOverlayDecor(scope, {
+        width: props.coverW,
+        height: props.coverH,
+        radius: fixed(RADIUS.thumb),
+        spec: coverDecorSpec,
+        palette: props.palette,
       }),
     ),
     // Right text column: 2-line title + author + play count
@@ -384,11 +371,13 @@ export function RelatedTab(scope: Scope, props: RelatedTabProps): LimChild {
   const coverH = computed(() => Math.round((coverW() * 9) / 16));
   const rowHeight = computed(() => coverH() + 12);
 
+  const isEmbedded = props.externalScroll !== undefined;
+
   return Column(
     scope,
     {
       width: '100%',
-      height: props.height,
+      ...(isEmbedded ? { shrink: 0 } : { height: props.height }),
       visual: fixed({ hit: HitMode.PassThroughSelf }),
     },
     Show({
@@ -409,18 +398,23 @@ export function RelatedTab(scope: Scope, props: RelatedTabProps): LimChild {
                 }),
               children: (listScope) =>
                 VirtualList<WatchRelatedItem>(listScope, {
-                  primary: props.primary,
+                  primary: isEmbedded ? false : props.primary,
+                  ...(props.externalScroll !== undefined
+                    ? { externalScroll: props.externalScroll }
+                    : {}),
                   items,
                   keyOf: (item) => `rel:${item.index}:${item.videoId}`,
                   fixedItemHeight: rowHeight,
                   gap: 4,
                   overscan: 4,
                   viewportHeight: props.height,
-                  initialOffset: props.store.getTabScrollOffset('related'),
-                  onScrollOffsetChange: (y) => {
-                    props.store.setTabScrollOffset('related', y);
-                    props.onScrollOffsetChange?.(y);
-                  },
+                  initialOffset: isEmbedded ? 0 : props.store.getTabScrollOffset('related'),
+                  onScrollOffsetChange: isEmbedded
+                    ? undefined
+                    : (y) => {
+                        props.store.setTabScrollOffset('related', y);
+                        props.onScrollOffsetChange?.(y);
+                      },
                   padding: () => ({
                     left: props.paddingX(),
                     right: props.paddingX(),

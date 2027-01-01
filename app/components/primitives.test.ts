@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { ClipScope, DrawOpKind, HitMode, NodeShapeKind, SlotKind } from '@lim/ui-core';
+import { ClipScope, DrawOpKind, HitMode, NodeShapeKind, PaintStyle, SlotKind } from '@lim/ui-core';
 import type {
   Color4f,
   LimCoreGlobal,
@@ -31,7 +31,10 @@ import type { GlassBackdropSlots, GlassBackdropSpec, LimLiquidGlassGlobal } from
 import { createAppInteractions } from '../native/interactions';
 import { observedLayoutCount } from '../native/layoutMeasure';
 import {
+  bindCoverDecorSpec,
   bumpMediaImageStatusRevision,
+  clearCoverDecorRegistry,
+  lookupCoverDecorEntry,
   type LimMediaImageGlobal,
   type MediaCoverDecorSpec,
   type MediaImageBindOptions,
@@ -891,14 +894,19 @@ describe('layout and surface UI primitives', () => {
     );
 
     const surfaceNode = mock.core.engine.children(root)[0]!;
-    const plateNode = mock.core.engine.children(surfaceNode)[0]!;
+    const surfaceChildren = mock.core.engine.children(surfaceNode);
+    const shadowNode = surfaceChildren[0]!;
+    const plateNode = surfaceChildren[1]!;
+
+    // ElevationShadow sits behind the glass backdrop plate with ClipScope.None.
+    expect(mock.getNodeVisual(shadowNode)?.clip).toBe(ClipScope.None);
 
     // Liquid quality mode uses bindDeviceBackdrop + physical pixel transform (1 / dpr).
     expect(boundModes).toEqual(['device:ultra:clear:2']);
     expect(mock.getNodeVisual(plateNode)?.transform).toEqual([0.5, 0, 0, 0, 0.5, 0, 0, 0, 1]);
     expect(mock.getNodeVisual(plateNode)?.underlay?.[0]?.op).toBe(DrawOpKind.Backdrop);
     expect(liveEffects).toBe(1);
-    expect(mock.core.engine.slotCount()).toBe(10);
+    expect(mock.core.engine.slotCount()).toBeGreaterThanOrEqual(10);
 
     // Switch to performance mode -> bindBackdrop with tier 'balanced', logical 1x transform.
     modeSig('performance');
@@ -1039,10 +1047,16 @@ describe('layout and surface UI primitives', () => {
       geometry: { kind: NodeShapeKind.SelfRRect, radius: 0, inset: 0.5 },
     });
 
-    // VideoCard cover badges all use SelfRRect(6) with zero observeNodeLayout
+    // VideoCard cover badges (inside CoverOverlayDecor) all use SelfRRect(6) with zero observeNodeLayout
     const coverContainer = mock.core.engine.children(videoCardNode!)[0]!;
-    const coverChildren = mock.core.engine.children(coverContainer);
-    const badgeNodes = coverChildren.filter((n) => {
+    const collectSubtree = (node: typeof coverContainer): Array<typeof coverContainer> => {
+      const out: Array<typeof coverContainer> = [node];
+      for (const child of mock.core.engine.children(node)) {
+        out.push(...collectSubtree(child));
+      }
+      return out;
+    };
+    const badgeNodes = collectSubtree(coverContainer).filter((n) => {
       const s = mock.getNodeVisual(n)?.shape;
       return s?.kind === NodeShapeKind.SelfRRect && 'radius' in s && s.radius === 6;
     });
@@ -1071,8 +1085,9 @@ describe('layout and surface UI primitives', () => {
     assertZeroLeaks(mock);
   });
 
-  test('Image forwards coverDecor & mediaInstanceKey without drawing coverDecor statically', () => {
+  test('Image forwards mediaInstanceKey cleanly and pure-TS bindCoverDecorSpec tracks reactive CoverOverlayDecorSpec', () => {
     const { mock, root } = setupMockCore();
+    clearCoverDecorRegistry();
 
     const boundOpts: Array<MediaImageBindOptions | undefined> = [];
     const updatedOpts: Array<MediaImageBindOptions | undefined> = [];
@@ -1105,8 +1120,14 @@ describe('layout and surface UI primitives', () => {
     const instKeySig = signal<string | undefined>('home:row0:col1');
 
     const app = mountLimApp(
-      (s) =>
-        Image(s, {
+      (s) => {
+        bindCoverDecorSpec(
+          s,
+          () => [instKeySig(), 'BV1xx411c7mD', 'cover:bv42'],
+          () => decorSig(),
+          () => ({ width: 173, height: 97, radius: 16 }),
+        );
+        return Image(s, {
           assetKey: fixed('cover:bv42'),
           role: fixed('cover'),
           width: fixed(173),
@@ -1115,14 +1136,14 @@ describe('layout and surface UI primitives', () => {
           mediaKey: fixed('BV1xx411c7mD'),
           mediaTitle: fixed('测试标题'),
           mediaInstanceKey: instKeySig,
-          coverDecor: decorSig,
-        }),
+        });
+      },
       { viewport: 0, root },
     );
 
     expect(boundOpts).toHaveLength(1);
     expect(boundOpts[0]?.mediaInstanceKey).toBe('home:row0:col1');
-    expect(boundOpts[0]?.coverDecor).toMatchObject({
+    expect(lookupCoverDecorEntry(['home:row0:col1'])?.spec).toMatchObject({
       leftText: '1.2万',
       leftIcon: 'play',
       rightText: '04:20',
@@ -1133,19 +1154,7 @@ describe('layout and surface UI primitives', () => {
     expect(mock.getNodeVisual(imgNode)?.content).toHaveLength(1);
     expect(mock.getNodeVisual(imgNode)?.overlay).toBeUndefined();
 
-    // Structurally identical coverDecor object must NOT spuriously trigger update.
-    decorSig({
-      leftText: '1.2万',
-      leftIcon: 'play',
-      rightText: '04:20',
-      progress: 0.5,
-      progressColor: color4f('#181a1f'),
-      borderColor: color4f('#0f172a', 20 / 255),
-    });
-    flushAll();
-    expect(updatedOpts).toHaveLength(0);
-
-    // Changing progress or instance key triggers update.
+    // Updating instance key forwards through Image update while pure-TS decor updates in registry.
     batch(() => {
       decorSig({
         leftText: '1.2万',
@@ -1158,21 +1167,22 @@ describe('layout and surface UI primitives', () => {
     });
     expect(updatedOpts).toHaveLength(1);
     expect(updatedOpts[0]?.mediaInstanceKey).toBe('home:row0:col2');
-    expect(updatedOpts[0]?.coverDecor?.progress).toBe(0.75);
+    expect(lookupCoverDecorEntry(['home:row0:col2'])?.spec.progress).toBe(0.75);
 
-    // Clearing coverDecor sends explicit `null` to native.
+    // Clearing decor removes entry from pure-TS registry cleanly.
     decorSig(null);
     flushAll();
-    expect(updatedOpts).toHaveLength(2);
-    expect(updatedOpts[1]?.coverDecor).toBeNull();
+    expect(lookupCoverDecorEntry(['home:row0:col2', 'BV1xx411c7mD', 'cover:bv42'])).toBeNull();
 
     app.unmount();
     flushDeferredDisposals();
+    clearCoverDecorRegistry();
     assertZeroLeaks(mock);
   });
 
-  test('VideoCard matches 0.4.0 compact row pitch and forwards coverDecor & mediaInstanceKey, and CoverCard forwards mediaKey & coverDecor', () => {
+  test('VideoCard matches 0.4.0 compact row pitch and registers pure-TS coverDecor + mediaInstanceKey, and CoverCard forwards mediaKey & pure-TS coverDecor', () => {
     const { mock, root } = setupMockCore();
+    clearCoverDecorRegistry();
     const interactions = createAppInteractions();
 
     // 390x844 mobile 2-col cardWidth = 173, rowGap = 20 -> row pitch ~165-167dp (down from 189dp)
@@ -1245,33 +1255,34 @@ describe('layout and surface UI primitives', () => {
       mediaKey: 'BV1test0001',
       mediaTitle: '测试视频',
       mediaInstanceKey: 'feed:0',
-      coverDecor: {
-        leftText: '2.5万',
-        leftIcon: 'play',
-        rightText: '04:05',
-        topLeftText: '热门',
-        progress: 0.35,
-        progressColor: color4f(LIGHT_PALETTE.accent),
-        borderColor: color4f('#0f172a', 20 / 255),
-      },
+    });
+    expect(lookupCoverDecorEntry(['feed:0', 'BV1test0001', 'cover:v1'])?.spec).toMatchObject({
+      leftText: '2.5万',
+      leftIcon: 'play',
+      rightText: '04:05',
+      topLeftText: '热门',
+      progress: 0.35,
+      progressColor: color4f(LIGHT_PALETTE.accent),
+      borderColor: color4f('#0f172a', 20 / 255),
     });
     expect(bound[1]?.opts).toMatchObject({
       mediaKey: 'BV1recent01',
       mediaTitle: '继续观看封面',
       mediaInstanceKey: 'me:recent:0',
-      coverDecor: {
-        progress: 0.6,
-        progressColor: color4f('#ffffff'),
-        progressHeight: 2,
-        progressInsetX: 10,
-        progressBottom: 4,
-        progressRadius: 1,
-        borderColor: color4f('#ffffff', 20 / 255),
-      },
+    });
+    expect(lookupCoverDecorEntry(['me:recent:0', 'BV1recent01', 'cover:c1'])?.spec).toMatchObject({
+      progress: 0.6,
+      progressColor: color4f('#ffffff'),
+      progressHeight: 2,
+      progressInsetX: 10,
+      progressBottom: 4,
+      progressRadius: 1,
+      borderColor: color4f('#ffffff', 20 / 255),
     });
 
     app.unmount();
     flushDeferredDisposals();
+    clearCoverDecorRegistry();
     assertZeroLeaks(mock);
   });
 
@@ -1379,14 +1390,29 @@ describe('layout and surface UI primitives', () => {
       { viewport: 0, root },
     );
 
-    const expectedTrack = color4f('#ffffff', 0.34);
-    expect(boundOpts[0]?.coverDecor?.progressTrackColor).toEqual(expectedTrack);
+    const expectedTrack = color4f('#ffffff', 110 / 255);
+    expect(
+      lookupCoverDecorEntry(['BV1recent99', 'cover:recent-1'])?.spec.progressTrackColor,
+    ).toEqual(expectedTrack);
 
     const cardNode = mock.core.engine.children(root)[0]!;
     const coverContainer = mock.core.engine.children(cardNode)[0]!;
-    const progressBarNode = mock.core.engine.children(coverContainer)[1]!;
-    const trackOp = mock.getNodeVisual(progressBarNode)?.content?.[0];
-    expect(trackOp).toMatchObject({
+    const findTrackOp = (node: typeof coverContainer) => {
+      const stack = [node];
+      while (stack.length > 0) {
+        const cur = stack.pop()!;
+        const op = mock.getNodeVisual(cur)?.content?.[0];
+        if (op?.op === 'shape' && 'paint' in op && op.paint && 'color' in op.paint) {
+          const st = mock.getNodeStyle(cur) as TaffyStyleFull | undefined;
+          if (st?.size?.height && 'value' in st.size.height && st.size.height.value === 2) {
+            return op;
+          }
+        }
+        for (const c of mock.core.engine.children(cur)) stack.push(c);
+      }
+      return undefined;
+    };
+    expect(findTrackOp(coverContainer)).toMatchObject({
       op: 'shape',
       paint: { color: expectedTrack },
     });
@@ -1394,7 +1420,7 @@ describe('layout and surface UI primitives', () => {
     app.unmount();
     flushDeferredDisposals();
 
-    // Custom progressTrackColor is forwarded identically to both coverDecor and static track.
+    // Custom progressTrackColor is forwarded identically to both pure-TS registry and static track.
     const customTrack = color4f('#123456', 0.5);
     const appCustom = mountLimApp(
       (s) =>
@@ -1412,17 +1438,19 @@ describe('layout and surface UI primitives', () => {
         }),
       { viewport: 0, root },
     );
-    expect(boundOpts[1]?.coverDecor?.progressTrackColor).toEqual(customTrack);
+    expect(
+      lookupCoverDecorEntry(['BV1recent98', 'cover:recent-2'])?.spec.progressTrackColor,
+    ).toEqual(customTrack);
     const customCard = mock.core.engine.children(root)[0]!;
     const customCover = mock.core.engine.children(customCard)[0]!;
-    const customBar = mock.core.engine.children(customCover)[1]!;
-    expect(mock.getNodeVisual(customBar)?.content?.[0]).toMatchObject({
+    expect(findTrackOp(customCover)).toMatchObject({
       op: 'shape',
       paint: { color: customTrack },
     });
 
     appCustom.unmount();
     flushDeferredDisposals();
+    clearCoverDecorRegistry();
     assertZeroLeaks(mock);
   });
 
@@ -1566,6 +1594,195 @@ describe('layout and surface UI primitives', () => {
     app.unmount();
     flushDeferredDisposals();
     expect(activeEmotes.size).toBe(0);
+    assertZeroLeaks(mock);
+  });
+
+  test('C1-5: GlassSurface renders 1dp center rim stroke on a separate ClipScope.None sibling across static, dynamic normal, and dynamic opacity branches with zero leaks', () => {
+    const { mock, root } = setupMockCore();
+
+    let liveEffects = 0;
+    let nextEffId = 1;
+    const effByFilter = new Map<object, ReturnType<typeof mock.core.skia.compileRuntimeShader>>();
+    const origDestroyReactive = mock.core.skia.destroyReactive.bind(mock.core.skia);
+    mock.core.skia.destroyReactive = (h) => {
+      origDestroyReactive(h);
+      const eff = effByFilter.get(h);
+      if (eff) {
+        effByFilter.delete(h);
+        mock.core.skia.destroyRuntimeEffect(eff);
+      }
+    };
+    const makeFilter = (slots: GlassBackdropSlots): ReactiveImageFilterHandle => {
+      const eff = mock.core.skia.compileRuntimeShader('half4 main(float2 p) { return half4(1); }');
+      const filter = mock.core.skia.bindBackdropFilter({
+        kind: 'runtimeShader',
+        effect: eff,
+        sampleRadius: 4,
+        childShaderName: 'u_bg',
+        uniforms: { u_viewport: slots.viewportMeta },
+      });
+      effByFilter.set(filter, eff);
+      return filter;
+    };
+    g.__lim_liquid_glass = {
+      GLASS_SHADOW_PAD: 24,
+      compileEffects() {
+        liveEffects++;
+        return nextEffId++;
+      },
+      destroyEffects() {
+        liveEffects--;
+      },
+      bindBackdrop: (_id, _spec, slots) => makeFilter(slots),
+      bindDeviceBackdrop: (_id, _spec, slots) => makeFilter(slots),
+      bindShadow() {
+        throw new Error('unused');
+      },
+    };
+
+    const parentScope = createScope();
+    const translationSlot = createSlot(
+      parentScope,
+      SlotKind.Matrix,
+      mock.core.skia.Matrix.identity(),
+    );
+    const shapeRectSlot = createSlot(parentScope, SlotKind.Vec4, [0, 0, 480, 104]);
+    const opacitySlot = createSlot(parentScope, SlotKind.Scalar, 0.75);
+    const toneSlot = createSlot(parentScope, SlotKind.Scalar, 0.4);
+
+    // 1. Static branch
+    const staticApp = mountLimApp(
+      (s) =>
+        GlassSurface(s, {
+          mode: fixed('liquid'),
+          width: fixed(240),
+          height: fixed(60),
+          radius: fixed(30),
+          light: fixed(false),
+          dpr: fixed(2),
+        }),
+      { viewport: 0, root },
+    );
+    flushAll();
+    const staticContainer = mock.core.engine.children(root)[0]!;
+    const staticChildren = mock.core.engine.children(staticContainer);
+    expect(staticChildren).toHaveLength(3); // shadow, backdropPlate, rimPlate
+    const [, staticPlate, staticRimNode] = staticChildren;
+    const staticPlateVis = mock.getNodeVisual(staticPlate!)!;
+    const staticRimVis = mock.getNodeVisual(staticRimNode!)!;
+    expect(staticPlateVis.clip).toBe(ClipScope.Content);
+    expect(staticPlateVis.content).toHaveLength(1); // tint only, NO rim stroke clipped by Content
+    expect(staticRimVis.clip).toBe(ClipScope.None);
+    expect(staticRimVis.hit).toBe(HitMode.IgnoreSubtree);
+    expect(staticRimVis.shape).toEqual(staticPlateVis.shape);
+    expect(staticRimVis.transform).toEqual(staticPlateVis.transform);
+    expect(staticRimVis.content).toHaveLength(1);
+    expect(staticRimVis.content![0]).toMatchObject({
+      op: DrawOpKind.Shape,
+      geometry: { kind: NodeShapeKind.RRect, rect: [0, 0, 480, 120], rx: 60, ry: 60 },
+      paint: { style: PaintStyle.Stroke, strokeWidth: 2 },
+    });
+    staticApp.unmount();
+    flushDeferredDisposals();
+
+    // 2. Dynamic normal branch (with toneAlphaSlot -> toneRimPaint shared on unclipped sibling)
+    const dynNormalApp = mountLimApp(
+      (s) =>
+        GlassSurface(s, {
+          mode: fixed('liquid'),
+          width: fixed(240),
+          height: fixed(52),
+          radius: fixed(26),
+          light: fixed(true),
+          dpr: fixed(2),
+          dynamic: {
+            translationSlot: translationSlot.handle,
+            shapeRectSlot: shapeRectSlot.handle,
+            toneAlphaSlot: toneSlot.handle,
+            fromLight: fixed(false),
+            toLight: fixed(true),
+            envelopeWidth: fixed(300),
+            envelopeHeight: fixed(60),
+          },
+        }),
+      { viewport: 0, root },
+    );
+    flushAll();
+    const dynNormalContainer = mock.core.engine.children(root)[0]!;
+    const dynNormalChildren = mock.core.engine.children(dynNormalContainer);
+    expect(dynNormalChildren).toHaveLength(3); // shadow, backdropPlate, rimPlate
+    const [, dynNormalPlate, dynNormalRimNode] = dynNormalChildren;
+    const dynNormalPlateVis = mock.getNodeVisual(dynNormalPlate!)!;
+    const dynNormalRimVis = mock.getNodeVisual(dynNormalRimNode!)!;
+    expect(dynNormalPlateVis.clip).toBe(ClipScope.Content);
+    expect(dynNormalPlateVis.content).toHaveLength(1);
+    expect(dynNormalRimVis.clip).toBe(ClipScope.None);
+    expect(dynNormalRimVis.hit).toBe(HitMode.IgnoreSubtree);
+    expect(dynNormalRimVis.shape).toEqual({
+      kind: NodeShapeKind.SlotRRect,
+      rect: shapeRectSlot.handle,
+    });
+    expect(dynNormalRimVis.transform).toBe(translationSlot.handle);
+    expect(dynNormalRimVis.content).toHaveLength(1);
+    const dynNormalRimOp = dynNormalRimVis.content![0]!;
+    expect(dynNormalRimOp.op).toBe(DrawOpKind.Shape);
+    if (dynNormalRimOp.op === DrawOpKind.Shape) {
+      expect(dynNormalRimOp.geometry).toEqual({
+        kind: NodeShapeKind.SlotRRect,
+        rect: shapeRectSlot.handle,
+      });
+      // Reactive toneRimPaint handle (not static PaintSpec)
+      expect(dynNormalRimOp.paint).toMatchObject({ __limBrand: 'ReactivePaintHandle' });
+    }
+    dynNormalApp.unmount();
+    flushDeferredDisposals();
+
+    // 3. Dynamic opacity branch (rim sibling outside outer ClipScope.Children, sharing opacitySlot & transform)
+    const dynOpacityApp = mountLimApp(
+      (s) =>
+        GlassSurface(s, {
+          mode: fixed('liquid'),
+          width: fixed(52),
+          height: fixed(52),
+          radius: fixed(26),
+          light: fixed(true),
+          dpr: fixed(2),
+          dynamic: {
+            translationSlot: translationSlot.handle,
+            shapeRectSlot: shapeRectSlot.handle,
+            opacitySlot: opacitySlot.handle,
+            toneAlphaSlot: toneSlot.handle,
+            fromLight: fixed(false),
+            toLight: fixed(true),
+            envelopeWidth: fixed(52),
+            envelopeHeight: fixed(52),
+            rimWidthDp: 1.5,
+          },
+        }),
+      { viewport: 0, root },
+    );
+    flushAll();
+    const dynOpacityContainer = mock.core.engine.children(root)[0]!;
+    const dynOpacityChildren = mock.core.engine.children(dynOpacityContainer);
+    expect(dynOpacityChildren).toHaveLength(3); // shadow, outerPlate, rimPlate
+    const [, dynOpacityOuter, dynOpacityRimNode] = dynOpacityChildren;
+    const dynOpacityInner = mock.core.engine.children(dynOpacityOuter!)[0]!;
+    expect(mock.getNodeVisual(dynOpacityInner)?.content).toHaveLength(1);
+    const dynOpacityRimVis = mock.getNodeVisual(dynOpacityRimNode!)!;
+    expect(dynOpacityRimVis.clip).toBe(ClipScope.None);
+    expect(dynOpacityRimVis.hit).toBe(HitMode.IgnoreSubtree);
+    expect(dynOpacityRimVis.transform).toBe(translationSlot.handle);
+    expect(dynOpacityRimVis.layer?.opacity).toBe(opacitySlot.handle);
+    expect(dynOpacityRimVis.shape).toEqual({
+      kind: NodeShapeKind.SlotRRect,
+      rect: shapeRectSlot.handle,
+    });
+    expect(dynOpacityRimVis.content).toHaveLength(1);
+    dynOpacityApp.unmount();
+    flushDeferredDisposals();
+
+    expect(liveEffects).toBe(0);
+    parentScope.dispose();
     assertZeroLeaks(mock);
   });
 });

@@ -2,17 +2,23 @@
  * Pure UI video card component (`VideoCard`) aligned with `docs/ui-guidelines.md`,
  * `docs/motion-guidelines.md`, and `src/tiles.rs`.
  *
- * Enforces an explicit `Position.Relative` containing block around the 16:9 cover so bottom-left
- * play count, bottom-right duration, optional top-left badge, bottom progress bar, and desktop
- * hover action button anchor deterministically with `Position.Absolute` inside the tactile scale
- * transform wrapper.
+ * Enforces an explicit `Position.Relative` containing block around the 16:9 cover so
+ * `<CoverOverlayDecor>` (bottom-left play count with narrow-card auto-hide, bottom-right
+ * duration, optional top-left badge, bottom progress bar, 1px hairline stroke) and the
+ * desktop 120 ms alpha-tweened hover action button anchor deterministically inside the
+ * unified 120 ms press (`98.4%`) / hover (`100.9%`) scale wrapper.
  */
 
 import {
   LimNode,
   Show,
   computed,
+  createSlot,
   fixed,
+  shallowArrayEqual,
+  signal,
+  untrack,
+  watch,
   type Accessor,
   type LimChild,
   type Scope,
@@ -20,12 +26,12 @@ import {
 import {
   ClipScope,
   HitMode,
+  SlotKind,
+  skia,
   taffy,
-  type DrawOp,
   type NodeHandle,
   type NodeShape,
   type TaffyStyle,
-  type TaffyStyleFull,
   type VisualSpec,
 } from '@lim/ui-core';
 import {
@@ -34,19 +40,25 @@ import {
   type InteractionRegistry,
   type PointerDetail,
 } from '@lim/signals-widgets';
+import { registerTransientCaptureMask } from '../native/interactions';
 import { measureAnchorRect } from '../native/measureAnchor';
-import type { MediaCoverDecorSpec } from '../native/mediaImage';
-import { createTactileScale } from '../native/motion';
-import { SCALE } from '../theme/motion';
+import { bindCoverDecorSpec, type CoverOverlayDecorSpec } from '../native/mediaImage';
+import { createMatrixTweenController, createScalarTweenController } from '../native/motion';
+import { DURATION, SCALE } from '../theme/motion';
 import { RADIUS, color4f, type ThemePalette } from '../theme/tokens';
 import {
   formatDurationSeconds,
   formatPlayCount as formatPlayCountUtil,
   formatPublishDate as formatPublishDateUtil,
 } from '../utils/format';
-import { Column, Row, applyPadding, type MaybeProp, type SpacingInput } from './Flex';
+import {
+  COVER_DECOR_DEFAULT_BADGE_SHADE,
+  COVER_DECOR_DEFAULT_PROGRESS_TRACK,
+  CoverOverlayDecor,
+  resolveCoverHairlineBorder,
+} from './CoverOverlayDecor';
+import { Column, Row, type MaybeProp } from './Flex';
 import { Icon } from './Icon';
-import type { IconName } from './icons/lucide';
 import { Image } from './Image';
 import { Text } from './Text';
 
@@ -99,19 +111,15 @@ const VIDEO_CARD_TITLE_LINE_HEIGHT_RATIO = 1.42;
 const VIDEO_CARD_META_FONT_SIZE = 11.5;
 const VIDEO_CARD_META_LINE_HEIGHT_RATIO = 1.4;
 
-const BADGE_SHADE = color4f('#0e0f12b8');
 const BADGE_TEXT_COLOR = color4f('#ffffff');
 const BADGE_RADIUS = 6;
 const BADGE_FONT_SIZE = 11;
-const BADGE_LINE_HEIGHT_RATIO = 1.35;
-const BADGE_ICON_SIZE = 12;
-
-const PROGRESS_TRACK_COLOR = color4f('#0e0f1294');
 const PROGRESS_HEIGHT = 3;
 
 const MORE_BUTTON_SIZE = 28;
 const MORE_BUTTON_RADIUS = 14;
 const MORE_ICON_SIZE = 16;
+const MICRO_DURATION_SECS = DURATION.micro / 1000;
 
 function pad2(n: number): string {
   return n < 10 ? `0${n}` : `${n}`;
@@ -144,77 +152,6 @@ export function computeVideoCardHeight(
   const safeWidth = Number.isFinite(cardWidth) ? Math.max(0, cardWidth) : 0;
   const extra = options?.hasEditorialNote === true ? VIDEO_CARD_EDITORIAL_NOTE_EXTRA_HEIGHT : 0;
   return safeWidth * COVER_ASPECT_RATIO + VIDEO_CARD_CAPTION_HEIGHT + extra;
-}
-
-interface CoverBadgeOptions {
-  readonly inset: Accessor<TaffyStyle['inset']>;
-  readonly padding: SpacingInput;
-  readonly icon?: IconName | undefined;
-  readonly text: Accessor<string>;
-  readonly fontWeight?: number | undefined;
-}
-
-const COVER_BADGE_VISUAL = fixed<VisualSpec>({
-  shape: { kind: 'SelfRRect', radius: BADGE_RADIUS },
-  hit: HitMode.IgnoreSubtree,
-  underlay: [
-    {
-      op: 'shape',
-      paint: {
-        color: BADGE_SHADE,
-        antiAlias: true,
-      },
-    },
-  ],
-});
-
-function CoverBadge(scope: Scope, opts: CoverBadgeOptions): LimChild {
-  const t = taffy();
-
-  const badgeStyle = computed<TaffyStyleFull>(() => {
-    const st = t.Style.default();
-    st.display = t.Display.Flex;
-    st.position = t.Position.Absolute;
-    st.flexDirection = t.FlexDirection.Row;
-    st.alignItems = t.AlignItems.Center;
-    st.flexShrink = 0;
-    if (opts.icon !== undefined) {
-      st.gap.width = t.LengthPercentage.length(3);
-    }
-    applyPadding(st, opts.padding);
-    const ins = opts.inset();
-    if (ins !== undefined) {
-      if (ins.left !== undefined) st.inset.left = ins.left;
-      if (ins.right !== undefined) st.inset.right = ins.right;
-      if (ins.top !== undefined) st.inset.top = ins.top;
-      if (ins.bottom !== undefined) st.inset.bottom = ins.bottom;
-    }
-    return st;
-  });
-
-  return LimNode(
-    {
-      style: badgeStyle,
-      visual: COVER_BADGE_VISUAL,
-    },
-    ...(opts.icon !== undefined
-      ? [
-          Icon(scope, {
-            name: fixed(opts.icon),
-            size: fixed(BADGE_ICON_SIZE),
-            color: fixed(BADGE_TEXT_COLOR),
-          }),
-        ]
-      : []),
-    Text(scope, {
-      text: opts.text,
-      fontSize: fixed(BADGE_FONT_SIZE),
-      fontWeight: fixed(opts.fontWeight ?? 550),
-      lineHeight: fixed(BADGE_FONT_SIZE * BADGE_LINE_HEIGHT_RATIO),
-      color: fixed(BADGE_TEXT_COLOR),
-      maxLines: fixed(1),
-    }),
-  );
 }
 
 export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
@@ -281,18 +218,15 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
     return Math.min(1, raw);
   });
 
-  const badgeBottomInset = computed(() => (progressRatio() !== null ? 9 : 6));
-  const coverBorderColor = computed(() =>
-    props.palette().dark ? color4f('#ffffff', 20 / 255) : color4f('#0f172a', 20 / 255),
-  );
-  const coverDecor = computed<MediaCoverDecorSpec>(() => {
+  const coverBorderColor = computed(() => resolveCoverHairlineBorder(props.palette()));
+  const coverDecorSpec = computed<CoverOverlayDecorSpec>(() => {
     const leftText = playCountText();
     const rightText = durationText();
     const topLeftText = topBadgeText();
     const prog = progressRatio();
     return {
       ...(leftText.length > 0 ? { leftText, leftIcon: 'play' as const } : {}),
-      ...(rightText.length > 0 ? { rightText } : {}),
+      ...(rightText.length > 0 ? { durationText: rightText, rightText } : {}),
       ...(topLeftText.length > 0 ? { topLeftText } : {}),
       badgeInset: 6,
       badgeRadius: BADGE_RADIUS,
@@ -301,6 +235,7 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
         ? {
             progress: prog,
             progressColor: color4f(props.palette().accent),
+            progressTrackColor: COVER_DECOR_DEFAULT_PROGRESS_TRACK,
             progressHeight: PROGRESS_HEIGHT,
             progressInsetX: 0,
             progressBottom: 0,
@@ -310,6 +245,13 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
       borderColor: coverBorderColor(),
     };
   });
+
+  bindCoverDecorSpec(
+    scope,
+    () => [mediaInstanceKeyText(), mediaKeyText(), props.coverAsset()],
+    coverDecorSpec,
+    () => ({ width: cardWidth(), height: coverHeight(), radius: RADIUS.cover }),
+  );
 
   let cardHandle: NodeHandle | null = null;
   let cancelledByScroll = false;
@@ -369,15 +311,53 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
     };
   };
 
-  const tactileScale = createTactileScale(scope, {
-    width: cardWidth,
-    height: coverHeight,
-    pressed: () => !props.reduced() && interactive.pressed(),
-    hovered: () => !props.reduced() && !isCoarse() && interactive.hovered(),
-    reduced: props.reduced,
-    pressScale: SCALE.press,
-    hoverScale: SCALE.hover,
+  // Unified 120 ms ease press (98.4%) / hover (100.9%) scale wrapping the full visual cover body
+  // (image + <CoverOverlayDecor> border/badges/progress + hover overflow button).
+  const coverScaleSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const coverScaleTween = createMatrixTweenController(scope, coverScaleSlot.handle, {
+    pivot: [untrack(cardWidth) * 0.5, untrack(coverHeight) * 0.5],
+    initial: [SCALE.rest, SCALE.rest, 0, 0],
+    curve: 'ease',
+    durationSecs: MICRO_DURATION_SECS,
   });
+
+  watch(
+    scope,
+    () => [cardWidth(), coverHeight()] as const,
+    ([w, h]) => {
+      coverScaleTween.setPivot([w * 0.5, h * 0.5]);
+    },
+    { equals: shallowArrayEqual },
+  );
+
+  watch(
+    scope,
+    () => [interactive.pressed(), !isCoarse() && interactive.hovered(), props.reduced()] as const,
+    ([pressed, hovered, isReduced]) => {
+      const target = isReduced
+        ? SCALE.rest
+        : pressed
+          ? SCALE.press
+          : hovered
+            ? SCALE.hover
+            : SCALE.rest;
+      const pivot: readonly [number, number] = [
+        untrack(cardWidth) * 0.5,
+        untrack(coverHeight) * 0.5,
+      ];
+      if (isReduced) {
+        coverScaleTween.snap([target, target, 0, 0], pivot);
+      } else {
+        coverScaleTween.start([target, target, 0, 0], {
+          durationSecs: MICRO_DURATION_SECS,
+          curve: 'ease',
+          pivot,
+          reducedMotion: false,
+        });
+      }
+    },
+    { equals: shallowArrayEqual },
+  );
 
   const coverContainerStyle = computed<TaffyStyle>(() => ({
     display: t.Display.Flex,
@@ -393,50 +373,85 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
     const w = cardWidth();
     const h = coverHeight();
     const r = Math.min(RADIUS.cover, w * 0.5, h * 0.5);
-    const borderColor = coverBorderColor();
-
     const shape: NodeShape =
       r > 0
         ? { kind: 'RRect', rect: { x: 0, y: 0, width: w, height: h }, radius: r }
         : { kind: 'SelfBox' };
 
-    const overlay: DrawOp[] =
-      w > 1 && h > 1
-        ? [
-            {
-              op: 'shape',
-              geometry:
-                r > 0
-                  ? {
-                      kind: 'RRect',
-                      rect: { x: 0.5, y: 0.5, width: w - 1, height: h - 1 },
-                      radius: Math.max(0, r - 0.5),
-                    }
-                  : {
-                      kind: 'Rect',
-                      rect: { x: 0.5, y: 0.5, width: w - 1, height: h - 1 },
-                    },
-              paint: {
-                style: 'stroke',
-                strokeWidth: 1,
-                color: borderColor,
-                antiAlias: true,
-              },
-            },
-          ]
-        : [];
-
     return {
       shape,
       clip: ClipScope.Children,
       hit: HitMode.PassThroughSelf,
-      transform: tactileScale.handle,
-      ...(overlay.length > 0 ? { overlay } : {}),
+      transform: coverScaleSlot.handle,
     };
   });
 
+  // Desktop HoverMore button with 120 ms lim-motion alpha Tween (respects reducedMotion).
   const showHoverMore = computed(
     () => props.onContextMenu !== undefined && !isCoarse() && interactive.hovered(),
+  );
+  const hoverMoreMounted = signal<boolean>(untrack(showHoverMore));
+  const hoverMoreAlphaSlot = createSlot(scope, SlotKind.Scalar, untrack(showHoverMore) ? 1 : 0);
+  const hoverMoreAlphaTween = createScalarTweenController(scope, hoverMoreAlphaSlot.handle, {
+    initial: untrack(showHoverMore) ? 1 : 0,
+    curve: 'ease',
+    durationSecs: MICRO_DURATION_SECS,
+  });
+
+  registerTransientCaptureMask(scope, () => {
+    const savedScale = coverScaleSlot.disposed ? null : coverScaleSlot.get();
+    const savedMore = hoverMoreAlphaSlot.disposed ? null : hoverMoreAlphaSlot.get();
+    if (!coverScaleSlot.disposed) {
+      coverScaleSlot.set(skia().Matrix.identity());
+    }
+    if (!hoverMoreAlphaSlot.disposed) {
+      hoverMoreAlphaSlot.set(0);
+    }
+    return () => {
+      if (savedScale !== null && !coverScaleSlot.disposed) {
+        coverScaleSlot.set(savedScale);
+      }
+      if (savedMore !== null && !hoverMoreAlphaSlot.disposed) {
+        hoverMoreAlphaSlot.set(savedMore);
+      }
+    };
+  });
+
+  watch(
+    scope,
+    () => [showHoverMore(), props.reduced()] as const,
+    ([visible, isReduced]) => {
+      if (visible) {
+        hoverMoreMounted(true);
+        if (isReduced) {
+          hoverMoreAlphaTween.snap(1);
+        } else {
+          hoverMoreAlphaTween.start(1, {
+            durationSecs: MICRO_DURATION_SECS,
+            curve: 'ease',
+            reducedMotion: false,
+          });
+        }
+      } else if (isReduced) {
+        hoverMoreAlphaTween.snap(0);
+        hoverMoreMounted(false);
+      } else if (untrack(hoverMoreMounted)) {
+        hoverMoreAlphaTween.start(
+          0,
+          {
+            durationSecs: MICRO_DURATION_SECS,
+            curve: 'ease',
+            reducedMotion: false,
+          },
+          () => {
+            if (!untrack(showHoverMore)) {
+              hoverMoreMounted(false);
+            }
+          },
+        );
+      }
+    },
+    { equals: shallowArrayEqual },
   );
 
   return Column(
@@ -465,110 +480,16 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
         mediaKey: mediaKeyText,
         mediaTitle: props.title,
         ...(props.mediaInstanceKey !== undefined ? { mediaInstanceKey: mediaInstanceKeyText } : {}),
-        coverDecor,
+      }),
+      CoverOverlayDecor(scope, {
+        width: cardWidth,
+        height: coverHeight,
+        radius: fixed(RADIUS.cover),
+        spec: coverDecorSpec,
+        palette: props.palette,
       }),
       Show({
-        when: progressRatio,
-        children: (_progressScope, ratio) =>
-          LimNode({
-            style: () => ({
-              position: t.Position.Absolute,
-              inset: {
-                left: t.LengthPercentageAuto.length(0),
-                right: t.LengthPercentageAuto.length(0),
-                bottom: t.LengthPercentageAuto.length(0),
-              },
-              size: {
-                width: t.Dimension.length(cardWidth()),
-                height: t.Dimension.length(PROGRESS_HEIGHT),
-              },
-            }),
-            visual: (): VisualSpec => {
-              const w = cardWidth();
-              const fillW = w * Math.max(0, Math.min(1, ratio()));
-              const content: DrawOp[] = [];
-              if (w > 0) {
-                content.push({
-                  op: 'shape',
-                  geometry: {
-                    kind: 'Rect',
-                    rect: { x: 0, y: 0, width: w, height: PROGRESS_HEIGHT },
-                  },
-                  paint: {
-                    color: PROGRESS_TRACK_COLOR,
-                    antiAlias: true,
-                  },
-                });
-                if (fillW > 0) {
-                  content.push({
-                    op: 'shape',
-                    geometry: {
-                      kind: 'Rect',
-                      rect: { x: 0, y: 0, width: fillW, height: PROGRESS_HEIGHT },
-                    },
-                    paint: {
-                      color: color4f(props.palette().accent),
-                      antiAlias: true,
-                    },
-                  });
-                }
-              }
-              return {
-                hit: HitMode.IgnoreSubtree,
-                content,
-              };
-            },
-          }),
-      }),
-      Show({
-        when: () => {
-          const badge = topBadgeText();
-          return badge.length > 0 ? badge : null;
-        },
-        children: (badgeScope, text) =>
-          CoverBadge(badgeScope, {
-            inset: () => ({
-              left: t.LengthPercentageAuto.length(6),
-              top: t.LengthPercentageAuto.length(6),
-            }),
-            padding: { left: 6, right: 6, top: 2, bottom: 2 },
-            text,
-            fontWeight: 600,
-          }),
-      }),
-      Show({
-        when: () => {
-          const text = playCountText();
-          return text.length > 0 ? text : null;
-        },
-        children: (badgeScope, text) =>
-          CoverBadge(badgeScope, {
-            inset: () => ({
-              left: t.LengthPercentageAuto.length(6),
-              bottom: t.LengthPercentageAuto.length(badgeBottomInset()),
-            }),
-            padding: { left: 5, right: 6, top: 2, bottom: 2 },
-            icon: 'play',
-            text,
-          }),
-      }),
-      Show({
-        when: () => {
-          const text = durationText();
-          return text.length > 0 ? text : null;
-        },
-        children: (badgeScope, text) =>
-          CoverBadge(badgeScope, {
-            inset: () => ({
-              right: t.LengthPercentageAuto.length(6),
-              bottom: t.LengthPercentageAuto.length(badgeBottomInset()),
-            }),
-            padding: { left: 6, right: 6, top: 2, bottom: 2 },
-            text,
-          }),
-      }),
-      Show({
-        when: showHoverMore,
+        when: hoverMoreMounted,
         children: (moreScope) => {
           const moreInteractive = useInteractive(moreScope, props.interactions, {
             onClick: (btnHandle, pointer) => {
@@ -610,17 +531,19 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
                   rect: { x: 0, y: 0, width: MORE_BUTTON_SIZE, height: MORE_BUTTON_SIZE },
                   radius: MORE_BUTTON_RADIUS,
                 },
-                hit: HitMode.Auto,
+                hit: showHoverMore() ? HitMode.Auto : HitMode.IgnoreSubtree,
+                layer: { opacity: hoverMoreAlphaSlot.handle },
                 underlay: [
                   {
                     op: 'shape',
                     paint: {
-                      color: BADGE_SHADE,
+                      color: moreInteractive.pressed()
+                        ? color4f('#0e0f12', 0x90 / 255)
+                        : COVER_DECOR_DEFAULT_BADGE_SHADE,
                       antiAlias: true,
                     },
                   },
                 ],
-                ...(moreInteractive.pressed() ? { layer: { opacity: 0.78 } } : {}),
               }),
               attach: moreInteractive.attach,
             },

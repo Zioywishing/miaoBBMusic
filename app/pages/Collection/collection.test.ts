@@ -23,7 +23,11 @@ import type { LoadFailure } from '../../contracts/loadFailure';
 import type { PageFrame } from '../../contracts/page';
 import { resetFeedCardMenuSession } from '../../features/videoCard/feedMenu';
 import { observedLayoutCount } from '../../native/layoutMeasure';
-import type { LimMediaImageGlobal, MediaImageBindOptions } from '../../native/mediaImage';
+import {
+  lookupCoverDecorEntry,
+  type LimMediaImageGlobal,
+  type MediaImageBindOptions,
+} from '../../native/mediaImage';
 import type { LimMotionGlobal } from '../../native/motion';
 import {
   clearPrimaryScrolls,
@@ -495,16 +499,24 @@ describe('CollectionView & mountCollectionPage UI, interactions, states & zero l
     const collectionsTab = spaceTabs.find((n) => h.a11yNodes.get(n)?.label === '合集')!;
     expect(h.a11yNodes.get(collectionsTab)?.selected).toBeTrue();
 
-    // C2-06: Episode cover Images pass coverDecor with hairline borderColor ONLY (duration lives in text column, NOT badge on cover)
+    // P0-08 / C2-06: Episode covers no longer pass Rust coverDecor; pure-TS CoverOverlayDecor
+    // registers hairline borderColor ONLY (duration lives in text column, NOT badge on cover).
     const coverBinds = Array.from(h.mediaBindOpts.values()).filter(
       (opts) => opts?.mediaKey?.startsWith('BV1COL') === true,
     );
     expect(coverBinds).toHaveLength(3);
-    expect(coverBinds[0]?.coverDecor?.rightText).toBeUndefined();
-    expect(coverBinds[0]?.coverDecor?.badgeInset).toBeUndefined();
-    expect(coverBinds[0]?.coverDecor?.badgeRadius).toBeUndefined();
-    expect(coverBinds[0]?.coverDecor?.badgeFontSize).toBeUndefined();
-    expect(coverBinds[0]?.coverDecor?.borderColor).toBeDefined();
+    expect(coverBinds[0]?.coverDecor).toBeUndefined();
+    const decorEntry = lookupCoverDecorEntry([
+      coverBinds[0]?.mediaInstanceKey,
+      coverBinds[0]?.mediaKey,
+    ]);
+    expect(decorEntry).not.toBeNull();
+    expect(decorEntry?.spec.rightText).toBeUndefined();
+    expect(decorEntry?.spec.durationText).toBeUndefined();
+    expect(decorEntry?.spec.badgeInset).toBeUndefined();
+    expect(decorEntry?.spec.badgeRadius).toBeUndefined();
+    expect(decorEntry?.spec.badgeFontSize).toBeUndefined();
+    expect(decorEntry?.spec.borderColor).toBeDefined();
 
     // Hovering an episode row reveals the >= 44 dp overflow button and clicking opens the feed card menu
     intents.length = 0;

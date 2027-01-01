@@ -5,17 +5,22 @@
  * Architectural invariants:
  * - Mounted once in the persistent chrome layer; route/scroll/load changes never rebuild
  *   nodes or drop in-flight drag gestures.
- * - Zero `SkPicture` re-recordings during animation or drag: all 4 tabs and search glyphs
- *   are statically precompiled once at mount using native SVG `PathSpec`, and all visual
- *   transitions (position, lift, contrast tone, icon morph/scale, show/hide, mini shift)
- *   are driven by native `lim-motion` tweens/springs writing directly into `Slot`s.
+ * - Zero `SkPicture` recordings/re-recordings during mount, animation, or drag: all 4 tabs
+ *   and the unified `<SearchMagnifier>` render directly via native SVG `NodeShapeKind.Path`
+ *   with a single shared SkSL tone-mix shader paint driven by `toneAlphaRef`, eliminating
+ *   mid-transition dual-layer alpha dips while keeping 120Hz zero JS re-entry.
+ * - Track pill and independent search button mount GPU finite-support `<ElevationShadow level="small">`
+ *   strictly before their backdrop plates so shadows move 1:1 with `navShift`/`searchShift`
+ *   and never contaminate internal glass refraction.
  * - Zero Taffy layout style mutations during lens drag or tab switching; the 4 tab hit
  *   targets inside the track are laid out by Taffy Flexbox (zero hand-calculated offsets).
  * - Zero mid-animation `setVisual` calls (踩坑备忘 #12): offscreen hiding snaps `navShift`
- *   to `HIDDEN_OFFSET_X` inside `onSettled` without toggling reactive visual flags.
+ *   to `HIDDEN_OFFSET_X` inside `onSettled` without toggling reactive visual flags, and
+ *   0-frame immediate hides snap directly to `0` (`P1-08`).
  * - Supports `lim-liquid-glass-rquickjs` (`bindDeviceBackdrop` in physical pixels for quality,
- *   `bindBackdrop` for performance), Gaussian blur fallback, and translucent tint tier, with
- *   independent retry-safe `Reactive` disposers for track & search filters (P1-07).
+ *   `bindBackdrop` for performance), per-plate area-aware Gaussian blur fallback, and translucent
+ *   tint tier, with independent retry-safe `Reactive` disposers for track & search filters (P1-07)
+ *   and session-deduplicated fallback notice reporting.
  */
 
 import {
@@ -23,16 +28,17 @@ import {
   FilterNodeKind,
   HitMode,
   NodeShapeKind,
+  PaintStyle,
   PathFillType,
   SlotKind,
+  StrokeCap,
+  StrokeJoin,
   TileMode,
   skia,
   taffy,
   type Color4f,
   type DrawOp,
   type Matrix3,
-  type NativePictureCmd,
-  type PaintSpec,
   type ReactiveImageFilterHandle,
   type SlotHandle,
   type TaffyStyle,
@@ -46,16 +52,18 @@ import {
   Show,
   computed,
   createBackdropFilter,
-  createPicture,
+  createDerivedSlot,
+  createRuntimeShader,
+  createShaderPaint,
   createSlot,
   deferDisposeReactive,
+  effect,
   fixed,
   shallowArrayEqual,
   signal,
   untrack,
   watch,
   type LimChild,
-  type LimPictureRef,
   type LimSlotRef,
   type Scope,
 } from '@lim/signals-runtime';
@@ -66,13 +74,15 @@ import {
   backdropOp,
   envelopeBounds,
   makeVisual,
-  pictureOp,
   rrectShape,
+  shapeOp,
   useInteractive,
   type DragEvent,
   type InteractionRegistry,
 } from '@lim/signals-widgets';
-import type { GlassSurfaceMode } from '../components/GlassSurface';
+import { ElevationShadow } from '../components/ElevationShadow';
+import { reportGlassFallback, type GlassSurfaceMode } from '../components/GlassSurface';
+import { SEARCH_MAGNIFIER_NAV_SIZE, SearchMagnifier } from '../components/SearchMagnifier';
 import {
   clampGlassDpr,
   computeGlassOptics,
@@ -155,12 +165,11 @@ const BLUR_SIGMA_DP = 9;
 const HIDDEN_OFFSET_X = -32768;
 const PILL_RADIUS = 9999;
 const ICON_BOX_SIZE = 24;
-const SEARCH_ICON_SIZE = 25;
 const ICON_PIVOT: Vec2 = [12, 12];
 const IDENTITY_VEC4: Vec4 = [1, 1, 0, 0];
 const OFFSCREEN_VEC4: Vec4 = [1, 1, HIDDEN_OFFSET_X, 0];
 const SHADOW_MATRIX: Matrix3 = [1, 0, 0, 0, 1, 0.42, 0, 0, 1];
-const IMMEDIATE_HIDE_MIN_SHOWN = 0.01;
+const ZERO_COLOR: Vec4 = [0, 0, 0, 0];
 
 const TAB_LABELS = ['首页', '关注', '消息', '我的'] as const;
 
@@ -179,7 +188,24 @@ const LENS_BASE_RIM_COLOR: Color4f = [1, 1, 1, 70 / 255];
 const LENS_LIFT_FILL_COLOR: Color4f = [1, 1, 1, 56 / 255];
 const LENS_LIFT_RIM_COLOR: Color4f = [1, 1, 1, 172 / 255];
 
-// Exact 5 custom 24-unit SVG paths ported 1:1 from `src/chrome.rs::glyph` (native Skia SVG PathSpec).
+/**
+ * Single-pass premultiplied RGBA linear tone mixer matching `0.4.0`'s `mix(dark, light, tone)`.
+ * Eliminates mid-transition coverage loss and double-layer alpha error with zero SaveLayers.
+ */
+const NAV_TONE_MIX_SKSL = `
+uniform float u_tone;
+uniform float4 u_from;
+uniform float4 u_to;
+
+half4 main(float2 coord) {
+    float t = clamp(u_tone, 0.0, 1.0);
+    float4 c = mix(u_from, u_to, t);
+    float a = clamp(c.a, 0.0, 1.0);
+    return half4(half3(c.rgb * a), half(a));
+}
+`;
+
+// Exact custom 24-unit SVG paths ported 1:1 from `src/chrome.rs::glyph` (native Skia SVG PathSpec).
 const HOME_SVG =
   'M2.3 10.4 Q2.3 8.92 3.55 7.87 L10.19 2.48 Q12 1.04 13.81 2.48 L20.45 7.87 ' +
   'Q21.7 8.92 21.7 10.4 V18.79 Q21.7 21.7 18.79 21.7 H15.45 Q14.28 21.7 14.28 20.54 ' +
@@ -205,11 +231,18 @@ const MSG_OUTLINE_SVG =
   'Q9.79 20.74 7.83 20.01 L3.66 21.27 Q2.66 21.55 2.95 20.52 L4.11 17.22 ' +
   'Q1.98 14.83 1.98 11.81 C1.98 6.76 6.36 2.88 12 2.88 Z';
 
+const MSG_OUTLINE_DOTS_SVG =
+  'M8.77 11.95 A1.12 1.12 0 1 0 6.53 11.95 A1.12 1.12 0 1 0 8.77 11.95 Z ' +
+  'M13.12 11.95 A1.12 1.12 0 1 0 10.88 11.95 A1.12 1.12 0 1 0 13.12 11.95 Z ' +
+  'M17.47 11.95 A1.12 1.12 0 1 0 15.23 11.95 A1.12 1.12 0 1 0 17.47 11.95 Z';
+
 const ME_SELECTED_SVG =
+  'M16.98 6.65 A4.98 4.98 0 1 0 7.02 6.65 A4.98 4.98 0 1 0 16.98 6.65 Z ' +
   'M2.92 19.94 C3.09 15.67 7.34 13.14 12 13.14 C16.68 13.14 20.93 15.67 21.08 19.94 ' +
   'Q21.2 22.1 18.6 22.1 H5.4 Q2.8 22.1 2.92 19.94Z';
 
 const ME_OUTLINE_SVG =
+  'M16.22 7.3 A4.22 4.22 0 1 0 7.78 7.3 A4.22 4.22 0 1 0 16.22 7.3 Z ' +
   'M3.93 19.57 C4.22 16.16 7.44 14.03 12 14.03 C16.61 14.03 19.78 16.16 20.07 19.57 ' +
   'Q20.19 21.15 18.21 21.15 L5.79 21.15 Q3.79 21.15 3.93 19.57Z';
 
@@ -310,171 +343,6 @@ function glassTintColor(mode: GlassSurfaceMode, light: boolean): Color4f {
   return [DARK_GLASS_RGB[0], DARK_GLASS_RGB[1], DARK_GLASS_RGB[2], a];
 }
 
-function buildStaticTabGlyphCommands(
-  glyphIndex: number,
-  light: boolean,
-  selected: boolean,
-): NativePictureCmd[] {
-  const cmds: NativePictureCmd[] = [];
-  const ink = light ? LIGHT_INK : DARK_INK;
-
-  const appendPass = (shade: boolean): void => {
-    const color = shade ? GLYPH_SHADOW_COLOR : ink;
-    const dy = shade ? 0.42 : 0;
-    const pathMatrix = shade ? SHADOW_MATRIX : undefined;
-    const strokePaint: PaintSpec = {
-      color,
-      style: 'stroke',
-      strokeWidth: 1.86,
-      strokeCap: 'round',
-      strokeJoin: 'round',
-      antiAlias: true,
-    };
-    const fillPaint: PaintSpec = {
-      color,
-      style: 'fill',
-      antiAlias: true,
-    };
-
-    switch (glyphIndex) {
-      case 0:
-        cmds.push({
-          op: 'drawPath',
-          path: { svg: HOME_SVG, ...(pathMatrix !== undefined ? { matrix: pathMatrix } : {}) },
-          paint: selected ? fillPaint : strokePaint,
-        });
-        break;
-
-      case 1:
-        cmds.push({
-          op: 'drawPath',
-          path: { svg: FOLLOWING_SVG, ...(pathMatrix !== undefined ? { matrix: pathMatrix } : {}) },
-          paint: {
-            ...strokePaint,
-            strokeWidth: selected ? 2.18 : 1.86,
-          },
-        });
-        break;
-
-      case 2:
-        if (selected) {
-          cmds.push({
-            op: 'drawPath',
-            path: {
-              svg: MSG_SELECTED_SVG,
-              fillType: PathFillType.EvenOdd,
-              ...(pathMatrix !== undefined ? { matrix: pathMatrix } : {}),
-            },
-            paint: fillPaint,
-          });
-        } else {
-          cmds.push({
-            op: 'drawPath',
-            path: {
-              svg: MSG_OUTLINE_SVG,
-              ...(pathMatrix !== undefined ? { matrix: pathMatrix } : {}),
-            },
-            paint: strokePaint,
-          });
-          for (const dotX of [7.65, 12, 16.35]) {
-            cmds.push({
-              op: 'drawCircle',
-              cx: dotX,
-              cy: 11.95 + dy,
-              radius: 1.12,
-              paint: fillPaint,
-            });
-          }
-        }
-        break;
-
-      case 3:
-        if (selected) {
-          cmds.push({
-            op: 'drawCircle',
-            cx: 12,
-            cy: 6.65 + dy,
-            radius: 4.98,
-            paint: fillPaint,
-          });
-          cmds.push({
-            op: 'drawPath',
-            path: {
-              svg: ME_SELECTED_SVG,
-              ...(pathMatrix !== undefined ? { matrix: pathMatrix } : {}),
-            },
-            paint: fillPaint,
-          });
-        } else {
-          cmds.push({
-            op: 'drawCircle',
-            cx: 12,
-            cy: 7.3 + dy,
-            radius: 4.22,
-            paint: strokePaint,
-          });
-          cmds.push({
-            op: 'drawPath',
-            path: {
-              svg: ME_OUTLINE_SVG,
-              ...(pathMatrix !== undefined ? { matrix: pathMatrix } : {}),
-            },
-            paint: strokePaint,
-          });
-        }
-        break;
-    }
-  };
-
-  if (!light) {
-    appendPass(true);
-  }
-  appendPass(false);
-  return cmds;
-}
-
-function buildStaticSearchGlyphCommands(light: boolean): NativePictureCmd[] {
-  const cmds: NativePictureCmd[] = [];
-  const ink = light ? LIGHT_INK : DARK_INK;
-  const scale = SEARCH_ICON_SIZE / 24;
-
-  const appendPass = (shade: boolean): void => {
-    const color = shade ? GLYPH_SHADOW_COLOR : ink;
-    const dy = shade ? 0.42 : 0;
-    const strokePaint: PaintSpec = {
-      color,
-      style: 'stroke',
-      strokeWidth: 2.12 * scale,
-      strokeCap: 'round',
-      strokeJoin: 'round',
-      antiAlias: true,
-    };
-    cmds.push(
-      {
-        op: 'drawCircle',
-        cx: 10.55 * scale,
-        cy: 10.55 * scale + dy,
-        radius: 7.52 * scale,
-        paint: strokePaint,
-      },
-      {
-        op: 'drawLine',
-        x0: 15.89 * scale,
-        y0: 15.89 * scale + dy,
-        x1: 21.52 * scale,
-        y1: 21.52 * scale + dy,
-        paint: strokePaint,
-      },
-    );
-  };
-
-  if (!light) {
-    appendPass(true);
-  }
-  appendPass(false);
-  return cmds;
-}
-
 function hiddenTravelVec(width: number, safe: readonly [number, number, number, number]): Vec4 {
   if (width <= NARROW_BREAKPOINT) {
     return [1, 1, 0, 104 + safe[2]];
@@ -545,18 +413,17 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
   const lensGeomRef = createSlot(scope, SlotKind.Vec4, [0, 0, 0, 0]);
   const lensLiftRef = createSlot(scope, SlotKind.Scalar, 0.28);
 
-  // Initial state (resolved before tone slots so frame 0 matches `initialLight` with zero flash).
+  // Initial state (resolved before tone slot so frame 0 matches `initialLight` with zero flash).
   let initialized = untrack(store.synced);
   const initialEnabled = initialized && untrack(store.navEnabled);
   const initialSelected = untrack(store.selectedIndex);
   const initialLight = untrack(store.navLight);
   const initialTone = initialLight ? 1 : 0;
 
-  // Native visual slots for lens oval, press lift overlay, and dark/light glass tone crossfade.
+  // Native visual slots for lens oval, press lift overlay, and single-source tone mix (`0=dark, 1=light`).
   const lensMatrixRef = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
   const lensLiftAlphaRef = createSlot(scope, SlotKind.Scalar, 0);
-  const darkToneAlphaRef = createSlot(scope, SlotKind.Scalar, 1 - initialTone);
-  const lightToneAlphaRef = createSlot(scope, SlotKind.Scalar, initialTone);
+  const toneAlphaRef = createSlot(scope, SlotKind.Scalar, initialTone);
 
   // Structural nav dock layout: ignores `mini` changes on primary <-> secondary transitions and
   // preserves pre-IME coordinates while sliding out into search. Zero `setStyle` on drag/tab switch.
@@ -615,26 +482,14 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
     curve: 'ease',
     durationSecs: PRESS_DURATION_SECS,
   });
-  const darkToneTween = createScalarTweenController(scope, darkToneAlphaRef.handle, {
-    initial: 1 - initialTone,
-    curve: 'ease',
-    durationSecs: CONTRAST_DURATION_SECS,
-  });
-  const lightToneTween = createScalarTweenController(scope, lightToneAlphaRef.handle, {
+  const toneTween = createScalarTweenController(scope, toneAlphaRef.handle, {
     initial: initialTone,
     curve: 'ease',
     durationSecs: CONTRAST_DURATION_SECS,
   });
 
-  // Per-tab icon dual-state tweens & static precompiled 24x24 pictures (compiled ONCE at mount).
+  // Per-tab icon dual-state (outline/solid) tweens.
   const tabMotions: TabMotionState[] = [];
-  const tabPictures: {
-    readonly darkOutline: LimPictureRef;
-    readonly darkSolid: LimPictureRef;
-    readonly lightOutline: LimPictureRef;
-    readonly lightSolid: LimPictureRef;
-  }[] = [];
-
   for (let i = 0; i < 4; i++) {
     const [initOutline, initSolid, initScale] = tabIconTargets(i, initialSelected, 0);
     const outlineAlphaSlot = createSlot(scope, SlotKind.Scalar, initOutline);
@@ -666,31 +521,7 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
       solidAlphaTween,
       iconScaleTween,
     });
-
-    const cull: readonly [number, number, number, number] = [-1, -1, 25, 25];
-    tabPictures.push({
-      darkOutline: createPicture(scope, buildStaticTabGlyphCommands(i, false, false), {
-        cullRect: cull,
-      }),
-      darkSolid: createPicture(scope, buildStaticTabGlyphCommands(i, false, true), {
-        cullRect: cull,
-      }),
-      lightOutline: createPicture(scope, buildStaticTabGlyphCommands(i, true, false), {
-        cullRect: cull,
-      }),
-      lightSolid: createPicture(scope, buildStaticTabGlyphCommands(i, true, true), {
-        cullRect: cull,
-      }),
-    });
   }
-
-  const searchCull: readonly [number, number, number, number] = [-1, -1, 26, 26];
-  const darkSearchPic = createPicture(scope, buildStaticSearchGlyphCommands(false), {
-    cullRect: searchCull,
-  });
-  const lightSearchPic = createPicture(scope, buildStaticSearchGlyphCommands(true), {
-    cullRect: searchCull,
-  });
 
   // Native 120Hz liquid-glass lens/lift spring controllers.
   const [initLx, initLy, initRx, initRy] = lensGeometry(initialDock, initialSelected, 0);
@@ -790,11 +621,32 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
     }
   });
 
-  const effectiveGlassMode = computed<GlassSurfaceMode>(() => {
-    if (!store.synced()) {
-      return 'tint';
+  // Per-plate physical-area glass mode decision (P1-09).
+  const requestedTrackGlassMode = computed<GlassSurfaceMode>(() => {
+    if (!store.synced()) return 'tint';
+    const r = navDock().track;
+    return store.resolveGlassModeForArea(r.width, r.height);
+  });
+
+  const requestedSearchGlassMode = computed<GlassSurfaceMode>(() => {
+    if (!store.synced()) return 'tint';
+    const r = navDock().search;
+    return store.resolveGlassModeForArea(r.width, r.height);
+  });
+
+  const trackTierAfterLiquid = computed<GlassSurfaceMode>(() => {
+    const req = requestedTrackGlassMode();
+    if (
+      (req === 'liquid' || req === 'performance') &&
+      (hostLiquidGlass() === null || liquidFailedSig())
+    ) {
+      return 'blur';
     }
-    const req = store.glassMode();
+    return req;
+  });
+
+  const searchTierAfterLiquid = computed<GlassSurfaceMode>(() => {
+    const req = requestedSearchGlassMode();
     if (
       (req === 'liquid' || req === 'performance') &&
       (hostLiquidGlass() === null || liquidFailedSig())
@@ -806,7 +658,7 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
 
   const blurFilter = createBackdropFilter(
     scope,
-    () => effectiveGlassMode() === 'blur',
+    () => trackTierAfterLiquid() === 'blur' || searchTierAfterLiquid() === 'blur',
     (isBlur) =>
       isBlur
         ? {
@@ -817,6 +669,167 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
           }
         : null,
   );
+
+  const effectiveTrackGlassMode = computed<GlassSurfaceMode>(() => {
+    const tier = trackTierAfterLiquid();
+    if (tier === 'blur' && blurFilter() === null) return 'tint';
+    return tier;
+  });
+
+  const effectiveSearchGlassMode = computed<GlassSurfaceMode>(() => {
+    const tier = searchTierAfterLiquid();
+    if (tier === 'blur' && blurFilter() === null) return 'tint';
+    return tier;
+  });
+
+  // Report session-deduplicated fallback notice if NavigationBar's glass degrades.
+  effect(scope, () => {
+    if (!store.synced()) return;
+    const reqTrack = requestedTrackGlassMode();
+    const effTrack = effectiveTrackGlassMode();
+    if (reqTrack !== effTrack) {
+      untrack(() => {
+        reportGlassFallback(reqTrack, effTrack);
+      });
+    }
+    const reqSearch = requestedSearchGlassMode();
+    const effSearch = effectiveSearchGlassMode();
+    if (reqSearch !== effSearch) {
+      untrack(() => {
+        reportGlassFallback(reqSearch, effSearch);
+      });
+    }
+  });
+
+  // Shared single-pass SkSL tone-mix shader paints (0 SaveLayers, exact constant coverage).
+  const toneMixEffect = createRuntimeShader(scope, NAV_TONE_MIX_SKSL);
+  const trackDarkTintSlot = createDerivedSlot(scope, SlotKind.Vec4, (): Vec4 =>
+    glassTintColor(effectiveTrackGlassMode(), false),
+  );
+  const trackLightTintSlot = createDerivedSlot(scope, SlotKind.Vec4, (): Vec4 =>
+    glassTintColor(effectiveTrackGlassMode(), true),
+  );
+  const searchDarkTintSlot = createDerivedSlot(scope, SlotKind.Vec4, (): Vec4 =>
+    glassTintColor(effectiveSearchGlassMode(), false),
+  );
+  const searchLightTintSlot = createDerivedSlot(scope, SlotKind.Vec4, (): Vec4 =>
+    glassTintColor(effectiveSearchGlassMode(), true),
+  );
+
+  const trackTintPaint = createShaderPaint(scope, {
+    effect: toneMixEffect.handle,
+    uniforms: {
+      u_tone: toneAlphaRef.handle,
+      u_from: trackDarkTintSlot.handle,
+      u_to: trackLightTintSlot.handle,
+    },
+    paint: { antiAlias: true },
+  });
+  const searchTintPaint = createShaderPaint(scope, {
+    effect: toneMixEffect.handle,
+    uniforms: {
+      u_tone: toneAlphaRef.handle,
+      u_from: searchDarkTintSlot.handle,
+      u_to: searchLightTintSlot.handle,
+    },
+    paint: { antiAlias: true },
+  });
+  const plateRimPaint = createShaderPaint(scope, {
+    effect: toneMixEffect.handle,
+    uniforms: {
+      u_tone: toneAlphaRef.handle,
+      u_from: DARK_RIM_COLOR,
+      u_to: LIGHT_RIM_COLOR,
+    },
+    paint: { style: PaintStyle.Stroke, strokeWidth: 1, antiAlias: true },
+  });
+  const lensFillPaint = createShaderPaint(scope, {
+    effect: toneMixEffect.handle,
+    uniforms: {
+      u_tone: toneAlphaRef.handle,
+      u_from: DARK_LENS_FILL,
+      u_to: LIGHT_LENS_FILL,
+    },
+    paint: { antiAlias: true },
+  });
+  const tabFillPaint = createShaderPaint(scope, {
+    effect: toneMixEffect.handle,
+    uniforms: {
+      u_tone: toneAlphaRef.handle,
+      u_from: DARK_INK,
+      u_to: LIGHT_INK,
+    },
+    paint: { style: PaintStyle.Fill, antiAlias: true },
+  });
+  const tabStrokePaint = createShaderPaint(scope, {
+    effect: toneMixEffect.handle,
+    uniforms: {
+      u_tone: toneAlphaRef.handle,
+      u_from: DARK_INK,
+      u_to: LIGHT_INK,
+    },
+    paint: {
+      style: PaintStyle.Stroke,
+      strokeWidth: 1.86,
+      strokeCap: StrokeCap.Round,
+      strokeJoin: StrokeJoin.Round,
+      antiAlias: true,
+    },
+  });
+  const tabBoldStrokePaint = createShaderPaint(scope, {
+    effect: toneMixEffect.handle,
+    uniforms: {
+      u_tone: toneAlphaRef.handle,
+      u_from: DARK_INK,
+      u_to: LIGHT_INK,
+    },
+    paint: {
+      style: PaintStyle.Stroke,
+      strokeWidth: 2.18,
+      strokeCap: StrokeCap.Round,
+      strokeJoin: StrokeJoin.Round,
+      antiAlias: true,
+    },
+  });
+  const tabShadowFillPaint = createShaderPaint(scope, {
+    effect: toneMixEffect.handle,
+    uniforms: {
+      u_tone: toneAlphaRef.handle,
+      u_from: GLYPH_SHADOW_COLOR,
+      u_to: ZERO_COLOR,
+    },
+    paint: { style: PaintStyle.Fill, antiAlias: true },
+  });
+  const tabShadowStrokePaint = createShaderPaint(scope, {
+    effect: toneMixEffect.handle,
+    uniforms: {
+      u_tone: toneAlphaRef.handle,
+      u_from: GLYPH_SHADOW_COLOR,
+      u_to: ZERO_COLOR,
+    },
+    paint: {
+      style: PaintStyle.Stroke,
+      strokeWidth: 1.86,
+      strokeCap: StrokeCap.Round,
+      strokeJoin: StrokeJoin.Round,
+      antiAlias: true,
+    },
+  });
+  const tabShadowBoldStrokePaint = createShaderPaint(scope, {
+    effect: toneMixEffect.handle,
+    uniforms: {
+      u_tone: toneAlphaRef.handle,
+      u_from: GLYPH_SHADOW_COLOR,
+      u_to: ZERO_COLOR,
+    },
+    paint: {
+      style: PaintStyle.Stroke,
+      strokeWidth: 2.18,
+      strokeCap: StrokeCap.Round,
+      strokeJoin: StrokeJoin.Round,
+      antiAlias: true,
+    },
+  });
 
   function currentShownFraction(): number {
     if (navVisibilityPhase === 'hidden') return 0;
@@ -912,8 +925,7 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
     const toneChanged = Math.abs(nextTone - lastToneTarget) > 1e-5;
     lastToneTarget = nextTone;
     if (snap) {
-      darkToneTween.snap(1 - nextTone);
-      lightToneTween.snap(nextTone);
+      toneTween.snap(nextTone);
       trackViewportTween?.snap([dock.track.x, dock.track.y, 0, nextTone]);
       searchViewportTween?.snap([dock.search.x, dock.search.y, 0, nextTone]);
       return;
@@ -921,12 +933,7 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
     if (!toneChanged) {
       return;
     }
-    darkToneTween.start(1 - nextTone, {
-      durationSecs: CONTRAST_DURATION_SECS,
-      curve: 'ease',
-      reducedMotion: false,
-    });
-    lightToneTween.start(nextTone, {
+    toneTween.start(nextTone, {
       durationSecs: CONTRAST_DURATION_SECS,
       curve: 'ease',
       reducedMotion: false,
@@ -1056,7 +1063,8 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
       const d = navDock();
       return [
         store.synced(),
-        store.glassMode(),
+        requestedTrackGlassMode(),
+        requestedSearchGlassMode(),
         d.track.x,
         d.track.y,
         d.track.width,
@@ -1068,7 +1076,7 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
         clampGlassDpr(store.dpr()),
       ] as const;
     },
-    ([synced, mode, tx, ty, tw, th, sx, sy, sw, sh, dpr]) => {
+    ([synced, trackMode, searchMode, tx, ty, tw, th, sx, sy, sw, sh, dpr]) => {
       const retireActive = (): void => {
         if (activeTrackFilter !== null) {
           const prev = activeTrackFilter;
@@ -1084,7 +1092,10 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
         }
       };
 
-      if (!synced || (mode !== 'liquid' && mode !== 'performance')) {
+      const wantTrackLiquid = trackMode === 'liquid' || trackMode === 'performance';
+      const wantSearchLiquid = searchMode === 'liquid' || searchMode === 'performance';
+
+      if (!synced || (!wantTrackLiquid && !wantSearchLiquid)) {
         retireActive();
         return;
       }
@@ -1102,19 +1113,18 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
         return;
       }
 
-      const tone = lightToneTween.current();
+      const tone = toneTween.current();
       const trackRect: DockRect = { x: tx, y: ty, width: tw, height: th };
       const searchRect: DockRect = { x: sx, y: sy, width: sw, height: sh };
-      syncPlateOptics(res.trackSlots, trackRect, mode, tone);
-      syncPlateOptics(res.searchSlots, searchRect, mode, tone);
+      syncPlateOptics(res.trackSlots, trackRect, trackMode, tone);
+      syncPlateOptics(res.searchSlots, searchRect, searchMode, tone);
       trackViewportTween?.snap([tx, ty, 0, tone]);
       searchViewportTween?.snap([sx, sy, 0, tone]);
       res.searchSlots.lensGeom.set([0, 0, 0, 0]);
       res.searchSlots.lensLift.set(0);
 
-      const tier: GlassTier = mode === 'performance' ? 'balanced' : 'ultra';
       const trackSpec = {
-        tier,
+        tier: (trackMode === 'performance' ? 'balanced' : 'ultra') as GlassTier,
         material: 'clear' as const,
         envelope: [
           -BACKDROP_OUTSET_DP,
@@ -1125,7 +1135,7 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
         dpr,
       };
       const searchSpec = {
-        tier,
+        tier: (searchMode === 'performance' ? 'balanced' : 'ultra') as GlassTier,
         material: 'clear' as const,
         envelope: [
           -BACKDROP_OUTSET_DP,
@@ -1139,12 +1149,17 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
       let nextTrack: ReactiveImageFilterHandle | null = null;
       let nextSearch: ReactiveImageFilterHandle | null = null;
       try {
-        if (mode === 'liquid') {
-          nextTrack = lg.bindDeviceBackdrop(res.effectsId, trackSpec, res.trackSlots.handles);
-          nextSearch = lg.bindDeviceBackdrop(res.effectsId, searchSpec, res.searchSlots.handles);
-        } else {
-          nextTrack = lg.bindBackdrop(res.effectsId, trackSpec, res.trackSlots.handles);
-          nextSearch = lg.bindBackdrop(res.effectsId, searchSpec, res.searchSlots.handles);
+        if (wantTrackLiquid) {
+          nextTrack =
+            trackMode === 'liquid'
+              ? lg.bindDeviceBackdrop(res.effectsId, trackSpec, res.trackSlots.handles)
+              : lg.bindBackdrop(res.effectsId, trackSpec, res.trackSlots.handles);
+        }
+        if (wantSearchLiquid) {
+          nextSearch =
+            searchMode === 'liquid'
+              ? lg.bindDeviceBackdrop(res.effectsId, searchSpec, res.searchSlots.handles)
+              : lg.bindBackdrop(res.effectsId, searchSpec, res.searchSlots.handles);
         }
       } catch {
         if (nextTrack !== null) {
@@ -1295,30 +1310,37 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
             }
           } else if (navVisibilityPhase === 'showing') {
             const curShown = currentShownFraction();
-            const effShown = curShown <= 1e-4 ? IMMEDIATE_HIDE_MIN_SHOWN : curShown;
-            navVisibilityPhase = 'hiding';
-            navTravel = travel;
-            const fromNav: Vec4 = [1, 1, travel[2] * (1 - effShown), travel[3] * (1 - effShown)];
-            navShiftTween.start(
-              travel,
-              {
-                durationSecs: VISIBILITY_DURATION_SECS,
-                curve: 'ease',
-                from: fromNav,
-                reducedMotion: false,
-              },
-              handleHideSettled,
-            );
-            if (dock.phone) {
-              const lift = dock.track.height + 12;
-              miniShiftTween.start(IDENTITY_VEC4, {
-                durationSecs: VISIBILITY_DURATION_SECS,
-                curve: 'ease',
-                from: [1, 1, 0, -lift * effShown],
-                reducedMotion: false,
-              });
-            } else {
+            if (curShown <= 1e-4) {
+              // P1-08: 0-frame immediate hide snaps directly to 0 / hidden without a synthetic jump.
+              navVisibilityPhase = 'hidden';
+              navTravel = travel;
+              navShiftTween.snap(OFFSCREEN_VEC4);
               miniShiftTween.snap(IDENTITY_VEC4);
+            } else {
+              navVisibilityPhase = 'hiding';
+              navTravel = travel;
+              const fromNav: Vec4 = [1, 1, travel[2] * (1 - curShown), travel[3] * (1 - curShown)];
+              navShiftTween.start(
+                travel,
+                {
+                  durationSecs: VISIBILITY_DURATION_SECS,
+                  curve: 'ease',
+                  from: fromNav,
+                  reducedMotion: false,
+                },
+                handleHideSettled,
+              );
+              if (dock.phone) {
+                const lift = dock.track.height + 12;
+                miniShiftTween.start(IDENTITY_VEC4, {
+                  durationSecs: VISIBILITY_DURATION_SECS,
+                  curve: 'ease',
+                  from: [1, 1, 0, -lift * curShown],
+                  reducedMotion: false,
+                });
+              } else {
+                miniShiftTween.snap(IDENTITY_VEC4);
+              }
             }
           } else if (!dock.phone) {
             miniShiftTween.snap(IDENTITY_VEC4);
@@ -1438,7 +1460,6 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
   });
 
   const iconBounds = envelopeBounds([-1, -1, 25, 25]);
-  const searchIconBounds = envelopeBounds([-1, -1, 26, 26]);
 
   const iconBoxStyle = fixed<TaffyStyle>({
     position: t.Position.Relative,
@@ -1457,7 +1478,70 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
     position: t.Position.Relative,
   });
 
-  // 4 Taffy Flex Tab nodes with static precompiled dual-state icon layers (0 SkPicture re-recordings).
+  const buildTabGlyphOps = (glyphIndex: number, selected: boolean): readonly DrawOp[] => {
+    const ops: DrawOp[] = [];
+    const pushPath = (
+      svg: string,
+      shadowPaint: typeof tabShadowFillPaint,
+      mainPaint: typeof tabFillPaint,
+      fillType?: PathFillType,
+    ): void => {
+      ops.push(
+        shapeOp(shadowPaint.handle, {
+          geometry: {
+            kind: NodeShapeKind.Path,
+            svg,
+            ...(fillType !== undefined ? { fillType } : {}),
+            matrix: SHADOW_MATRIX,
+          },
+          bounds: iconBounds,
+        }),
+        shapeOp(mainPaint.handle, {
+          geometry: {
+            kind: NodeShapeKind.Path,
+            svg,
+            ...(fillType !== undefined ? { fillType } : {}),
+          },
+          bounds: iconBounds,
+        }),
+      );
+    };
+
+    switch (glyphIndex) {
+      case 0:
+        if (selected) {
+          pushPath(HOME_SVG, tabShadowFillPaint, tabFillPaint);
+        } else {
+          pushPath(HOME_SVG, tabShadowStrokePaint, tabStrokePaint);
+        }
+        break;
+      case 1:
+        if (selected) {
+          pushPath(FOLLOWING_SVG, tabShadowBoldStrokePaint, tabBoldStrokePaint);
+        } else {
+          pushPath(FOLLOWING_SVG, tabShadowStrokePaint, tabStrokePaint);
+        }
+        break;
+      case 2:
+        if (selected) {
+          pushPath(MSG_SELECTED_SVG, tabShadowFillPaint, tabFillPaint, PathFillType.EvenOdd);
+        } else {
+          pushPath(MSG_OUTLINE_SVG, tabShadowStrokePaint, tabStrokePaint);
+          pushPath(MSG_OUTLINE_DOTS_SVG, tabShadowFillPaint, tabFillPaint);
+        }
+        break;
+      case 3:
+        if (selected) {
+          pushPath(ME_SELECTED_SVG, tabShadowFillPaint, tabFillPaint);
+        } else {
+          pushPath(ME_OUTLINE_SVG, tabShadowStrokePaint, tabStrokePaint);
+        }
+        break;
+    }
+    return ops;
+  };
+
+  // 4 Taffy Flex Tab nodes with single-pass tone-mixed vector paths (0 SkPicture recordings).
   const tabHitChildren = destinations.map((dest, idx) => {
     const tabInteractive = useInteractive(scope, interactions, {
       onClick: () => {
@@ -1482,7 +1566,8 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
     }));
 
     const tm = tabMotions[idx]!;
-    const pics = tabPictures[idx]!;
+    const outlineOps = buildTabGlyphOps(idx, false);
+    const solidOps = buildTabGlyphOps(idx, true);
 
     const scaledIconNode = LimNode(
       {
@@ -1492,58 +1577,22 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
           transform: tm.iconScaleSlot.handle,
         }),
       },
-      // Dark-glass icon pair (white glyph + drop shadow), faded by darkToneAlphaRef.
-      LimNode(
-        {
-          style: fillAbsStyle,
-          visual: fixed<VisualSpec>({
-            hit: HitMode.IgnoreSubtree,
-            layer: { opacity: darkToneAlphaRef.handle },
-          }),
-        },
-        LimNode({
-          style: fillAbsStyle,
-          visual: fixed<VisualSpec>({
-            hit: HitMode.IgnoreSubtree,
-            layer: { opacity: tm.outlineAlphaSlot.handle },
-            content: [pictureOp(pics.darkOutline.handle, { bounds: iconBounds })],
-          }),
+      LimNode({
+        style: fillAbsStyle,
+        visual: fixed<VisualSpec>({
+          hit: HitMode.IgnoreSubtree,
+          layer: { opacity: tm.outlineAlphaSlot.handle },
+          content: outlineOps,
         }),
-        LimNode({
-          style: fillAbsStyle,
-          visual: fixed<VisualSpec>({
-            hit: HitMode.IgnoreSubtree,
-            layer: { opacity: tm.solidAlphaSlot.handle },
-            content: [pictureOp(pics.darkSolid.handle, { bounds: iconBounds })],
-          }),
+      }),
+      LimNode({
+        style: fillAbsStyle,
+        visual: fixed<VisualSpec>({
+          hit: HitMode.IgnoreSubtree,
+          layer: { opacity: tm.solidAlphaSlot.handle },
+          content: solidOps,
         }),
-      ),
-      // Light-glass icon pair (dark ink glyph), faded by lightToneAlphaRef.
-      LimNode(
-        {
-          style: fillAbsStyle,
-          visual: fixed<VisualSpec>({
-            hit: HitMode.IgnoreSubtree,
-            layer: { opacity: lightToneAlphaRef.handle },
-          }),
-        },
-        LimNode({
-          style: fillAbsStyle,
-          visual: fixed<VisualSpec>({
-            hit: HitMode.IgnoreSubtree,
-            layer: { opacity: tm.outlineAlphaSlot.handle },
-            content: [pictureOp(pics.lightOutline.handle, { bounds: iconBounds })],
-          }),
-        }),
-        LimNode({
-          style: fillAbsStyle,
-          visual: fixed<VisualSpec>({
-            hit: HitMode.IgnoreSubtree,
-            layer: { opacity: tm.solidAlphaSlot.handle },
-            content: [pictureOp(pics.lightSolid.handle, { bounds: iconBounds })],
-          }),
-        }),
-      ),
+      }),
     );
 
     return LimNode(
@@ -1681,7 +1730,7 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
 
   const trackBackdropVisual = computed<VisualSpec>(() => {
     const rect = navDock().track;
-    const mode = effectiveGlassMode();
+    const mode = effectiveTrackGlassMode();
     const dpr = clampGlassDpr(store.dpr());
     const activeFilter =
       mode === 'liquid' || mode === 'performance'
@@ -1721,53 +1770,34 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
     });
   });
 
-  const darkPlateVisual = computed<VisualSpec>(() => {
-    const mode = effectiveGlassMode();
-    return makeVisual({
+  // Single-pass tone-mixed plate tint & rim (0 SaveLayers, constant mid-transition coverage).
+  const trackPlateVisual = fixed<VisualSpec>(
+    makeVisual({
       hit: HitMode.IgnoreSubtree,
       shape: { kind: NodeShapeKind.SelfRRect, radius: PILL_RADIUS },
-      layer: { opacity: darkToneAlphaRef.handle },
-      underlay: [
-        {
-          op: 'shape',
-          paint: { color: glassTintColor(mode, false), style: 'fill', antiAlias: true },
-          bounds: autoBounds(),
-        },
-      ],
+      underlay: [shapeOp(trackTintPaint.handle, { bounds: autoBounds() })],
       overlay: [
-        {
-          op: 'shape',
+        shapeOp(plateRimPaint.handle, {
           geometry: { kind: NodeShapeKind.SelfRRect, radius: PILL_RADIUS, inset: 0.5 },
-          paint: { color: DARK_RIM_COLOR, style: 'stroke', strokeWidth: 1, antiAlias: true },
           bounds: autoBounds(),
-        },
+        }),
       ],
-    });
-  });
+    }),
+  );
 
-  const lightPlateVisual = computed<VisualSpec>(() => {
-    const mode = effectiveGlassMode();
-    return makeVisual({
+  const searchPlateVisual = fixed<VisualSpec>(
+    makeVisual({
       hit: HitMode.IgnoreSubtree,
       shape: { kind: NodeShapeKind.SelfRRect, radius: PILL_RADIUS },
-      layer: { opacity: lightToneAlphaRef.handle },
-      underlay: [
-        {
-          op: 'shape',
-          paint: { color: glassTintColor(mode, true), style: 'fill', antiAlias: true },
-          bounds: autoBounds(),
-        },
-      ],
+      underlay: [shapeOp(searchTintPaint.handle, { bounds: autoBounds() })],
       overlay: [
-        {
-          op: 'shape',
+        shapeOp(plateRimPaint.handle, {
           geometry: { kind: NodeShapeKind.SelfRRect, radius: PILL_RADIUS, inset: 0.5 },
-          paint: { color: LIGHT_RIM_COLOR, style: 'stroke', strokeWidth: 1, antiAlias: true },
           bounds: autoBounds(),
-        },
+        }),
       ],
-    });
-  });
+    }),
+  );
 
   const lensBaseBoxStyle = computed<TaffyStyle>(() => {
     const diameter = lensBaseRadius(navDock()) * 2;
@@ -1792,36 +1822,13 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
         transform: lensMatrixRef.handle,
       }),
     },
-    // Dark-glass translucent lens fill
+    // Single-pass tone-mixed translucent lens fill (0 SaveLayers, exact linear mix).
     LimNode({
       style: fillAbsStyle,
       visual: fixed<VisualSpec>({
         hit: HitMode.IgnoreSubtree,
         shape: { kind: NodeShapeKind.SelfRRect, radius: PILL_RADIUS },
-        layer: { opacity: darkToneAlphaRef.handle },
-        content: [
-          {
-            op: 'shape',
-            paint: { color: DARK_LENS_FILL, style: 'fill', antiAlias: true },
-            bounds: autoBounds(),
-          },
-        ],
-      }),
-    }),
-    // Light-glass translucent lens fill
-    LimNode({
-      style: fillAbsStyle,
-      visual: fixed<VisualSpec>({
-        hit: HitMode.IgnoreSubtree,
-        shape: { kind: NodeShapeKind.SelfRRect, radius: PILL_RADIUS },
-        layer: { opacity: lightToneAlphaRef.handle },
-        content: [
-          {
-            op: 'shape',
-            paint: { color: LIGHT_LENS_FILL, style: 'fill', antiAlias: true },
-            bounds: autoBounds(),
-          },
-        ],
+        content: [shapeOp(lensFillPaint.handle, { bounds: autoBounds() })],
       }),
     }),
     // Base lens rim stroke (rest alpha)
@@ -1924,7 +1931,7 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
 
   const searchBackdropVisual = computed<VisualSpec>(() => {
     const rect = navDock().search;
-    const mode = effectiveGlassMode();
+    const mode = effectiveSearchGlassMode();
     const dpr = clampGlassDpr(store.dpr());
     const activeFilter =
       mode === 'liquid' || mode === 'performance'
@@ -1970,12 +1977,20 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
     }),
   );
 
-  const searchGlyphBoxStyle = fixed<TaffyStyle>({
-    position: t.Position.Relative,
-    size: {
-      width: t.Dimension.length(SEARCH_ICON_SIZE),
-      height: t.Dimension.length(SEARCH_ICON_SIZE),
-    },
+  const trackShadow = ElevationShadow(scope, {
+    level: fixed('small'),
+    dark: store.dark,
+    width: () => navDock().track.width,
+    height: () => navDock().track.height,
+    radius: () => Math.min(navDock().track.width, navDock().track.height) * 0.5,
+  });
+
+  const searchShadow = ElevationShadow(scope, {
+    level: fixed('small'),
+    dark: store.dark,
+    width: () => navDock().search.width,
+    height: () => navDock().search.height,
+    radius: () => Math.min(navDock().search.width, navDock().search.height) * 0.5,
   });
 
   const node = LimNode(
@@ -1988,17 +2003,14 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
         style: trackWrapperStyle,
         visual: fixed({ hit: HitMode.PassThroughSelf }),
       },
+      trackShadow,
       LimNode({
         style: trackLocalFillStyle,
         visual: trackBackdropVisual,
       }),
       LimNode({
         style: trackLocalFillStyle,
-        visual: darkPlateVisual,
-      }),
-      LimNode({
-        style: trackLocalFillStyle,
-        visual: lightPlateVisual,
+        visual: trackPlateVisual,
       }),
       lensLayerNode,
       LimNode(
@@ -2015,17 +2027,14 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
         style: searchWrapperStyle,
         visual: searchWrapperVisual,
       },
+      searchShadow,
       LimNode({
         style: searchLocalFillStyle,
         visual: searchBackdropVisual,
       }),
       LimNode({
         style: searchLocalFillStyle,
-        visual: darkPlateVisual,
-      }),
-      LimNode({
-        style: searchLocalFillStyle,
-        visual: lightPlateVisual,
+        visual: searchPlateVisual,
       }),
       LimNode(
         {
@@ -2033,28 +2042,14 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
           visual: searchFaceVisual,
           attach: searchInteractive.attach,
         },
-        LimNode(
-          {
-            style: searchGlyphBoxStyle,
-            visual: fixed<VisualSpec>({ hit: HitMode.IgnoreSubtree }),
-          },
-          LimNode({
-            style: fillAbsStyle,
-            visual: fixed<VisualSpec>({
-              hit: HitMode.IgnoreSubtree,
-              layer: { opacity: darkToneAlphaRef.handle },
-              content: [pictureOp(darkSearchPic.handle, { bounds: searchIconBounds })],
-            }),
-          }),
-          LimNode({
-            style: fillAbsStyle,
-            visual: fixed<VisualSpec>({
-              hit: HitMode.IgnoreSubtree,
-              layer: { opacity: lightToneAlphaRef.handle },
-              content: [pictureOp(lightSearchPic.handle, { bounds: searchIconBounds })],
-            }),
-          }),
-        ),
+        SearchMagnifier(scope, {
+          size: fixed(SEARCH_MAGNIFIER_NAV_SIZE),
+          fromColor: fixed(DARK_INK),
+          toColor: fixed(LIGHT_INK),
+          fromShadow: fixed(true),
+          toShadow: fixed(false),
+          toneAlphaSlot: toneAlphaRef.handle,
+        }),
       ),
     ),
   );
@@ -2070,8 +2065,7 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
       miniShiftTween.isActive() ||
       lensMatrixTween.isActive() ||
       lensLiftAlphaTween.isActive() ||
-      darkToneTween.isActive() ||
-      lightToneTween.isActive() ||
+      toneTween.isActive() ||
       lensCtrl.isActive() ||
       liftCtrl.isActive()
     ) {

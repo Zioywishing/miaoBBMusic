@@ -31,33 +31,8 @@ import {
 import type { LimChild, NodeAttachment, Prop, Scope } from '@lim/signals-runtime';
 import { autoBounds, makeVisual, pictureOp, rrectShape, shapeOp } from '@lim/signals-widgets';
 import { hostMediaImage } from '../native/mediaImage';
-import type { MediaCoverDecorSpec, MediaImageFit, MediaImageRole } from '../native/mediaImage';
+import type { MediaImageFit, MediaImageRole } from '../native/mediaImage';
 import { mergeTaffyStyle } from './Flex';
-
-function colorTupleKey(c: readonly [number, number, number, number] | undefined): string {
-  return c === undefined ? '' : `${c[0]},${c[1]},${c[2]},${c[3]}`;
-}
-
-function serializeCoverDecor(decor: MediaCoverDecorSpec | null): string {
-  if (decor === null) return '';
-  return [
-    decor.leftText ?? '',
-    decor.leftIcon ?? '',
-    decor.rightText ?? '',
-    decor.topLeftText ?? '',
-    decor.badgeInset ?? '',
-    decor.badgeRadius ?? '',
-    decor.badgeFontSize ?? '',
-    decor.progress ?? '',
-    colorTupleKey(decor.progressColor),
-    decor.progressHeight ?? '',
-    decor.progressInsetX ?? '',
-    decor.progressBottom ?? '',
-    decor.progressRadius ?? '',
-    colorTupleKey(decor.borderColor),
-    colorTupleKey(decor.tintColor),
-  ].join('|');
-}
 
 export interface ImageProps {
   readonly assetKey: Prop<string>;
@@ -73,8 +48,6 @@ export interface ImageProps {
   readonly mediaTitle?: Prop<string | undefined> | undefined;
   /** Optional instance key disambiguating multiple visible cards sharing the same `mediaKey`. */
   readonly mediaInstanceKey?: Prop<string | undefined> | undefined;
-  /** Optional cover decoration spec forwarded strictly to native flight/transition overlays (never drawn statically). */
-  readonly coverDecor?: Prop<MediaCoverDecorSpec | null | undefined> | undefined;
   readonly style?: Prop<TaffyStyle | undefined> | undefined;
 }
 
@@ -92,7 +65,6 @@ export function Image(scope: Scope, props: ImageProps): LimChild {
   const mediaKeyVal = (): string => readPropOr(props.mediaKey, '');
   const mediaTitleVal = (): string => readPropOr(props.mediaTitle, '');
   const mediaInstanceKeyVal = (): string => readPropOr(props.mediaInstanceKey, '');
-  const coverDecorVal = (): MediaCoverDecorSpec | null => readPropOr(props.coverDecor, null);
 
   const pictureSig = signal<ReactivePictureHandle | null>(null);
   let bindingId: number | null = null;
@@ -134,7 +106,6 @@ export function Image(scope: Scope, props: ImageProps): LimChild {
       const mk = mediaKeyVal();
       const mt = mediaTitleVal();
       const mik = mediaInstanceKeyVal();
-      const decor = coverDecorVal();
       const res = mediaApi.bind(
         handle,
         assetKeyVal(),
@@ -149,7 +120,6 @@ export function Image(scope: Scope, props: ImageProps): LimChild {
           ...(mk.length > 0 ? { mediaKey: mk } : {}),
           ...(mt.length > 0 ? { mediaTitle: mt } : {}),
           ...(mik.length > 0 ? { mediaInstanceKey: mik } : {}),
-          ...(decor !== null ? { coverDecor: decor } : {}),
         },
       );
       bindingId = res.id;
@@ -182,9 +152,8 @@ export function Image(scope: Scope, props: ImageProps): LimChild {
 
   watch(
     scope,
-    () => {
-      const decor = coverDecorVal();
-      return [
+    () =>
+      [
         assetKeyVal(),
         roleVal(),
         fitVal(),
@@ -194,27 +163,9 @@ export function Image(scope: Scope, props: ImageProps): LimChild {
         mediaKeyVal(),
         mediaTitleVal(),
         mediaInstanceKeyVal(),
-        serializeCoverDecor(decor),
-      ] as const;
-    },
-    (
-      [
-        assetKey,
-        role,
-        fit,
-        width,
-        height,
-        radius,
-        mediaKey,
-        mediaTitle,
-        mediaInstanceKey,
-        decorKey,
-      ],
-      prev,
-    ) => {
+      ] as const,
+    ([assetKey, role, fit, width, height, radius, mediaKey, mediaTitle, mediaInstanceKey]) => {
       if (bindingId === null) return;
-      const decor = coverDecorVal();
-      const prevDecorKey = prev?.[9] ?? '';
       hostMediaImage()?.update(bindingId, assetKey, role, {
         fit,
         width,
@@ -223,11 +174,6 @@ export function Image(scope: Scope, props: ImageProps): LimChild {
         ...(mediaKey.length > 0 ? { mediaKey } : {}),
         ...(mediaTitle.length > 0 ? { mediaTitle } : {}),
         ...(mediaInstanceKey.length > 0 ? { mediaInstanceKey } : {}),
-        ...(decor !== null
-          ? { coverDecor: decor }
-          : prevDecorKey.length > 0 && decorKey.length === 0
-            ? { coverDecor: null }
-            : {}),
       });
     },
     { equals: shallowArrayEqual },

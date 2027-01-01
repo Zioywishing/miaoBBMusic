@@ -31,15 +31,26 @@ import {
 } from '../../components';
 import type { LoadFailure, LoadFailurePhase } from '../../contracts/loadFailure';
 import type { LoadIssue } from '../../contracts/page';
+import {
+  LeavingDiscoverySnapshotView,
+  SEARCH_HISTORY_CLEAR,
+  SEARCH_HISTORY_HEADING,
+  SEARCH_HOT_HEADING,
+  type LeavingDiscoverySnapshotViewProps,
+} from '../../features/search/leavingSnapshot';
 import type { SearchStore } from '../../stores/search';
 import { HIT_TARGET_MIN, color4f, type ThemePalette } from '../../theme/tokens';
 import { SEARCH_LIVE_MOBILE_BREAKPOINT } from './resultCards';
 import { DirectJumpCard, SuggestionsCard } from './searchBar';
 import { LinkFallbackSection } from './skeletons';
 
-export const SEARCH_HISTORY_HEADING = '搜索历史';
-export const SEARCH_HISTORY_CLEAR = '清空';
-export const SEARCH_HOT_HEADING = '热门搜索';
+export {
+  LeavingDiscoverySnapshotView,
+  SEARCH_HISTORY_CLEAR,
+  SEARCH_HISTORY_HEADING,
+  SEARCH_HOT_HEADING,
+  type LeavingDiscoverySnapshotViewProps,
+};
 
 export interface SearchHistoryCardProps {
   readonly store: SearchStore;

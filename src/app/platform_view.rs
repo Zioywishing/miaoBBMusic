@@ -324,7 +324,7 @@ mod presentation {
                 if let Some(f) = field
                     && f.comment
                 {
-                    if created || rescale {
+                    if created || rescale || prev_active.is_none_or(|p| !p.comment) {
                         app.discussion.emotes.decorated.clear();
                     }
                     let active_text = app.active_input_text().unwrap_or_default();
@@ -538,9 +538,9 @@ mod presentation {
                     active: true,
                     search,
                     multiline,
-                    comment: false,
+                    comment: target.rich_emotes,
                     grid: target.suppress_soft_keyboard,
-                    sending: false,
+                    sending: target.sending,
                 },
                 initial_text,
                 hint: target.placeholder,

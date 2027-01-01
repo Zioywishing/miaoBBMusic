@@ -4,6 +4,7 @@ import type {
   LimCoreGlobal,
   NodeHandle,
   ReactivePictureHandle,
+  SlotHandle,
   TaffyStyleFull,
 } from '@lim/ui-core';
 import {
@@ -17,12 +18,26 @@ import {
   signal,
 } from '@lim/signals-runtime';
 import { SlotKind } from '@lim/ui-core';
-import type { LimTextGlobal, ParagraphSpec, PointerDetail } from '@lim/signals-widgets';
+import {
+  resetA11yRegistry,
+  type LimTextGlobal,
+  type ParagraphSpec,
+  type PointerDetail,
+} from '@lim/signals-widgets';
 import { createStrictMockLimCore } from '../../lim/bindings/js/signals-runtime/tests/mockLimCore';
+import type { DiscussionProjection } from '../contracts/discussion';
+import { CommentListPanel } from '../features/discussion/CommentListPanel';
+import { createDiscussionStore } from '../stores/discussion';
+import { createTsOverlayStore } from '../stores/overlay';
 import { createAppInteractions } from '../native/interactions';
 import { observedLayoutCount, syncObservedLayouts } from '../native/layoutMeasure';
 import type { LimMediaImageGlobal } from '../native/mediaImage';
-import type { ElasticCreateParams, LimMotionGlobal } from '../native/motion';
+import {
+  resetMockTweens,
+  stepMockTweens,
+  type ElasticCreateParams,
+  type LimMotionGlobal,
+} from '../native/motion';
 import {
   clearPrimaryScrolls,
   clearScrollStateListeners,
@@ -33,12 +48,15 @@ import {
 } from '../native/scroll';
 import type {
   LimScrollGlobal,
+  PullOverscrollConfig,
   ScrollControllerHandle,
   ScrollStateEvent,
   ScrollStateSnapshot,
+  ScrollTransformSpec,
 } from '../native/scroll';
+import { PullRefreshIndicator } from '../features/videoFeed/PullRefreshIndicator';
 import { SCALE } from '../theme/motion';
-import { DARK_PALETTE, LIGHT_PALETTE, RADIUS, color4f } from '../theme/tokens';
+import { DARK_PALETTE, LIGHT_PALETTE, RADIUS } from '../theme/tokens';
 import type { ThemePalette } from '../theme/tokens';
 import { ScrollView } from './ScrollView';
 import {
@@ -149,7 +167,9 @@ function installMockMediaCapture() {
 function installMockMotionCapture() {
   const events: string[] = [];
   const liveElastics = new Set<number>();
+  const liveTweens = new Set<number>();
   let nextId = 1;
+  let nextRunId = 1;
 
   g.__lim_motion = {
     createSpring() {
@@ -189,6 +209,36 @@ function installMockMotionCapture() {
       liveElastics.delete(id);
       events.push(`destroy:${id}`);
     },
+    createScalarTween() {
+      const id = nextId++;
+      liveTweens.add(id);
+      return id;
+    },
+    startScalarTween() {
+      return nextRunId++;
+    },
+    snapScalarTween() {},
+    createMatrixTween(_slot, params) {
+      const id = nextId++;
+      liveTweens.add(id);
+      liveElastics.add(id);
+      events.push(`create:${id}:${params?.pivot?.[0] ?? 0},${params?.pivot?.[1] ?? 0}`);
+      return id;
+    },
+    startMatrixTween(id, target) {
+      events.push(`target:${id}:${target[0]},${target[1]},${target[2]},${target[3]}`);
+      return nextRunId++;
+    },
+    snapMatrixTween(id, value) {
+      events.push(`snap:${id}:${value[0]},${value[1]},${value[2]},${value[3]}`);
+    },
+    setMatrixTweenPivot() {},
+    cancelTween() {},
+    destroyTween(id) {
+      liveTweens.delete(id);
+      liveElastics.delete(id);
+      events.push(`destroy:${id}`);
+    },
     createClock() {
       return nextId++;
     },
@@ -202,7 +252,7 @@ function installMockMotionCapture() {
     },
   };
 
-  return { events, liveElastics };
+  return { events, liveElastics, liveTweens };
 }
 
 function installMockScrollCapture() {
@@ -446,9 +496,11 @@ function installNativeScrollEventMock() {
 }
 
 afterEach(() => {
+  resetA11yRegistry();
   clearScrollStateListeners();
   clearPrimaryScrolls();
   setPrimaryScrollReporter(null);
+  resetMockTweens();
   g.__lim_scroll = undefined;
   g.__lim_motion = undefined;
   g.__lim_media_image = undefined;
@@ -979,48 +1031,16 @@ describe('VideoCard formatters and component', () => {
       radius: RADIUS.cover,
     });
 
-    // Cover children: [Image, progressBar, topBadge, playCountBadge, durationBadge]
+    // Cover children: [Image, CoverOverlayDecor] (badges & progress rendered via CoverOverlayDecor)
     const coverChildren = mock.core.engine.children(coverContainer!);
-    expect(coverChildren).toHaveLength(5);
+    expect(coverChildren).toHaveLength(2);
+    const decorNode = coverChildren[1]!;
+    expect((mock.getNodeStyle(decorNode) as TaffyStyleFull).position).toBe(t.Position.Absolute);
 
-    const progressNode = coverChildren[1]!;
-    const topBadgeNode = coverChildren[2]!;
-    const playBadgeNode = coverChildren[3]!;
-    const durationBadgeNode = coverChildren[4]!;
-
-    expect((mock.getNodeStyle(progressNode) as TaffyStyleFull).position).toBe(t.Position.Absolute);
-    expect((mock.getNodeStyle(topBadgeNode) as TaffyStyleFull).position).toBe(t.Position.Absolute);
-
-    const playBadgeStyle = mock.getNodeStyle(playBadgeNode) as TaffyStyleFull;
-    expect(playBadgeStyle.position).toBe(t.Position.Absolute);
-    expect(playBadgeStyle.inset.left).toEqual(t.LengthPercentageAuto.length(6));
-    expect(playBadgeStyle.inset.bottom).toEqual(t.LengthPercentageAuto.length(9));
-    // Play badge contains play icon + 11dp white text on #0e0f12b8 shade.
-    const playBadgeChildren = mock.core.engine.children(playBadgeNode);
-    expect(playBadgeChildren).toHaveLength(2);
-    expect(textCapture.specsByNode.get(playBadgeChildren[1]!)?.text).toBe('125.7万');
-    expect(textCapture.specsByNode.get(playBadgeChildren[1]!)?.fontSize).toBe(11);
-    expect(mock.getNodeVisual(playBadgeNode)?.underlay?.[0]).toMatchObject({
-      op: 'shape',
-      paint: { color: color4f('#0e0f12b8') },
-    });
-
-    const durationBadgeStyle = mock.getNodeStyle(durationBadgeNode) as TaffyStyleFull;
-    expect(durationBadgeStyle.position).toBe(t.Position.Absolute);
-    expect(durationBadgeStyle.inset.right).toEqual(t.LengthPercentageAuto.length(6));
-    expect(durationBadgeStyle.inset.bottom).toEqual(t.LengthPercentageAuto.length(9));
-    const durationTextNode = mock.core.engine.children(durationBadgeNode)[0]!;
-    expect(textCapture.specsByNode.get(durationTextNode)?.text).toBe('12:34');
-
-    // Clearing progress lowers badge bottom inset back from 9dp to 6dp.
+    // Clearing progress updates CoverOverlayDecor without leaking nodes.
     progressSig(null);
     flushAll();
-    expect((mock.getNodeStyle(playBadgeNode) as TaffyStyleFull).inset.bottom).toEqual(
-      t.LengthPercentageAuto.length(6),
-    );
-    expect((mock.getNodeStyle(durationBadgeNode) as TaffyStyleFull).inset.bottom).toEqual(
-      t.LengthPercentageAuto.length(6),
-    );
+    expect(mock.core.engine.children(coverContainer!)).toHaveLength(2);
 
     // Caption column: [titleText, authorRow]
     const [titleNode, authorRowNode] = mock.core.engine.children(captionCol!);
@@ -1889,6 +1909,10 @@ describe('P0-03 ScrollStateEvent contract, VirtualList/VirtualGrid correctness &
       active: false,
       dragging: false,
       animating: false,
+      pullActive: false,
+      pullArmed: false,
+      pullOffset: 0,
+      pullEnabled: false,
     });
 
     unsub();
@@ -2003,6 +2027,1026 @@ describe('P0-03 ScrollStateEvent contract, VirtualList/VirtualGrid correctness &
     expect(reported).toEqual([idA, idB, idA, null]);
     expect(nativeScroll.subscribedThresholds.size).toBe(0);
     expect(nativeScroll.records.size).toBe(0);
+    assertZeroLeaks(mock);
+  });
+});
+
+describe('W7-A VirtualList externalScroll & native Pull-to-Refresh + PullRefreshIndicator', () => {
+  test('VirtualList externalScroll embeds inside an outer ScrollView without creating a second ScrollView and deducts contentTopOffset', () => {
+    const { mock, root } = setupMockCore();
+    const nativeScroll = installNativeScrollEventMock();
+    const t = mock.core.taffy;
+
+    const items = signal(Array.from({ length: 100 }, (_, i) => ({ id: `ext-${i}` })));
+    const contentTopSig = signal(224);
+    const vpHeightSig = signal(500);
+    const mounted = new Set<string>();
+    const extOffsetLog: number[] = [];
+    let endReachedCount = 0;
+    let listCtrl: VirtualListController | null = null;
+    let outerCtrl: ScrollControllerHandle | null = null;
+
+    const app = mountLimApp(
+      (s) => {
+        const outerSlot = createSlot(s, SlotKind.Vec2, [0, 0]);
+        const outerCtrlSig = signal<ScrollControllerHandle | null>(null);
+        return ScrollView(
+          s,
+          {
+            axes: 'vertical',
+            primary: true,
+            scrollSlot: outerSlot.handle,
+            height: vpHeightSig,
+            onScrollController: (ctrl) => {
+              outerCtrl = ctrl;
+              outerCtrlSig(ctrl);
+            },
+          },
+          LimNode({
+            style: fixed({
+              flexShrink: 0,
+              size: { width: t.Dimension.percent(1), height: t.Dimension.length(224) },
+            }),
+          }),
+          VirtualList(s, {
+            items,
+            keyOf: (it) => it.id,
+            fixedItemHeight: 60,
+            gap: 10,
+            overscan: 1,
+            viewportHeight: vpHeightSig,
+            endReachedThreshold: 200,
+            externalScroll: {
+              controller: outerCtrlSig,
+              scrollSlot: outerSlot.handle,
+              contentTopOffset: contentTopSig,
+              viewportHeight: vpHeightSig,
+              onScrollOffsetChange: (y) => extOffsetLog.push(y),
+            },
+            onEndReached: () => {
+              endReachedCount++;
+            },
+            onController: (c) => {
+              listCtrl = c;
+            },
+            renderItem: (itemScope, item) => {
+              const key = item().id;
+              mounted.add(key);
+              itemScope.onCleanup(() => mounted.delete(key));
+              return LimNode({
+                style: fixed({
+                  flexShrink: 0,
+                  size: { width: t.Dimension.percent(1), height: t.Dimension.length(60) },
+                }),
+              });
+            },
+          }),
+        );
+      },
+      { viewport: 0, root },
+    );
+    flushAll();
+
+    // ONLY ONE native ScrollController created (outer ScrollView); zero nested vertical ScrollView!
+    expect(nativeScroll.records.size).toBe(1);
+    expect(outerCtrl).not.toBeNull();
+    expect(listCtrl).not.toBeNull();
+    expect(listCtrl!.nativeController()).toBe(outerCtrl);
+
+    // At outer scrollY = 0 with contentTopOffset = 224 and vpHeight = 500:
+    // effective list viewport is 500 - 224 = 276 -> rows 0..3 visible + 1 overscan = 5 items
+    expect(listCtrl!.window().startIndex).toBe(0);
+    expect(listCtrl!.window().endIndex).toBe(5);
+    expect(mounted.has('ext-0')).toBe(true);
+    expect(mounted.has('ext-10')).toBe(false);
+
+    // Scrolling outer controller to y = 224 + 20 * 70 = 1624 mounts slice around row 20
+    const outerId = outerCtrl!.id!;
+    const totalListH = listCtrl!.window().totalHeight; // 100*60 + 99*10 = 6990
+    nativeScroll.emitEvent(outerId, {
+      offset: [0, 224 + 20 * 70],
+      viewport: [1024, 500],
+      content: [1024, 224 + totalListH],
+      reason: 'drag',
+      active: true,
+      settled: false,
+    });
+    flushAll();
+    expect(extOffsetLog).toContain(1624);
+    expect(mounted.has('ext-20')).toBe(true);
+    expect(mounted.has('ext-0')).toBe(false);
+    expect(endReachedCount).toBe(0);
+
+    // Scroll near end deducting contentTopOffset -> fires onEndReached once
+    nativeScroll.emitEvent(outerId, {
+      offset: [0, 224 + totalListH - 500 - 120],
+      viewport: [1024, 500],
+      content: [1024, 224 + totalListH],
+      reason: 'drag',
+      active: false,
+      settled: true,
+    });
+    flushAll();
+    expect(endReachedCount).toBe(1);
+
+    // scrollToIndex(50) drives the outer ScrollView directly with contentTopOffset added
+    listCtrl!.scrollToIndex(50, false);
+    flushAll();
+    expect(nativeScroll.scrollToCalls[nativeScroll.scrollToCalls.length - 1]).toEqual({
+      id: outerId,
+      offset: [0, 224 + 50 * 70],
+    });
+
+    app.unmount();
+    flushDeferredDisposals();
+    expect(nativeScroll.records.size).toBe(0);
+    assertZeroLeaks(mock);
+  });
+
+  test('ScrollView/VirtualGrid native pull config, setPullEnabled, pullTriggered refresh, and PullRefreshIndicator 120Hz bindings + 120ms crossfade/retract/interrupt', () => {
+    const { mock, root } = setupMockCore();
+
+    const createdPullConfigs: Array<PullOverscrollConfig | undefined> = [];
+    const pullEnabledCalls: Array<{ id: number; enabled: boolean }> = [];
+    const resetPullCalls: number[] = [];
+    const boundRamps: Array<{
+      id: number;
+      bid: number;
+      slot: SlotHandle<'scalar'>;
+      source: string;
+      from: number;
+      to: number;
+      start: number;
+      end: number;
+    }> = [];
+    const boundTransforms: Array<{
+      id: number;
+      bid: number;
+      slot: SlotHandle<'matrix'>;
+      spec: ScrollTransformSpec;
+    }> = [];
+    const unboundIds: number[] = [];
+    let nextId = 1;
+    let nextBid = 1;
+
+    g.__lim_scroll = {
+      create(_slot, cfg) {
+        const id = nextId++;
+        createdPullConfigs.push(cfg?.pull);
+        return id;
+      },
+      setBounds() {},
+      scrollTo() {},
+      animateTo() {},
+      cancel() {},
+      offset: () => [0, 0],
+      subscribe() {},
+      unsubscribe() {},
+      setEventThreshold() {},
+      setPullEnabled(id, enabled) {
+        pullEnabledCalls.push({ id, enabled });
+      },
+      resetPull(id) {
+        resetPullCalls.push(id);
+      },
+      bindScrollRamp(id, slot, source, from, to, start, end) {
+        const bid = nextBid++;
+        boundRamps.push({ id, bid, slot, source, from, to, start, end });
+        return bid;
+      },
+      bindScrollTransform(id, slot, spec) {
+        const bid = nextBid++;
+        boundTransforms.push({ id, bid, slot, spec });
+        return bid;
+      },
+      unbindDerived(_id, bid) {
+        unboundIds.push(bid);
+      },
+      destroy() {},
+    };
+
+    const pullEnabledSig = signal(true);
+    const reducedSig = signal(false);
+    const ctrlSig = signal<ScrollControllerHandle | null>(null);
+    let refreshCount = 0;
+
+    const app = mountLimApp(
+      (s) => [
+        VirtualGrid(s, {
+          items: () => [{ id: 'a' }, { id: 'b' }],
+          keyOf: (it) => it.id,
+          columns: () => 2,
+          rowHeight: () => 180,
+          viewportHeight: () => 600,
+          primary: true,
+          pull: true,
+          pullEnabled: pullEnabledSig,
+          onPullRefresh: () => {
+            refreshCount++;
+          },
+          onController: (c) => {
+            ctrlSig(c.nativeController());
+          },
+          renderItem: () => LimNode({ style: fixed({}) }),
+        }),
+        PullRefreshIndicator(s, {
+          controller: ctrlSig,
+          width: () => 390,
+          topOffset: () => 44,
+          palette: () => LIGHT_PALETTE,
+          reduced: reducedSig,
+        }),
+      ],
+      { viewport: 0, root },
+    );
+    flushAll();
+
+    // 1. Pull config matches exact Stage 1 defaults (deadzone 12, trigger 120, cancel 90, resistance 0.45, maxOffset 84, progressDistance 54)
+    expect(createdPullConfigs).toHaveLength(1);
+    expect(createdPullConfigs[0]).toMatchObject({
+      deadzone: 12,
+      triggerDistance: 120,
+      cancelDistance: 90,
+      resistance: 0.45,
+      maxOffset: 84,
+      progressDistance: 54,
+      enabled: true,
+    });
+
+    // 2. All 4 120Hz native derived bindings registered on PullRefreshIndicator
+    expect(boundRamps).toHaveLength(1);
+    expect(boundRamps[0]).toMatchObject({
+      source: 'pullProgress',
+      from: 0,
+      to: 1,
+      start: 0,
+      end: 1 / 3,
+    });
+    expect(boundTransforms.map((b) => b.spec)).toEqual([
+      { kind: 'translate', source: 'pullOffset', axis: 'y' },
+      {
+        kind: 'scale',
+        source: 'pullProgress',
+        from: 0.72,
+        to: 1.0,
+        start: 0,
+        end: 1 / 3,
+        pivot: [20, 20],
+      },
+      {
+        kind: 'rotate',
+        source: 'pullProgress',
+        fromDeg: 0,
+        toDeg: 300,
+        start: 0,
+        end: 1,
+        pivot: [9, 9],
+      },
+    ]);
+
+    // 3. Reactive pullEnabled toggles native setPullEnabled
+    const scrollId = ctrlSig()!.id!;
+    pullEnabledSig(false);
+    flushAll();
+    pullEnabledSig(true);
+    flushAll();
+    expect(pullEnabledCalls).toEqual([
+      { id: scrollId, enabled: false },
+      { id: scrollId, enabled: true },
+    ]);
+
+    // 4. Indicator hidden at rest (only VirtualGrid mounted under root)
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+
+    // 5. Edge event `pullActive: true` mounts 40x40 indicator + ElevationShadow + 36x36 circle + dual static Icon('refresh')
+    dispatchScrollStateEvents([
+      {
+        id: scrollId,
+        offset: [0, 0],
+        targetOffset: [0, 0],
+        viewport: [390, 600],
+        content: [390, 1200],
+        maxOffset: [0, 600],
+        reason: 'drag',
+        active: true,
+        settled: false,
+        pullActive: true,
+        pullArmed: false,
+        pullTriggered: false,
+        pullOffset: 24,
+      },
+    ]);
+    flushAll();
+    expect(mock.core.engine.children(root)).toHaveLength(2);
+    const picsAfterMount = mock.livePictureCount();
+
+    // 6. Edge flip `pullArmed: true` cross-fades dual static refresh icons with ZERO Picture re-recording
+    dispatchScrollStateEvents([
+      {
+        id: scrollId,
+        offset: [0, 0],
+        targetOffset: [0, 0],
+        viewport: [390, 600],
+        content: [390, 1200],
+        maxOffset: [0, 600],
+        reason: 'drag',
+        active: true,
+        settled: false,
+        pullActive: true,
+        pullArmed: true,
+        pullTriggered: false,
+        pullOffset: 54,
+      },
+    ]);
+    flushAll();
+    stepMockTweens(0.06);
+    expect(mock.livePictureCount()).toBe(picsAfterMount);
+
+    // 7. Release with `pullTriggered: true` fires onPullRefresh and starts 120ms ease retract
+    dispatchScrollStateEvents([
+      {
+        id: scrollId,
+        offset: [0, 0],
+        targetOffset: [0, 0],
+        viewport: [390, 600],
+        content: [390, 1200],
+        maxOffset: [0, 600],
+        reason: 'drag',
+        active: false,
+        settled: true,
+        pullActive: false,
+        pullArmed: false,
+        pullTriggered: true,
+        pullOffset: 54,
+      },
+    ]);
+    flushAll();
+    expect(refreshCount).toBe(1);
+    expect(mock.core.engine.children(root)).toHaveLength(2); // still retracting
+    expect(resetPullCalls).toHaveLength(0);
+
+    // Mid-retract interruption: re-entering `pullActive: true` cancels retract and keeps indicator mounted
+    stepMockTweens(0.05);
+    dispatchScrollStateEvents([
+      {
+        id: scrollId,
+        offset: [0, 0],
+        targetOffset: [0, 0],
+        viewport: [390, 600],
+        content: [390, 1200],
+        maxOffset: [0, 600],
+        reason: 'drag',
+        active: true,
+        settled: false,
+        pullActive: true,
+        pullArmed: false,
+        pullTriggered: false,
+        pullOffset: 20,
+      },
+    ]);
+    flushAll();
+    stepMockTweens(0.15);
+    flushAll();
+    expect(mock.core.engine.children(root)).toHaveLength(2);
+    expect(resetPullCalls).toHaveLength(0);
+
+    // Release without trigger -> 120ms retract completes, calls resetPull(), and unmounts indicator
+    dispatchScrollStateEvents([
+      {
+        id: scrollId,
+        offset: [0, 0],
+        targetOffset: [0, 0],
+        viewport: [390, 600],
+        content: [390, 1200],
+        maxOffset: [0, 600],
+        reason: 'drag',
+        active: false,
+        settled: true,
+        pullActive: false,
+        pullArmed: false,
+        pullTriggered: false,
+        pullOffset: 20,
+      },
+    ]);
+    flushAll();
+    stepMockTweens(0.13);
+    flushAll();
+    expect(resetPullCalls).toEqual([scrollId]);
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+
+    // 8. reducedMotion snaps immediately on release with zero retract frames
+    reducedSig(true);
+    dispatchScrollStateEvents([
+      {
+        id: scrollId,
+        offset: [0, 0],
+        targetOffset: [0, 0],
+        viewport: [390, 600],
+        content: [390, 1200],
+        maxOffset: [0, 600],
+        reason: 'drag',
+        active: true,
+        settled: false,
+        pullActive: true,
+        pullArmed: false,
+        pullTriggered: false,
+        pullOffset: 30,
+      },
+    ]);
+    flushAll();
+    expect(mock.core.engine.children(root)).toHaveLength(2);
+    dispatchScrollStateEvents([
+      {
+        id: scrollId,
+        offset: [0, 0],
+        targetOffset: [0, 0],
+        viewport: [390, 600],
+        content: [390, 1200],
+        maxOffset: [0, 600],
+        reason: 'drag',
+        active: false,
+        settled: true,
+        pullActive: false,
+        pullArmed: false,
+        pullTriggered: false,
+        pullOffset: 30,
+      },
+    ]);
+    flushAll();
+    expect(resetPullCalls).toEqual([scrollId, scrollId]);
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+
+    // Detaching controller explicitly unbinds all 4 native derived bindings before unmount
+    ctrlSig(null);
+    flushAll();
+    expect(unboundIds).toHaveLength(4);
+
+    app.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
+  });
+
+  test('C2-2: CommentListPanel pure-image comment height estimate omits phantom 22dp text line', () => {
+    const { mock, root } = setupMockCore();
+    const interactions = createAppInteractions();
+    const overlay = createTsOverlayStore(() => {});
+    const discussion = createDiscussionStore({
+      emitIntent: () => ({ ok: true }),
+      overlay,
+    });
+
+    const baseItem = {
+      rpid: 'img-1',
+      memberMid: '101',
+      memberName: 'ImageUser',
+      memberAvatarAsset: 'm:av1',
+      emotes: [],
+      mentions: {},
+      pictures: [{ assetKey: 'm:pic1', width: 1200, height: 800 }],
+      ctime: 1700000000,
+      location: 'Beijing',
+      liked: false,
+      likeCount: 5,
+      upLiked: false,
+      pinned: false,
+      replyCount: 0,
+      repliesPreview: [],
+      canDelete: false,
+    };
+
+    const makeProj = (message: string): DiscussionProjection => ({
+      frame: { x: 0, y: 0, width: 390, height: 600, top: 0, bottom: 0 },
+      targetKey: '42:1',
+      authenticated: true,
+      showCommentBadges: false,
+      sort: 'hot',
+      total: 1,
+      closed: false,
+      commentsError: null,
+      commentsMoreError: null,
+      pinned: null,
+      items: [{ ...baseItem, message }],
+      loading: false,
+      pending: false,
+      appending: false,
+      hasMore: false,
+      focused: null,
+      thread: null,
+      emotes: { packages: [], recent: [], loading: false, error: false },
+      postStatus: 'idle',
+      postSeq: 0,
+      issues: [],
+    });
+
+    discussion.sync(makeProj('一行文字评论'));
+    let listCtrl: VirtualListController | null = null;
+    const app = mountLimApp(
+      (s) =>
+        CommentListPanel(s, {
+          store: discussion,
+          overlay,
+          width: () => 390,
+          height: () => 600,
+          narrow: () => true,
+          coarse: () => false,
+          palette: () => LIGHT_PALETTE,
+          reduced: () => true,
+          interactions: interactions.registry,
+          hideHeader: true,
+          showComposerBar: false,
+          onListController: (c) => {
+            listCtrl = c;
+          },
+        }),
+      { viewport: 0, root },
+    );
+    flushAll();
+
+    expect(listCtrl).not.toBeNull();
+    const withOneLineTextH = listCtrl!.window().totalHeight;
+
+    // Pure-image comment (`message: ''` or whitespace) must NOT add a phantom 22dp text line!
+    discussion.sync(makeProj(''));
+    flushAll();
+    const pureImageH = listCtrl!.window().totalHeight;
+    expect(pureImageH).toBe(withOneLineTextH - 22);
+
+    discussion.sync(makeProj('   \n  '));
+    flushAll();
+    expect(listCtrl!.window().totalHeight).toBe(withOneLineTextH - 22);
+
+    app.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
+  });
+
+  test('C2-2: VirtualList backfills measured item heights via observeNodeLayout and compensates anchor scroll offset on upward scroll without jumping (standalone & externalScroll)', () => {
+    const { mock, root } = setupMockCore();
+    const nativeScroll = installNativeScrollEventMock();
+    const t = mock.core.taffy;
+
+    // 25 items initially estimated at 100dp, while actual rendered heights vary wildly (180dp / 70dp / 240dp)
+    const items = signal(
+      Array.from({ length: 25 }, (_, i) => ({
+        id: `c-${i}`,
+        estimatedH: 100,
+        actualH: i % 3 === 0 ? 220 : i % 3 === 1 ? 80 : 150,
+      })),
+    );
+    const actualHeightByNode = new Map<NodeHandle, number>();
+    const origLayout = mock.core.engine.layout.bind(mock.core.engine);
+    (mock.core.engine as { layout: typeof mock.core.engine.layout }).layout = (handle) => {
+      const base = origLayout(handle);
+      // Look up actual height stored on item wrapper's first child (or wrapper itself)
+      const direct = actualHeightByNode.get(handle);
+      if (direct !== undefined) return { ...base, width: 390, height: direct };
+      const ch = mock.core.engine.children(handle);
+      for (const c of ch) {
+        const h = actualHeightByNode.get(c);
+        if (h !== undefined) return { ...base, width: 390, height: h };
+      }
+      return base;
+    };
+
+    const baseObserved = observedLayoutCount();
+    let listCtrl: VirtualListController | null = null;
+    const app = mountLimApp(
+      (s) =>
+        VirtualList(s, {
+          items,
+          keyOf: (it) => it.id,
+          itemHeightOf: (it) => it.estimatedH,
+          gap: 0,
+          overscan: 1,
+          viewportHeight: () => 300,
+          onController: (c) => {
+            listCtrl = c;
+          },
+          renderItem: (_itemScope, item) =>
+            LimNode({
+              style: fixed({
+                flexShrink: 0,
+                size: { width: t.Dimension.percent(1), height: t.Dimension.auto() },
+              }),
+              onMountNode: (h) => {
+                actualHeightByNode.set(h, item().actualH);
+              },
+              onUnmountNode: (h) => {
+                actualHeightByNode.delete(h);
+              },
+            }),
+        }),
+      { viewport: 0, root },
+    );
+    flushAll();
+
+    const ctrl = listCtrl!;
+    const scrollId = ctrl.nativeController()!.id!;
+    // 1. Measure mounted items 0..3 via syncObservedLayouts -> backfills actual heights (220, 80, 150, 220)
+    syncObservedLayouts(0, true);
+    flushAll();
+    // Scrolling down past item 0 eviction boundary: topSpacer MUST equal measured actualH of item 0 (220), NOT estimate (100)!
+    nativeScroll.emitEvent(scrollId, {
+      offset: [0, 350],
+      viewport: [390, 300],
+      content: [390, 4000],
+      reason: 'drag',
+      active: true,
+      settled: false,
+    });
+    flushAll();
+    syncObservedLayouts(0, true);
+    flushAll();
+    expect(ctrl.window().startIndex).toBeGreaterThanOrEqual(1);
+    expect(ctrl.window().topSpacer).toBe(220);
+
+    app.unmount();
+    flushDeferredDisposals();
+    expect(observedLayoutCount()).toBe(baseObserved);
+
+    // 2. ExternalScroll upward scroll anchor compensation: jump directly to mid-list (items above unmeasured),
+    //    then slowly drag UP across overscan boundary so an unmeasured item above mounts with +120dp real height diff.
+    //    Visible anchor item's screen Y (itemTop - scrollY) MUST stay invariant (0 jump)!
+    const extItems = signal(
+      Array.from({ length: 30 }, (_, i) => ({
+        id: `ec-${i}`,
+        estimatedH: 100,
+        actualH: i === 11 ? 220 : 100, // item 11 is +120dp taller than estimate
+      })),
+    );
+    const contentTop = 200;
+    let extCtrl: VirtualListController | null = null;
+    let outerCtrl: ScrollControllerHandle | null = null;
+    const extApp = mountLimApp(
+      (s) => {
+        const outerSlot = createSlot(s, SlotKind.Vec2, [0, 0]);
+        const outerCtrlSig = signal<ScrollControllerHandle | null>(null);
+        return ScrollView(
+          s,
+          {
+            axes: 'vertical',
+            primary: true,
+            scrollSlot: outerSlot.handle,
+            height: () => 300,
+            onScrollController: (c) => {
+              outerCtrl = c;
+              outerCtrlSig(c);
+            },
+          },
+          VirtualList(s, {
+            items: extItems,
+            keyOf: (it) => it.id,
+            itemHeightOf: (it) => it.estimatedH,
+            gap: 0,
+            overscan: 2,
+            viewportHeight: () => 300,
+            externalScroll: {
+              controller: outerCtrlSig,
+              scrollSlot: outerSlot.handle,
+              contentTopOffset: () => contentTop,
+              viewportHeight: () => 300,
+            },
+            onController: (c) => {
+              extCtrl = c;
+            },
+            renderItem: (_itemScope, item) =>
+              LimNode({
+                style: fixed({
+                  flexShrink: 0,
+                  size: { width: t.Dimension.percent(1), height: t.Dimension.auto() },
+                }),
+                onMountNode: (h) => {
+                  actualHeightByNode.set(h, item().actualH);
+                },
+                onUnmountNode: (h) => {
+                  actualHeightByNode.delete(h);
+                },
+              }),
+          }),
+        );
+      },
+      { viewport: 0, root },
+    );
+    flushAll();
+
+    const outerId = outerCtrl!.id!;
+    // Jump directly to scrollY = 200 + 1500 = 1700 (firstVisible = 15, overscan 2 -> mounts 13..19; item 11 NOT mounted yet)
+    nativeScroll.emitEvent(outerId, {
+      offset: [0, 1700],
+      viewport: [390, 300],
+      content: [390, 3500],
+      reason: 'jump',
+      active: false,
+      settled: true,
+    });
+    flushAll();
+    syncObservedLayouts(0, true);
+    flushAll();
+
+    // Drag upward to scrollY = 1550 (local = 1350 -> firstVisible = 13, startIndex = 11 -> item 11 mounts above anchor 13!)
+    // Before layout measurement: anchor item 13 top = contentTop (200) + 1300 = 1500 -> screenY = 1500 - 1550 = -50dp
+    nativeScroll.emitEvent(outerId, {
+      offset: [0, 1550],
+      viewport: [390, 300],
+      content: [390, 3500],
+      reason: 'drag',
+      active: true,
+      settled: false,
+    });
+    flushAll();
+    expect(extCtrl!.window().startIndex).toBe(11);
+
+    // Measure item 11 (actualH = 220 vs estimatedH = 100 -> delta = +120dp above visible anchor 13!)
+    syncObservedLayouts(0, true);
+    flushAll();
+
+    // External scroll offset MUST be compensated by +120dp (1550 -> 1670) so anchor item 13 stays at screenY = -50dp (0 jump!)
+    expect(outerCtrl!.offset()[1]).toBe(1670);
+    expect(extCtrl!.offsetY()).toBe(1670);
+
+    extApp.unmount();
+    flushDeferredDisposals();
+    expect(observedLayoutCount()).toBe(baseObserved);
+    assertZeroLeaks(mock);
+  });
+
+  test('C2-5: PullRefreshIndicator keeps gesture alive when pulled back to pullOffset==0 deadzone with pullEngaged=true and triggers refresh on re-pull', () => {
+    const { mock, root } = setupMockCore();
+    const resetPullCalls: number[] = [];
+    let nextId = 1;
+    let nextBid = 1;
+
+    g.__lim_scroll = {
+      create() {
+        return nextId++;
+      },
+      setBounds() {},
+      scrollTo() {},
+      animateTo() {},
+      cancel() {},
+      offset: () => [0, 0],
+      subscribe() {},
+      unsubscribe() {},
+      setEventThreshold() {},
+      setPullEnabled() {},
+      resetPull(id) {
+        resetPullCalls.push(id);
+      },
+      bindScrollRamp() {
+        return nextBid++;
+      },
+      bindScrollTransform() {
+        return nextBid++;
+      },
+      unbindDerived() {},
+      destroy() {},
+    };
+
+    const ctrlSig = signal<ScrollControllerHandle | null>(null);
+    let refreshCount = 0;
+
+    const app = mountLimApp(
+      (s) => [
+        VirtualGrid(s, {
+          items: () => [{ id: 'a' }],
+          keyOf: (it) => it.id,
+          columns: () => 1,
+          rowHeight: () => 180,
+          viewportHeight: () => 600,
+          primary: true,
+          pull: true,
+          onPullRefresh: () => {
+            refreshCount++;
+          },
+          onController: (c) => ctrlSig(c.nativeController()),
+          renderItem: () => LimNode({ style: fixed({}) }),
+        }),
+        PullRefreshIndicator(s, {
+          controller: ctrlSig,
+          width: () => 390,
+          topOffset: () => 44,
+          palette: () => LIGHT_PALETTE,
+          reduced: () => false,
+        }),
+      ],
+      { viewport: 0, root },
+    );
+    flushAll();
+
+    const scrollId = ctrlSig()!.id!;
+    // 1. User pulls down past deadzone
+    dispatchScrollStateEvents([
+      {
+        id: scrollId,
+        offset: [0, 0],
+        targetOffset: [0, 0],
+        viewport: [390, 600],
+        content: [390, 1200],
+        maxOffset: [0, 600],
+        reason: 'drag',
+        active: true,
+        settled: false,
+        pullActive: true,
+        pullEngaged: true,
+        pullArmed: false,
+        pullTriggered: false,
+        pullOffset: 30,
+      },
+    ]);
+    flushAll();
+    expect(mock.core.engine.children(root)).toHaveLength(2);
+
+    // 2. Finger pushes back into deadzone (pullOffset==0, pullActive=false), STILL touching (pullEngaged=true):
+    //    MUST NOT start retract, MUST NOT call resetPull(), MUST keep indicator mounted!
+    dispatchScrollStateEvents([
+      {
+        id: scrollId,
+        offset: [0, 0],
+        targetOffset: [0, 0],
+        viewport: [390, 600],
+        content: [390, 1200],
+        maxOffset: [0, 600],
+        reason: 'drag',
+        active: true,
+        settled: false,
+        pullActive: false,
+        pullEngaged: true,
+        pullArmed: false,
+        pullTriggered: false,
+        pullOffset: 0,
+      },
+    ]);
+    flushAll();
+    stepMockTweens(0.2);
+    flushAll();
+    expect(resetPullCalls).toHaveLength(0);
+    expect(mock.core.engine.children(root)).toHaveLength(2);
+
+    // 3. Same gesture pulls down again >= 120dp -> arms and triggers refresh on release!
+    dispatchScrollStateEvents([
+      {
+        id: scrollId,
+        offset: [0, 0],
+        targetOffset: [0, 0],
+        viewport: [390, 600],
+        content: [390, 1200],
+        maxOffset: [0, 600],
+        reason: 'drag',
+        active: true,
+        settled: false,
+        pullActive: true,
+        pullEngaged: true,
+        pullArmed: true,
+        pullTriggered: false,
+        pullOffset: 54,
+      },
+    ]);
+    flushAll();
+    expect(resetPullCalls).toHaveLength(0);
+
+    dispatchScrollStateEvents([
+      {
+        id: scrollId,
+        offset: [0, 0],
+        targetOffset: [0, 0],
+        viewport: [390, 600],
+        content: [390, 1200],
+        maxOffset: [0, 600],
+        reason: 'drag',
+        active: false,
+        settled: true,
+        pullActive: false,
+        pullEngaged: false,
+        pullArmed: false,
+        pullTriggered: true,
+        pullOffset: 54,
+      },
+    ]);
+    flushAll();
+    expect(refreshCount).toBe(1);
+    expect(resetPullCalls).toHaveLength(0); // retracting 120ms first
+    stepMockTweens(0.13);
+    flushAll();
+    expect(resetPullCalls).toEqual([scrollId]);
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+
+    app.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
+  });
+
+  test('C2-6: PullRefreshIndicator runs 120ms ease retract before calling resetPull when pullEngaged flips true->false on cancel or release', () => {
+    const { mock, root } = setupMockCore();
+    const resetPullCalls: number[] = [];
+    let nextId = 1;
+    let nextBid = 1;
+
+    g.__lim_scroll = {
+      create() {
+        return nextId++;
+      },
+      setBounds() {},
+      scrollTo() {},
+      animateTo() {},
+      cancel() {},
+      offset: () => [0, 0],
+      subscribe() {},
+      unsubscribe() {},
+      setEventThreshold() {},
+      setPullEnabled() {},
+      resetPull(id) {
+        resetPullCalls.push(id);
+      },
+      bindScrollRamp() {
+        return nextBid++;
+      },
+      bindScrollTransform() {
+        return nextBid++;
+      },
+      unbindDerived() {},
+      destroy() {},
+    };
+
+    const ctrlSig = signal<ScrollControllerHandle | null>(null);
+    const app = mountLimApp(
+      (s) => [
+        ScrollView(s, {
+          axes: 'vertical',
+          height: () => 600,
+          pull: true,
+          onScrollController: (c) => ctrlSig(c),
+        }),
+        PullRefreshIndicator(s, {
+          controller: ctrlSig,
+          width: () => 390,
+          topOffset: () => 44,
+          palette: () => LIGHT_PALETTE,
+          reduced: () => false,
+        }),
+      ],
+      { viewport: 0, root },
+    );
+    flushAll();
+
+    const scrollId = ctrlSig()!.id!;
+    // Engage gesture in deadzone -> pull down -> push back into deadzone (pullActive=false, pullEngaged=true)
+    // -> system cancel while engaged (pullEngaged: true -> false with pullOffset=36)
+    dispatchScrollStateEvents([
+      {
+        id: scrollId,
+        offset: [0, 0],
+        targetOffset: [0, 0],
+        viewport: [390, 600],
+        content: [390, 1200],
+        maxOffset: [0, 600],
+        reason: 'drag',
+        active: true,
+        settled: false,
+        pullActive: false,
+        pullEngaged: true,
+        pullArmed: false,
+        pullTriggered: false,
+        pullOffset: 36,
+      },
+    ]);
+    flushAll();
+    expect(mock.core.engine.children(root)).toHaveLength(2);
+
+    // System cancel: pullEngaged flips true -> false with preserved pullOffset=36
+    dispatchScrollStateEvents([
+      {
+        id: scrollId,
+        offset: [0, 0],
+        targetOffset: [0, 0],
+        viewport: [390, 600],
+        content: [390, 1200],
+        maxOffset: [0, 600],
+        reason: 'drag',
+        active: false,
+        settled: true,
+        pullActive: false,
+        pullEngaged: false,
+        pullArmed: false,
+        pullTriggered: false,
+        pullOffset: 36,
+      },
+    ]);
+    flushAll();
+
+    // During the 120ms retract animation: indicator stays mounted and resetPull is NOT called prematurely!
+    stepMockTweens(0.06);
+    flushAll();
+    expect(mock.core.engine.children(root)).toHaveLength(2);
+    expect(resetPullCalls).toHaveLength(0);
+
+    // After 120ms ease retract settles: resetPull() is called and indicator unmounts cleanly
+    stepMockTweens(0.08);
+    flushAll();
+    expect(resetPullCalls).toEqual([scrollId]);
+    expect(mock.core.engine.children(root)).toHaveLength(1);
+
+    app.unmount();
+    flushDeferredDisposals();
     assertZeroLeaks(mock);
   });
 });

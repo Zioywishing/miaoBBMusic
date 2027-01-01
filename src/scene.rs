@@ -20,10 +20,7 @@ use lim_ui_core::{
     *,
 };
 use skia_safe::{self as sk, Color, Rect};
-use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Instant};
-
-mod cover_decor;
-pub use cover_decor::{CoverDecor, CoverDecorSpec};
+use std::{collections::HashMap, time::Instant};
 
 pub type Offsets = HashMap<&'static str, [f32; 2]>;
 
@@ -53,133 +50,6 @@ fn scale_alpha(c: Color, factor: f32) -> Color {
     c.with_a((c.a() as f32 * factor.clamp(0., 1.)).round() as u8)
 }
 
-/// Live video frame drawn directly into `PosterDraw` without allocating a `PictureRecorder`.
-#[derive(Clone)]
-pub struct LivePosterFrame {
-    pub image: sk::Image,
-    pub aspect: String,
-    pub mirror: bool,
-}
-
-#[derive(Clone)]
-pub struct PosterOverlay {
-    pub decor: Option<Rc<CoverDecor>>,
-    pub live: Option<LivePosterFrame>,
-    pub image: sk::Image,
-    pub motion: crate::script::Motion,
-}
-
-#[derive(Clone, Default)]
-struct PosterDraw(Rc<RefCell<Option<PosterOverlay>>>);
-
-fn fitted_video_rect(w: f32, h: f32, img: &sk::Image, aspect: &str) -> Rect {
-    let (iw, ih) = (img.width().max(1) as f32, img.height().max(1) as f32);
-    match aspect {
-        "fill" => crop(w, h, img, false),
-        "16:9" => {
-            let target = 16.0_f32 / 9.0;
-            let (dw, dh) = if w / h.max(1.) > target {
-                (h * target, h)
-            } else {
-                (w, w / target)
-            };
-            Rect::from_xywh((w - dw) * 0.5, (h - dh) * 0.5, dw, dh)
-        }
-        "4:3" => {
-            let target = 4.0_f32 / 3.0;
-            let (dw, dh) = if w / h.max(1.) > target {
-                (h * target, h)
-            } else {
-                (w, w / target)
-            };
-            Rect::from_xywh((w - dw) * 0.5, (h - dh) * 0.5, dw, dh)
-        }
-        _ => {
-            let scale = (w / iw).min(h / ih);
-            let (dw, dh) = (iw * scale, ih * scale);
-            Rect::from_xywh((w - dw) * 0.5, (h - dh) * 0.5, dw, dh)
-        }
-    }
-}
-
-impl NativeDraw for PosterDraw {
-    fn draw(&self, canvas: &sk::Canvas) {
-        let _scope = lim_ui_core::profile::scope("Cover");
-        let guard = self.0.borrow();
-        let Some(overlay) = guard.as_ref() else {
-            return;
-        };
-        let motion = &overlay.motion;
-        if let Some([x, y, cw, ch]) = motion.rect
-            && let Some([ix, iy, iw, ih]) = motion.image
-        {
-            canvas.save();
-            if let Some([a, b, l, t]) = motion.clip {
-                canvas.clip_rect(Rect::from_xywh(a, b, l, t), sk::ClipOp::Intersect, false);
-            }
-            canvas.save();
-            canvas.clip_rrect(
-                sk::RRect::new_rect_xy(Rect::from_xywh(x, y, cw, ch), motion.radius, motion.radius),
-                sk::ClipOp::Intersect,
-                true,
-            );
-            let alpha = if let Some(live) = &overlay.live {
-                canvas.draw_rect(Rect::from_xywh(x, y, cw, ch), &fill(Color::BLACK));
-                let dest = fitted_video_rect(cw, ch, &live.image, &live.aspect).with_offset((x, y));
-                canvas.save();
-                if live.mirror {
-                    canvas.translate((x + cw, 0.));
-                    canvas.scale((-1., 1.));
-                    canvas.translate((-x, 0.));
-                }
-                canvas.draw_image_rect_with_sampling_options(
-                    &live.image,
-                    None,
-                    dest,
-                    sk::SamplingOptions::new(sk::FilterMode::Linear, sk::MipmapMode::None),
-                    &fill(Color::WHITE),
-                );
-                canvas.restore();
-                motion.alpha.clamp(0., 1.)
-            } else {
-                1.
-            };
-            let poster = Rect::from_xywh(ix, iy, iw, ih);
-            if iw < cw || ih < ch {
-                canvas.save();
-                canvas.clip_rect(poster, sk::ClipOp::Difference, false);
-                canvas.draw_paint(fill(Color::BLACK).set_alpha_f(alpha));
-                canvas.restore();
-            }
-            let mut paint = fill(Color::WHITE);
-            paint.set_alpha_f(alpha);
-            canvas.draw_image_rect_with_sampling_options(
-                &overlay.image,
-                None,
-                poster,
-                sk::SamplingOptions::new(sk::FilterMode::Linear, sk::MipmapMode::None),
-                &paint,
-            );
-            canvas.restore();
-            if let Some(decor) = &overlay.decor
-                && motion.decor_alpha > 0.
-            {
-                let s = motion.decor_scale;
-                canvas.translate((x, y));
-                canvas.scale((s, s));
-                decor.draw(
-                    canvas,
-                    cw / s,
-                    ch / s,
-                    motion.radius / s,
-                    motion.decor_alpha,
-                );
-            }
-            canvas.restore();
-        }
-    }
-}
-
 /// Static silhouette shared by the page mask and the GPU snapshot.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CoverAnchor {
@@ -204,19 +74,17 @@ impl CoverAnchor {
 }
 
 pub struct MediaHit {
-    pub decor: Option<Rc<CoverDecor>>,
     pub anchor: CoverAnchor,
     pub scale: f32,
     pub image: Option<sk::Image>,
     pub card: Card,
     pub instance_key: Option<String>,
+    pub asset_key: String,
 }
 
 pub struct Scene {
     pub viewport: ViewportId,
     pub reduced: bool,
-    pub glass_notice: Option<&'static str>,
-    pub glass_warned: bool,
     pub viewer: crate::gallery::Viewer,
     pub occluded: Slot<f32>,
     pub search_shift: Slot<sk::Matrix>,
@@ -227,6 +95,7 @@ pub struct Scene {
     pub search_chrome_alpha: Slot<f32>,
     pub search_chrome_shift: Slot<sk::Matrix>,
     pub search_body_alpha: Slot<f32>,
+    pub backdrop_capture_hide: Slot<sk::Matrix>,
     pub search_rect: Option<Rect>,
 
     pub(crate) preferences: crate::bindings::view::Presentation,
@@ -239,8 +108,6 @@ pub struct Scene {
     focus_from: [f32; 4],
     focus_to: [f32; 4],
     focus_rgb: Color,
-    poster_draw: Rc<RefCell<Option<PosterOverlay>>>,
-    pub(crate) poster_node: Option<NodeId>,
     pub(crate) composite_node: Option<NodeId>,
     pub router: lim_input_router::TopologyRouter,
     pub script: Script,
@@ -297,7 +164,6 @@ pub struct OverlayMount {
     pub w: f32,
     pub h: f32,
     pub composite: Option<Box<dyn NativeDraw>>,
-    pub has_poster: bool,
 }
 
 impl Scene {
@@ -333,8 +199,6 @@ impl Scene {
         Ok(Self {
             viewport,
             reduced: false,
-            glass_notice: None,
-            glass_warned: false,
             viewer: crate::gallery::Viewer::new(engine),
             occluded: engine.create_slot(0.),
             search_shift: engine.create_slot(sk::Matrix::new_identity()),
@@ -345,6 +209,7 @@ impl Scene {
             search_chrome_alpha: engine.create_slot(1.),
             search_chrome_shift: engine.create_slot(sk::Matrix::new_identity()),
             search_body_alpha,
+            backdrop_capture_hide: engine.create_slot(sk::Matrix::new_identity()),
             search_rect: None,
 
             preferences,
@@ -357,8 +222,6 @@ impl Scene {
             focus_from: [0.; 4],
             focus_to: [0.; 4],
             focus_rgb: Color::TRANSPARENT,
-            poster_draw: Rc::new(RefCell::new(None)),
-            poster_node: None,
             composite_node: None,
             router: Default::default(),
             root,
@@ -414,7 +277,7 @@ impl Scene {
         node
     }
 
-    /// Mounts the retained overlay nodes (composite cover, flying poster, and keyboard focus ring).
+    /// Mounts the retained overlay nodes (composite cover and keyboard focus ring).
     pub fn mount_overlays(&mut self, engine: &mut UiEngine, mount: OverlayMount) {
         let OverlayMount {
             parent: overlay_parent,
@@ -422,7 +285,6 @@ impl Scene {
             w,
             h,
             composite,
-            has_poster,
         } = mount;
         let root = self.layer(engine, overlay_parent, w, h);
         self.composite_node = composite.map(|draw| {
@@ -435,21 +297,6 @@ impl Scene {
                     hit: HitMode::IgnoreSubtree,
                     content: vec![DrawOp::Custom {
                         draw,
-                        bounds: BoundsPolicy::Envelope(Rect::from_wh(w, h)),
-                    }],
-                    ..Default::default()
-                },
-            )
-        });
-        self.poster_node = has_poster.then(|| {
-            self.add(
-                engine,
-                root,
-                Rect::from_wh(w, h),
-                VisualSpec {
-                    hit: HitMode::IgnoreSubtree,
-                    content: vec![DrawOp::Custom {
-                        draw: Box::new(PosterDraw(Rc::clone(&self.poster_draw))),
                         bounds: BoundsPolicy::Envelope(Rect::from_wh(w, h)),
                     }],
                     ..Default::default()
@@ -494,43 +341,11 @@ impl Scene {
         );
     }
 
-    pub fn update_poster(
-        &mut self,
-        engine: &mut UiEngine,
-        poster: Option<PosterOverlay>,
-    ) -> Result<()> {
-        let poster_changed = match (self.poster_draw.borrow().as_ref(), poster.as_ref()) {
-            (None, None) => false,
-            (Some(_), None) | (None, Some(_)) => true,
-            (Some(old), Some(new)) => {
-                old.image.unique_id() != new.image.unique_id()
-                    || (old.motion.decor_alpha - new.motion.decor_alpha).abs() > 1e-5
-                    || (old.motion.decor_scale - new.motion.decor_scale).abs() > 1e-5
-                    || old.live.as_ref().map(|f| f.image.unique_id())
-                        != new.live.as_ref().map(|f| f.image.unique_id())
-                    || old.motion.rect != new.motion.rect
-                    || old.motion.image != new.motion.image
-                    || old.motion.clip != new.motion.clip
-                    || (old.motion.radius - new.motion.radius).abs() > 1e-4
-                    || (old.motion.alpha - new.motion.alpha).abs() > 1e-4
-            }
-        };
-        if poster_changed {
-            *self.poster_draw.borrow_mut() = poster;
-            if let Some(node) = self.poster_node {
-                engine.invalidate_node_visual(node, false)?;
-            }
-        }
-        Ok(())
-    }
-
     pub fn update_overlays(
         &mut self,
         engine: &mut UiEngine,
-        poster: Option<PosterOverlay>,
         focus: Option<(Rect, Color)>,
     ) -> Result<()> {
-        self.update_poster(engine, poster)?;
 
         let now = crate::motion::now();
         let reduced = self.reduced;
@@ -604,9 +419,7 @@ impl Scene {
         }
         let _scope = lim_ui_core::profile::scope("Clear");
         self.search_rect = None;
-        self.poster_node = None;
         self.composite_node = None;
-        *self.poster_draw.borrow_mut() = None;
         for (_, children) in self.layers.drain() {
             self.router.on_nodes_removed(&children);
             for id in children.into_iter().rev() {
@@ -631,6 +444,7 @@ impl Scene {
             self.search_text_shift,
             self.search_body_shift,
             self.search_chrome_shift,
+            self.backdrop_capture_hide,
         ] {
             engine.destroy_slot(slot)?;
         }
@@ -682,16 +496,23 @@ impl Scene {
 
         let nav_shift_slot = self.script.nav_shift_slot();
         let mini_matrix_slot = self.script.mini_matrix_slot();
+        let capture_hide_slot = self.script.capture_hide_slot();
         let saved_nav = nav_shift_slot
             .map(|slot| engine.get_slot(slot).copied())
             .transpose()?;
         let saved_mini = mini_matrix_slot
             .map(|slot| engine.get_slot(slot).copied())
             .transpose()?;
+        let saved_capture_hide = capture_hide_slot
+            .map(|slot| engine.get_slot(slot).copied())
+            .transpose()?;
         let saved_focus_rect = *engine.get_slot(self.focus_rect)?;
         let saved_focus_color = *engine.get_slot(self.focus_color)?;
-        let saved_poster = self.poster_draw.borrow_mut().take();
 
+        let _ = self.script.set_capture_clean(engine, true);
+        if let Some(slot) = capture_hide_slot {
+            engine.set_slot(slot, hidden_shift())?;
+        }
         if let Some(slot) = nav_shift_slot {
             engine.set_slot(slot, hidden_shift())?;
         }
@@ -715,7 +536,6 @@ impl Scene {
             Ok(())
         })();
 
-        *self.poster_draw.borrow_mut() = saved_poster;
         engine.set_slot(self.focus_color, saved_focus_color)?;
         engine.set_slot(self.focus_rect, saved_focus_rect)?;
         if let (Some(slot), Some(matrix)) = (mini_matrix_slot, saved_mini) {
@@ -724,7 +544,61 @@ impl Scene {
         if let (Some(slot), Some(matrix)) = (nav_shift_slot, saved_nav) {
             engine.set_slot(slot, matrix)?;
         }
+        if let (Some(slot), Some(matrix)) = (capture_hide_slot, saved_capture_hide) {
+            engine.set_slot(slot, matrix)?;
+        }
+        let _ = self.script.set_capture_clean(engine, false);
         result
+    }
+
+    /// Captures the clean page into an offscreen raster `sk::Image` at device
+    /// resolution without floating chrome or transient overlays (zero
+    /// `PictureRecorder` allocation). When `hide_backdrop` is true, also hides
+    /// nodes gated by `backdrop_capture_hide` so transparent-background content
+    /// can be frozen cleanly without baking backdrop layers into the snapshot.
+    pub fn capture_page_image_offscreen(
+        &mut self,
+        engine: &mut UiEngine,
+        w: f32,
+        h: f32,
+        dpr: f32,
+        bg: Color,
+        hide_backdrop: bool,
+    ) -> Result<Option<sk::Image>> {
+        let pw = (w * dpr).round() as i32;
+        let ph = (h * dpr).round() as i32;
+        if pw <= 0 || ph <= 0 {
+            return Ok(None);
+        }
+        let Some(mut surface) = sk::surfaces::raster_n32_premul((pw, ph)) else {
+            return Ok(None);
+        };
+        let page_backdrop_slot = hide_backdrop
+            .then(|| self.script.page_backdrop_hide_slot())
+            .flatten();
+        let saved_backdrop = if hide_backdrop {
+            let prev = *engine.get_slot(self.backdrop_capture_hide)?;
+            engine.set_slot(self.backdrop_capture_hide, hidden_shift())?;
+            Some(prev)
+        } else {
+            None
+        };
+        let saved_page_backdrop = if let Some(slot) = page_backdrop_slot {
+            let prev = *engine.get_slot(slot)?;
+            engine.set_slot(slot, hidden_shift())?;
+            Some(prev)
+        } else {
+            None
+        };
+        let capture = self.capture_page_offscreen(engine, surface.canvas(), bg);
+        if let (Some(slot), Some(prev)) = (page_backdrop_slot, saved_page_backdrop) {
+            let _ = engine.set_slot(slot, prev);
+        }
+        if let Some(prev) = saved_backdrop {
+            let _ = engine.set_slot(self.backdrop_capture_hide, prev);
+        }
+        capture?;
+        Ok(Some(surface.image_snapshot()))
     }
 
     pub fn route(

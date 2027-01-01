@@ -39,6 +39,7 @@ import { createMatrixTweenController, createScalarTweenController } from '../nat
 import { DURATION } from '../theme/motion';
 import { color4f, type ThemePalette } from '../theme/tokens';
 import { clamp } from '../utils/collections';
+import { ElevationShadow } from './ElevationShadow';
 
 export interface RectBox {
   readonly x: number;
@@ -86,7 +87,6 @@ const DETAIL_GAP = Math.trunc(5.6 * 64) / 64;
 const STANDARD_DURATION_SECS = DURATION.standard / 1000;
 const CLOSED_MATRIX: Vec4 = [0.98, 0.98, 0, -4];
 const OPEN_MATRIX: Vec4 = [1, 1, 0, 0];
-const IMMEDIATE_CLOSE_MIN_ALPHA = 0.01;
 
 function encodePresentationKey(key: string | number): string {
   return `${typeof key}:${String(key)}`;
@@ -339,12 +339,15 @@ export function Popover(scope: Scope, props: PopoverProps): PopoverHandle {
 
     const frozen = untrack(frozenPlacement);
     const pivot = pivotOf(frozen);
+    const curOpacity = opacityTween.current();
 
-    if (isReduced) {
-      phase = 'closed';
-      activeKeyRaw = null;
-      closingSig(false);
-      mountedKey(null);
+    if (isReduced || curOpacity <= 1e-4) {
+      batch(() => {
+        phase = 'closed';
+        activeKeyRaw = null;
+        closingSig(false);
+        mountedKey(null);
+      });
       matrixTween.snap(CLOSED_MATRIX, pivot);
       opacityTween.snap(0);
       return;
@@ -352,11 +355,8 @@ export function Popover(scope: Scope, props: PopoverProps): PopoverHandle {
 
     if (phase !== 'closing') {
       // Freeze placement & content geometry for the full exit animation.
-      // Guard t=0 same-frame immediate close so non-reduced toggles still enter exit freeze.
       phase = 'closing';
       closingSig(true);
-      const curOpacity = opacityTween.current();
-      const fromOpacity = curOpacity <= 1e-4 ? IMMEDIATE_CLOSE_MIN_ALPHA : undefined;
       matrixTween.start(CLOSED_MATRIX, {
         durationSecs: STANDARD_DURATION_SECS,
         curve: 'ease',
@@ -368,7 +368,6 @@ export function Popover(scope: Scope, props: PopoverProps): PopoverHandle {
         {
           durationSecs: STANDARD_DURATION_SECS,
           curve: 'ease',
-          ...(fromOpacity !== undefined ? { from: fromOpacity } : {}),
           reducedMotion: false,
         },
         handleCloseSettled,
@@ -463,53 +462,36 @@ export function Popover(scope: Scope, props: PopoverProps): PopoverHandle {
         };
       };
 
+      const shadowStyle = () => {
+        const { panel } = frozenPlacement();
+        return {
+          inset: {
+            left: t.LengthPercentageAuto.length(panel.x),
+            top: t.LengthPercentageAuto.length(panel.y),
+          },
+        };
+      };
+
+      const panelRadius = () => {
+        const { panel } = frozenPlacement();
+        return Math.min(radius, Math.max(0, panel.width) * 0.5, Math.max(0, panel.height) * 0.5);
+      };
+
       const panelVisual = (): VisualSpec => {
         const palette = props.palette();
         const { panel } = frozenPlacement();
         const w = Math.max(0, panel.width);
         const h = Math.max(0, panel.height);
         const r = Math.min(radius, w * 0.5, h * 0.5);
-        const shadowHex = palette.dark ? '#000000' : '#0f172a';
-        const underlay: DrawOp[] = [];
-
-        if (w > 0 && h > 0) {
-          underlay.push(
-            {
-              op: 'shape',
-              geometry: {
-                kind: 'RRect',
-                rect: { x: 0, y: 4, width: w, height: h },
-                radius: r,
-              },
-              paint: {
-                color: color4f(shadowHex, palette.dark ? 0.28 : 0.08),
-                antiAlias: true,
-              },
-              bounds: { kind: 'Envelope', rect: [-2, -1, w + 2, h + 6] },
+        const underlay: DrawOp[] = [
+          {
+            op: 'shape',
+            paint: {
+              color: color4f(palette.surfaceElevated),
+              antiAlias: true,
             },
-            {
-              op: 'shape',
-              geometry: {
-                kind: 'RRect',
-                rect: { x: 0, y: 1, width: w, height: h },
-                radius: r,
-              },
-              paint: {
-                color: color4f(shadowHex, palette.dark ? 0.16 : 0.05),
-                antiAlias: true,
-              },
-              bounds: { kind: 'Envelope', rect: [-1, 0, w + 1, h + 3] },
-            },
-          );
-        }
-
-        underlay.push({
-          op: 'shape',
-          paint: {
-            color: color4f(palette.surfaceElevated),
-            antiAlias: true,
           },
-        });
+        ];
 
         if (w > 1 && h > 1) {
           underlay.push({
@@ -555,6 +537,14 @@ export function Popover(scope: Scope, props: PopoverProps): PopoverHandle {
             style: rootStyle,
             visual: animatedLayerVisual,
           },
+          ElevationShadow(childScope, {
+            level: fixed('small'),
+            dark: () => props.palette().dark,
+            width: () => Math.max(0, frozenPlacement().panel.width),
+            height: () => Math.max(0, frozenPlacement().panel.height),
+            radius: panelRadius,
+            style: shadowStyle,
+          }),
           LimNode(
             {
               style: panelStyle,

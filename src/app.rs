@@ -630,6 +630,9 @@ pub struct App {
     search_background: Option<(sk::Picture, bool)>,
     leaving_search_bg: Option<(sk::Picture, bool)>,
     leaving_search_overlay: Option<render::LeavingSearchOverlay>,
+    last_search_snapshot_id: Option<u32>,
+    interrupted_search_rect: Option<Rect>,
+    last_search_alphas: [f32; 3],
     search_bg_draw: render::PictureHandle,
     search_bg_node: Option<NodeId>,
     pending_search_soften: Option<render::PendingSearchSoften>,
@@ -855,6 +858,9 @@ impl App {
             search_background: None,
             leaving_search_bg: None,
             leaving_search_overlay: None,
+            last_search_snapshot_id: None,
+            interrupted_search_rect: None,
+            last_search_alphas: [1.0, 1.0, 1.0],
             search_bg_draw: render::PictureHandle::default(),
             search_bg_node: None,
             pending_search_soften: None,
@@ -1807,10 +1813,6 @@ impl App {
             self.invalidate()
         } else if self.scene.ui_motions_active() {
             self.dirty = true;
-        }
-        if let Some(message) = self.scene.glass_notice.take() {
-            self.scene.glass_warned = true;
-            self.notify(message);
         }
         let motion_step = self
             .scene

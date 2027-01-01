@@ -25,7 +25,7 @@ import {
   Text,
   VirtualList,
 } from '../../components';
-import type { CommentItemProjection } from '../../contracts/discussion';
+import type { CommentItemProjection, CommentThreadProjection } from '../../contracts/discussion';
 import { canonicalCommentDraftKey, type DiscussionStore } from '../../stores/discussion';
 import type { TsOverlayStore } from '../../stores/overlay';
 import {
@@ -57,6 +57,7 @@ export interface CommentThreadPanelProps {
   readonly primary?: boolean | undefined;
   readonly height?: Accessor<number> | undefined;
   readonly paddingX?: Accessor<number> | undefined;
+  readonly safeBottom?: Accessor<number> | undefined;
 }
 
 const HEADER_HEIGHT = 52;
@@ -69,7 +70,14 @@ export function CommentThreadPanel(scope: Scope, props: CommentThreadPanelProps)
   const t = taffy();
 
   const data = props.store.data;
-  const thread = computed(() => data()?.thread ?? null);
+  let lastThreadSnapshot: CommentThreadProjection | null = null;
+  const thread = computed<CommentThreadProjection | null>(() => {
+    const cur = data()?.thread ?? null;
+    if (cur !== null) {
+      lastThreadSnapshot = cur;
+    }
+    return cur ?? lastThreadSnapshot;
+  });
   const authenticated = computed(() => data()?.authenticated === true);
   const showBadges = computed(() => data()?.showCommentBadges === true);
   const pending = computed(() => data()?.pending === true);
@@ -132,6 +140,8 @@ export function CommentThreadPanel(scope: Scope, props: CommentThreadPanelProps)
     });
   };
 
+  const safeBottomPx = computed(() => Math.max(0, props.safeBottom?.() ?? 0));
+
   const listViewportHeight = computed(() => {
     const explicit = props.height?.();
     const f = data()?.frame;
@@ -141,7 +151,7 @@ export function CommentThreadPanel(scope: Scope, props: CommentThreadPanelProps)
         : f !== undefined && f.height > 0
           ? f.height
           : 560;
-    return Math.max(120, base - HEADER_HEIGHT - COMPOSER_BAR_HEIGHT);
+    return Math.max(120, base - HEADER_HEIGHT - COMPOSER_BAR_HEIGHT - 2 - safeBottomPx());
   });
 
   const draftPreview = computed(() => props.store.getDraft(threadDraftKey()).trim());
@@ -170,8 +180,9 @@ export function CommentThreadPanel(scope: Scope, props: CommentThreadPanelProps)
     scope,
     {
       width: '100%',
+      ...(props.height !== undefined ? { height: props.height } : {}),
       visual: () => ({
-        hit: HitMode.PassThroughSelf,
+        hit: HitMode.SelfOnly,
         underlay: [
           { op: 'shape', paint: { color: color4f(props.palette().surface), antiAlias: true } },
         ],
@@ -183,6 +194,7 @@ export function CommentThreadPanel(scope: Scope, props: CommentThreadPanelProps)
       {
         width: '100%',
         height: HEADER_HEIGHT,
+        shrink: 0,
         align: 'center',
         gap: SPACING.xs,
         padding: () => ({ left: Math.max(4, horizontalPad() - 10), right: horizontalPad() }),
@@ -218,6 +230,7 @@ export function CommentThreadPanel(scope: Scope, props: CommentThreadPanelProps)
       keyOf: (item) => item.rpid,
       itemHeightOf: (item) => estimateCommentRowHeight(item, untrack(innerWidth), true),
       viewportHeight: listViewportHeight,
+      style: fixed({ flexGrow: 1, flexShrink: 1, minSize: { height: t.Dimension.length(0) } }),
       overscan: 5,
       padding: () => ({ left: horizontalPad(), right: horizontalPad() }),
       onEndReached: () => props.store.loadThreadMore(),
@@ -369,75 +382,58 @@ export function CommentThreadPanel(scope: Scope, props: CommentThreadPanelProps)
           Divider(rowScope, { palette: props.palette, inset: fixed(COMMENT_AVATAR_COL_WIDTH) }),
         ),
     }),
-    // Bottom reply trigger bar
-    Divider(scope, { palette: props.palette }),
-    Show({
-      when: authenticated,
-      fallback: (guestScope) =>
-        Row(
-          guestScope,
-          {
-            width: '100%',
-            height: COMPOSER_BAR_HEIGHT,
-            align: 'center',
-            justify: 'between',
-            padding: () => ({ left: horizontalPad(), right: horizontalPad() }),
-          },
-          Text(guestScope, {
-            text: fixed('登录后即可发表回复'),
-            fontSize: fixed(TYPOGRAPHY.label),
-            color: () => color4f(props.palette().muted),
-          }),
-          Button(guestScope, {
-            variant: 'primary',
-            label: fixed('去登录'),
-            minHitHeight: HIT_TARGET_MIN,
-            palette: props.palette,
-            reduced: props.reduced,
-            interactions: props.interactions,
-            onClick: () => props.store.goLogin(),
-          }),
-        ),
-      children: (authScope) =>
-        Row(
-          authScope,
-          {
-            width: '100%',
-            height: COMPOSER_BAR_HEIGHT,
-            align: 'center',
-            padding: () => ({ left: horizontalPad(), right: horizontalPad() }),
-          },
-          // 0.4.0 @ 6d8dfca:src/watch/comments.rs:88-122: single 42dp rounded pill with edit + hint + inner right smile button
-          LimNode(
+    // Bottom reply trigger bar (independent Flex sibling outside ScrollView)
+    Column(
+      scope,
+      {
+        width: '100%',
+        shrink: 0,
+        ...(props.safeBottom !== undefined ? { padding: () => ({ bottom: safeBottomPx() }) } : {}),
+        visual: () => ({
+          hit: HitMode.SelfOnly,
+          underlay: [
+            { op: 'shape', paint: { color: color4f(props.palette().surface), antiAlias: true } },
+          ],
+        }),
+      },
+      Divider(scope, { palette: props.palette }),
+      Show({
+        when: authenticated,
+        fallback: (guestScope) =>
+          Row(
+            guestScope,
             {
-              style: fixed<TaffyStyle>({
-                display: t.Display.Flex,
-                flexDirection: t.FlexDirection.Row,
-                alignItems: t.AlignItems.Center,
-                flexGrow: 1,
-                flexShrink: 1,
-                size: {
-                  width: t.Dimension.percent(1),
-                  height: t.Dimension.length(COMPOSER_PILL_HEIGHT),
-                },
-                minSize: {
-                  width: t.Dimension.length(0),
-                  height: t.Dimension.length(COMPOSER_PILL_HEIGHT),
-                },
-              }),
-              visual: () => {
-                const p = props.palette();
-                const baseFill = p.dark ? COMPOSER_PILL_DARK_HEX : COMPOSER_PILL_LIGHT_HEX;
-                const hovered =
-                  !props.reduced() && (triggerInteractive.hovered() || emojiInteractive.hovered());
-                const bg = hovered ? p.hover : baseFill;
-                return {
-                  shape: { kind: 'SelfRRect', radius: RADIUS.pill },
-                  hit: HitMode.PassThroughSelf,
-                  underlay: [{ op: 'shape', paint: { color: color4f(bg), antiAlias: true } }],
-                };
-              },
+              width: '100%',
+              height: COMPOSER_BAR_HEIGHT,
+              align: 'center',
+              justify: 'between',
+              padding: () => ({ left: horizontalPad(), right: horizontalPad() }),
             },
+            Text(guestScope, {
+              text: fixed('登录后即可发表回复'),
+              fontSize: fixed(TYPOGRAPHY.label),
+              color: () => color4f(props.palette().muted),
+            }),
+            Button(guestScope, {
+              variant: 'primary',
+              label: fixed('去登录'),
+              minHitHeight: HIT_TARGET_MIN,
+              palette: props.palette,
+              reduced: props.reduced,
+              interactions: props.interactions,
+              onClick: () => props.store.goLogin(),
+            }),
+          ),
+        children: (authScope) =>
+          Row(
+            authScope,
+            {
+              width: '100%',
+              height: COMPOSER_BAR_HEIGHT,
+              align: 'center',
+              padding: () => ({ left: horizontalPad(), right: horizontalPad() }),
+            },
+            // 0.4.0 @ 6d8dfca:src/watch/comments.rs:88-122: single 42dp rounded pill with edit + hint + inner right smile button
             LimNode(
               {
                 style: fixed<TaffyStyle>({
@@ -447,76 +443,108 @@ export function CommentThreadPanel(scope: Scope, props: CommentThreadPanelProps)
                   flexGrow: 1,
                   flexShrink: 1,
                   size: {
-                    width: t.Dimension.auto(),
+                    width: t.Dimension.percent(1),
                     height: t.Dimension.length(COMPOSER_PILL_HEIGHT),
                   },
                   minSize: {
                     width: t.Dimension.length(0),
                     height: t.Dimension.length(COMPOSER_PILL_HEIGHT),
                   },
-                  gap: { width: t.LengthPercentage.length(8) },
-                  padding: {
-                    left: t.LengthPercentage.length(14),
-                    right: t.LengthPercentage.length(8),
-                  },
                 }),
-                visual: () => ({
-                  hit: HitMode.Auto,
-                  ...(triggerInteractive.pressed() ? { layer: { opacity: 0.78 } } : {}),
-                }),
-                attach: triggerInteractive.attach,
-              },
-              Icon(authScope, {
-                name: fixed('edit'),
-                size: fixed(16),
-                color: () => color4f(props.palette().muted),
-              }),
-              Text(authScope, {
-                text: () => {
-                  const d = draftPreview();
-                  if (d.length > 0) return `草稿 · ${d.replace(/[\r\n]+/g, ' ')}`;
-                  const rootName = thread()?.root?.memberName ?? '';
-                  return rootName.length > 0 ? `回复 @${rootName}…` : '回复楼主…';
+                visual: () => {
+                  const p = props.palette();
+                  const baseFill = p.dark ? COMPOSER_PILL_DARK_HEX : COMPOSER_PILL_LIGHT_HEX;
+                  const hovered =
+                    !props.reduced() &&
+                    (triggerInteractive.hovered() || emojiInteractive.hovered());
+                  const bg = hovered ? p.hover : baseFill;
+                  return {
+                    shape: { kind: 'SelfRRect', radius: RADIUS.pill },
+                    hit: HitMode.PassThroughSelf,
+                    underlay: [{ op: 'shape', paint: { color: color4f(bg), antiAlias: true } }],
+                  };
                 },
-                fontSize: fixed(TYPOGRAPHY.label),
-                maxLines: fixed(1),
-                color: () =>
-                  color4f(
-                    draftPreview().length > 0 ? props.palette().secondary : props.palette().muted,
-                  ),
-                style: fixed({
-                  flexGrow: 1,
-                  flexShrink: 1,
-                  minSize: { width: t.Dimension.length(0) },
-                }),
-              }),
-            ),
-            LimNode(
-              {
-                style: fixed<TaffyStyle>({
-                  display: t.Display.Flex,
-                  alignItems: t.AlignItems.Center,
-                  justifyContent: t.JustifyContent.Center,
-                  flexShrink: 0,
-                  size: {
-                    width: t.Dimension.length(HIT_TARGET_MIN),
-                    height: t.Dimension.length(COMPOSER_PILL_HEIGHT),
-                  },
-                }),
-                visual: () => ({
-                  hit: HitMode.Auto,
-                  ...(emojiInteractive.pressed() ? { layer: { opacity: 0.72 } } : {}),
-                }),
-                attach: emojiInteractive.attach,
               },
-              Icon(authScope, {
-                name: fixed('smile'),
-                size: fixed(22),
-                color: () => color4f(props.palette().secondary),
-              }),
+              LimNode(
+                {
+                  style: fixed<TaffyStyle>({
+                    display: t.Display.Flex,
+                    flexDirection: t.FlexDirection.Row,
+                    alignItems: t.AlignItems.Center,
+                    flexGrow: 1,
+                    flexShrink: 1,
+                    size: {
+                      width: t.Dimension.auto(),
+                      height: t.Dimension.length(COMPOSER_PILL_HEIGHT),
+                    },
+                    minSize: {
+                      width: t.Dimension.length(0),
+                      height: t.Dimension.length(COMPOSER_PILL_HEIGHT),
+                    },
+                    gap: { width: t.LengthPercentage.length(8) },
+                    padding: {
+                      left: t.LengthPercentage.length(14),
+                      right: t.LengthPercentage.length(8),
+                    },
+                  }),
+                  visual: () => ({
+                    hit: HitMode.Auto,
+                    ...(triggerInteractive.pressed() ? { layer: { opacity: 0.78 } } : {}),
+                  }),
+                  attach: triggerInteractive.attach,
+                },
+                Icon(authScope, {
+                  name: fixed('edit'),
+                  size: fixed(16),
+                  color: () => color4f(props.palette().muted),
+                }),
+                Text(authScope, {
+                  text: () => {
+                    const d = draftPreview();
+                    if (d.length > 0) return `草稿 · ${d.replace(/[\r\n]+/g, ' ')}`;
+                    const rootName = thread()?.root?.memberName ?? '';
+                    return rootName.length > 0 ? `回复 @${rootName}…` : '回复楼主…';
+                  },
+                  fontSize: fixed(TYPOGRAPHY.label),
+                  maxLines: fixed(1),
+                  color: () =>
+                    color4f(
+                      draftPreview().length > 0 ? props.palette().secondary : props.palette().muted,
+                    ),
+                  style: fixed({
+                    flexGrow: 1,
+                    flexShrink: 1,
+                    minSize: { width: t.Dimension.length(0) },
+                  }),
+                }),
+              ),
+              LimNode(
+                {
+                  style: fixed<TaffyStyle>({
+                    display: t.Display.Flex,
+                    alignItems: t.AlignItems.Center,
+                    justifyContent: t.JustifyContent.Center,
+                    flexShrink: 0,
+                    size: {
+                      width: t.Dimension.length(HIT_TARGET_MIN),
+                      height: t.Dimension.length(COMPOSER_PILL_HEIGHT),
+                    },
+                  }),
+                  visual: () => ({
+                    hit: HitMode.Auto,
+                    ...(emojiInteractive.pressed() ? { layer: { opacity: 0.72 } } : {}),
+                  }),
+                  attach: emojiInteractive.attach,
+                },
+                Icon(authScope, {
+                  name: fixed('smile'),
+                  size: fixed(22),
+                  color: () => color4f(props.palette().secondary),
+                }),
+              ),
             ),
           ),
-        ),
-    }),
+      }),
+    ),
   );
 }

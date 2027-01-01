@@ -38,6 +38,23 @@ const fn from_input_affinity(affinity: lim_input::TextAffinity) -> TextAffinity 
     }
 }
 
+fn is_read_only_safe_action(action: &TextEditAction) -> bool {
+    matches!(
+        action,
+        TextEditAction::MoveLeft { .. }
+            | TextEditAction::MoveRight { .. }
+            | TextEditAction::MoveWordLeft { .. }
+            | TextEditAction::MoveWordRight { .. }
+            | TextEditAction::MoveLineStart { .. }
+            | TextEditAction::MoveLineEnd { .. }
+            | TextEditAction::MoveDocStart { .. }
+            | TextEditAction::MoveDocEnd { .. }
+            | TextEditAction::SelectAll
+            | TextEditAction::CollapseSelection { .. }
+            | TextEditAction::Copy
+    )
+}
+
 fn value_to_ime_state(val: &TextEditingValue) -> ImeState {
     ImeState {
         text: val.text.clone(),
@@ -136,6 +153,8 @@ pub(crate) struct ActiveTextFieldTarget {
     pub(crate) multiline: bool,
     pub(crate) search: bool,
     pub(crate) suppress_soft_keyboard: bool,
+    pub(crate) rich_emotes: bool,
+    pub(crate) sending: bool,
     pub(crate) placeholder: String,
     pub(crate) font_size: f32,
     pub(crate) ink_argb: i32,
@@ -195,6 +214,8 @@ impl ActiveTextFieldBridge {
         multiline: bool,
         search: bool,
         suppress_soft_keyboard: bool,
+        rich_emotes: bool,
+        sending: bool,
         placeholder: String,
         font_size: f32,
         ink_argb: i32,
@@ -208,11 +229,15 @@ impl ActiveTextFieldBridge {
             && existing.search == search
         {
             let meta_changed = existing.suppress_soft_keyboard != suppress_soft_keyboard
+                || existing.rich_emotes != rich_emotes
+                || existing.sending != sending
                 || existing.placeholder != placeholder
                 || (existing.font_size - font_size).abs() > 1e-3
                 || existing.ink_argb != ink_argb
                 || existing.muted_argb != muted_argb;
             existing.suppress_soft_keyboard = suppress_soft_keyboard;
+            existing.rich_emotes = rich_emotes;
+            existing.sending = sending;
             existing.placeholder = placeholder;
             existing.font_size = font_size;
             existing.ink_argb = ink_argb;
@@ -235,6 +260,8 @@ impl ActiveTextFieldBridge {
             multiline,
             search,
             suppress_soft_keyboard,
+            rich_emotes,
+            sending,
             placeholder,
             font_size,
             ink_argb,
@@ -371,10 +398,22 @@ impl ActiveTextFieldBridge {
         store: &mut TextInputAdapterStore,
         state: ImeState,
     ) -> Result<Option<(TextEditEffects, ImeState)>> {
-        let Some(id) = self.active() else {
+        let Some(target) = self.active_target() else {
             return Ok(None);
         };
-        apply_host_ime_state(store, id, state)
+        if target.sending {
+            return Ok(to_ime_state(store, target.controller_id).map(|normalized| {
+                let sync_to_ime = normalized != state;
+                (
+                    TextEditEffects {
+                        sync_to_ime,
+                        ..TextEditEffects::default()
+                    },
+                    normalized,
+                )
+            }));
+        }
+        apply_host_ime_state(store, target.controller_id, state)
     }
 
     pub(crate) fn apply_host_edit_command(
@@ -382,10 +421,14 @@ impl ActiveTextFieldBridge {
         store: &mut TextInputAdapterStore,
         action: TextEditAction,
     ) -> Result<Option<(TextEditEffects, ImeState)>> {
-        let Some(id) = self.active() else {
+        let Some(target) = self.active_target() else {
             return Ok(None);
         };
-        apply_host_edit_command(store, id, action)
+        if target.sending && !is_read_only_safe_action(&action) {
+            return Ok(to_ime_state(store, target.controller_id)
+                .map(|normalized| (TextEditEffects::default(), normalized)));
+        }
+        apply_host_edit_command(store, target.controller_id, action)
     }
 
     pub(crate) fn cancel_composing(&self, store: &mut TextInputAdapterStore) -> Option<ImeState> {
@@ -469,6 +512,14 @@ pub(crate) fn install<'js>(
                         .and_then(|o| o.get::<_, Value<'_>>("suppressSoftKeyboard").ok())
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                    let rich_emotes = opts_obj
+                        .and_then(|o| o.get::<_, Value<'_>>("richEmotes").ok())
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let sending = opts_obj
+                        .and_then(|o| o.get::<_, Value<'_>>("sending").ok())
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     let placeholder = opts_obj
                         .map(|o| parse_string_default(o, "placeholder"))
                         .unwrap_or_default();
@@ -490,6 +541,8 @@ pub(crate) fn install<'js>(
                         multiline,
                         search,
                         suppress_soft_keyboard,
+                        rich_emotes,
+                        sending,
                         placeholder,
                         font_size,
                         ink_argb,
@@ -706,6 +759,8 @@ mod tests {
                 __lim_text_input.focus(id, __testNode, {
                     multiline: false,
                     search: true,
+                    richEmotes: true,
+                    sending: true,
                     placeholder: '搜索',
                     fontSize: 15,
                     inkArgb: -1,
@@ -721,7 +776,23 @@ mod tests {
             assert_eq!(target.controller_id, id);
             assert_eq!(target.node_id, root);
             assert!(target.search);
+            assert!(target.rich_emotes);
+            assert!(target.sending);
             assert_eq!(target.placeholder, "搜索");
+        }
+        // Metadata update (sending: true -> false) updates target in-place without dropping connection_id.
+        assert!(bridge.borrow_mut().set_connection_id(id, 0, Some(ImeConnectionId(3))));
+        let _ = bridge.borrow_mut().take_focus_changed();
+        vm.eval::<()>(&format!(
+            "__lim_text_input.focus({id}, __testNode, {{ multiline: false, search: true, richEmotes: true, sending: false, placeholder: '搜索', fontSize: 15, inkArgb: -1, mutedArgb: -2 }});"
+        ))?;
+        {
+            let mut br = bridge.borrow_mut();
+            assert!(br.take_focus_changed());
+            let target = br.active_target().expect("active target");
+            assert_eq!(target.connection_id, Some(ImeConnectionId(3)));
+            assert!(target.rich_emotes);
+            assert!(!target.sending);
         }
 
         let ime = to_ime_state(&store.borrow(), id).expect("controller exists");
@@ -785,7 +856,7 @@ mod tests {
         assert_eq!(bridge.active(), None);
         assert!(bridge.to_ime_state(&store).is_none());
 
-        bridge.focus(id, node, false, true, false, String::new(), 15.0, -1, -2);
+        bridge.focus(id, node, false, true, false, false, false, String::new(), 15.0, -1, -2);
         assert_eq!(bridge.active(), Some(id));
         assert!(bridge.set_connection_id(id, 0, Some(ImeConnectionId(7))));
         assert!(bridge.matches_connection(ImeConnectionId(7)).is_some());
@@ -873,7 +944,7 @@ mod tests {
         let mut store = TextInputAdapterStore::new();
         let id = store.create(TextDocumentConfig::default())?;
         let mut bridge = ActiveTextFieldBridge::new();
-        bridge.focus(id, node, false, false, false, String::new(), 14.0, -1, -2);
+        bridge.focus(id, node, false, false, false, false, false, String::new(), 14.0, -1, -2);
 
         let (fx, state) = bridge
             .apply_host_edit_command(&mut store, TextEditAction::InsertText("你好🌱".to_owned()))?
@@ -951,6 +1022,113 @@ mod tests {
         assert!(apply_host_ime_state(&mut store, 9999, ImeState::empty())?.is_none());
         assert!(apply_host_edit_command(&mut store, 9999, TextEditAction::SelectAll)?.is_none());
         assert!(cancel_composing(&mut store, 9999).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn c2_17_sending_preserves_active_target_with_rich_emotes_and_blocks_host_mutations()
+    -> Result<()> {
+        let mut eng = UiEngine::new();
+        let node = eng.create_viewport(
+            ViewportId(0),
+            sk::Size::new(400.0, 200.0),
+            1.0,
+            taffy::Style::default(),
+        )?;
+        let mut store = TextInputAdapterStore::new();
+        let id = store.create(TextDocumentConfig {
+            multiline: true,
+            ..TextDocumentConfig::default()
+        })?;
+        store.get_mut(id).unwrap().set_text("赞 [doge]");
+
+        let mut bridge = ActiveTextFieldBridge::new();
+        bridge.focus(
+            id,
+            node,
+            true,
+            false,
+            false,
+            true,
+            false,
+            "写评论".to_owned(),
+            15.0,
+            -1,
+            -2,
+        );
+        assert!(bridge.set_connection_id(id, 0, Some(ImeConnectionId(11))));
+        let _ = bridge.take_focus_changed();
+
+        // Transition to sending=true in-place: target stays active, connection_id preserved, rich_emotes stays true.
+        bridge.focus(
+            id,
+            node,
+            true,
+            false,
+            false,
+            true,
+            true,
+            "写评论".to_owned(),
+            15.0,
+            -1,
+            -2,
+        );
+        assert!(bridge.take_focus_changed());
+        let target = bridge.active_target().expect("sending keeps target mounted");
+        assert!(target.sending);
+        assert!(target.rich_emotes);
+        assert_eq!(target.connection_id, Some(ImeConnectionId(11)));
+
+        // Host IME mutation while sending is rejected without changing draft text, requesting IME resync.
+        let (ime_fx, ime_state) = bridge
+            .apply_host_ime_state(&mut store, ImeState::from_text_end("篡改内容"))?
+            .expect("active target");
+        assert!(!ime_fx.text_changed);
+        assert!(ime_fx.sync_to_ime);
+        assert_eq!(ime_state.text, "赞 [doge]");
+
+        // Mutating host edit commands (InsertText, Paste, DeleteBackward, Cut) are blocked; SelectAll + Copy still work.
+        for action in [
+            TextEditAction::InsertText("x".to_owned()),
+            TextEditAction::Paste("y".to_owned()),
+            TextEditAction::DeleteBackward,
+            TextEditAction::Cut,
+        ] {
+            let (fx, st) = bridge
+                .apply_host_edit_command(&mut store, action)?
+                .expect("active target");
+            assert!(!fx.has_any());
+            assert_eq!(st.text, "赞 [doge]");
+        }
+        let _ = bridge.apply_host_edit_command(&mut store, TextEditAction::SelectAll)?;
+        let (copy_fx, _) = bridge
+            .apply_host_edit_command(&mut store, TextEditAction::Copy)?
+            .expect("active target");
+        assert_eq!(copy_fx.clipboard_write.as_deref(), Some("赞 [doge]"));
+
+        // Clearing sending=false restores editing cleanly.
+        bridge.focus(
+            id,
+            node,
+            true,
+            false,
+            false,
+            true,
+            false,
+            "写评论".to_owned(),
+            15.0,
+            -1,
+            -2,
+        );
+        let _ = bridge.apply_host_edit_command(
+            &mut store,
+            TextEditAction::CollapseSelection { to_end: true },
+        )?;
+        let (fx, st) = bridge
+            .apply_host_edit_command(&mut store, TextEditAction::InsertText("!".to_owned()))?
+            .expect("active target");
+        assert!(fx.text_changed);
+        assert_eq!(st.text, "赞 [doge]!");
         Ok(())
     }
 }

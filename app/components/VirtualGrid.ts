@@ -12,12 +12,16 @@ import type { TaffyStyle, TaffyStyleFull } from '@lim/ui-core';
 import { For, LimNode, computed, fixed, signal, untrack, watch } from '@lim/signals-runtime';
 import type { Accessor, LimChild, Prop, Scope } from '@lim/signals-runtime';
 import { observeNodeLayout } from '../native/layoutMeasure';
-import type { ScrollControllerHandle, ScrollStateEvent } from '../native/scroll';
+import type {
+  PullOverscrollConfig,
+  ScrollControllerHandle,
+  ScrollStateEvent,
+} from '../native/scroll';
 import { SPRING_PRESETS } from '../theme/motion';
 import { Spacer, isReactiveAccessor, resolveMaybeProp } from './Flex';
 import type { MaybeProp, SpacingInput } from './Flex';
 import { Grid } from './Grid';
-import { ScrollView } from './ScrollView';
+import { ScrollView, type ScrollPullConfig, type ScrollPullSlots } from './ScrollView';
 import { computeLinearWindow, computeVirtualSyncThreshold } from './VirtualList';
 
 export interface VirtualGridWindow {
@@ -48,6 +52,11 @@ export interface VirtualGridProps<T> {
   readonly rowHeight: Accessor<number>;
   readonly viewportHeight: Accessor<number>;
   readonly primary?: boolean | undefined;
+  readonly pull?: PullOverscrollConfig | ScrollPullConfig | boolean | undefined;
+  readonly pullEnabled?: Accessor<boolean> | boolean | undefined;
+  readonly onPullRefresh?: (() => void) | undefined;
+  readonly onPullStateChange?: ((event: ScrollStateEvent) => void) | undefined;
+  readonly onPullSlots?: ((slots: ScrollPullSlots) => void) | undefined;
   readonly width?: Prop<number | '100%' | undefined> | undefined;
   readonly columnGap?: MaybeProp<number | undefined> | undefined;
   readonly rowGap?: MaybeProp<number | undefined> | undefined;
@@ -426,6 +435,13 @@ export function VirtualGrid<T>(scope: Scope, props: VirtualGridProps<T>): LimChi
       width: props.width ?? fixed('100%'),
       height: props.viewportHeight,
       ...(props.primary !== undefined ? { primary: props.primary } : {}),
+      ...(props.pull !== undefined ? { pull: props.pull } : {}),
+      ...(props.pullEnabled !== undefined ? { pullEnabled: props.pullEnabled } : {}),
+      ...(props.onPullRefresh !== undefined ? { onPullRefresh: props.onPullRefresh } : {}),
+      ...(props.onPullStateChange !== undefined
+        ? { onPullStateChange: props.onPullStateChange }
+        : {}),
+      ...(props.onPullSlots !== undefined ? { onPullSlots: props.onPullSlots } : {}),
       ...(props.initialOffset !== undefined ? { initialOffset: [0, initialY] as const } : {}),
       ...(contentStyleProp !== undefined ? { contentStyle: contentStyleProp } : {}),
       ...(props.style !== undefined ? { style: props.style } : {}),

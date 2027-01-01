@@ -43,11 +43,42 @@ export type { ListRowProps } from './ListRow';
 export { CoverCard } from './CoverCard';
 export type { CoverCardProps } from './CoverCard';
 
-export { ScrollView } from './ScrollView';
-export type { ScrollViewProps } from './ScrollView';
+export { ScrollView, DEFAULT_PULL_OVERSCROLL } from './ScrollView';
+export type { ScrollViewProps, ScrollPullConfig, ScrollPullSlots } from './ScrollView';
 
-export { GlassSurface } from './GlassSurface';
+export {
+  GlassSurface,
+  GLASS_FALLBACK_BLUR_NOTICE,
+  GLASS_FALLBACK_TINT_NOTICE,
+  reportGlassFallback,
+  getGlassFallbackNotice,
+  dismissGlassFallbackNotice,
+  registerGlassFallbackNoticeListener,
+} from './GlassSurface';
 export type { GlassSurfaceMode, GlassSurfaceProps } from './GlassSurface';
+
+export { SearchMagnifier, SEARCH_MAGNIFIER_SVG } from './SearchMagnifier';
+export type { SearchMagnifierProps } from './SearchMagnifier';
+
+export {
+  CoverOverlayDecor,
+  COVER_DECOR_DEFAULT_BADGE_SHADE,
+  COVER_DECOR_ME_PROGRESS_TRACK,
+  resolveCoverHairlineBorder,
+} from './CoverOverlayDecor';
+export type { CoverOverlayDecorProps, CoverOverlayDecorSpec } from './CoverOverlayDecor';
+
+export {
+  ElevationShadow,
+  resolveElevationShadowSpec,
+  ELEVATION_SHADOW_SKSL,
+} from './ElevationShadow';
+export type {
+  ElevationLevel,
+  ElevationShadowLayer,
+  ElevationShadowSpec,
+  ElevationShadowProps,
+} from './ElevationShadow';
 
 export { Switch } from './Switch';
 export type { SwitchProps } from './Switch';
@@ -86,7 +117,12 @@ export { TextInput, hexToArgbInt } from './TextInput';
 export type { TextInputProps, TextInputInstance } from './TextInput';
 
 export { VirtualList, computeLinearWindow, computeVirtualSyncThreshold } from './VirtualList';
-export type { VirtualWindow, VirtualListProps, VirtualListController } from './VirtualList';
+export type {
+  VirtualWindow,
+  VirtualListProps,
+  VirtualListController,
+  VirtualListExternalScroll,
+} from './VirtualList';
 
 export { VirtualGrid, computeGridWindow } from './VirtualGrid';
 export type { VirtualGridWindow, VirtualGridProps, VirtualGridController } from './VirtualGrid';

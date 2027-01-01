@@ -10,6 +10,7 @@ import {
   flushAll,
   pendingDisposalCount,
   pendingFailedDisposalCount,
+  type Scope,
 } from '@lim/signals-runtime';
 import type { NodeHandle } from '@lim/ui-core';
 import { InteractionRegistry } from '@lim/signals-widgets';
@@ -111,6 +112,65 @@ export interface TsOverlayHostControl {
   readonly eraseComposerEmote?: (() => boolean) | undefined;
 }
 
+export type TransientCaptureMask = () => () => void;
+
+const transientCaptureMasks = new Set<TransientCaptureMask>();
+let activeCaptureRestores: Array<() => void> = [];
+
+/**
+ * Registers a transient visual state mask (e.g. card hover/press scale or HoverMore button)
+ * that temporarily snaps to neutral resting values during `Scene::capture_page_offscreen`
+ * and restores immediately after `abort_frame()`.
+ */
+export function registerTransientCaptureMask(scope: Scope, mask: TransientCaptureMask): () => void {
+  transientCaptureMasks.add(mask);
+  let active = true;
+  const unregister = (): void => {
+    if (!active) return;
+    active = false;
+    transientCaptureMasks.delete(mask);
+  };
+  scope.onCleanup(unregister);
+  return unregister;
+}
+
+export function setTransientCaptureClean(clean: boolean): void {
+  if (clean) {
+    if (activeCaptureRestores.length > 0) return;
+    const restores: Array<() => void> = [];
+    for (const mask of transientCaptureMasks) {
+      try {
+        restores.push(mask());
+      } catch {
+        // Ignore disposed transient slots during teardown.
+      }
+    }
+    activeCaptureRestores = restores;
+    return;
+  }
+  if (activeCaptureRestores.length === 0) return;
+  const restores = activeCaptureRestores;
+  activeCaptureRestores = [];
+  for (let i = restores.length - 1; i >= 0; i--) {
+    try {
+      restores[i]!();
+    } catch {
+      // Ignore disposed transient slots during teardown.
+    }
+  }
+}
+
+export function clearTransientCaptureMasks(): void {
+  activeCaptureRestores = [];
+  transientCaptureMasks.clear();
+}
+
+export interface CoverOverlayFallbackSize {
+  readonly width: number;
+  readonly height: number;
+  readonly radius: number;
+}
+
 export interface AppInteractionBridge extends StandardInteractionBridge {
   dispatchMenuKey(key: string): boolean;
   readNavInspect(): ShellNavInspect | null;
@@ -127,6 +187,11 @@ export interface AppInteractionBridge extends StandardInteractionBridge {
   readTsResourceStats(): TsResourceStats;
   syncPageScrollable(scrollable: boolean): ShellNavInspect | null;
   clearTransitionMask(): void;
+  setCaptureClean(active: boolean): void;
+  setCoverOverlayPayload(
+    keys: readonly (string | null | undefined)[] | null,
+    fallbackSize?: CoverOverlayFallbackSize | null,
+  ): boolean;
   dispatchScrollEvents(events: readonly ScrollStateEvent[]): void;
   dispatchMotionSettled(events: readonly MotionSettledEvent[]): number;
   dispatchTextInputHostEvent(event: TextInputHostEvent): boolean;
@@ -161,6 +226,14 @@ export interface AppInteractions {
   setTsOverlayControl(control: TsOverlayHostControl | null): void;
   setPageScrollableHandler(handler: ((scrollable: boolean) => void) | null): void;
   setClearTransitionMaskHandler(handler: (() => void) | null): void;
+  setCoverOverlayHandler(
+    handler:
+      | ((
+          keys: readonly (string | null | undefined)[] | null,
+          fallbackSize?: CoverOverlayFallbackSize | null,
+        ) => boolean)
+      | null,
+  ): void;
   installGlobal(): () => void;
 }
 
@@ -173,6 +246,12 @@ export function createAppInteractions(): AppInteractions {
   let tsOverlayControl: TsOverlayHostControl | null = null;
   let pageScrollableHandler: ((scrollable: boolean) => void) | null = null;
   let clearTransitionMaskHandler: (() => void) | null = null;
+  let coverOverlayHandler:
+    | ((
+        keys: readonly (string | null | undefined)[] | null,
+        fallbackSize?: CoverOverlayFallbackSize | null,
+      ) => boolean)
+    | null = null;
   const runBatched = <R>(fn: () => R): R => {
     const result = batch(fn);
     flushAll();
@@ -275,6 +354,19 @@ export function createAppInteractions(): AppInteractions {
       const handler = clearTransitionMaskHandler;
       runBatched(() => handler());
     },
+    setCaptureClean(active: boolean): void {
+      setTransientCaptureClean(active);
+    },
+    setCoverOverlayPayload(
+      keys: readonly (string | null | undefined)[] | null,
+      fallbackSize?: CoverOverlayFallbackSize | null,
+    ): boolean {
+      if (coverOverlayHandler === null) {
+        return false;
+      }
+      const handler = coverOverlayHandler;
+      return runBatched(() => handler(keys, fallbackSize));
+    },
     dispatchScrollEvents(events: readonly ScrollStateEvent[]): void {
       if (!Array.isArray(events) || events.length === 0) return;
       runBatched(() => dispatchScrollStateEvents(events));
@@ -313,6 +405,9 @@ export function createAppInteractions(): AppInteractions {
     setClearTransitionMaskHandler(handler: (() => void) | null): void {
       clearTransitionMaskHandler = handler;
     },
+    setCoverOverlayHandler(handler): void {
+      coverOverlayHandler = handler;
+    },
     installGlobal(): () => void {
       g.__lim_interactions = bridge;
       setPrimaryScrollReporter((id) => {
@@ -329,11 +424,13 @@ export function createAppInteractions(): AppInteractions {
         tsOverlayControl = null;
         pageScrollableHandler = null;
         clearTransitionMaskHandler = null;
+        coverOverlayHandler = null;
         if (g.__lim_interactions === bridge) {
           g.__lim_interactions = undefined;
         }
         setPrimaryScrollReporter(null);
         clearPrimaryScrolls();
+        clearTransientCaptureMasks();
         registry.clearAll();
         clearScrollStateListeners();
         clearMotionSettledListeners();

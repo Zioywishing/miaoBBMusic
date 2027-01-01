@@ -38,10 +38,16 @@ export interface SearchGlassFlightSlots {
   readonly searchTextShift: SlotHandle<'matrix'>;
   readonly searchBodyShift: SlotHandle<'matrix'>;
   readonly searchBodyAlpha: SlotHandle<'scalar'>;
+  /** Optional 120Hz scalar slot driving Search exit backdrop opacity (`1 -> 0` in flight, `1` idle). */
+  readonly searchBgAlpha?: SlotHandle<'scalar'> | null | undefined;
   readonly searchChromeShift: SlotHandle<'matrix'>;
   readonly searchChromeAlpha: SlotHandle<'scalar'>;
   readonly pillTranslation: SlotHandle<'matrix'>;
   readonly pillShapeRect: SlotHandle<'vec4'>;
+  /** Optional 120Hz matrix slot smoothly scaling `<SearchMagnifier>` between `25dp <-> 20dp` around icon center. */
+  readonly iconScale?: SlotHandle<'matrix'> | null | undefined;
+  /** Optional 120Hz scalar slot (`0` = nav search button tone, `1` = search bar tone; open `0->1`, close `1->0`). */
+  readonly toneAlpha?: SlotHandle<'scalar'> | null | undefined;
   readonly overlayHide?: SlotHandle<'matrix'> | null | undefined;
   readonly navSearchHide?: SlotHandle<'matrix'> | null | undefined;
   readonly glassSlots?: GlassBackdropSlots | null | undefined;
@@ -53,6 +59,12 @@ export interface SearchGlassFlightSpec {
   readonly dpr: number;
   readonly spaceScale: number;
   readonly light: boolean;
+  /** Light glass flag of the NavigationBar search button (`toneAlpha = 0`, defaults to `light`). */
+  readonly navLight?: boolean | undefined;
+  /** Light glass flag of the Search bar (`toneAlpha = 1`, defaults to `light`). */
+  readonly searchLight?: boolean | undefined;
+  /** Base layout size of `<SearchMagnifier>` in dp (defaults to `20` for `'active'`, `25` for `'returning'`). */
+  readonly iconBaseSize?: number | undefined;
   readonly performance: boolean;
 }
 

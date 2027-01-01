@@ -1,9 +1,9 @@
 /**
  * Native binary toggle switch primitive (`Switch`).
  *
- * Aligns with `docs/ui-guidelines.md` (>= 44x44 dp hit target, 40x22 dp capsule track,
- * 18 dp circular thumb, 18 dp travel) and `docs/motion-guidelines.md` (120 ms micro-spring
- * interpolation via native `Slot<Scalar>` + `Slot<Matrix>` with zero Taffy layout reflow).
+ * Aligns with `0.4.0` (`docs/ui-guidelines.md`: >= 44x44 dp hit target, 40x22 dp capsule track,
+ * 16 dp circular thumb with 3 dp padding, 18 dp travel) and `docs/motion-guidelines.md` (120 ms
+ * `ease` interpolation via native `Slot<Scalar>` + `Slot<Matrix>` with zero Taffy layout reflow).
  */
 
 import {
@@ -24,11 +24,12 @@ import {
   taffy,
   type TaffyStyle,
   type TaffyStyleFull,
+  type Vec4,
   type VisualSpec,
 } from '@lim/ui-core';
 import { A11yRole, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
-import { createElasticController, createSpringController } from '../native/motion';
-import { SPRING_PRESETS } from '../theme/motion';
+import { createMatrixTweenController, createScalarTweenController } from '../native/motion';
+import { DURATION } from '../theme/motion';
 import { HIT_TARGET_MIN, color4f, type ThemePalette } from '../theme/tokens';
 import { mergeTaffyStyle, resolveMaybeProp, type MaybeProp } from './Flex';
 
@@ -47,10 +48,11 @@ export interface SwitchProps {
 const TRACK_WIDTH = 40;
 const TRACK_HEIGHT = 22;
 const TRACK_RADIUS = 11;
-const THUMB_DIAMETER = 18;
-const THUMB_RADIUS = 9;
-const THUMB_PADDING = 2;
+const THUMB_DIAMETER = 16;
+const THUMB_RADIUS = 8;
+const THUMB_PADDING = 3;
 const THUMB_TRAVEL = TRACK_WIDTH - THUMB_PADDING * 2 - THUMB_DIAMETER; // 18 dp
+const SWITCH_DURATION_SECS = DURATION.micro / 1000; // 0.12 s
 
 export function Switch(scope: Scope, props: SwitchProps): LimChild {
   const t = taffy();
@@ -59,13 +61,13 @@ export function Switch(scope: Scope, props: SwitchProps): LimChild {
   const initialChecked = untrack(props.checked);
   const initialProgress = initialChecked ? 1 : 0;
   const initialTx = initialChecked ? THUMB_TRAVEL : 0;
+  const initialMatrix: Vec4 = [1, 1, initialTx, 0];
 
   const progressSlot = createSlot(scope, SlotKind.Scalar, initialProgress);
-  const progressCtrl = createSpringController(scope, progressSlot.handle, {
-    stiffness: SPRING_PRESETS.micro.stiffness,
-    damping: SPRING_PRESETS.micro.damping,
-    mass: SPRING_PRESETS.micro.mass,
+  const progressCtrl = createScalarTweenController(scope, progressSlot.handle, {
     initial: initialProgress,
+    curve: 'ease',
+    durationSecs: SWITCH_DURATION_SECS,
   });
 
   const thumbMatrixSlot = createSlot(
@@ -73,33 +75,33 @@ export function Switch(scope: Scope, props: SwitchProps): LimChild {
     SlotKind.Matrix,
     initialTx !== 0 ? skia().Matrix.translate(initialTx, 0) : skia().Matrix.identity(),
   );
-  const thumbCtrl = createElasticController(scope, thumbMatrixSlot.handle, {
-    pivotX: THUMB_RADIUS,
-    pivotY: THUMB_RADIUS,
-    stiffnessX: SPRING_PRESETS.micro.stiffness,
-    dampingX: SPRING_PRESETS.micro.damping,
-    stiffnessY: SPRING_PRESETS.micro.stiffness,
-    dampingY: SPRING_PRESETS.micro.damping,
-    stiffnessPos: SPRING_PRESETS.micro.stiffness,
-    dampingPos: SPRING_PRESETS.micro.damping,
-    mass: SPRING_PRESETS.micro.mass,
+  const thumbCtrl = createMatrixTweenController(scope, thumbMatrixSlot.handle, {
+    pivot: [0, 0],
+    initial: initialMatrix,
+    curve: 'ease',
+    durationSecs: SWITCH_DURATION_SECS,
   });
-  if (initialTx !== 0) {
-    thumbCtrl.snap(1, 1, initialTx, 0);
-  }
 
   watch(
     scope,
     () => [props.checked(), props.reduced()] as const,
     ([on, reduced]) => {
       const targetProgress = on ? 1 : 0;
-      const targetTx = on ? THUMB_TRAVEL : 0;
+      const targetMatrix: Vec4 = [1, 1, on ? THUMB_TRAVEL : 0, 0];
       if (reduced) {
         progressCtrl.snap(targetProgress);
-        thumbCtrl.snap(1, 1, targetTx, 0);
+        thumbCtrl.snap(targetMatrix);
       } else {
-        progressCtrl.setTarget(targetProgress);
-        thumbCtrl.setTarget(1, 1, targetTx, 0);
+        progressCtrl.start(targetProgress, {
+          durationSecs: SWITCH_DURATION_SECS,
+          curve: 'ease',
+          reducedMotion: false,
+        });
+        thumbCtrl.start(targetMatrix, {
+          durationSecs: SWITCH_DURATION_SECS,
+          curve: 'ease',
+          reducedMotion: false,
+        });
       }
     },
     { equals: shallowArrayEqual },
@@ -261,21 +263,7 @@ export function Switch(scope: Scope, props: SwitchProps): LimChild {
       underlay: [
         {
           op: 'shape',
-          paint: { color: color4f('#ffffff'), antiAlias: true },
-        },
-        {
-          op: 'shape',
-          geometry: {
-            kind: 'RRect',
-            rect: { x: 0.5, y: 0.5, width: THUMB_DIAMETER - 1, height: THUMB_DIAMETER - 1 },
-            radius: THUMB_RADIUS - 0.5,
-          },
-          paint: {
-            style: 'Stroke',
-            strokeWidth: 0.75,
-            color: color4f(p.line),
-            antiAlias: true,
-          },
+          paint: { color: color4f(p.muted), antiAlias: true },
         },
       ],
     };

@@ -8,6 +8,18 @@
  *   `removeNode -> destroyReactive -> destroyEffects -> destroySlot` order.
  * - `'blur'`: Gaussian backdrop blur via `createBackdropFilter` + 32% dark / 58% light tint.
  * - `'tint'`: Solid translucent fill (67% `#17191F` dark / 83% white light) with zero backdrop filters.
+ *
+ * Optical & elevation invariants:
+ * - Optional GPU finite-support `<ElevationShadow>` (defaults to `'small'`, pass `shadow: false`
+ *   to disable) mounts strictly BEFORE `backdropPlate` with `ClipScope.None` and `outside_mask`,
+ *   ensuring outer shadows are never clipped and never contaminate internal glass refraction.
+ * - Rim stroke traces the outer rounded rect center (`sw, sh, sr` / `SlotRRect` without inward
+ *   `0.5 * spaceScale` inset), matching `0.4.0` stroke alignment.
+ * - When `chrome` is provided without explicit `mode`, glass mode is resolved per-plate from the
+ *   surface's true physical pixel area `width * height * dpr * dpr` (`<= 180,000 px²` blur,
+ *   `> 180,000 px²` tint under software rendering).
+ * - Filter capability fallback (`liquid`/`performance` -> `blur` or `blur` -> `tint`) triggers a
+ *   session-deduplicated notice once per session for `ToastLayer` presentation.
  */
 
 import {
@@ -26,17 +38,23 @@ import type {
   DrawOp,
   NodeShape,
   ReactiveImageFilterHandle,
+  ReactivePaintHandle,
   SaveLayerSpec,
   SlotHandle,
   TaffyStyle,
   TaffyStyleFull,
+  Vec4,
   VisualSpec,
 } from '@lim/ui-core';
 import {
   LimNode,
   NativeResourcePhase,
+  Show,
   computed,
   createBackdropFilter,
+  createDerivedSlot,
+  createRuntimeShader,
+  createShaderPaint,
   createSlot,
   deferDisposeReactive,
   effect,
@@ -56,6 +74,7 @@ import {
   rrectShape,
   shapeOp,
 } from '@lim/signals-widgets';
+import { resolveGlassModeForArea, type WindowChromeConfig } from '../contracts/window';
 import {
   clampGlassDpr,
   computeGlassOptics,
@@ -71,9 +90,87 @@ import type {
   GlassTier,
 } from '../native/glass';
 import { color4f } from '../theme/tokens';
+import { ElevationShadow, type ElevationLevel } from './ElevationShadow';
 import { mergeTaffyStyle } from './Flex';
 
 export type GlassSurfaceMode = 'liquid' | 'performance' | 'blur' | 'tint';
+export type GlassFallbackKind = 'liquid-to-blur' | 'blur-to-tint';
+export type GlassFallbackNoticeListener = (notice: string, kind: GlassFallbackKind) => void;
+
+export const GLASS_FALLBACK_BLUR_NOTICE = '当前设备暂不支持液态玻璃，已自动切换为高斯模糊';
+export const GLASS_FALLBACK_TINT_NOTICE = '当前设备暂不支持背景滤镜，已自动切换为半透明材质';
+export const GLASS_FALLBACK_AUTO_DISMISS_MS = 3200;
+
+const glassFallbackNoticeSig = signal<string | null>(null);
+const fallbackNoticeListeners = new Set<GlassFallbackNoticeListener>();
+let sessionGlassFallbackWarned = false;
+
+export function getGlassFallbackNotice(): string | null {
+  return glassFallbackNoticeSig();
+}
+
+export function dismissGlassFallbackNotice(): void {
+  if (untrack(glassFallbackNoticeSig) !== null) {
+    glassFallbackNoticeSig(null);
+  }
+}
+
+export function consumeGlassFallbackNotice(): string | null {
+  const current = untrack(glassFallbackNoticeSig);
+  if (current === null) return null;
+  glassFallbackNoticeSig(null);
+  return current;
+}
+
+export function registerGlassFallbackNoticeListener(
+  listener: GlassFallbackNoticeListener,
+): () => void {
+  fallbackNoticeListeners.add(listener);
+  return () => {
+    fallbackNoticeListeners.delete(listener);
+  };
+}
+
+export function resolveGlassFallbackKind(
+  requested: GlassSurfaceMode,
+  effective: GlassSurfaceMode,
+): GlassFallbackKind | null {
+  if ((requested === 'liquid' || requested === 'performance') && effective === 'blur') {
+    return 'liquid-to-blur';
+  }
+  if (
+    (requested === 'liquid' || requested === 'performance' || requested === 'blur') &&
+    effective === 'tint'
+  ) {
+    return 'blur-to-tint';
+  }
+  return null;
+}
+
+export function reportGlassFallback(
+  requested: GlassSurfaceMode,
+  effective: GlassSurfaceMode,
+  onNotice?: ((notice: string, kind: GlassFallbackKind) => void) | undefined,
+): string | null {
+  const kind = resolveGlassFallbackKind(requested, effective);
+  if (kind === null || sessionGlassFallbackWarned) {
+    return null;
+  }
+  sessionGlassFallbackWarned = true;
+  const notice =
+    kind === 'liquid-to-blur' ? GLASS_FALLBACK_BLUR_NOTICE : GLASS_FALLBACK_TINT_NOTICE;
+  glassFallbackNoticeSig(notice);
+  onNotice?.(notice, kind);
+  for (const listener of fallbackNoticeListeners) {
+    listener(notice, kind);
+  }
+  return notice;
+}
+
+export function resetGlassFallbackNoticeForTest(): void {
+  sessionGlassFallbackWarned = false;
+  glassFallbackNoticeSig(null);
+}
 
 export interface GlassSurfaceDynamicInfo {
   readonly spaceScale: number;
@@ -86,6 +183,12 @@ export interface GlassSurfaceDynamicProps {
   readonly shapeRectSlot: SlotHandle<'vec4'>;
   readonly radiusSlot?: SlotHandle<'scalar'> | undefined;
   readonly opacitySlot?: SlotHandle<'scalar'> | undefined;
+  /** Optional 120Hz scalar slot (`0..1`) blending tint & rim between `fromLight` (`0`) and `toLight`/`light` (`1`). */
+  readonly toneAlphaSlot?: SlotHandle<'scalar'> | undefined;
+  /** Light glass flag at `toneAlpha === 0` (defaults to `props.light`). */
+  readonly fromLight?: Prop<boolean | undefined> | undefined;
+  /** Light glass flag at `toneAlpha === 1` (defaults to `props.light`). */
+  readonly toLight?: Prop<boolean | undefined> | undefined;
   readonly envelopeWidth: Prop<number>;
   readonly envelopeHeight: Prop<number>;
   readonly rimWidthDp?: number | undefined;
@@ -96,14 +199,21 @@ export interface GlassSurfaceDynamicProps {
 
 export interface GlassSurfaceProps {
   readonly mode?: Prop<GlassSurfaceMode | undefined> | undefined;
+  /** Optional window chrome config used for per-plate physical-area glass mode decision when `mode` is omitted. */
+  readonly chrome?: Prop<WindowChromeConfig | null | undefined> | undefined;
   readonly material?: Prop<GlassMaterial | undefined> | undefined;
   readonly width: Prop<number>;
   readonly height: Prop<number>;
   readonly radius: Prop<number>;
   readonly light: Prop<boolean>;
+  /** Optional theme dark flag for `<ElevationShadow>` opacity tokens (defaults to `!light`). */
+  readonly dark?: Prop<boolean | undefined> | undefined;
+  /** Outer GPU SDF elevation shadow preset (default `'small'`; pass `false` to disable). */
+  readonly shadow?: Prop<boolean | ElevationLevel | undefined> | undefined;
   readonly dpr?: Prop<number | undefined> | undefined;
   readonly viewportOrigin?: Prop<readonly [number, number] | undefined> | undefined;
   readonly dynamic?: GlassSurfaceDynamicProps | undefined;
+  readonly onGlassFallbackNotice?: ((notice: string, kind: GlassFallbackKind) => void) | undefined;
   readonly style?: Prop<TaffyStyle | undefined> | undefined;
 }
 
@@ -126,6 +236,19 @@ const LIGHT_GLASS_HEX = '#ffffff';
 const BLUR_SIGMA_DP = 9;
 const BACKDROP_OUTSET_DP = 4;
 
+const GLASS_TONE_MIX_SKSL = `
+uniform float u_tone;
+uniform float4 u_from;
+uniform float4 u_to;
+
+half4 main(float2 coord) {
+    float t = clamp(u_tone, 0.0, 1.0);
+    float4 c = mix(u_from, u_to, t);
+    float a = clamp(c.a, 0.0, 1.0);
+    return half4(half3(c.rgb * a), half(a));
+}
+`;
+
 // Exact parity with `src/glass.rs::tint` and `docs/ui-guidelines.md` (~3% / 32% / 67% on dark).
 function glassTintColor(mode: GlassSurfaceMode, light: boolean): Color4f {
   if (light) {
@@ -138,6 +261,12 @@ function glassTintColor(mode: GlassSurfaceMode, light: boolean): Color4f {
 
 function glassRimColor(light: boolean): Color4f {
   return color4f(LIGHT_GLASS_HEX, light ? 202 / 255 : 110 / 255);
+}
+
+function resolveShadowLevel(raw: boolean | ElevationLevel | undefined): ElevationLevel | null {
+  if (raw === false) return null;
+  if (raw === 'large') return 'large';
+  return 'small';
 }
 
 function allocateGlassSlots(scope: Scope): OwnedGlassSlots {
@@ -178,12 +307,11 @@ function allocateGlassSlots(scope: Scope): OwnedGlassSlots {
   };
 }
 
-function buildSlotRRectShape(dynamic: GlassSurfaceDynamicProps, inset?: number): NodeShape {
+function buildSlotRRectShape(dynamic: GlassSurfaceDynamicProps): NodeShape {
   return {
     kind: NodeShapeKind.SlotRRect,
     rect: dynamic.shapeRectSlot,
     ...(dynamic.radiusSlot !== undefined ? { radius: dynamic.radiusSlot } : {}),
-    ...(inset !== undefined && inset > 0 ? { inset } : {}),
   };
 }
 
@@ -193,7 +321,6 @@ export function GlassSurface(
   ...children: LimChild[]
 ): LimChild {
   const dynamic = props.dynamic;
-  const requestedMode = (): GlassSurfaceMode => readPropOr(props.mode, 'liquid');
   const materialVal = (): GlassMaterial => readPropOr(props.material, 'clear');
   const widthVal = () => Math.max(0, readProp(props.width));
   const heightVal = () => Math.max(0, readProp(props.height));
@@ -203,8 +330,25 @@ export function GlassSurface(
     dynamic !== undefined ? Math.max(0, readProp(dynamic.envelopeHeight)) : heightVal();
   const radiusVal = () => Math.max(0, readProp(props.radius));
   const lightVal = () => readProp(props.light);
+  const shadowDarkVal = (): boolean => {
+    const explicit = readProp(props.dark);
+    return explicit !== undefined ? explicit : !lightVal();
+  };
+  const shadowLevelVal = (): ElevationLevel | null => resolveShadowLevel(readProp(props.shadow));
   const dprVal = () => clampGlassDpr(readPropOr(props.dpr, 1));
   const originVal = (): readonly [number, number] | undefined => readProp(props.viewportOrigin);
+
+  const requestedMode = computed<GlassSurfaceMode>(() => {
+    const explicit = readProp(props.mode);
+    if (explicit !== undefined) return explicit;
+    const chrome = readProp(props.chrome);
+    if (chrome !== undefined) {
+      const areaW = widthVal() > 0 ? widthVal() : envWidthVal();
+      const areaH = heightVal() > 0 ? heightVal() : envHeightVal();
+      return resolveGlassModeForArea(chrome, areaW, areaH, dprVal());
+    }
+    return 'liquid';
+  });
 
   let effectsHandle: GlassEffectsHandle | null = null;
   let ownedSlots: OwnedGlassSlots | null = null;
@@ -266,7 +410,7 @@ export function GlassSurface(
     }
   });
 
-  const effectiveMode = computed<GlassSurfaceMode>(() => {
+  const tierAfterLiquid = computed<GlassSurfaceMode>(() => {
     const req = requestedMode();
     if (req === 'liquid' || req === 'performance') {
       if (hostLiquidGlass() === null || liquidFailedSig()) {
@@ -276,10 +420,10 @@ export function GlassSurface(
     return req;
   });
 
-  // Managed Gaussian blur fallback when `effectiveMode() === 'blur'`.
+  // Managed Gaussian blur fallback when `tierAfterLiquid() === 'blur'`.
   const blurFilter = createBackdropFilter(
     scope,
-    () => effectiveMode() === 'blur',
+    () => tierAfterLiquid() === 'blur',
     (isBlur) =>
       isBlur
         ? {
@@ -290,6 +434,40 @@ export function GlassSurface(
           }
         : null,
   );
+
+  const effectiveMode = computed<GlassSurfaceMode>(() => {
+    const tier = tierAfterLiquid();
+    if (tier === 'blur' && blurFilter() === null) {
+      return 'tint';
+    }
+    return tier;
+  });
+
+  const plateSpaceScale = computed<number>(() => {
+    const mode = effectiveMode();
+    const dpr = dprVal();
+    const activeFilter =
+      mode === 'liquid' || mode === 'performance'
+        ? liquidFilterSig()
+        : mode === 'blur'
+          ? blurFilter()
+          : null;
+    return computeGlassSpaceScale(mode, dpr, activeFilter !== null);
+  });
+
+  // Session-deduplicated fallback notification when requested glass filter degrades.
+  effect(scope, () => {
+    const envW = envWidthVal();
+    const envH = envHeightVal();
+    if (envW <= 0 || envH <= 0) return;
+    const req = requestedMode();
+    const eff = effectiveMode();
+    if (req !== eff) {
+      untrack(() => {
+        reportGlassFallback(req, eff, props.onGlassFallbackNotice);
+      });
+    }
+  });
 
   // Sync uniform slots for liquid/performance modes without rebuilding the filter DAG.
   effect(scope, () => {
@@ -388,13 +566,7 @@ export function GlassSurface(
       const mode = effectiveMode();
       const dpr = dprVal();
       const liquidFilter = liquidFilterSig();
-      const activeFilter =
-        mode === 'liquid' || mode === 'performance'
-          ? liquidFilter
-          : mode === 'blur'
-            ? blurFilter()
-            : null;
-      const spaceScale = computeGlassSpaceScale(mode, dpr, activeFilter !== null);
+      const spaceScale = plateSpaceScale();
       const handles =
         (mode === 'liquid' || mode === 'performance') &&
         liquidFilter !== null &&
@@ -413,6 +585,86 @@ export function GlassSurface(
         dpr: untrack(dprVal),
       });
     });
+  }
+
+  // Optional 120Hz single-pass SkSL tint & rim interpolation when `dynamic.toneAlphaSlot` is supplied.
+  let toneTintPaint: ReactivePaintHandle | null = null;
+  let activeToneRimPaint: ReactivePaintHandle | null = null;
+  const toneRimPaintSig = signal<ReactivePaintHandle | null>(null);
+
+  if (dynamic?.toneAlphaSlot !== undefined) {
+    const toneSlot = dynamic.toneAlphaSlot;
+    const rimWidthDp = dynamic.rimWidthDp ?? 1;
+    const fromLightVal = (): boolean => {
+      const explicit = readProp(dynamic.fromLight);
+      return explicit !== undefined ? explicit : lightVal();
+    };
+    const toLightVal = (): boolean => {
+      const explicit = readProp(dynamic.toLight);
+      return explicit !== undefined ? explicit : lightVal();
+    };
+
+    const toneEffect = createRuntimeShader(scope, GLASS_TONE_MIX_SKSL);
+    const fromTintSlot = createDerivedSlot(scope, SlotKind.Vec4, (): Vec4 =>
+      glassTintColor(effectiveMode(), fromLightVal()),
+    );
+    const toTintSlot = createDerivedSlot(scope, SlotKind.Vec4, (): Vec4 =>
+      glassTintColor(effectiveMode(), toLightVal()),
+    );
+    toneTintPaint = createShaderPaint(scope, {
+      effect: toneEffect.handle,
+      uniforms: {
+        u_tone: toneSlot,
+        u_from: fromTintSlot.handle,
+        u_to: toTintSlot.handle,
+      },
+      paint: { antiAlias: true },
+    }).handle;
+
+    if (rimWidthDp > 0) {
+      const fromRimSlot = createDerivedSlot(scope, SlotKind.Vec4, (): Vec4 =>
+        glassRimColor(fromLightVal()),
+      );
+      const toRimSlot = createDerivedSlot(scope, SlotKind.Vec4, (): Vec4 =>
+        glassRimColor(toLightVal()),
+      );
+
+      scope.onResourceDispose(NativeResourcePhase.Reactive, () => {
+        if (activeToneRimPaint !== null) {
+          const prev = activeToneRimPaint;
+          skia().destroyReactive(prev);
+          activeToneRimPaint = null;
+          toneRimPaintSig(null);
+        }
+      });
+
+      watch(
+        scope,
+        () => rimWidthDp * plateSpaceScale(),
+        (strokeWidth) => {
+          const nextPaint = skia().bindShaderPaint({
+            effect: toneEffect.handle,
+            uniforms: {
+              u_tone: toneSlot,
+              u_from: fromRimSlot.handle,
+              u_to: toRimSlot.handle,
+            },
+            paint: {
+              style: PaintStyle.Stroke,
+              strokeWidth,
+              antiAlias: true,
+            },
+          });
+          const prev = activeToneRimPaint;
+          activeToneRimPaint = nextPaint;
+          toneRimPaintSig(nextPaint);
+          if (prev !== null) {
+            deferDisposeReactive(prev);
+          }
+        },
+        { immediate: true },
+      );
+    }
   }
 
   const containerStyle = computed<TaffyStyleFull>(() => {
@@ -436,7 +688,36 @@ export function GlassSurface(
     return st;
   });
 
+  // Optional outer GPU finite-support elevation shadow mounted strictly BEFORE `backdropPlate`.
+  const shadowNode = Show({
+    when: () => shadowLevelVal() !== null,
+    children: (shadowScope) => {
+      const level = () => shadowLevelVal() ?? 'small';
+      if (dynamic !== undefined) {
+        return ElevationShadow(shadowScope, {
+          level,
+          dark: shadowDarkVal,
+          width: envWidthVal,
+          height: envHeightVal,
+          rectSlot: dynamic.shapeRectSlot,
+          ...(dynamic.radiusSlot !== undefined ? { radiusSlot: dynamic.radiusSlot } : {}),
+          ...(dynamic.opacitySlot !== undefined ? { opacitySlot: dynamic.opacitySlot } : {}),
+          spaceScale: plateSpaceScale,
+          transformSlot: dynamic.translationSlot,
+        });
+      }
+      return ElevationShadow(shadowScope, {
+        level,
+        dark: shadowDarkVal,
+        width: widthVal,
+        height: heightVal,
+        radius: () => Math.min(radiusVal(), widthVal() * 0.5, heightVal() * 0.5),
+      });
+    },
+  });
+
   let backdropPlate: LimChild;
+  let rimPlate: LimChild = null;
 
   if (dynamic !== undefined) {
     const rimWidthDp = dynamic.rimWidthDp ?? 1;
@@ -455,7 +736,7 @@ export function GlassSurface(
         const envH = envHeightVal();
         const light = lightVal();
         const mode = effectiveMode();
-        const dpr = dprVal();
+        const spaceScale = plateSpaceScale();
 
         const liquidFilter = liquidFilterSig();
         const activeFilter =
@@ -465,30 +746,11 @@ export function GlassSurface(
               ? blurFilter()
               : null;
 
-        const spaceScale = computeGlassSpaceScale(mode, dpr, activeFilter !== null);
         const tint = glassTintColor(mode, light);
-        const rim = glassRimColor(light);
 
         const content: DrawOp[] = [
-          shapeOp({ color: tint, antiAlias: true }, { bounds: autoBounds() }),
+          shapeOp(toneTintPaint ?? { color: tint, antiAlias: true }, { bounds: autoBounds() }),
         ];
-
-        if (rimWidthDp > 0) {
-          content.push(
-            shapeOp(
-              {
-                color: rim,
-                style: PaintStyle.Stroke,
-                strokeWidth: rimWidthDp * spaceScale,
-                antiAlias: true,
-              },
-              {
-                geometry: buildSlotRRectShape(dynamic, 0.5 * spaceScale),
-                bounds: autoBounds(),
-              },
-            ),
-          );
-        }
 
         const layer: SaveLayerSpec = {
           opacity: opacitySlot,
@@ -527,13 +789,49 @@ export function GlassSurface(
         },
         innerPlate,
       );
+
+      if (rimWidthDp > 0) {
+        const dynamicOpacityRimVisual = computed<VisualSpec>(() => {
+          const light = lightVal();
+          const spaceScale = plateSpaceScale();
+          const rim = glassRimColor(light);
+          const rimPaint = toneRimPaintSig();
+
+          return {
+            shape: buildSlotRRectShape(dynamic),
+            clip: ClipScope.None,
+            hit: HitMode.IgnoreSubtree,
+            transform: dynamic.translationSlot,
+            layer: { opacity: opacitySlot },
+            content: [
+              shapeOp(
+                rimPaint ?? {
+                  color: rim,
+                  style: PaintStyle.Stroke,
+                  strokeWidth: rimWidthDp * spaceScale,
+                  antiAlias: true,
+                },
+                {
+                  geometry: buildSlotRRectShape(dynamic),
+                  bounds: autoBounds(),
+                },
+              ),
+            ],
+          };
+        });
+
+        rimPlate = LimNode({
+          style: plateStyle,
+          visual: dynamicOpacityRimVisual,
+        });
+      }
     } else {
       const dynamicPlateVisual = computed<VisualSpec>(() => {
         const envW = envWidthVal();
         const envH = envHeightVal();
         const light = lightVal();
         const mode = effectiveMode();
-        const dpr = dprVal();
+        const spaceScale = plateSpaceScale();
 
         const liquidFilter = liquidFilterSig();
         const activeFilter =
@@ -543,30 +841,11 @@ export function GlassSurface(
               ? blurFilter()
               : null;
 
-        const spaceScale = computeGlassSpaceScale(mode, dpr, activeFilter !== null);
         const tint = glassTintColor(mode, light);
-        const rim = glassRimColor(light);
 
         const content: DrawOp[] = [
-          shapeOp({ color: tint, antiAlias: true }, { bounds: autoBounds() }),
+          shapeOp(toneTintPaint ?? { color: tint, antiAlias: true }, { bounds: autoBounds() }),
         ];
-
-        if (rimWidthDp > 0) {
-          content.push(
-            shapeOp(
-              {
-                color: rim,
-                style: PaintStyle.Stroke,
-                strokeWidth: rimWidthDp * spaceScale,
-                antiAlias: true,
-              },
-              {
-                geometry: buildSlotRRectShape(dynamic, 0.5 * spaceScale),
-                bounds: autoBounds(),
-              },
-            ),
-          );
-        }
 
         const underlay: DrawOp[] | undefined =
           activeFilter !== null
@@ -598,6 +877,41 @@ export function GlassSurface(
         style: plateStyle,
         visual: dynamicPlateVisual,
       });
+
+      if (rimWidthDp > 0) {
+        const dynamicRimVisual = computed<VisualSpec>(() => {
+          const light = lightVal();
+          const spaceScale = plateSpaceScale();
+          const rim = glassRimColor(light);
+          const rimPaint = toneRimPaintSig();
+
+          return {
+            shape: buildSlotRRectShape(dynamic),
+            clip: ClipScope.None,
+            hit: HitMode.IgnoreSubtree,
+            transform: dynamic.translationSlot,
+            content: [
+              shapeOp(
+                rimPaint ?? {
+                  color: rim,
+                  style: PaintStyle.Stroke,
+                  strokeWidth: rimWidthDp * spaceScale,
+                  antiAlias: true,
+                },
+                {
+                  geometry: buildSlotRRectShape(dynamic),
+                  bounds: autoBounds(),
+                },
+              ),
+            ],
+          };
+        });
+
+        rimPlate = LimNode({
+          style: plateStyle,
+          visual: dynamicRimVisual,
+        });
+      }
     }
   } else {
     const plateVisual = computed<VisualSpec>(() => {
@@ -606,7 +920,6 @@ export function GlassSurface(
       const r = Math.min(radiusVal(), w * 0.5, h * 0.5);
       const light = lightVal();
       const mode = effectiveMode();
-      const dpr = dprVal();
       const origin = originVal();
       const ox = origin !== undefined && Number.isFinite(origin[0]) ? origin[0] : 0;
       const oy = origin !== undefined && Number.isFinite(origin[1]) ? origin[1] : 0;
@@ -621,41 +934,18 @@ export function GlassSurface(
 
       // Quality mode samples in physical pixel coordinates (`GlassSpace`), keeping layout and
       // child coordinates in logical dp without downscaling and upscaling the backdrop.
-      const spaceScale = computeGlassSpaceScale(mode, dpr, activeFilter !== null);
+      const spaceScale = plateSpaceScale();
       const sw = w * spaceScale;
       const sh = h * spaceScale;
       const sr = r * spaceScale;
 
       const tint = glassTintColor(mode, light);
-      const rim = glassRimColor(light);
+      const outerShape: NodeShape =
+        sr > 0 ? rrectShape(sw, sh, sr) : { kind: NodeShapeKind.SelfBox };
 
       const content: DrawOp[] = [
         shapeOp({ color: tint, antiAlias: true }, { bounds: autoBounds() }),
       ];
-
-      if (w > 1 && h > 1) {
-        const halfStroke = 0.5 * spaceScale;
-        const rimRadius = Math.max(0, (r - 0.5) * spaceScale);
-        content.push(
-          shapeOp(
-            {
-              color: rim,
-              style: PaintStyle.Stroke,
-              strokeWidth: spaceScale,
-              antiAlias: true,
-            },
-            {
-              geometry: {
-                kind: NodeShapeKind.RRect,
-                rect: [halfStroke, halfStroke, sw - halfStroke, sh - halfStroke],
-                rx: rimRadius,
-                ry: rimRadius,
-              },
-              bounds: autoBounds(),
-            },
-          ),
-        );
-      }
 
       const underlay: DrawOp[] | undefined =
         activeFilter !== null
@@ -674,7 +964,7 @@ export function GlassSurface(
           : undefined;
 
       return makeVisual({
-        shape: sr > 0 ? rrectShape(sw, sh, sr) : { kind: NodeShapeKind.SelfBox },
+        shape: outerShape,
         clip: ClipScope.Content,
         hit: HitMode.IgnoreSubtree,
         ...(spaceScale !== 1 ? { transform: computeGlassSpaceMatrix(ox, oy, spaceScale) } : {}),
@@ -683,9 +973,59 @@ export function GlassSurface(
       });
     });
 
+    const staticRimVisual = computed<VisualSpec>(() => {
+      const w = widthVal();
+      const h = heightVal();
+      const r = Math.min(radiusVal(), w * 0.5, h * 0.5);
+      const light = lightVal();
+      const origin = originVal();
+      const ox = origin !== undefined && Number.isFinite(origin[0]) ? origin[0] : 0;
+      const oy = origin !== undefined && Number.isFinite(origin[1]) ? origin[1] : 0;
+
+      const spaceScale = plateSpaceScale();
+      const sw = w * spaceScale;
+      const sh = h * spaceScale;
+      const sr = r * spaceScale;
+
+      const rim = glassRimColor(light);
+      const outerShape: NodeShape =
+        sr > 0 ? rrectShape(sw, sh, sr) : { kind: NodeShapeKind.SelfBox };
+
+      const content: DrawOp[] =
+        w > 1 && h > 1
+          ? [
+              shapeOp(
+                {
+                  color: rim,
+                  style: PaintStyle.Stroke,
+                  strokeWidth: spaceScale,
+                  antiAlias: true,
+                },
+                {
+                  geometry: outerShape,
+                  bounds: autoBounds(),
+                },
+              ),
+            ]
+          : [];
+
+      return makeVisual({
+        shape: outerShape,
+        clip: ClipScope.None,
+        hit: HitMode.IgnoreSubtree,
+        ...(spaceScale !== 1 ? { transform: computeGlassSpaceMatrix(ox, oy, spaceScale) } : {}),
+        ...(content.length > 0 ? { content } : {}),
+      });
+    });
+
     backdropPlate = LimNode({
       style: plateStyle,
       visual: plateVisual,
+    });
+
+    rimPlate = LimNode({
+      style: plateStyle,
+      visual: staticRimVisual,
     });
   }
 
@@ -693,7 +1033,9 @@ export function GlassSurface(
     {
       style: containerStyle,
     },
+    shadowNode,
     backdropPlate,
+    rimPlate,
     ...children,
   );
 }

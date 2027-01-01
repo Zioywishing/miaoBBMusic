@@ -94,7 +94,6 @@ interface FrozenSheetGeometry {
 const STANDARD_DURATION_SECS = DURATION.standard / 1000;
 const OPEN_MATRIX: Vec4 = [1, 1, 0, 0];
 const LIGHTBOX_SCRIM_HEX = '#000000e6';
-const IMMEDIATE_CLOSE_MIN_ALPHA = 0.01;
 
 function encodePresentationKey(key: string | number | undefined): string {
   return key === undefined ? 'default' : `${typeof key}:${String(key)}`;
@@ -272,13 +271,16 @@ export function ModalSheet(scope: Scope, props: ModalSheetProps): ModalSheetHand
 
     const frozen = untrack(frozenGeom);
     const { closed, pivot } = closedMatrixAndPivot(frozen);
+    const curOpacity = opacityTween.current();
 
-    if (isReduced) {
-      phase = 'closed';
-      activeKeyRaw = undefined;
-      hasActiveKey = false;
-      closingSig(false);
-      mountedKey(null);
+    if (isReduced || curOpacity <= 1e-4) {
+      batch(() => {
+        phase = 'closed';
+        activeKeyRaw = undefined;
+        hasActiveKey = false;
+        closingSig(false);
+        mountedKey(null);
+      });
       matrixTween.snap(closed, pivot);
       opacityTween.snap(0);
       return;
@@ -286,11 +288,8 @@ export function ModalSheet(scope: Scope, props: ModalSheetProps): ModalSheetHand
 
     if (phase !== 'closing') {
       // Freeze sheet/dialog geometry for the entire 160 ms exit animation.
-      // Guard same-frame t=0 immediate close so exit freeze is never bypassed.
       phase = 'closing';
       closingSig(true);
-      const curOpacity = opacityTween.current();
-      const fromOpacity = curOpacity <= 1e-4 ? IMMEDIATE_CLOSE_MIN_ALPHA : undefined;
       matrixTween.start(closed, {
         durationSecs: STANDARD_DURATION_SECS,
         curve: 'ease',
@@ -302,7 +301,6 @@ export function ModalSheet(scope: Scope, props: ModalSheetProps): ModalSheetHand
         {
           durationSecs: STANDARD_DURATION_SECS,
           curve: 'ease',
-          ...(fromOpacity !== undefined ? { from: fromOpacity } : {}),
           reducedMotion: false,
         },
         handleCloseSettled,

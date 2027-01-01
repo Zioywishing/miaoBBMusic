@@ -86,6 +86,8 @@ struct ShellMotionSnapshot {
     drawer_open: bool,
     drawer_split: bool,
     drawer_scroll_id: Option<u32>,
+    toast_active: bool,
+    toast_closing: bool,
 }
 
 impl ShellMotionSnapshot {
@@ -126,10 +128,14 @@ impl ShellMotionSnapshot {
             drawer_open: obj.get("drawerOpen").unwrap_or(false),
             drawer_split: obj.get("drawerSplit").unwrap_or(false),
             drawer_scroll_id: obj.get::<_, Option<u32>>("drawerScrollId").ok().flatten(),
+            toast_active: obj.get("toastActive").unwrap_or(false),
+            toast_closing: obj.get("toastClosing").unwrap_or(false),
         })
     }
 }
-use crate::app::transition_motion::{PageTransitionSlots, SheetSlots, SheetTransitionState};
+use crate::app::transition_motion::{
+    CoverOverlaySlots, PageTransitionSlots, SheetSlots, SheetTransitionState,
+};
 
 #[derive(Debug)]
 pub struct Layout {
@@ -289,6 +295,10 @@ pub struct Script {
     mini_shift_slot: Option<Slot<Matrix>>,
     mini_matrix_slot: Option<Slot<Matrix>>,
     mini_progress_slot: Option<Slot<Matrix>>,
+    capture_hide_slot: Option<Slot<Matrix>>,
+    page_backdrop_hide_slot: Option<Slot<Matrix>>,
+    cover_overlay_slots: Option<CoverOverlaySlots>,
+    search_leaving_snapshot_slot: Option<Slot<Option<lim_ui_core::skia_safe::Image>>>,
     update_active: bool,
     update_closing: bool,
     ts_overlay_open: bool,
@@ -301,6 +311,9 @@ pub struct Script {
     drawer_scroll_id: Option<u32>,
     action_banner_active: bool,
     action_banner_closing: bool,
+    toast_active: bool,
+    toast_closing: bool,
+    pending_toast: RefCell<Option<String>>,
     page_transition_slots: Option<PageTransitionSlots>,
     sheet_slots: Option<SheetSlots>,
     sheet_motion_meta: Option<SheetTransitionState>,
@@ -511,6 +524,10 @@ impl Script {
             mini_shift_slot: None,
             mini_matrix_slot: None,
             mini_progress_slot: None,
+            capture_hide_slot: None,
+            page_backdrop_hide_slot: None,
+            cover_overlay_slots: None,
+            search_leaving_snapshot_slot: None,
             update_active: false,
             update_closing: false,
             ts_overlay_open: false,
@@ -523,6 +540,9 @@ impl Script {
             drawer_scroll_id: None,
             action_banner_active: false,
             action_banner_closing: false,
+            toast_active: false,
+            toast_closing: false,
+            pending_toast: RefCell::new(None),
             page_transition_slots: None,
             sheet_slots: None,
             sheet_motion_meta: None,
@@ -613,6 +633,8 @@ impl Script {
         self.drawer_open = snap.drawer_open;
         self.drawer_split = snap.drawer_split;
         self.drawer_scroll_id = snap.drawer_scroll_id;
+        self.toast_active = snap.toast_active;
+        self.toast_closing = snap.toast_closing;
     }
 
     pub(crate) fn open_command_palette(
@@ -972,13 +994,105 @@ impl Script {
         self.mini_progress_slot
     }
 
+    pub(crate) fn capture_hide_slot(&self) -> Option<Slot<Matrix>> {
+        self.capture_hide_slot
+    }
+
+    pub(crate) fn cover_overlay_slots(&self) -> Option<CoverOverlaySlots> {
+        self.cover_overlay_slots
+    }
+
+    /// Snaps transient card hover/press scales and hover-only buttons to resting
+    /// state during offscreen page capture, then restores them afterwards.
+    pub(crate) fn set_capture_clean(&self, engine: &mut UiEngine, active: bool) -> Result<()> {
+        self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok(());
+            };
+            if let Ok(f) = bridge.get::<_, Function<'_>>("setCaptureClean") {
+                let _: rquickjs::Value<'_> = f.call((active,))?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Loads or clears the pure-TS `<CoverTransitionOverlay>` decoration payload
+    /// from the TS decor registry (`[instanceKey, mediaKey, assetKey]`).
+    pub(crate) fn set_cover_overlay_payload(
+        &self,
+        engine: &mut UiEngine,
+        keys: Option<&[&str]>,
+        fallback_size: Option<[f32; 3]>,
+    ) -> Result<bool> {
+        let owned_keys: Option<Vec<String>> = keys.map(|list| {
+            list.iter()
+                .filter(|k| !k.is_empty())
+                .map(|k| (*k).to_owned())
+                .collect()
+        });
+        self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok(false);
+            };
+            let Ok(f) = bridge.get::<_, Function<'_>>("setCoverOverlayPayload") else {
+                return Ok(false);
+            };
+            let js_keys: rquickjs::Value<'_> = match owned_keys {
+                Some(ref list) => {
+                    let arr = Array::new(ctx.clone())?;
+                    for (idx, k) in list.iter().enumerate() {
+                        arr.set(idx, k.as_str())?;
+                    }
+                    arr.into_value()
+                }
+                None => rquickjs::Value::new_null(ctx.clone()),
+            };
+            let js_fallback: rquickjs::Value<'_> = match fallback_size {
+                Some([w, h, r]) => {
+                    let obj = Object::new(ctx.clone())?;
+                    obj.set("width", w)?;
+                    obj.set("height", h)?;
+                    obj.set("radius", r)?;
+                    obj.into_value()
+                }
+                None => rquickjs::Value::new_null(ctx.clone()),
+            };
+            f.call((js_keys, js_fallback))
+        })
+    }
+
+    pub(crate) fn page_backdrop_hide_slot(&self) -> Option<Slot<Matrix>> {
+        self.page_backdrop_hide_slot
+    }
+
+    pub(crate) fn search_leaving_snapshot_slot(
+        &self,
+    ) -> Option<Slot<Option<lim_ui_core::skia_safe::Image>>> {
+        self.search_leaving_snapshot_slot
+    }
+
+    pub(crate) fn take_pending_toast(&self) -> Option<String> {
+        self.pending_toast.borrow_mut().take()
+    }
+
     pub(crate) fn overlay_active(&self) -> bool {
-        self.update_active || self.ts_overlay_active || self.action_banner_active
+        self.update_active
+            || self.ts_overlay_active
+            || self.action_banner_active
+            || self.toast_active
     }
 
     #[cfg(test)]
     pub(crate) fn overlay_closing(&self) -> bool {
-        self.update_closing || self.ts_overlay_closing || self.action_banner_closing
+        self.update_closing
+            || self.ts_overlay_closing
+            || self.action_banner_closing
+            || self.toast_closing
+    }
+
+    #[cfg(test)]
+    pub(crate) fn toast_closing(&self) -> bool {
+        self.toast_closing
     }
 
     #[cfg(test)]
@@ -1234,6 +1348,11 @@ impl Script {
                 serde_json::from_str(&json).map_err(|e| {
                     Exception::throw_message(ctx, &format!("invalid widget props: {e}"))
                 })?;
+            if let Ok(Some(msg)) = output.get::<_, Option<String>>("pendingToast")
+                && !msg.is_empty()
+            {
+                *self.pending_toast.borrow_mut() = Some(msg);
+            }
             Ok(Mounted {
                 view,
                 backdrop: read(output.get("backdrop")?)?,
@@ -1268,6 +1387,10 @@ impl Script {
             mini_shift_slot: Slot<Matrix>,
             mini_matrix_slot: Slot<Matrix>,
             mini_progress_slot: Option<Slot<Matrix>>,
+            capture_hide_slot: Option<Slot<Matrix>>,
+            page_backdrop_hide_slot: Option<Slot<Matrix>>,
+            cover_overlay_slots: Option<CoverOverlaySlots>,
+            search_leaving_snapshot_slot: Option<Slot<Option<lim_ui_core::skia_safe::Image>>>,
             update_active: bool,
             update_closing: bool,
             ts_overlay_open: bool,
@@ -1280,6 +1403,9 @@ impl Script {
             drawer_scroll_id: Option<u32>,
             action_banner_active: bool,
             action_banner_closing: bool,
+            toast_active: bool,
+            toast_closing: bool,
+            pending_toast: Option<String>,
             page_transition_slots: PageTransitionSlots,
             sheet_slots: SheetSlots,
             sheet_motion_meta: Option<SheetTransitionState>,
@@ -1324,6 +1450,69 @@ impl Script {
                 .flatten()
                 .filter(|v| !v.is_null() && !v.is_undefined())
                 .and_then(|v| handle.extract_slot_matrix(&v).ok());
+            let capture_hide_slot = result
+                .get::<_, Option<rquickjs::Value>>("captureHideSlot")
+                .ok()
+                .flatten()
+                .filter(|v| !v.is_null() && !v.is_undefined())
+                .and_then(|v| handle.extract_slot_matrix(&v).ok());
+            let page_backdrop_hide_slot = result
+                .get::<_, Option<rquickjs::Value>>("pageBackdropHideSlot")
+                .ok()
+                .flatten()
+                .filter(|v| !v.is_null() && !v.is_undefined())
+                .and_then(|v| handle.extract_slot_matrix(&v).ok());
+            let cover_overlay_slots = result
+                .get::<_, Option<Object>>("coverOverlaySlots")
+                .ok()
+                .flatten()
+                .and_then(|c| {
+                    Some(CoverOverlaySlots {
+                        clip_rect: handle.extract_slot_vec4(&c.get("clipRectSlot").ok()?).ok()?,
+                        frame_rect: handle
+                            .extract_slot_vec4(&c.get("frameRectSlot").ok()?)
+                            .ok()?,
+                        frame_radius: handle
+                            .extract_slot_scalar(&c.get("frameRadiusSlot").ok()?)
+                            .ok()?,
+                        frame_alpha: handle
+                            .extract_slot_scalar(&c.get("frameAlphaSlot").ok()?)
+                            .ok()?,
+                        start_image: handle
+                            .extract_slot_image(&c.get("startImageSlot").ok()?)
+                            .ok()?,
+                        start_matrix: handle
+                            .extract_slot_matrix(&c.get("startMatrixSlot").ok()?)
+                            .ok()?,
+                        start_alpha: handle
+                            .extract_slot_scalar(&c.get("startAlphaSlot").ok()?)
+                            .ok()?,
+                        cover_image: handle
+                            .extract_slot_image(&c.get("coverImageSlot").ok()?)
+                            .ok()?,
+                        cover_matrix: handle
+                            .extract_slot_matrix(&c.get("coverMatrixSlot").ok()?)
+                            .ok()?,
+                        cover_alpha: handle
+                            .extract_slot_scalar(&c.get("coverAlphaSlot").ok()?)
+                            .ok()?,
+                        decor_matrix: handle
+                            .extract_slot_matrix(&c.get("decorMatrixSlot").ok()?)
+                            .ok()?,
+                        decor_alpha: handle
+                            .extract_slot_scalar(&c.get("decorAlphaSlot").ok()?)
+                            .ok()?,
+                        reading_alpha: handle
+                            .extract_slot_scalar(&c.get("readingAlphaSlot").ok()?)
+                            .ok()?,
+                    })
+                });
+            let search_leaving_snapshot_slot = result
+                .get::<_, Option<rquickjs::Value>>("searchLeavingSnapshotSlot")
+                .ok()
+                .flatten()
+                .filter(|v| !v.is_null() && !v.is_undefined())
+                .and_then(|v| handle.extract_slot_image(&v).ok());
             let page_transition_slots = {
                 let p_obj: Object = result.get("pageTransitionSlots")?;
                 PageTransitionSlots {
@@ -1405,6 +1594,10 @@ impl Script {
                 mini_shift_slot,
                 mini_matrix_slot,
                 mini_progress_slot,
+                capture_hide_slot,
+                page_backdrop_hide_slot,
+                cover_overlay_slots,
+                search_leaving_snapshot_slot,
                 update_active: result.get("updateActive")?,
                 update_closing: result.get("updateClosing")?,
                 ts_overlay_open: result.get("tsOverlayOpen").unwrap_or(false),
@@ -1426,6 +1619,13 @@ impl Script {
                 drawer_scroll_id: result.get::<_, Option<u32>>("drawerScrollId").ok().flatten(),
                 action_banner_active: result.get("actionBannerActive").unwrap_or(false),
                 action_banner_closing: result.get("actionBannerClosing").unwrap_or(false),
+                toast_active: result.get("toastActive").unwrap_or(false),
+                toast_closing: result.get("toastClosing").unwrap_or(false),
+                pending_toast: result
+                    .get::<_, Option<String>>("pendingToast")
+                    .ok()
+                    .flatten()
+                    .filter(|s| !s.is_empty()),
                 page_transition_slots,
                 sheet_slots,
                 sheet_motion_meta,
@@ -1445,6 +1645,10 @@ impl Script {
         self.mini_shift_slot = Some(sync.mini_shift_slot);
         self.mini_matrix_slot = Some(sync.mini_matrix_slot);
         self.mini_progress_slot = sync.mini_progress_slot;
+        self.capture_hide_slot = sync.capture_hide_slot;
+        self.page_backdrop_hide_slot = sync.page_backdrop_hide_slot;
+        self.cover_overlay_slots = sync.cover_overlay_slots;
+        self.search_leaving_snapshot_slot = sync.search_leaving_snapshot_slot;
         self.update_active = sync.update_active;
         self.update_closing = sync.update_closing;
         self.ts_overlay_open = sync.ts_overlay_open;
@@ -1461,6 +1665,11 @@ impl Script {
         self.drawer_scroll_id = sync.drawer_scroll_id;
         self.action_banner_active = sync.action_banner_active;
         self.action_banner_closing = sync.action_banner_closing;
+        self.toast_active = sync.toast_active;
+        self.toast_closing = sync.toast_closing;
+        if let Some(msg) = sync.pending_toast {
+            *self.pending_toast.borrow_mut() = Some(msg);
+        }
         self.page_transition_slots = Some(sync.page_transition_slots);
         self.sheet_slots = Some(sync.sheet_slots);
         self.sheet_motion_meta = sync.sheet_motion_meta;
@@ -1500,6 +1709,10 @@ impl Script {
         self.mini_shift_slot = None;
         self.mini_matrix_slot = None;
         self.mini_progress_slot = None;
+        self.capture_hide_slot = None;
+        self.page_backdrop_hide_slot = None;
+        self.cover_overlay_slots = None;
+        self.search_leaving_snapshot_slot = None;
         self.update_active = false;
         self.update_closing = false;
         self.ts_overlay_open = false;
@@ -1512,6 +1725,9 @@ impl Script {
         self.drawer_scroll_id = None;
         self.action_banner_active = false;
         self.action_banner_closing = false;
+        self.toast_active = false;
+        self.toast_closing = false;
+        *self.pending_toast.borrow_mut() = None;
         self.page_transition_slots = None;
         self.sheet_slots = None;
         self.sheet_motion_meta = None;

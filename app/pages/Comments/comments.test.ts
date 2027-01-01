@@ -29,7 +29,7 @@ import {
   type LimMediaImageGlobal,
   type MediaImageStatus,
 } from '../../native/mediaImage';
-import type { LimMotionGlobal } from '../../native/motion';
+import { resetMockTweens, stepMockTweens, type LimMotionGlobal } from '../../native/motion';
 import {
   clearPrimaryScrolls,
   clearScrollOffsetObservers,
@@ -1664,6 +1664,128 @@ describe('Comments page, CommentListPanel, CommentThreadPanel & CommentComposer 
     const visualStyle = harness.mock.getNodeStyle(visualAvatar)!;
     expect(visualStyle.size?.width).toEqual(t.Dimension.length(32));
     expect(visualStyle.size?.height).toEqual(t.Dimension.length(32));
+
+    activeApp.unmount();
+    activeApp = null;
+    expect(harness.mock.liveNodeCount()).toBe(1);
+    expect(harness.mock.core.engine.slotCount()).toBe(0);
+  });
+
+  test('W7-A: CommentComposer animates 14dp emote panel disclosure, 6dp pack switch slide, and resets grid/pack scroll to top on pack switch and reopen', async () => {
+    const harness = setupHarness(412, 860);
+    activeHarness = harness;
+    // Use mock tween engine so 160ms disclosure & pack-switch tweens step deterministically
+    g.__lim_motion = undefined;
+
+    const scrollToCalls: Array<{ id: number; axes: string; offset: readonly [number, number] }> =
+      [];
+    const axesById = new Map<number, string>();
+    const origScroll = g.__lim_scroll!;
+    g.__lim_scroll = {
+      ...origScroll,
+      create(slot, cfg) {
+        const id = origScroll.create(slot, cfg);
+        axesById.set(id, cfg?.axes ?? 'vertical');
+        return id;
+      },
+      scrollTo(id, offset) {
+        scrollToCalls.push({ id, axes: axesById.get(id) ?? 'vertical', offset });
+        origScroll.scrollTo(id, offset);
+      },
+    };
+
+    const { TsOverlayHost } = await import('../../layouts/TsOverlayHost');
+    const { openCommentComposer } = await import('../../features/discussion/CommentComposer');
+    const overlay = createTsOverlayStore(() => {});
+    const store = createDiscussionStore({
+      emitIntent: (): UiIntentEmitResult => ({ ok: true }),
+      overlay,
+    });
+    store.sync(makeProjection());
+
+    const reducedSig = signal(false);
+    activeApp = mountLimApp(
+      (scope) =>
+        TsOverlayHost(scope, {
+          store: overlay,
+          width: () => 412,
+          height: () => 860,
+          safeArea: () => ({ top: 0, right: 0, bottom: 0, left: 0 }),
+          coarse: () => true,
+          dark: () => false,
+          reduced: reducedSig,
+          interactions: harness.interactions,
+        }).node,
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    openCommentComposer({
+      overlay,
+      store,
+      target: { targetKey: 'w7a:emote-motion', initialGrid: false },
+      palette: () => resolvePalette(false),
+      reduced: reducedSig,
+      coarse: () => true,
+      interactions: harness.interactions,
+    });
+    flushAll();
+
+    // 1. Toggle emote panel open -> 14dp slide-up fade-in mounts panel
+    const openBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '选择表情',
+    )[0]!;
+    expect(harness.interactions.dispatchClick(openBtn)).toBeTrue();
+    flushAll();
+
+    // Panel is mounted immediately and settles after 160ms
+    const packTabs = harness.findA11yNodes((s) => s.role === A11yRole.Tab);
+    expect(packTabs.length).toBeGreaterThanOrEqual(2);
+    stepMockTweens(0.17);
+    flushAll();
+
+    // 2. Switch to second emote pack -> grid scrolls back to [0, 0] and plays 6dp slide-in fade
+    scrollToCalls.length = 0;
+    expect(harness.interactions.dispatchClick(packTabs[1]!)).toBeTrue();
+    flushAll();
+    expect(
+      scrollToCalls.some((c) => c.axes === 'vertical' && c.offset[0] === 0 && c.offset[1] === 0),
+    ).toBeTrue();
+    stepMockTweens(0.08);
+    stepMockTweens(0.1);
+    flushAll();
+
+    // 3. Close emote panel -> stays mounted during 160ms symmetric exit, then unmounts on settle
+    const closeBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '切换键盘',
+    )[0]!;
+    expect(harness.interactions.dispatchClick(closeBtn)).toBeTrue();
+    flushAll();
+    expect(harness.findA11yNodes((s) => s.role === A11yRole.Tab).length).toBeGreaterThanOrEqual(2);
+
+    // Interrupt close mid-flight by reopening -> resets pack to 0 and scrolls BOTH grid & pack strip to [0, 0]
+    stepMockTweens(0.05);
+    scrollToCalls.length = 0;
+    const reopenBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '选择表情',
+    )[0]!;
+    expect(harness.interactions.dispatchClick(reopenBtn)).toBeTrue();
+    flushAll();
+    expect(
+      scrollToCalls.some((c) => c.axes === 'vertical' && c.offset[0] === 0 && c.offset[1] === 0),
+    ).toBeTrue();
+    expect(
+      scrollToCalls.some((c) => c.axes === 'horizontal' && c.offset[0] === 0 && c.offset[1] === 0),
+    ).toBeTrue();
+    const reopenedTabs = harness.findA11yNodes((s) => s.role === A11yRole.Tab);
+    expect(harness.a11yNodes.get(reopenedTabs[0]!)?.selected).toBeTrue();
+
+    // Complete close cleanly and verify zero leaks
+    stepMockTweens(0.17);
+    flushAll();
+    overlay.dismiss(true);
+    flushAll();
+    resetMockTweens();
 
     activeApp.unmount();
     activeApp = null;

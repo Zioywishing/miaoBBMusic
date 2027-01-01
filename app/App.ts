@@ -4,6 +4,7 @@ import { ActionBanner } from './layouts/ActionBanner';
 import { ToastLayer } from './layouts/ToastLayer';
 import { SessionBanner } from './layouts/SessionBanner';
 import { NavigationBar } from './layouts/NavigationBar';
+import { CoverTransitionOverlay } from './layouts/CoverTransitionOverlay';
 import { SearchTransitionOverlay } from './layouts/SearchTransitionOverlay';
 import { MiniPlayer } from './layouts/MiniPlayer';
 import { UpdateModal, type UpdateModalState } from './layouts/UpdateModal';
@@ -48,6 +49,7 @@ import {
   type LayoutRect,
   type NodeHandle,
   type NodeShape,
+  type SlotHandle,
   type TaffyStyle,
 } from '@lim/ui-core';
 import {
@@ -79,7 +81,11 @@ function canvasFill(dark: boolean) {
   ] as const;
 }
 
-function PageFrame(ui: Shell, capture: (node: NodeHandle) => void) {
+function PageFrame(
+  ui: Shell,
+  capture: (node: NodeHandle) => void,
+  backdropHideSlot: SlotHandle<'matrix'>,
+) {
   return LimNode(
     {
       style: () => {
@@ -94,6 +100,7 @@ function PageFrame(ui: Shell, capture: (node: NodeHandle) => void) {
       visual: () => ({
         hit: HitMode.IgnoreSubtree,
         zIndex: -3,
+        transform: backdropHideSlot,
         underlay: canvasFill(ui.dark()),
       }),
     },
@@ -173,12 +180,16 @@ function mount(
   let toastLayer!: ReturnType<typeof ToastLayer>;
   let actionBanner!: ReturnType<typeof ActionBanner>;
   let navigationBar!: ReturnType<typeof NavigationBar>;
+  let coverOverlay!: ReturnType<typeof CoverTransitionOverlay>;
   let searchTransitionOverlay!: ReturnType<typeof SearchTransitionOverlay>;
   let miniPlayer!: ReturnType<typeof MiniPlayer>;
   let updateModal!: ReturnType<typeof UpdateModal>;
   let tsOverlay!: ReturnType<typeof TsOverlayHost>;
   let sheets!: ReturnType<typeof RouteSheets>;
   let drawerMounted = false;
+  let pendingToast: string | null = null;
+  let captureHideSlot!: ReturnType<typeof createSlot<typeof SlotKind.Matrix>>;
+  let pageBackdropHideSlot!: ReturnType<typeof createSlot<typeof SlotKind.Matrix>>;
   let incomingFrameOpacitySlot!: ReturnType<typeof createSlot<typeof SlotKind.Scalar>>;
   let incomingOpacitySlot!: ReturnType<typeof createSlot<typeof SlotKind.Scalar>>;
   let incomingTranslationSlot!: ReturnType<typeof createSlot<typeof SlotKind.Matrix>>;
@@ -207,7 +218,28 @@ function mount(
     pageTransitionSlotsDirty = changing;
   }
 
+  function drainPendingToast(): string | null {
+    const consumed = chromeStore.consumeGlassFallbackNotice();
+    if (consumed !== null) {
+      pendingToast = consumed;
+    }
+    const out = pendingToast;
+    pendingToast = null;
+    return out;
+  }
+
   function App(scope: Scope) {
+    const paletteAcc = computed(() => resolvePalette(ui.dark()));
+    const unsubGlassNotice = chromeStore.onGlassFallbackNotice((notice) => {
+      pendingToast = notice;
+      chromeStore.dismissGlassFallbackNotice();
+    });
+    scope.onCleanup(() => {
+      unsubGlassNotice();
+      pendingToast = null;
+    });
+    captureHideSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+    pageBackdropHideSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
     banner = SessionBanner(scope, ui, interactions.registry);
     activityBar = ActivityBar(scope, {
       loading: ui.loading,
@@ -217,7 +249,12 @@ function mount(
       reduced: ui.reduced,
     });
     toastLayer = ToastLayer(scope, {
-      text: ui.toast,
+      text: () => {
+        const shellToast = ui.toast();
+        if (shellToast) return shellToast;
+        const fallback = chromeStore.glassFallbackNotice();
+        return fallback ?? false;
+      },
       width: ui.width,
       bottom: ui.bottom,
       dark: ui.dark,
@@ -237,6 +274,11 @@ function mount(
     outgoingFrameOpacitySlot = createSlot(scope, SlotKind.Scalar, 1);
     outgoingOpacitySlot = createSlot(scope, SlotKind.Scalar, 0);
     outgoingTranslationSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+    coverOverlay = CoverTransitionOverlay(scope, {
+      width: ui.width,
+      height: ui.height,
+      palette: paletteAcc,
+    });
     navigationBar = NavigationBar(scope, {
       store: chromeStore,
       interactions: interactions.registry,
@@ -245,6 +287,7 @@ function mount(
       store: chromeStore,
       navSearchHideSlot: navigationBar.searchShiftSlot,
       interactions: interactions.registry,
+      searchStore: selectors.stores.search,
     });
     miniPlayer = MiniPlayer(scope, {
       store: chromeStore,
@@ -328,13 +371,14 @@ function mount(
         drawerOpen: drawerProj?.open === true,
         drawerSplit: drawerProj?.open === true && drawerProj.split === true,
         drawerScrollId: getDrawerScrollId(),
+        toastActive: toastLayer.active(),
+        toastClosing: toastLayer.isClosing(),
         searchOpen: searchOverlay.open,
         searchActive: searchOverlay.active,
         searchClosing: searchOverlay.closing,
       };
     };
     interactions.setMenuKeyHandler((key) => tsOverlay.handleKey(key));
-    const paletteAcc = computed(() => resolvePalette(ui.dark()));
     interactions.setTsOverlayControl({
       readRoot: () => tsOverlay.modalRoot(),
       dismiss: (immediate) => {
@@ -387,7 +431,21 @@ function mount(
       ui.clearTransition();
       syncPageTransitionSlots(true);
     });
-    page = MainLayout(scope, ui.dark, ui.reduced, interactions.registry, selectors.stores);
+    interactions.setCoverOverlayHandler((keys, fallbackSize) => {
+      if (keys === null) {
+        coverOverlay.setPayload(null);
+        return false;
+      }
+      return coverOverlay.setPayloadFromRegistry(keys, fallbackSize ?? undefined);
+    });
+    page = MainLayout(
+      scope,
+      ui.dark,
+      ui.reduced,
+      interactions.registry,
+      selectors.stores,
+      coverOverlay.slots.readingAlphaSlot,
+    );
     const slotStyle = computed<TaffyStyle>(() => ({
       ...screen,
       size: { width: px(ui.width()), height: px(ui.height()) },
@@ -461,29 +519,44 @@ function mount(
     }
 
     return [
-      PageFrame(ui, (node) => {
-        content = node;
-      }),
+      PageFrame(
+        ui,
+        (node) => {
+          content = node;
+        },
+        pageBackdropHideSlot.handle,
+      ),
       pageLayer(true),
       pageLayer(false),
       LimNode({ style: slotStyle, visual: fixed({ hit: pass }), attach: layers.attach('chrome') }),
-      navigationBar.node,
-      searchTransitionOverlay.node,
-      banner.node,
-      activityBar.node,
-      LimNode({
-        style: slotStyle,
-        visual: fixed({ hit: pass }),
-        attach: layers.attach('underlay'),
-      }),
-      miniPlayer.node,
-      sheets.node,
-      LimNode({ style: slotStyle, visual: fixed({ hit: pass }), attach: layers.attach('overlay') }),
-      drawerNode,
-      updateModal.node,
-      tsOverlay.node,
-      actionBanner.node,
-      toastLayer.node,
+      LimNode(
+        {
+          style: slotStyle,
+          visual: fixed({ hit: pass, transform: captureHideSlot.handle }),
+        },
+        coverOverlay.node,
+        navigationBar.node,
+        searchTransitionOverlay.node,
+        banner.node,
+        activityBar.node,
+        LimNode({
+          style: slotStyle,
+          visual: fixed({ hit: pass }),
+          attach: layers.attach('underlay'),
+        }),
+        miniPlayer.node,
+        sheets.node,
+        LimNode({
+          style: slotStyle,
+          visual: fixed({ hit: pass }),
+          attach: layers.attach('overlay'),
+        }),
+        drawerNode,
+        updateModal.node,
+        tsOverlay.node,
+        actionBanner.node,
+        toastLayer.node,
+      ),
     ];
   }
 
@@ -639,6 +712,10 @@ function mount(
       miniShiftSlot: navigationBar.miniShiftSlot,
       miniMatrixSlot: miniPlayer.miniMatrixSlot,
       miniProgressSlot: miniPlayer.miniProgressSlot,
+      captureHideSlot: captureHideSlot.handle,
+      pageBackdropHideSlot: pageBackdropHideSlot.handle,
+      coverOverlaySlots: coverOverlay.slots,
+      searchLeavingSnapshotSlot: searchTransitionOverlay.leavingSnapshotSlot,
       miniVisible: miniPlayer.visible(),
       updateActive: updateModal.active(),
       updateClosing: updateModal.isClosing(),
@@ -655,6 +732,7 @@ function mount(
       toastActive: toastLayer.active(),
       toastClosing: toastLayer.isClosing(),
       activityActive: activityBar.active(),
+      pendingToast: drainPendingToast(),
     };
   }
   return {
@@ -665,7 +743,8 @@ function mount(
       syncMediaImageStatusRevision();
       const result = page.present(input);
       syncObservedLayouts(viewport, true);
-      return result;
+      const toastMsg = drainPendingToast();
+      return toastMsg !== null ? { ...result, pendingToast: toastMsg } : result;
     },
     viewportChanged: ui.viewportChanged,
     unmount() {

@@ -136,8 +136,12 @@ function installMockMotion(mock: ReturnType<typeof createStrictMockLimCore>) {
   const calls: string[] = [];
   const liveSprings = new Set<number>();
   const liveElastics = new Set<number>();
+  const liveScalarTweens = new Set<number>();
+  const liveMatrixTweens = new Set<number>();
   const springSlots = new Map<number, SlotHandle<'scalar'>>();
   const elasticSlots = new Map<number, SlotHandle<'matrix'>>();
+  const scalarTweenSlots = new Map<number, SlotHandle<'scalar'>>();
+  const matrixTweenSlots = new Map<number, SlotHandle<'matrix'>>();
   let nextId = 1;
 
   g.__lim_motion = {
@@ -204,6 +208,65 @@ function installMockMotion(mock: ReturnType<typeof createStrictMockLimCore>) {
       elasticSlots.delete(id);
       calls.push(`destroyElastic:${id}`);
     },
+    createScalarTween(slot, params) {
+      const id = nextId++;
+      liveScalarTweens.add(id);
+      scalarTweenSlots.set(id, slot);
+      calls.push(`createScalarTween:${id}:${params?.curve ?? 'ease'}:${params?.initial ?? 0}`);
+      return id;
+    },
+    startScalarTween(id, target, opts) {
+      calls.push(
+        `startScalarTween:${id}:${target}:${opts?.durationSecs ?? ''}:${opts?.curve ?? ''}`,
+      );
+      const slot = scalarTweenSlots.get(id);
+      if (slot) mock.core.engine.setSlot(slot, target);
+      return 1;
+    },
+    snapScalarTween(id, value) {
+      calls.push(`snapScalarTween:${id}:${value}`);
+      const slot = scalarTweenSlots.get(id);
+      if (slot) mock.core.engine.setSlot(slot, value);
+    },
+    createMatrixTween(slot, params) {
+      const id = nextId++;
+      liveMatrixTweens.add(id);
+      matrixTweenSlots.set(id, slot);
+      calls.push(
+        `createMatrixTween:${id}:${params?.curve ?? 'ease'}:${(params?.initial ?? [1, 1, 0, 0]).join(',')}`,
+      );
+      return id;
+    },
+    startMatrixTween(id, target, opts) {
+      calls.push(
+        `startMatrixTween:${id}:${target.join(',')}:${opts?.durationSecs ?? ''}:${opts?.curve ?? ''}`,
+      );
+      const slot = matrixTweenSlots.get(id);
+      if (slot) {
+        const [sx, sy, tx, ty] = target;
+        mock.core.engine.setSlot(slot, [sx, 0, tx, 0, sy, ty, 0, 0, 1]);
+      }
+      return 1;
+    },
+    snapMatrixTween(id, value) {
+      calls.push(`snapMatrixTween:${id}:${value.join(',')}`);
+      const slot = matrixTweenSlots.get(id);
+      if (slot) {
+        const [sx, sy, tx, ty] = value;
+        mock.core.engine.setSlot(slot, [sx, 0, tx, 0, sy, ty, 0, 0, 1]);
+      }
+    },
+    setMatrixTweenPivot() {},
+    cancelTween() {},
+    destroyTween(id) {
+      if (liveScalarTweens.delete(id)) {
+        scalarTweenSlots.delete(id);
+        calls.push(`destroyScalarTween:${id}`);
+      } else if (liveMatrixTweens.delete(id)) {
+        matrixTweenSlots.delete(id);
+        calls.push(`destroyMatrixTween:${id}`);
+      }
+    },
     createClock() {
       return nextId++;
     },
@@ -213,7 +276,7 @@ function installMockMotion(mock: ReturnType<typeof createStrictMockLimCore>) {
     hasActiveAnimations: () => false,
   };
 
-  return { calls, liveSprings, liveElastics };
+  return { calls, liveSprings, liveElastics, liveScalarTweens, liveMatrixTweens };
 }
 
 function collectSubtree(
@@ -391,13 +454,9 @@ describe('Switch primitive', () => {
     expect(trackStyle.size.height).toEqual(mock.core.taffy.Dimension.length(22));
     expect(mock.getNodeVisual(trackNode)?.shape?.kind).toBe(NodeShapeKind.RRect);
 
-    // Verify native spring & elastic created with SPRING_PRESETS.micro
-    expect(motion.calls).toContain(
-      `createSpring:1:${SPRING_PRESETS.micro.stiffness}:${SPRING_PRESETS.micro.damping}:0`,
-    );
-    expect(motion.calls).toContain(
-      `createElastic:2:${SPRING_PRESETS.micro.stiffness}:${SPRING_PRESETS.micro.damping}:${SPRING_PRESETS.micro.stiffness}`,
-    );
+    // Verify native 120ms ease scalar & matrix tweens created (0.4.0 Switch motion spec)
+    expect(motion.calls).toContain('createScalarTween:1:ease:0');
+    expect(motion.calls).toContain('createMatrixTween:2:ease:1,1,0,0');
 
     // Verify A11yRole.Switch initial state
     expect(a11yNodes.get(outerNode)).toMatchObject({
@@ -411,27 +470,27 @@ describe('Switch primitive', () => {
     const allNodes = collectSubtree(mock, outerNode);
     const styleCountsBefore = allNodes.map((n) => mock.setStyleCalls.get(n)?.length ?? 0);
 
-    // Click toggles checked false -> true
+    // Click toggles checked false -> true (16dp thumb with 3dp padding -> 18dp travel)
     expect(interactions.bridge.dispatchNodeClick(outerNode)).toBe(true);
     expect(changes).toEqual([true]);
     expect(checkedSig()).toBe(true);
-    expect(motion.calls).toContain('setSpringTarget:1:1');
-    expect(motion.calls).toContain('setElasticTarget:2:1,1,18,0');
+    expect(motion.calls).toContain('startScalarTween:1:1:0.12:ease');
+    expect(motion.calls).toContain('startMatrixTween:2:1,1,18,0:0.12:ease');
     expect(a11yNodes.get(outerNode)?.toggled).toBe(true);
 
     // Zero Taffy layout mutation on toggle!
     const styleCountsAfter = allNodes.map((n) => mock.setStyleCalls.get(n)?.length ?? 0);
     expect(styleCountsAfter).toEqual(styleCountsBefore);
 
-    // Reduced motion snaps immediately instead of springing
+    // Reduced motion snaps immediately instead of animating
     reducedSig(true);
-    expect(motion.calls).toContain('snapSpring:1:1');
-    expect(motion.calls).toContain('snapElastic:2:1,1,18,0');
+    expect(motion.calls).toContain('snapScalarTween:1:1');
+    expect(motion.calls).toContain('snapMatrixTween:2:1,1,18,0');
 
     expect(interactions.bridge.dispatchNodeClick(outerNode)).toBe(true);
     expect(changes).toEqual([true, false]);
-    expect(motion.calls).toContain('snapSpring:1:0');
-    expect(motion.calls).toContain('snapElastic:2:1,1,0,0');
+    expect(motion.calls).toContain('snapScalarTween:1:0');
+    expect(motion.calls).toContain('snapMatrixTween:2:1,1,0,0');
 
     // Disabled drops opacity to 0.45 and blocks clicks
     disabledSig(true);
@@ -450,8 +509,8 @@ describe('Switch primitive', () => {
 
     app.unmount();
     flushDeferredDisposals();
-    expect(motion.liveSprings.size).toBe(0);
-    expect(motion.liveElastics.size).toBe(0);
+    expect(motion.liveScalarTweens.size).toBe(0);
+    expect(motion.liveMatrixTweens.size).toBe(0);
     assertZeroLeaks(mock);
 
     // Fallback mode (no __lim_motion) writes directly to slots and starts settled when initially checked
@@ -477,6 +536,7 @@ describe('Switch primitive', () => {
     expect(mock.core.engine.getSlot(matHandle)).toEqual([1, 0, 18, 0, 1, 0, 0, 0, 1]);
 
     interactions.bridge.dispatchNodeClick(fbOuter);
+    stepMockTweens(0.12);
     expect(mock.core.engine.getSlot(progHandle)).toBe(0);
     expect(mock.core.engine.getSlot(matHandle)).toEqual([1, 0, 0, 0, 1, 0, 0, 0, 1]);
 

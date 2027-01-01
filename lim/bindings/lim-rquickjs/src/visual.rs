@@ -148,7 +148,49 @@ fn parse_non_negative_f32(val: &Value<'_>, field: &str) -> Result<f32, BindingEr
     Ok(n)
 }
 
-fn parse_self_rrect_from_obj(obj: &Object<'_>) -> Result<NodeShape, BindingError> {
+#[derive(Clone, Copy)]
+enum SelfRRectScalar {
+    Static(f32),
+    Slot(Slot<f32>),
+}
+
+impl SelfRRectScalar {
+    fn resolve(self, ctx: &lim_ui_core::ResolveCtx<'_>) -> Result<f32, lim_ui_core::ResolveError> {
+        match self {
+            Self::Static(v) => Ok(v),
+            Self::Slot(slot) => {
+                let v = *ctx.read(slot)?;
+                Ok(if v.is_finite() { v.max(0.0) } else { 0.0 })
+            }
+        }
+    }
+}
+
+fn parse_self_rrect_scalar(
+    engine: &EngineHandle,
+    val: &Value<'_>,
+    field: &str,
+) -> Result<SelfRRectScalar, BindingError> {
+    if Class::<JsSlotHandle>::from_value(val).is_ok() {
+        Ok(SelfRRectScalar::Slot(engine.extract_slot_scalar(val)?))
+    } else {
+        Ok(SelfRRectScalar::Static(parse_non_negative_f32(val, field)?))
+    }
+}
+
+fn push_unique_scalar_dep(deps: &mut Vec<Dependency>, src: SelfRRectScalar) {
+    if let SelfRRectScalar::Slot(s) = src {
+        let dep = Dependency::from(s);
+        if !deps.contains(&dep) {
+            deps.push(dep);
+        }
+    }
+}
+
+fn parse_self_rrect_reactive_from_obj(
+    engine: &EngineHandle,
+    obj: &Object<'_>,
+) -> Result<Reactive<NodeShape>, BindingError> {
     let inset_val: Value<'_> = obj
         .get("inset")
         .map_err(|e| BindingError::Js(e.to_string()))?;
@@ -164,50 +206,93 @@ fn parse_self_rrect_from_obj(obj: &Object<'_>) -> Result<NodeShape, BindingError
     if !radii_val.is_undefined() && !radii_val.is_null() {
         let Some(arr) = radii_val.as_array() else {
             return Err(BindingError::type_mismatch(
-                "radii number[8]",
+                "radii (number | SlotHandle<'scalar'>)[8]",
                 format!("{:?}", radii_val.type_of()),
             ));
         };
         if arr.len() != 8 {
             return Err(BindingError::invalid_spec(
-                "selfRRect.radii must have 8 numbers [tlx, tly, trx, try, brx, bry, blx, bly]",
+                "selfRRect.radii must have 8 entries [tlx, tly, trx, try, brx, bry, blx, bly]",
             ));
         }
-        let mut r = [0.0f32; 8];
+        let mut r = [SelfRRectScalar::Static(0.0); 8];
+        let mut deps = Vec::new();
         for (i, slot) in r.iter_mut().enumerate() {
             let v: Value<'_> = arr.get(i).map_err(|e| BindingError::Js(e.to_string()))?;
-            *slot = parse_non_negative_f32(&v, "selfRRect.radii")?;
+            let parsed = parse_self_rrect_scalar(engine, &v, "selfRRect.radii")?;
+            push_unique_scalar_dep(&mut deps, parsed);
+            *slot = parsed;
         }
-        let corners = [
-            sk::Vector::new(r[0], r[1]),
-            sk::Vector::new(r[2], r[3]),
-            sk::Vector::new(r[4], r[5]),
-            sk::Vector::new(r[6], r[7]),
-        ];
-        return Ok(NodeShape::self_rrect_inset(corners, inset));
+        if deps.is_empty() {
+            let vals = r.map(|s| match s {
+                SelfRRectScalar::Static(v) => v,
+                SelfRRectScalar::Slot(_) => 0.0,
+            });
+            let corners = [
+                sk::Vector::new(vals[0], vals[1]),
+                sk::Vector::new(vals[2], vals[3]),
+                sk::Vector::new(vals[4], vals[5]),
+                sk::Vector::new(vals[6], vals[7]),
+            ];
+            return Ok(Reactive::Static(NodeShape::self_rrect_inset(corners, inset)));
+        }
+        return Ok(Reactive::dynamic(deps, move |ctx| {
+            let corners = [
+                sk::Vector::new(r[0].resolve(ctx)?, r[1].resolve(ctx)?),
+                sk::Vector::new(r[2].resolve(ctx)?, r[3].resolve(ctx)?),
+                sk::Vector::new(r[4].resolve(ctx)?, r[5].resolve(ctx)?),
+                sk::Vector::new(r[6].resolve(ctx)?, r[7].resolve(ctx)?),
+            ];
+            Ok(NodeShape::self_rrect_inset(corners, inset))
+        }));
     }
 
     let radius_val: Value<'_> = obj
         .get("radius")
         .map_err(|e| BindingError::Js(e.to_string()))?;
     if !radius_val.is_undefined() && !radius_val.is_null() {
-        let r = parse_non_negative_f32(&radius_val, "selfRRect.radius")?;
-        return Ok(NodeShape::self_rrect_inset([sk::Vector::new(r, r); 4], inset));
+        return match parse_self_rrect_scalar(engine, &radius_val, "selfRRect.radius")? {
+            SelfRRectScalar::Static(r) => {
+                Ok(Reactive::Static(NodeShape::self_rrect_inset([sk::Vector::new(r, r); 4], inset)))
+            }
+            SelfRRectScalar::Slot(slot) => Ok(Reactive::dynamic([Dependency::from(slot)], move |ctx| {
+                let raw = *ctx.read(slot)?;
+                let r = if raw.is_finite() { raw.max(0.0) } else { 0.0 };
+                Ok(NodeShape::self_rrect_inset([sk::Vector::new(r, r); 4], inset))
+            })),
+        };
     }
 
     let rx_val: Value<'_> = obj.get("rx").map_err(|e| BindingError::Js(e.to_string()))?;
     let rx = if rx_val.is_undefined() || rx_val.is_null() {
-        0.0
+        SelfRRectScalar::Static(0.0)
     } else {
-        parse_non_negative_f32(&rx_val, "selfRRect.rx")?
+        parse_self_rrect_scalar(engine, &rx_val, "selfRRect.rx")?
     };
     let ry_val: Value<'_> = obj.get("ry").map_err(|e| BindingError::Js(e.to_string()))?;
     let ry = if ry_val.is_undefined() || ry_val.is_null() {
         rx
     } else {
-        parse_non_negative_f32(&ry_val, "selfRRect.ry")?
+        parse_self_rrect_scalar(engine, &ry_val, "selfRRect.ry")?
     };
-    Ok(NodeShape::self_rrect_inset([sk::Vector::new(rx, ry); 4], inset))
+    let mut deps = Vec::with_capacity(2);
+    push_unique_scalar_dep(&mut deps, rx);
+    push_unique_scalar_dep(&mut deps, ry);
+    if deps.is_empty() {
+        let (x, y) = match (rx, ry) {
+            (SelfRRectScalar::Static(x), SelfRRectScalar::Static(y)) => (x, y),
+            _ => (0.0, 0.0),
+        };
+        return Ok(Reactive::Static(NodeShape::self_rrect_inset(
+            [sk::Vector::new(x, y); 4],
+            inset,
+        )));
+    }
+    Ok(Reactive::dynamic(deps, move |ctx| {
+        let x = rx.resolve(ctx)?;
+        let y = ry.resolve(ctx)?;
+        Ok(NodeShape::self_rrect_inset([sk::Vector::new(x, y); 4], inset))
+    }))
 }
 
 enum SlotRRectRadius {
@@ -306,6 +391,9 @@ fn parse_node_shape_reactive(
             "NodeShape requires string 'kind' ('SelfBox'|'SelfRRect'|'Rect'|'RRect'|'Path'|'SlotRRect')",
         )
     })?;
+    if kind == "SelfRRect" {
+        return parse_self_rrect_reactive_from_obj(engine, obj);
+    }
     if kind == "SlotRRect" {
         return parse_slot_rrect_from_obj(engine, obj);
     }
@@ -326,7 +414,6 @@ fn parse_node_shape(val: &Value<'_>) -> Result<NodeShape, BindingError> {
     })?;
     match kind.as_str() {
         "SelfBox" => Ok(NodeShape::SelfBox),
-        "SelfRRect" => parse_self_rrect_from_obj(obj),
         "Rect" => {
             let rv: Value<'_> = obj.get("rect").map_err(|e| BindingError::Js(e.to_string()))?;
             Ok(NodeShape::Rect(parse_rect(&rv, "shape.rect")?))

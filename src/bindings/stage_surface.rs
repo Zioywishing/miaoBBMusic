@@ -186,6 +186,23 @@ struct StageFlightSyncSlots {
     title_clip_rect: Option<Slot<[f32; 4]>>,
 }
 
+fn mix_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn estimate_flight_progress(start: [f32; 4], current: [f32; 4], target: [f32; 4]) -> f32 {
+    let mut best_span = 0.0_f32;
+    let mut best_p = 1.0_f32;
+    for ((&s, &c), &t) in start.iter().zip(current.iter()).zip(target.iter()) {
+        let span = (t - s).abs();
+        if span > best_span {
+            best_span = span;
+            best_p = ((c - s) / (t - s)).clamp(0.0, 1.0);
+        }
+    }
+    if best_span < 0.5 { 1.0 } else { best_p }
+}
+
 struct StageBinding {
     clip_node: NodeId,
     video_node: NodeId,
@@ -201,6 +218,12 @@ struct StageBinding {
     subtitle_matrix_slot: Slot<sk::Matrix>,
     bars_alpha_slot: Slot<f32>,
     flight_slots: StageFlightSyncSlots,
+    from_safe: [f32; 4],
+    to_safe: [f32; 4],
+    stage_top_inset: f32,
+    bottom_base_inset: f32,
+    poster_asset: String,
+    resolved_poster: Option<sk::Image>,
     top_scrim_height: f32,
     bottom_scrim_height: f32,
     top_right_tools_width: f32,
@@ -229,6 +252,8 @@ struct StageBinding {
     last_rect: [f32; 4],
     last_radius: f32,
     last_flight_active: bool,
+    flight_start_rect: Option<[f32; 4]>,
+    last_safe_delta: [f32; 4],
 }
 
 fn clock_seconds(total_secs: u64) -> String {
@@ -378,6 +403,7 @@ pub(crate) struct StageSyncInput<'a> {
     pub color_matrix: Option<[f32; 20]>,
     pub flight_rect: Option<[f32; 4]>,
     pub flight_radius: Option<f32>,
+    pub flight_progress: Option<f32>,
     pub tracks: &'a Tracks,
     pub live_chat: &'a LiveChat,
     pub controller_overlays: Vec<JsonValue>,
@@ -466,6 +492,29 @@ impl StageSurfaceStore {
             .filter(|&node| engine.contains_node(node))
     }
 
+    /// Returns the most recently mounted stage's opaque `posterAsset` key, if any,
+    /// so the host can resolve a decoded `sk::Image` for zero-seam native poster rendering.
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) fn active_poster_asset(&self) -> Option<&str> {
+        self.stages
+            .iter()
+            .max_by_key(|(id, _)| **id)
+            .map(|(_, b)| b.poster_asset.as_str())
+            .filter(|k| !k.is_empty())
+    }
+
+    /// Binds a host-decoded poster `sk::Image` to every mounted stage whose `poster_asset`
+    /// matches `asset_key`, keeping poster frames inside `video_node` + `flight_rect`.
+    #[allow(dead_code)]
+    pub(crate) fn set_resolved_poster(&mut self, asset_key: &str, image: Option<sk::Image>) {
+        for binding in self.stages.values_mut() {
+            if binding.poster_asset == asset_key {
+                binding.resolved_poster = image.clone();
+            }
+        }
+    }
+
     /// Returns the most recently mounted resting stage rectangle `[x, y, w, h]`
     /// mapped into viewport coordinates via `SpatialSnapshot`. Returns `None` if
     /// spatial mapping fails (never returns local resting coordinates as window coords).
@@ -506,7 +555,7 @@ impl StageSurfaceStore {
         let mut dirty = false;
         let aspect_override = StageAspect::parse(input.aspect);
         let subtitle_cue = input.tracks.subtitle(input.position_ms);
-        let mut active_flight_widths: Option<(f32, f32)> = None;
+        let mut active_flight_widths: Option<(f32, f32, f32)> = None;
 
         for binding in self.stages.values_mut() {
             if !engine.contains_node(binding.clip_node)
@@ -519,8 +568,11 @@ impl StageSurfaceStore {
                 let origin = engine
                     .spatial_snapshot(viewport)
                     .ok()
-                    .and_then(|snap| snap.map_point(Some(binding.clip_node), None, sk::Point::new(0.0, 0.0)).ok())
-                    .unwrap_or(sk::Point::new(0.0, 0.0));
+                    .and_then(|snap| {
+                        snap.map_point(Some(binding.clip_node), None, sk::Point::new(0.0, 0.0))
+                            .ok()
+                    })
+                    .unwrap_or_else(|| sk::Point::new(0.0, binding.stage_top_inset));
                 [fx - origin.x, fy - origin.y, fw, fh]
             } else {
                 binding.resting_rect
@@ -530,6 +582,51 @@ impl StageSurfaceStore {
             if sw <= 0.0 || sh <= 0.0 {
                 continue;
             }
+
+            if flight_active {
+                if !binding.last_flight_active || binding.flight_start_rect.is_none() {
+                    binding.flight_start_rect = Some(rect);
+                }
+            } else {
+                binding.flight_start_rect = None;
+            }
+
+            let flight_p = if flight_active {
+                input
+                    .flight_progress
+                    .filter(|p| p.is_finite())
+                    .map(|p| p.clamp(0.0, 1.0))
+                    .unwrap_or_else(|| {
+                        binding
+                            .flight_start_rect
+                            .map_or(1.0, |start| estimate_flight_progress(start, rect, binding.resting_rect))
+                    })
+            } else {
+                1.0
+            };
+
+            let (safe_dt, safe_dr, safe_db, safe_dl) = if flight_active {
+                let cur_t = mix_f32(binding.from_safe[0], binding.to_safe[0], flight_p);
+                let cur_r = mix_f32(binding.from_safe[1], binding.to_safe[1], flight_p);
+                let eff_from_b = binding.from_safe[2].max(binding.bottom_base_inset);
+                let eff_to_b = binding.to_safe[2].max(binding.bottom_base_inset);
+                let cur_b = mix_f32(eff_from_b, eff_to_b, flight_p);
+                let cur_l = mix_f32(binding.from_safe[3], binding.to_safe[3], flight_p);
+                (
+                    cur_t - binding.to_safe[0],
+                    cur_r - binding.to_safe[1],
+                    cur_b - eff_to_b,
+                    cur_l - binding.to_safe[3],
+                )
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
+            let safe_delta = [safe_dt, safe_dr, safe_db, safe_dl];
+            let safe_delta_changed = binding
+                .last_safe_delta
+                .iter()
+                .zip(safe_delta.iter())
+                .any(|(a, b)| (a - b).abs() > 1e-4);
 
             let rect_changed = binding.last_rect != rect;
             let radius_changed = (binding.last_radius - radius).abs() > 1e-4;
@@ -546,10 +643,11 @@ impl StageSurfaceStore {
             }
             if flight_active {
                 let rw = binding.resting_rect[2].max(1.0);
-                active_flight_widths = Some((sw, rw));
+                active_flight_widths = Some((sw, rw, safe_dl + safe_dr));
             }
-            if rect_changed || radius_changed || flight_state_changed {
+            if rect_changed || radius_changed || flight_state_changed || safe_delta_changed {
                 binding.last_flight_active = flight_active;
+                binding.last_safe_delta = safe_delta;
                 let fs = binding.flight_slots;
                 if let Some(slot) = fs.flight_clip_rect {
                     engine.set_slot(slot, rect)?;
@@ -568,8 +666,9 @@ impl StageSurfaceStore {
                     let dy_bottom = (sy + sh) - (ry + rh);
                     let dy_center = (sy + sh * 0.5) - (ry + rh * 0.5);
                     if let Some(slot) = fs.top_scrim_matrix {
-                        let sy_top = if binding.top_scrim_height > 0.0 && sh < binding.top_scrim_height {
-                            (sh / binding.top_scrim_height).clamp(0.0001, 1.0)
+                        let sy_top = if binding.top_scrim_height > 0.0 {
+                            let target_h = (binding.top_scrim_height + safe_dt).clamp(1.0, sh);
+                            (target_h / binding.top_scrim_height).clamp(0.0001, 4.0)
                         } else {
                             1.0
                         };
@@ -579,13 +678,15 @@ impl StageSurfaceStore {
                         dirty = true;
                     }
                     if let Some(slot) = fs.bottom_scrim_matrix {
-                        let sy_bot = if binding.bottom_scrim_height > 0.0 && sh < binding.bottom_scrim_height {
-                            (sh / binding.bottom_scrim_height).clamp(0.0001, 1.0)
+                        let sy_bot = if binding.bottom_scrim_height > 0.0 {
+                            let target_h = (binding.bottom_scrim_height + safe_db).clamp(1.0, sh);
+                            (target_h / binding.bottom_scrim_height).clamp(0.0001, 4.0)
                         } else {
                             1.0
                         };
+                        let bot_ty = dy_bottom + binding.bottom_scrim_height * (1.0 - sy_bot);
                         let mut m = sk::Matrix::new_identity();
-                        m.set_scale_translate((sx_w, sy_bot), (dx_start, dy_bottom));
+                        m.set_scale_translate((sx_w, sy_bot), (dx_start, bot_ty));
                         engine.set_slot(slot, m)?;
                         dirty = true;
                     }
@@ -594,11 +695,11 @@ impl StageSurfaceStore {
                     let flight_spinner_cx = sx + sw * 0.5;
                     let flight_spinner_cy = sy + (sh * 0.10).clamp(12.0, 40.0);
                     for (slot, shift) in [
-                        (fs.top_start_shift, (dx_start, dy_top)),
-                        (fs.top_end_shift, (dx_end, dy_top)),
-                        (fs.bottom_start_shift, (dx_start, dy_bottom)),
-                        (fs.bottom_end_shift, (dx_end, dy_bottom)),
-                        (fs.left_center_shift, (dx_start, dy_center)),
+                        (fs.top_start_shift, (dx_start + safe_dl, dy_top + safe_dt)),
+                        (fs.top_end_shift, (dx_end - safe_dr, dy_top + safe_dt)),
+                        (fs.bottom_start_shift, (dx_start + safe_dl, dy_bottom - safe_db)),
+                        (fs.bottom_end_shift, (dx_end - safe_dr, dy_bottom - safe_db)),
+                        (fs.left_center_shift, (dx_start + safe_dl, dy_center)),
                         (
                             fs.spinner_shift,
                             (
@@ -640,7 +741,9 @@ impl StageSurfaceStore {
                 };
                 let avail = (active_w
                     - binding.top_left_reserve_width
-                    - binding.top_right_tools_width)
+                    - binding.top_right_tools_width
+                    - safe_dl
+                    - safe_dr)
                     .max(0.0);
                 let next_clip = [0.0, 0.0, avail, 64.0];
                 if binding.last_title_clip_rect != next_clip {
@@ -687,14 +790,18 @@ impl StageSurfaceStore {
                 dirty = true;
             }
 
-            // 2) Video / Poster frame slot (ZERO PictureRecorder!).
+            // 2) Video / Poster frame slot (ZERO PictureRecorder!):
+            // Both live video frames and poster artwork (including `!video_ready` and `audio_only`)
+            // render in `video_node` + `flight_rect` so fullscreen flights never snap or show black frames.
             let effective_audio_only = input.audio_only || binding.audio_only;
-            let active_image = if !effective_active || effective_audio_only {
-                None
-            } else if input.video_ready && input.frame.is_some() {
+            let is_live_frame =
+                effective_active && !effective_audio_only && input.video_ready && input.frame.is_some();
+            let active_image = if is_live_frame {
                 input.frame
+            } else if effective_active {
+                input.poster.or(binding.resolved_poster.as_ref())
             } else {
-                input.poster
+                binding.resolved_poster.as_ref()
             };
             let next_frame_id = active_image.map(sk::Image::unique_id);
             if binding.last_frame_id != next_frame_id {
@@ -704,7 +811,6 @@ impl StageSurfaceStore {
             }
 
             let video_matrix = if let Some(img) = active_image {
-                let is_live_frame = input.video_ready && input.frame.is_some();
                 let effective_aspect = if is_live_frame {
                     aspect_override
                 } else {
@@ -975,10 +1081,11 @@ impl StageSurfaceStore {
             }
         }
         for tb in self.timelines.values_mut() {
-            let target_track_mat = if let Some((flight_w, rest_w)) = active_flight_widths {
+            let target_track_mat = if let Some((flight_w, rest_w, safe_horiz_delta)) = active_flight_widths {
                 let inset = (rest_w - tb.track_width).max(0.0);
-                let sx = if tb.track_width > 1.0 && flight_w > inset + 1.0 {
-                    ((flight_w - inset) / tb.track_width).max(0.0001)
+                let avail = flight_w - inset - safe_horiz_delta;
+                let sx = if tb.track_width > 1.0 && avail > 1.0 {
+                    (avail / tb.track_width).max(0.0001)
                 } else {
                     (flight_w / rest_w).max(0.0001)
                 };
@@ -1131,6 +1238,27 @@ fn parse_rect4(obj: &Object<'_>, field: &str) -> std::result::Result<[f32; 4], S
     Ok(out)
 }
 
+fn parse_opt_safe4(obj: &Object<'_>, field: &str) -> [f32; 4] {
+    let Ok(val) = obj.get::<_, JsValue<'_>>(field) else {
+        return [0.0; 4];
+    };
+    let Some(arr) = val.as_array() else {
+        return [0.0; 4];
+    };
+    if arr.len() != 4 {
+        return [0.0; 4];
+    }
+    let mut out = [0.0_f32; 4];
+    for (i, slot) in out.iter_mut().enumerate() {
+        if let Ok(item) = arr.get::<JsValue<'_>>(i)
+            && let Ok(v) = parse_f32(&item, field)
+        {
+            *slot = v.max(0.0);
+        }
+    }
+    out
+}
+
 struct ParsedStageSpec {
     rect: [f32; 4],
     radius: f32,
@@ -1138,6 +1266,11 @@ struct ParsedStageSpec {
     mirror: bool,
     active: bool,
     audio_only: bool,
+    poster_asset: String,
+    from_safe: [f32; 4],
+    to_safe: [f32; 4],
+    stage_top_inset: f32,
+    bottom_base_inset: f32,
     top_scrim_height: f32,
     bottom_scrim_height: f32,
     top_right_tools_width: f32,
@@ -1175,6 +1308,26 @@ fn parse_stage_spec(val: &JsValue<'_>) -> std::result::Result<ParsedStageSpec, S
         .ok()
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let poster_asset = obj
+        .get::<_, JsValue<'_>>("posterAsset")
+        .ok()
+        .and_then(|v| v.as_string()?.to_string().ok())
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    let from_safe = parse_opt_safe4(&obj, "fromSafe");
+    let to_safe = parse_opt_safe4(&obj, "toSafe");
+    let stage_top_inset = obj
+        .get::<_, JsValue<'_>>("stageTopInset")
+        .ok()
+        .and_then(|v| parse_f32(&v, "stageTopInset").ok())
+        .unwrap_or(0.0)
+        .max(0.0);
+    let bottom_base_inset = obj
+        .get::<_, JsValue<'_>>("bottomBaseInset")
+        .ok()
+        .and_then(|v| parse_f32(&v, "bottomBaseInset").ok())
+        .unwrap_or(0.0)
+        .max(0.0);
     let top_scrim_height = obj
         .get::<_, JsValue<'_>>("topScrimHeight")
         .ok()
@@ -1206,6 +1359,11 @@ fn parse_stage_spec(val: &JsValue<'_>) -> std::result::Result<ParsedStageSpec, S
         mirror,
         active,
         audio_only,
+        poster_asset,
+        from_safe,
+        to_safe,
+        stage_top_inset,
+        bottom_base_inset,
         top_scrim_height,
         bottom_scrim_height,
         top_right_tools_width,
@@ -1633,6 +1791,12 @@ pub(crate) fn install<'js>(
                             subtitle_matrix_slot,
                             bars_alpha_slot,
                             flight_slots,
+                            from_safe: spec.from_safe,
+                            to_safe: spec.to_safe,
+                            stage_top_inset: spec.stage_top_inset,
+                            bottom_base_inset: spec.bottom_base_inset,
+                            poster_asset: spec.poster_asset,
+                            resolved_poster: None,
                             top_scrim_height: spec.top_scrim_height,
                             bottom_scrim_height: spec.bottom_scrim_height,
                             top_right_tools_width: spec.top_right_tools_width,
@@ -1661,6 +1825,8 @@ pub(crate) fn install<'js>(
                             last_rect: spec.rect,
                             last_radius: spec.radius,
                             last_flight_active: false,
+                            flight_start_rect: None,
+                            last_safe_delta: [0.0; 4],
                         },
                     );
                     let res = Object::new(ctx.clone())?;
@@ -1689,6 +1855,14 @@ pub(crate) fn install<'js>(
                         binding.mirror = spec.mirror;
                         binding.active = spec.active;
                         binding.audio_only = spec.audio_only;
+                        if binding.poster_asset != spec.poster_asset {
+                            binding.poster_asset = spec.poster_asset;
+                            binding.resolved_poster = None;
+                        }
+                        binding.from_safe = spec.from_safe;
+                        binding.to_safe = spec.to_safe;
+                        binding.stage_top_inset = spec.stage_top_inset;
+                        binding.bottom_base_inset = spec.bottom_base_inset;
                         binding.top_scrim_height = spec.top_scrim_height;
                         binding.bottom_scrim_height = spec.bottom_scrim_height;
                         binding.top_right_tools_width = spec.top_right_tools_width;

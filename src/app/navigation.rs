@@ -94,6 +94,28 @@ async fn fetch(
         catalog::load(host, route, plan, send).await
     }
 }
+fn crop_stage_snapshot(pic: &sk::Picture, rect: Rect, dpr: f32) -> Option<sk::Image> {
+    let scale = if dpr.is_finite() && dpr > 0.0 {
+        dpr
+    } else {
+        1.0
+    };
+    let pw = (rect.width() * scale).round() as i32;
+    let ph = (rect.height() * scale).round() as i32;
+    if pw <= 0 || ph <= 0 || i64::from(pw) * i64::from(ph) > super::cover::MAX_PIXELS {
+        return None;
+    }
+    let info = sk::ImageInfo::new_n32_premul((pw, ph), None);
+    let props = crate::surface_props();
+    let mut surface = sk::surfaces::raster(&info, None, Some(&props))?;
+    let c = surface.canvas();
+    c.clear(sk::Color::BLACK);
+    c.scale((scale, scale));
+    c.translate((-rect.left, -rect.top));
+    c.draw_picture(pic, None, None);
+    Some(surface.image_snapshot())
+}
+
 fn append_page(page: &mut Page, mut more: Page) {
     let previous = page.next.take();
     if previous != more.next {
@@ -902,11 +924,22 @@ impl App {
             .as_ref()
             .filter(|f| !f.finished() && f.current.width() > 0.5 && f.current.height() > 0.5)
             .map(|f| f.current);
-        let reversing_search = self.screen.route.name == "search"
-            && (next.name == "search" || chrome::primary(next))
+        let reversing_search = ((self.screen.route.name == "search"
+            && (next.name == "search" || chrome::primary(next)))
+            || (chrome::primary(&self.screen.route) && next.name == "search"))
             && active_search_rect.is_some();
+        self.interrupted_search_rect = if chrome::primary(&self.screen.route)
+            && next.name == "search"
+        {
+            active_search_rect
+        } else {
+            None
+        };
         self.tile_menu_facts = None;
-        let interrupted = self.previous.is_some()
+        let search_flight_already_finished = prev_search_flight
+            .as_ref()
+            .is_some_and(|f| f.finished());
+        let interrupted = (self.previous.is_some() && !search_flight_already_finished)
             || self.media.transition.is_some()
             || self
                 .last_leave
@@ -928,7 +961,38 @@ impl App {
         }
         let start_search_rect = active_search_rect.or(self.scene.search_rect);
         self.leaving_search_overlay = if animate && leaving_search_to_primary {
-            start_search_rect.map(|rect| render::LeavingSearchOverlay { rect })
+            start_search_rect.map(|rect| {
+                let query = s(&self.screen.route.params["query"]).trim().to_owned();
+                let idle = query.is_empty()
+                    || (self.screen.route.params["literal"] != true
+                        && self.screen.page.extra["link"] == true);
+                let mode = if idle { "idle" } else { "results" };
+                let draft = self
+                    .active_input_text()
+                    .filter(|t| !t.is_empty())
+                    .or_else(|| {
+                        self.ts_input_text_cache
+                            .as_deref()
+                            .filter(|t| !t.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| query.clone());
+                let [bg_alpha_start, body_alpha_start, chrome_alpha_start] =
+                    if active_search_rect.is_some() {
+                        self.last_search_alphas
+                    } else {
+                        [1.0, 1.0, 1.0]
+                    };
+                render::LeavingSearchOverlay {
+                    rect,
+                    mode,
+                    draft,
+                    snapshot: None,
+                    bg_alpha_start,
+                    body_alpha_start,
+                    chrome_alpha_start,
+                }
+            })
         } else {
             None
         };
@@ -944,6 +1008,32 @@ impl App {
             self.search_flight = start_search_rect.map(render::SearchFlight::new);
         }
         animate
+    }
+
+    fn capture_leaving_search_snapshot(&mut self, engine: &mut UiEngine) {
+        let Some(idle) = self
+            .leaving_search_overlay
+            .as_ref()
+            .map(|leaving| leaving.mode == "idle")
+        else {
+            return;
+        };
+        if self.scene.layers.is_empty() || self.w <= 1. || self.fullscreen() || self.pip {
+            return;
+        }
+        let bg = if idle {
+            sk::Color::TRANSPARENT
+        } else {
+            self.retained
+                .map_or_else(|| canvas_bg(self.system_dark), |(bg, _, _)| bg)
+        };
+        if let Ok(Some(img)) = self
+            .scene
+            .capture_page_image_offscreen(engine, self.w, self.h, self.dpr, bg, idle)
+            && let Some(leaving) = self.leaving_search_overlay.as_mut()
+        {
+            leaving.snapshot = Some(img);
+        }
     }
     pub(crate) fn navigate(&mut self, engine: &mut UiEngine, mut route: Route, replace: bool) {
         // Recognize a Home tab re-tap even during loading or after a refresh
@@ -1094,14 +1184,34 @@ impl App {
                             background: bg,
                         });
                     }
+                    let mut overlay_keys: Vec<&str> = Vec::with_capacity(3);
+                    if let Some(inst) = hit.instance_key.as_deref()
+                        && !inst.is_empty()
+                    {
+                        overlay_keys.push(inst);
+                    }
+                    if !id.is_empty() {
+                        overlay_keys.push(id);
+                    }
+                    if !hit.asset_key.is_empty() {
+                        overlay_keys.push(hit.asset_key.as_str());
+                    }
+                    let _ = self.scene.script.set_cover_overlay_payload(
+                        engine,
+                        Some(&overlay_keys),
+                        Some([anchor.rect.width(), anchor.rect.height(), anchor.radius]),
+                    );
                     self.media.expand(
                         id.to_owned(),
                         anchor,
                         img,
                         media::CoverSource::Card {
-                            decor: hit.decor,
                             scale: hit.scale,
                             snapshot,
+                            instance_key: hit.instance_key,
+                            asset_key: hit.asset_key,
+                            card_size: [anchor.rect.width(), anchor.rect.height()],
+                            card_radius: anchor.radius,
                         },
                     )
                 }
@@ -1118,6 +1228,7 @@ impl App {
             && s(&new.route.params["query"]).is_empty()
             && chrome::primary(&self.screen.route);
         if (changes_view || opening_search) && !router::is_drawer(&new.route) {
+            self.capture_leaving_search_snapshot(engine);
             let ready = self.prepared_page.as_mut().and_then(|(_, pic)| pic.take());
             self.freeze_page(engine);
             if opening_search {
@@ -1126,8 +1237,10 @@ impl App {
                     .or_else(|| self.outgoing.clone().map(|pic| (pic, false)));
                 if changes_view {
                     let button = chrome::Dock::at(self.w, self.h, self.safe, true).search;
-                    self.search_flight = Some(render::SearchFlight::new(button));
+                    let start_rect = self.interrupted_search_rect.take().unwrap_or(button);
+                    self.search_flight = Some(render::SearchFlight::new(start_rect));
                 } else {
+                    self.interrupted_search_rect = None;
                     self.outgoing = None;
                 }
             }
@@ -1251,8 +1364,11 @@ impl App {
             && matches!(&self.media.transition,
                 Some(media::Transition::Cover { key, source: media::CoverSource::Card { .. }, .. })
                     if key == &id);
+        let resume_live = (self.player.status.video_ready && !self.player.status.audio_only)
+            .then_some(self.media.frame.as_ref())
+            .flatten();
         let resume = if reversing && let Some(animation) = self.animation.as_mut() {
-            animation.interrupt_cover(engine, &mut self.scene)
+            animation.interrupt_cover(engine, &mut self.scene, resume_live)
         } else {
             None
         };
@@ -1298,10 +1414,15 @@ impl App {
             let poster = if resume.is_some() {
                 fallback_img()
             } else {
-                live_frame
-                    .or_else(|| hero.as_ref().and_then(|hit| hit.image.clone()))
-                    .or_else(|| on_stage.then(fallback_img).flatten())
-                    .or_else(fallback_img)
+                hero.as_ref()
+                    .and_then(|hit| hit.image.clone())
+                    .or_else(|| self.media.poster.clone())
+                    .or_else(|| {
+                        (!self.media.cover.is_empty())
+                            .then(|| self.images.request(&self.media.cover, false))
+                            .flatten()
+                    })
+                    .or(live_frame)
             };
             let anchor = if video_visible_on_stage {
                 self.media
@@ -1320,16 +1441,33 @@ impl App {
         let closing_dialog = changes_view && router::is_drawer(&self.screen.route);
         if changes_view {
             if !closing_dialog {
+                self.capture_leaving_search_snapshot(engine);
                 self.freeze_page(engine);
             }
             self.previous = Some((self.screen.route.clone(), crate::motion::now()));
         }
+        let stage_snapshot = if resume.is_none()
+            && let Some((anchor, _)) = &cover
+            && let Some(pic) = self.outgoing.as_ref()
+        {
+            crop_stage_snapshot(pic, anchor.rect, self.dpr)
+        } else {
+            None
+        };
         if stop {
             self.stop_media()
         }
         if let Some((anchor, img)) = cover {
-            self.media
-                .expand(id, anchor, img, media::CoverSource::Stage { live, resume });
+            self.media.expand(
+                id,
+                anchor,
+                img,
+                media::CoverSource::Stage {
+                    live,
+                    resume,
+                    stage_snapshot,
+                },
+            );
         } else {
             self.return_page = None;
         }

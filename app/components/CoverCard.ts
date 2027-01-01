@@ -1,25 +1,37 @@
 import {
   LimNode,
-  Show,
   computed,
+  createSlot,
   fixed,
+  shallowArrayEqual,
+  untrack,
+  watch,
   type Accessor,
   type LimChild,
   type Scope,
 } from '@lim/signals-runtime';
 import {
+  ClipScope,
   HitMode,
+  SlotKind,
+  skia,
   taffy,
   type Color4f,
-  type DrawOp,
+  type NodeShape,
   type TaffyStyle,
   type VisualSpec,
 } from '@lim/ui-core';
 import { A11yRole, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
-import type { MediaCoverDecorSpec } from '../native/mediaImage';
-import { createTactileScale } from '../native/motion';
-import { SCALE } from '../theme/motion';
+import { registerTransientCaptureMask } from '../native/interactions';
+import { bindCoverDecorSpec, type CoverOverlayDecorSpec } from '../native/mediaImage';
+import { createMatrixTweenController } from '../native/motion';
+import { DURATION, SCALE } from '../theme/motion';
 import { RADIUS, TYPOGRAPHY, color4f, type ThemePalette } from '../theme/tokens';
+import {
+  COVER_DECOR_ME_PROGRESS_TRACK,
+  CoverOverlayDecor,
+  resolveCoverHairlineBorder,
+} from './CoverOverlayDecor';
 import { Column, resolveMaybeProp, type MaybeProp } from './Flex';
 import { Image } from './Image';
 import { Text } from './Text';
@@ -44,7 +56,8 @@ export interface CoverCardProps {
 
 const DEFAULT_ASPECT_RATIO = 16 / 9;
 const TITLE_BLOCK_HEIGHT = 54;
-const DEFAULT_PROGRESS_TRACK_COLOR = color4f('#ffffff', 0.34);
+const DEFAULT_PROGRESS_TRACK_COLOR = COVER_DECOR_ME_PROGRESS_TRACK;
+const SCALE_DURATION_SECS = DURATION.micro / 1000;
 
 export function CoverCard(scope: Scope, props: CoverCardProps): LimChild {
   const t = taffy();
@@ -74,12 +87,11 @@ export function CoverCard(scope: Scope, props: CoverCardProps): LimChild {
   const resolvedProgressTrackColor = computed<Color4f>(
     () => resolveMaybeProp(props.progressTrackColor) ?? DEFAULT_PROGRESS_TRACK_COLOR,
   );
-  const coverDecor = computed<MediaCoverDecorSpec>(() => {
-    const p = props.palette();
-    const borderColor = p.dark ? color4f('#ffffff', 20 / 255) : color4f('#0f172a', 20 / 255);
+  const coverDecorSpec = computed<CoverOverlayDecorSpec>(() => {
+    const borderColor = resolveCoverHairlineBorder(props.palette());
     const prog = progressRatio();
     return {
-      ...(prog !== null
+      ...(prog !== null && prog > 0
         ? {
             progress: prog,
             progressColor: color4f('#ffffff'),
@@ -94,6 +106,13 @@ export function CoverCard(scope: Scope, props: CoverCardProps): LimChild {
     };
   });
 
+  bindCoverDecorSpec(
+    scope,
+    () => [mediaInstanceKeyText(), mediaKeyText(), props.coverAsset()],
+    coverDecorSpec,
+    () => ({ width: cardWidth(), height: coverHeight(), radius }),
+  );
+
   const interactive = useInteractive(scope, props.interactions, {
     onClick: () => props.onClick(),
     trackPress: true,
@@ -105,15 +124,63 @@ export function CoverCard(scope: Scope, props: CoverCardProps): LimChild {
     }),
   });
 
-  const tactileScale = createTactileScale(scope, {
-    width: cardWidth,
-    height: coverHeight,
-    pressed: () => !props.reduced() && interactive.pressed(),
-    hovered: () => !props.reduced() && interactive.hovered(),
-    reduced: props.reduced,
-    pressScale: SCALE.press,
-    hoverScale: SCALE.hover,
+  const coverScaleSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const coverScaleTween = createMatrixTweenController(scope, coverScaleSlot.handle, {
+    pivot: [untrack(cardWidth) * 0.5, untrack(coverHeight) * 0.5],
+    initial: [SCALE.rest, SCALE.rest, 0, 0],
+    curve: 'ease',
+    durationSecs: SCALE_DURATION_SECS,
   });
+
+  registerTransientCaptureMask(scope, () => {
+    const savedScale = coverScaleSlot.disposed ? null : coverScaleSlot.get();
+    if (!coverScaleSlot.disposed) {
+      coverScaleSlot.set(skia().Matrix.identity());
+    }
+    return () => {
+      if (savedScale !== null && !coverScaleSlot.disposed) {
+        coverScaleSlot.set(savedScale);
+      }
+    };
+  });
+
+  watch(
+    scope,
+    () => [cardWidth(), coverHeight()] as const,
+    ([w, h]) => {
+      coverScaleTween.setPivot([w * 0.5, h * 0.5]);
+    },
+    { equals: shallowArrayEqual },
+  );
+
+  watch(
+    scope,
+    () => [interactive.pressed(), interactive.hovered(), props.reduced()] as const,
+    ([pressed, hovered, isReduced]) => {
+      const target = isReduced
+        ? SCALE.rest
+        : pressed
+          ? SCALE.press
+          : hovered
+            ? SCALE.hover
+            : SCALE.rest;
+      const pivot: readonly [number, number] = [
+        untrack(cardWidth) * 0.5,
+        untrack(coverHeight) * 0.5,
+      ];
+      if (isReduced) {
+        coverScaleTween.snap([target, target, 0, 0], pivot);
+      } else {
+        coverScaleTween.start([target, target, 0, 0], {
+          durationSecs: SCALE_DURATION_SECS,
+          curve: 'ease',
+          pivot,
+          reducedMotion: false,
+        });
+      }
+    },
+    { equals: shallowArrayEqual },
+  );
 
   const coverContainerStyle = computed<TaffyStyle>(() => ({
     display: t.Display.Flex,
@@ -125,9 +192,20 @@ export function CoverCard(scope: Scope, props: CoverCardProps): LimChild {
     },
   }));
 
-  const coverContainerVisual = fixed<VisualSpec>({
-    hit: HitMode.IgnoreSubtree,
-    transform: tactileScale.handle,
+  const coverContainerVisual = computed<VisualSpec>(() => {
+    const w = cardWidth();
+    const h = coverHeight();
+    const r = Math.min(radius, w * 0.5, h * 0.5);
+    const shape: NodeShape =
+      r > 0
+        ? { kind: 'RRect', rect: { x: 0, y: 0, width: w, height: h }, radius: r }
+        : { kind: 'SelfBox' };
+    return {
+      shape,
+      clip: ClipScope.Children,
+      hit: HitMode.IgnoreSubtree,
+      transform: coverScaleSlot.handle,
+    };
   });
 
   return Column(
@@ -158,64 +236,13 @@ export function CoverCard(scope: Scope, props: CoverCardProps): LimChild {
           ? { mediaTitle: mediaTitleText }
           : {}),
         ...(props.mediaInstanceKey !== undefined ? { mediaInstanceKey: mediaInstanceKeyText } : {}),
-        coverDecor,
       }),
-      Show({
-        when: progressRatio,
-        children: (_progressScope, ratio) => {
-          const trackWidth = computed(() => Math.max(0, cardWidth() - 20));
-          return LimNode({
-            style: () => ({
-              position: t.Position.Absolute,
-              inset: {
-                left: t.LengthPercentageAuto.length(10),
-                bottom: t.LengthPercentageAuto.length(4),
-              },
-              size: {
-                width: t.Dimension.length(trackWidth()),
-                height: t.Dimension.length(2),
-              },
-            }),
-            visual: (): VisualSpec => {
-              const w = trackWidth();
-              const clamped = Math.max(0, Math.min(1, ratio()));
-              const fillW = w * clamped;
-              const content: DrawOp[] = [];
-              if (w > 0) {
-                content.push({
-                  op: 'shape',
-                  geometry: {
-                    kind: 'RRect',
-                    rect: { x: 0, y: 0, width: w, height: 2 },
-                    radius: 1,
-                  },
-                  paint: {
-                    color: resolvedProgressTrackColor(),
-                    antiAlias: true,
-                  },
-                });
-                if (fillW > 0) {
-                  content.push({
-                    op: 'shape',
-                    geometry: {
-                      kind: 'RRect',
-                      rect: { x: 0, y: 0, width: fillW, height: 2 },
-                      radius: 1,
-                    },
-                    paint: {
-                      color: color4f('#ffffff'),
-                      antiAlias: true,
-                    },
-                  });
-                }
-              }
-              return {
-                hit: HitMode.IgnoreSubtree,
-                content,
-              };
-            },
-          });
-        },
+      CoverOverlayDecor(scope, {
+        width: cardWidth,
+        height: coverHeight,
+        radius: fixed(radius),
+        spec: coverDecorSpec,
+        palette: props.palette,
       }),
     ),
     Text(scope, {

@@ -14,13 +14,14 @@ import {
   batch,
   computed,
   fixed,
+  signal,
   untrack,
   watch,
   type Accessor,
   type LimChild,
   type Scope,
 } from '@lim/signals-runtime';
-import { HitMode, taffy, type TaffyStyle, type VisualSpec } from '@lim/ui-core';
+import { ClipScope, HitMode, taffy, type TaffyStyle, type VisualSpec } from '@lim/ui-core';
 import type { InteractionRegistry } from '@lim/signals-widgets';
 import {
   Button,
@@ -55,6 +56,7 @@ import {
   estimateDynamicPostCardHeight,
   type DynamicPostCardCallbacks,
 } from '../../features/community/DynamicPostCard';
+import { PullRefreshIndicator } from '../../features/videoFeed/PullRefreshIndicator';
 import type { ScrollControllerHandle } from '../../native/scroll';
 import type { DomainStores } from '../../stores/domains';
 import {
@@ -539,9 +541,18 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
     props.reduced,
   );
 
+  const activePullScrollCtrl = signal<ScrollControllerHandle | null>(null);
+  const pullEnabled = computed(() => !props.store.showLoginGate() && !props.store.loading());
+
   let gridCtrl: VirtualGridController | null = null;
   let listCtrl: VirtualListController | null = null;
   let lastResetToken = untrack(props.store.scrollResetToken);
+
+  scope.onCleanup(() => {
+    activePullScrollCtrl(null);
+    gridCtrl = null;
+    listCtrl = null;
+  });
 
   watch(scope, props.store.feedType, (nextType) => {
     const targetOffset = untrack(props.store.initialScrollY);
@@ -709,6 +720,12 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
 
   const buildVideoFeedBody = (videoScope: Scope): LimChild => {
     const initialOffset = untrack(props.store.initialScrollY);
+    videoScope.onCleanup(() => {
+      if (gridCtrl !== null && untrack(activePullScrollCtrl) === gridCtrl.nativeController()) {
+        activePullScrollCtrl(null);
+      }
+      gridCtrl = null;
+    });
     return VirtualGrid<FeedCardProjection>(videoScope, {
       items: videoItems,
       keyOf: (card) =>
@@ -719,6 +736,9 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
       rowHeight: () => gridMetrics().rowHeight,
       overscanRows: 1,
       primary: true,
+      pull: true,
+      pullEnabled,
+      onPullRefresh: () => props.store.refresh(),
       width: props.width,
       viewportHeight: bodyViewportHeight,
       ...(initialOffset > 0 ? { initialOffset } : {}),
@@ -731,6 +751,7 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
       onEndReached: () => props.store.loadMore(),
       onController: (ctrl) => {
         gridCtrl = ctrl;
+        activePullScrollCtrl(ctrl.nativeController());
         props.onGridController?.(ctrl);
       },
       header: (headerScope) => renderStatusHeader(headerScope, contentWidth),
@@ -878,11 +899,20 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
 
   const buildDynamicFeedBody = (dynScope: Scope): LimChild => {
     const initialOffset = untrack(props.store.initialScrollY);
+    dynScope.onCleanup(() => {
+      if (listCtrl !== null && untrack(activePullScrollCtrl) === listCtrl.nativeController()) {
+        activePullScrollCtrl(null);
+      }
+      listCtrl = null;
+    });
     return VirtualList<DynamicPostProjection>(dynScope, {
       items: dynamicItems,
       keyOf: (post, idx) => (post.id.length > 0 ? post.id : `dyn:${idx}`),
       itemHeightOf: (post) => estimateDynamicCardHeight(post, narrow()),
       primary: true,
+      pull: true,
+      pullEnabled,
+      onPullRefresh: () => props.store.refresh(),
       width: props.width,
       viewportHeight: bodyViewportHeight,
       gap: 14,
@@ -897,6 +927,7 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
       onEndReached: () => props.store.loadMore(),
       onController: (ctrl) => {
         listCtrl = ctrl;
+        activePullScrollCtrl(ctrl.nativeController());
         props.onListController?.(ctrl);
       },
       header: (headerScope) => renderStatusHeader(headerScope, streamWidth),
@@ -1079,8 +1110,12 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
         width: props.width,
         height: bodyViewportHeight,
         shrink: 0,
+        style: fixed<TaffyStyle>({
+          position: t.Position.Relative,
+        }),
         visual: () => ({
           hit: HitMode.PassThroughSelf,
+          clip: ClipScope.Children,
           ...(tabContentFade.active() ? { layer: { opacity: tabContentFade.handle } } : {}),
         }),
       },
@@ -1093,6 +1128,17 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
             children: buildVideoFeedBody,
           }),
         children: buildLoginGateBody,
+      }),
+      Show({
+        when: () => !props.store.showLoginGate(),
+        children: (pullScope) =>
+          PullRefreshIndicator(pullScope, {
+            controller: activePullScrollCtrl,
+            width: props.width,
+            topOffset: () => 0,
+            palette,
+            reduced: props.reduced,
+          }),
       }),
     ),
   );

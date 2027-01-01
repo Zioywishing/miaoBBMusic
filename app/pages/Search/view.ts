@@ -9,6 +9,7 @@
 
 import {
   For,
+  LimNode,
   Show,
   computed,
   createSlot,
@@ -40,6 +41,7 @@ import {
   type VirtualListController,
 } from '../../components';
 import type { GlassSurfaceDynamicInfo } from '../../components/GlassSurface';
+import { SEARCH_MAGNIFIER_BAR_SIZE } from '../../components/SearchMagnifier';
 import {
   normalizeLoadFailure,
   type LoadFailure,
@@ -48,7 +50,11 @@ import {
 import type { PageFrame } from '../../contracts/page';
 import type { SearchProjection } from '../../contracts/search';
 import type { PageInput } from '../../contracts/sections';
-import { resolveWindowGlassMode, resolveWindowSafeInsets } from '../../contracts/window';
+import {
+  resolveGlassModeForArea,
+  resolveWindowSafeInsets,
+  type WindowChromeConfig,
+} from '../../contracts/window';
 import {
   clampGlassDpr,
   computeGlassSpaceMatrix,
@@ -99,7 +105,9 @@ import {
   type SearchGridMetrics,
 } from './resultCards';
 import {
+  SEARCH_BAR_BACK_OFFSET_X,
   SEARCH_BAR_BACK_WIDTH,
+  SEARCH_BAR_FONT_SIZE,
   SEARCH_BAR_IDLE_GAP,
   SEARCH_BAR_IDLE_HEIGHT,
   SEARCH_BAR_MAX_WIDTH,
@@ -109,11 +117,14 @@ import {
   SEARCH_SUGGESTIONS_MIN_HEIGHT,
   SearchBarChromeLayer,
   SearchBarSection,
+  computeSearchBarPillWidth,
 } from './searchBar';
 import { SEARCH_END_TEXT, SearchResultsFooter, SearchSkeletonGrid } from './skeletons';
 
 export {
+  SEARCH_BAR_BACK_OFFSET_X,
   SEARCH_BAR_BACK_WIDTH,
+  SEARCH_BAR_FONT_SIZE,
   SEARCH_BAR_IDLE_GAP,
   SEARCH_BAR_IDLE_HEIGHT,
   SEARCH_BAR_MAX_WIDTH,
@@ -127,6 +138,7 @@ export {
   SEARCH_SUGGESTIONS_MAX_HEIGHT,
   SEARCH_SUGGESTIONS_MIN_HEIGHT,
   SEARCH_TABS_HEIGHT,
+  computeSearchBarPillWidth,
 };
 
 export type SearchPageAddress = PageInput & {
@@ -140,7 +152,7 @@ export interface SearchPageContext {
   readonly dark: Accessor<boolean>;
   readonly reduced: Accessor<boolean>;
   readonly interactions: InteractionRegistry;
-  readonly stores: Pick<DomainStores, 'search'>;
+  readonly stores: Pick<DomainStores, 'search'> & Partial<Pick<DomainStores, 'chrome'>>;
 }
 
 export interface MountedSearchPage {
@@ -154,6 +166,8 @@ export interface SearchViewProps {
   readonly viewportHeight: Accessor<number>;
   readonly dpr?: Accessor<number> | undefined;
   readonly glassMode?: Accessor<GlassSurfaceMode> | undefined;
+  readonly chrome?: Accessor<WindowChromeConfig | null | undefined> | undefined;
+  readonly navLight?: Accessor<boolean> | undefined;
   readonly frame: Accessor<PageFrame>;
   readonly dark: Accessor<boolean>;
   readonly reduced: Accessor<boolean>;
@@ -198,7 +212,7 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
   const t = taffy();
   const palette = computed<ThemePalette>(() => resolvePalette(props.dark()));
   const dpr: Accessor<number> = props.dpr ?? (() => 1);
-  const glassMode: Accessor<GlassSurfaceMode> = props.glassMode ?? (() => 'liquid');
+  const navLight: Accessor<boolean> = props.navLight ?? (() => !props.dark());
   const activeLoadFailure = computed<LoadFailure | null>(() =>
     props.loadFailure !== undefined ? props.loadFailure() : props.store.loadFailure(),
   );
@@ -246,12 +260,9 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
   const barHeight = computed<number>(() =>
     props.store.idle() ? SEARCH_BAR_IDLE_HEIGHT : SEARCH_BAR_RESULTS_HEIGHT,
   );
-  const pillWidth = computed<number>(() => {
-    const bw = barWidth();
-    return props.store.idle()
-      ? Math.max(80, bw - SEARCH_BAR_IDLE_HEIGHT - SEARCH_BAR_IDLE_GAP)
-      : Math.max(80, bw - SEARCH_BAR_BACK_WIDTH);
-  });
+  const pillWidth = computed<number>(() =>
+    computeSearchBarPillWidth(barWidth(), props.store.idle()),
+  );
   const barX = computed<number>(() =>
     props.store.idle() ? fieldX() : fieldX() + SEARCH_BAR_BACK_WIDTH,
   );
@@ -262,6 +273,19 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
     pillWidth(),
     barHeight(),
   ]);
+
+  const requestedPillGlassMode = computed<GlassSurfaceMode>(() => {
+    if (props.glassMode !== undefined) return props.glassMode();
+    if (props.chrome !== undefined) {
+      return resolveGlassModeForArea(
+        props.chrome(),
+        pillWidth(),
+        barHeight(),
+        clampGlassDpr(dpr()),
+      );
+    }
+    return 'liquid';
+  });
 
   // Scope-managed active search glass flight slots driven directly by Rust (`__lim_glass_motion`).
   const initDest = untrack(destRect);
@@ -274,10 +298,14 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
   const searchChromeAlpha = createSlot(scope, SlotKind.Scalar, 1);
   const pillTranslation = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
   const pillShapeRect = createSlot(scope, SlotKind.Vec4, [0, 0, initDest[2], initDest[3]]);
+  const iconScale = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const toneAlpha = createSlot(scope, SlotKind.Scalar, 1);
 
   const pillGlassSlotsSig = signal<GlassBackdropSlots | null>(null);
   const pillSpaceScaleSig = signal<number>(1);
-  const pillEffectiveModeSig = signal<GlassSurfaceDynamicInfo['effectiveMode']>(untrack(glassMode));
+  const pillEffectiveModeSig = signal<GlassSurfaceDynamicInfo['effectiveMode']>(
+    untrack(requestedPillGlassMode),
+  );
 
   const flightSpec = computed<SearchGlassFlightSpec>(() => ({
     role: 'active',
@@ -285,7 +313,11 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
     dpr: clampGlassDpr(dpr()),
     spaceScale: pillSpaceScaleSig(),
     light: !props.dark(),
-    performance: pillEffectiveModeSig() === 'performance' || glassMode() === 'performance',
+    navLight: navLight(),
+    searchLight: !props.dark(),
+    iconBaseSize: SEARCH_MAGNIFIER_BAR_SIZE,
+    performance:
+      pillEffectiveModeSig() === 'performance' || requestedPillGlassMode() === 'performance',
   }));
 
   const flightHandle = bindSearchGlassFlight(
@@ -300,6 +332,8 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
       searchChromeAlpha: searchChromeAlpha.handle,
       pillTranslation: pillTranslation.handle,
       pillShapeRect: pillShapeRect.handle,
+      iconScale: iconScale.handle,
+      toneAlpha: toneAlpha.handle,
       glassSlots: untrack(pillGlassSlotsSig),
     },
     untrack(flightSpec),
@@ -747,14 +781,33 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
         position: t.Position.Absolute,
         inset: { left: t.LengthPercentageAuto.length(0), top: t.LengthPercentageAuto.length(0) },
       }),
-      visual: (): VisualSpec =>
-        props.store.idle()
-          ? { hit: HitMode.PassThroughSelf }
-          : {
-              hit: HitMode.PassThroughSelf,
-              underlay: [{ op: 'shape', paint: { color: color4f(palette().bg) } }],
-            },
+      visual: fixed({ hit: HitMode.PassThroughSelf }),
     },
+    // Results canvas backdrop: stays transparent at t=0 of Idle -> Results (`searchBodyAlpha = 0`)
+    // so host `backdrop_layer`'s `leaving_search_bg` fades out smoothly behind the rising glass
+    // pill, then settles to opaque `palette().bg` (`searchBodyAlpha = 1`).
+    Show({
+      when: () => !props.store.idle(),
+      children: () =>
+        LimNode({
+          style: fixed({
+            position: t.Position.Absolute,
+            inset: {
+              left: t.LengthPercentageAuto.length(0),
+              top: t.LengthPercentageAuto.length(0),
+            },
+            size: {
+              width: t.Dimension.percent(1),
+              height: t.Dimension.percent(1),
+            },
+          }),
+          visual: (): VisualSpec => ({
+            hit: HitMode.IgnoreSubtree,
+            layer: { opacity: searchBodyAlpha.handle },
+            underlay: [{ op: 'shape', paint: { color: color4f(palette().bg) } }],
+          }),
+        }),
+    }),
     Column(
       scope,
       {
@@ -769,7 +822,9 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
         barWidth,
         dark: props.dark,
         dpr,
-        glassMode,
+        ...(props.glassMode !== undefined ? { glassMode: props.glassMode } : {}),
+        ...(props.chrome !== undefined ? { chrome: props.chrome } : {}),
+        navLight,
         palette,
         interactions: props.interactions,
         reduced: props.reduced,
@@ -781,6 +836,8 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
           searchChromeAlpha: searchChromeAlpha.handle,
           pillTranslation: pillTranslation.handle,
           pillShapeRect: pillShapeRect.handle,
+          iconScale: iconScale.handle,
+          toneAlpha: toneAlpha.handle,
         },
         pillOrigin: () => [barX(), barY()] as const,
         onPillSlotsChange: handlePillSlotsChange,
@@ -832,7 +889,8 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
       pillWidth,
       dark: props.dark,
       dpr,
-      glassMode,
+      ...(props.glassMode !== undefined ? { glassMode: props.glassMode } : {}),
+      ...(props.chrome !== undefined ? { chrome: props.chrome } : {}),
       palette,
       interactions: props.interactions,
       reduced: props.reduced,
@@ -894,7 +952,8 @@ export function mountSearchPage(scope: Scope, ctx: SearchPageContext): MountedSe
     height: () => ctx.address().h,
     viewportHeight: () => ctx.address().viewportHeight,
     dpr: () => ctx.address().dpr,
-    glassMode: () => resolveWindowGlassMode(ctx.address().chrome),
+    chrome: () => ctx.address().chrome,
+    ...(ctx.stores.chrome !== undefined ? { navLight: ctx.stores.chrome.navLight } : {}),
     frame: () => readSearchFrame(ctx.address()),
     dark: ctx.dark,
     reduced: ctx.reduced,

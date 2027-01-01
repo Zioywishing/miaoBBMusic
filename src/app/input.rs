@@ -36,25 +36,6 @@ pub enum Key {
     SelectAll,
 }
 
-// A pull belongs to one contact. Both Home and Following require touch-down
-// at rest at the top, before begin_drag cancels inertia or reaches the top.
-enum Pull {
-    Inactive,
-    Active { armed: bool },
-}
-impl Pull {
-    fn armed(&self) -> bool {
-        match *self {
-            Self::Active { armed } => armed,
-            Self::Inactive => false,
-        }
-    }
-}
-
-#[cfg(test)]
-const PULL_SLOP: f32 = 12.;
-const PULL_TRIGGER: f32 = 120.;
-const PULL_CANCEL: f32 = 90.;
 const VIDEO_GESTURE_SLOP: f32 = 12.;
 
 #[derive(Clone, Copy, Default)]
@@ -123,7 +104,7 @@ pub(super) struct Pointer {
     ts_scroll_id: Option<u32>,
     pointer_id: u64,
     pointer_kind: PointerKind,
-    pull: Pull,
+    scroll_pull_blocked: bool,
     edge: EdgeZone,
     edge_blocked: bool,
     video: bool,
@@ -136,42 +117,6 @@ pub(super) struct Pointer {
     start_brightness: f32,
     mutated_volume: bool,
     mutated_brightness: bool,
-}
-impl Pointer {
-    // While pulling, a reversal retracts the indicator first. Only motion
-    // past the original touch point goes back into the list's scroll physics.
-    fn page_drag_y(&mut self, y: f32, at_top: bool) -> f32 {
-        let dy = y - self.start.1;
-        let delta = self.last.1 - y;
-        match &mut self.pull {
-            Pull::Active { armed } if at_top && dy > 0. => {
-                *armed = dy >= PULL_TRIGGER || (*armed && dy > PULL_CANCEL);
-                return 0.;
-            }
-            Pull::Active { .. } => {
-                self.pull = Pull::Inactive;
-                if at_top {
-                    return delta.min(-dy);
-                }
-            }
-            Pull::Inactive => {}
-        }
-        delta
-    }
-
-    #[cfg(test)]
-    pub(super) fn pull_indicator(&self) -> Option<(f32, bool)> {
-        let offset = match self.pull {
-            Pull::Active { .. }
-                if self.ts_scroll_id.is_some() && self.ts_scroll_id == self.ts_vertical =>
-            {
-                let dy = self.last.1 - self.start.1;
-                ((dy - PULL_SLOP) * 0.45).clamp(0., 84.)
-            }
-            _ => return None,
-        };
-        (offset > 0.).then_some((offset, self.pull.armed()))
-    }
 }
 
 impl App {
@@ -2299,22 +2244,18 @@ impl App {
         } else {
             EdgeZone::default()
         };
-        let pull = match (ts_vertical, self.screen.route.name) {
-            (Some(sid), "home" | "following")
-                if !edge.top
-                    && !self.fetching
-                    && self
-                        .scene
-                        .script
-                        .scroll_store()
-                        .borrow()
-                        .get(sid)
-                        .is_some_and(|b| b.state.is_idle() && b.state.offset()[1] <= 0.) =>
-            {
-                Pull::Active { armed: false }
-            }
-            _ => Pull::Inactive,
-        };
+        // Domain-agnostic top-overscroll guard sampled at pointer-down before
+        // gesture slop or inertia braking can alter the scroll container's rest state.
+        let scroll_pull_blocked = edge.top
+            || self.fetching
+            || ts_vertical.is_none_or(|sid| {
+                self.scene
+                    .script
+                    .scroll_store()
+                    .borrow()
+                    .get(sid)
+                    .is_none_or(|b| !b.state.is_idle() || b.state.offset()[1] > 0.)
+            });
         let now = crate::motion::now();
         let (ts_drag_target, ts_drag_pending) = if let Some(drag_tid) = raw_ts_drag_target {
             let drag_axis = self
@@ -2412,7 +2353,7 @@ impl App {
             ts_scroll_id: None,
             pointer_id,
             pointer_kind,
-            pull,
+            scroll_pull_blocked,
             edge,
             edge_blocked: false,
             video,
@@ -2565,7 +2506,7 @@ impl App {
         if first && axis.is_some_and(|a| p.edge.inward(a, dx, dy)) {
             p.edge_blocked = true;
             p.ts_drag_pending = None;
-            p.pull = Pull::Inactive;
+            p.scroll_pull_blocked = true;
             self.release_ts_press(
                 engine,
                 &mut p,
@@ -2667,7 +2608,7 @@ impl App {
                     .script
                     .scroll_store()
                     .borrow_mut()
-                    .begin_drag(sid)
+                    .begin_drag_with_edge(sid, p.scroll_pull_blocked)
                 {
                     self.scene.error = Some(e.into());
                 }
@@ -2742,22 +2683,15 @@ impl App {
                 .saturating_duration_since(p.at)
                 .as_secs_f32()
                 .clamp(0.005, 0.1);
-            let scroll_y = if p.ts_vertical == Some(sid) {
-                let at_top = self
-                    .scene
-                    .script
-                    .scroll_store()
-                    .borrow()
-                    .offset(sid)
-                    .is_ok_and(|o| o[1] <= 0.);
-                p.page_drag_y(y, at_top)
+            let drag_delta = if first && p.ts_vertical == Some(sid) {
+                [p.start.0 - x, p.start.1 - y]
             } else {
-                p.last.1 - y
+                [p.last.0 - x, p.last.1 - y]
             };
             if let Err(e) = self.scene.script.scroll_store().borrow_mut().drag_by(
                 sid,
                 engine,
-                [p.last.0 - x, scroll_y],
+                drag_delta,
                 dt,
             ) {
                 self.scene.error = Some(e.into());
@@ -2911,15 +2845,14 @@ impl App {
             self.invalidate();
             return;
         }
-        let mut refresh = false;
         if let Some(sid) = p.ts_scroll_id {
             let mut store = self.scene.script.scroll_store().borrow_mut();
-            if p.ts_vertical == Some(sid) {
-                let at_top = store.offset(sid).is_ok_and(|o| o[1] <= 0.);
-                refresh |= p.pull.armed()
-                    && matches!(p.pull, Pull::Active { .. })
-                    && at_top
-                    && y - p.start.1 > PULL_CANCEL;
+            if p.ts_vertical == Some(sid)
+                && (p.last.1 - y).abs() > 1e-4
+                && store.state_snapshot(sid).is_ok_and(|s| s.pull_active)
+                && let Err(e) = store.drag_by(sid, engine, [0.0, p.last.1 - y], 0.016)
+            {
+                self.scene.error = Some(e.into());
             }
             if let Err(e) = store.end_drag(sid) {
                 self.scene.error = Some(e.into());
@@ -2943,13 +2876,6 @@ impl App {
                 PressEndReason::Cancel
             },
         );
-        if refresh
-            && end == gesture::End::Drag(gesture::Axis::Vertical)
-            && !self.fetching
-            && !self.has_active_modal()
-        {
-            self.refresh_page()
-        }
         if let gesture::End::Drag(_) = end {
             if let Some(ms) = self.media.scrub.take() {
                 self.scene

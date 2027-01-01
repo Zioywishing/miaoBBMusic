@@ -41,15 +41,18 @@ import {
   readFeedFrame,
   type FeedPageAddress,
 } from '../../features/videoFeed/FeedGridView';
+import { PULL_INDICATOR_CONTAINER_SIZE } from '../../features/videoFeed/PullRefreshIndicator';
 import { observedLayoutCount } from '../../native/layoutMeasure';
 import type { LimMediaImageGlobal, MediaImageBindOptions } from '../../native/mediaImage';
-import type { LimMotionGlobal } from '../../native/motion';
+import { dispatchMotionSettledEvents, type LimMotionGlobal } from '../../native/motion';
 import {
   clearPrimaryScrolls,
   clearScrollOffsetObservers,
+  dispatchScrollStateEvents,
   getPrimaryScrollId,
   notifyScrollOffsets,
   type LimScrollGlobal,
+  type ScrollCreateConfig,
 } from '../../native/scroll';
 import { emitUiIntent, setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
 import {
@@ -62,18 +65,15 @@ import {
   DEFAULT_HOME_CATEGORIES,
   DEFAULT_RANKING_BOARDS,
   FEED_END_FOOTER_TEXT,
-  PULL_INDICATOR_SIZE,
   buildFallbackHomeTabs,
   buildFallbackRankingBoards,
   computeFeedGridMetrics,
   computeFeedPlaceholderCount,
   createHomeStore,
-  createPullToRefresh,
   createRankingStore,
   formatFeedCardDuration,
   formatRankingSummaryText,
   formatWeeklyIssueLabel,
-  type PullToRefreshController,
 } from '../../stores/feed';
 import { DARK_PALETTE, LIGHT_PALETTE, color4f, edgeMargin } from '../../theme/tokens';
 import { mountRankingPage } from '../Ranking/view';
@@ -242,11 +242,15 @@ interface TestHarness {
   readonly a11yNodes: Map<NodeHandle, LimA11yNodeSpec>;
   readonly activeCapabilities: Map<NodeHandle, number>;
   readonly activeScrolls: Set<number>;
+  readonly scrollConfigs: Map<number, ScrollCreateConfig | undefined>;
+  readonly pullEnabledState: Map<number, boolean>;
+  readonly pullResetCount: Map<number, number>;
   readonly scrollCalls: ScrollCall[];
   readonly activeElastics: Set<number>;
   readonly elasticEvents: ElasticEvent[];
   readonly activeSprings: Set<number>;
   readonly springEvents: SpringEvent[];
+  readonly activeScalarTweens: Map<number, SlotHandle<'scalar'>>;
   readonly activeClocks: Set<number>;
   readonly activeMediaBindings: Map<number, MediaBindingRecord>;
   readonly textSpecsByNode: Map<NodeHandle, ParagraphSpec>;
@@ -334,6 +338,9 @@ function setupHarness(width = 1138, height = 711): TestHarness {
   const a11yNodes = new Map<NodeHandle, LimA11yNodeSpec>();
   const activeCapabilities = new Map<NodeHandle, number>();
   const activeScrolls = new Set<number>();
+  const scrollConfigs = new Map<number, ScrollCreateConfig | undefined>();
+  const pullEnabledState = new Map<number, boolean>();
+  const pullResetCount = new Map<number, number>();
   const scrollCalls: ScrollCall[] = [];
   const scrollOffsets = new Map<number, readonly [number, number]>();
   const activeElastics = new Set<number>();
@@ -342,14 +349,19 @@ function setupHarness(width = 1138, height = 711): TestHarness {
   const activeSprings = new Set<number>();
   const springEvents: SpringEvent[] = [];
   const springSlots = new Map<number, SlotHandle<'scalar'>>();
+  const activeScalarTweens = new Map<number, SlotHandle<'scalar'>>();
+  const activeMatrixTweens = new Map<number, SlotHandle<'matrix'>>();
+  const runningTweens = new Set<number>();
   const activeClocks = new Set<number>();
   const activeMediaBindings = new Map<number, MediaBindingRecord>();
   const textSpecsByNode = new Map<NodeHandle, ParagraphSpec>();
   const activeTextIds = new Set<number>();
 
   let nextScrollId = 1;
+  let nextDerivedId = 1;
   let nextElasticId = 1;
   let nextSpringId = 1;
+  let nextTweenId = 1;
   let nextClockId = 1;
   let nextMediaId = 1;
   let nextTextId = 1;
@@ -384,6 +396,7 @@ function setupHarness(width = 1138, height = 711): TestHarness {
     create(_slot, config) {
       const id = nextScrollId++;
       activeScrolls.add(id);
+      scrollConfigs.set(id, config);
       scrollOffsets.set(id, config?.initialOffset ?? [0, 0]);
       return id;
     },
@@ -400,8 +413,22 @@ function setupHarness(width = 1138, height = 711): TestHarness {
     offset(id) {
       return scrollOffsets.get(id) ?? [0, 0];
     },
+    setPullEnabled(id, enabled) {
+      pullEnabledState.set(id, enabled);
+    },
+    resetPull(id) {
+      pullResetCount.set(id, (pullResetCount.get(id) ?? 0) + 1);
+    },
+    bindScrollRamp() {
+      return nextDerivedId++;
+    },
+    bindScrollTransform() {
+      return nextDerivedId++;
+    },
+    unbindDerived() {},
     destroy(id) {
       activeScrolls.delete(id);
+      scrollConfigs.delete(id);
       scrollOffsets.delete(id);
     },
   };
@@ -470,6 +497,56 @@ function setupHarness(width = 1138, height = 711): TestHarness {
       activeElastics.delete(id);
       elasticSlots.delete(id);
     },
+    createScalarTween(slot, params) {
+      const id = nextTweenId++;
+      activeScalarTweens.set(id, slot);
+      mock.core.engine.setSlot(slot, params?.initial ?? 0);
+      return id;
+    },
+    startScalarTween(id, target) {
+      runningTweens.add(id);
+      const slot = activeScalarTweens.get(id);
+      if (slot !== undefined) mock.core.engine.setSlot(slot, target);
+      return 1;
+    },
+    snapScalarTween(id, value) {
+      runningTweens.delete(id);
+      const slot = activeScalarTweens.get(id);
+      if (slot !== undefined) mock.core.engine.setSlot(slot, value);
+    },
+    createMatrixTween(slot, params) {
+      const id = nextTweenId++;
+      activeMatrixTweens.set(id, slot);
+      const [sx, sy, tx, ty] = params?.initial ?? [1, 1, 0, 0];
+      mock.core.engine.setSlot(slot, [sx, 0, tx, 0, sy, ty, 0, 0, 1]);
+      return id;
+    },
+    startMatrixTween(id, target) {
+      runningTweens.add(id);
+      const slot = activeMatrixTweens.get(id);
+      if (slot !== undefined) {
+        const [sx, sy, tx, ty] = target;
+        mock.core.engine.setSlot(slot, [sx, 0, tx, 0, sy, ty, 0, 0, 1]);
+      }
+      return 1;
+    },
+    snapMatrixTween(id, value) {
+      runningTweens.delete(id);
+      const slot = activeMatrixTweens.get(id);
+      if (slot !== undefined) {
+        const [sx, sy, tx, ty] = value;
+        mock.core.engine.setSlot(slot, [sx, 0, tx, 0, sy, ty, 0, 0, 1]);
+      }
+    },
+    setMatrixTweenPivot() {},
+    cancelTween(id) {
+      runningTweens.delete(id);
+    },
+    destroyTween(id) {
+      runningTweens.delete(id);
+      activeScalarTweens.delete(id);
+      activeMatrixTweens.delete(id);
+    },
     createClock() {
       const id = nextClockId++;
       activeClocks.add(id);
@@ -479,8 +556,8 @@ function setupHarness(width = 1138, height = 711): TestHarness {
     destroyClock(id) {
       activeClocks.delete(id);
     },
-    isActive: () => false,
-    hasActiveAnimations: () => false,
+    isActive: (id) => runningTweens.has(id),
+    hasActiveAnimations: () => runningTweens.size > 0,
   };
 
   g.__lim_media_image = {
@@ -551,11 +628,15 @@ function setupHarness(width = 1138, height = 711): TestHarness {
     a11yNodes,
     activeCapabilities,
     activeScrolls,
+    scrollConfigs,
+    pullEnabledState,
+    pullResetCount,
     scrollCalls,
     activeElastics,
     elasticEvents,
     activeSprings,
     springEvents,
+    activeScalarTweens,
     activeClocks,
     activeMediaBindings,
     textSpecsByNode,
@@ -713,179 +794,6 @@ describe('computeFeedGridMetrics & placeholders', () => {
     expect(computeFeedPlaceholderCount(4, 6)).toBe(8);
     expect(computeFeedPlaceholderCount(5, 8)).toBe(10);
     expect(computeFeedPlaceholderCount(3, 8)).toBe(9);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// 2. Pull-to-Refresh State Machine (every single threshold & guard)
-// ---------------------------------------------------------------------------
-
-describe('createPullToRefresh state machine', () => {
-  test('enforces 12dp slop, 119/120dp arming, 91/90dp hysteresis cancel, push-past-start, and 120ms retract', () => {
-    let now = 1000;
-    let refreshes = 0;
-    const reduced = signal(false);
-
-    const pull = createPullToRefresh({
-      reduced,
-      nowMs: () => now,
-      onRefresh: () => {
-        refreshes += 1;
-      },
-    });
-
-    // 1) dy <= 12dp hidden, 13dp visible, 119dp not armed, 120dp armed
-    expect(
-      pull.onPointerDown(100, { scrollOffsetY: 0, isScrolling: false, nowMs: now }),
-    ).toBeTrue();
-    expect(pull.phase()).toBe('pulling');
-    expect(pull.visible()).toBeFalse();
-
-    const m12 = pull.onPointerMove(112, { scrollOffsetY: 0 });
-    expect(m12.consumed).toBeTrue();
-    expect(m12.listScrollDeltaY).toBe(0);
-    expect(m12.visible).toBeFalse();
-    expect(m12.armed).toBeFalse();
-    expect(pull.offset()).toBe(0);
-
-    const m13 = pull.onPointerMove(113, { scrollOffsetY: 0 });
-    expect(m13.visible).toBeTrue();
-    expect(m13.armed).toBeFalse();
-    expect(pull.offset()).toBeGreaterThan(0);
-
-    const m119 = pull.onPointerMove(219, { scrollOffsetY: 0 });
-    expect(m119.visible).toBeTrue();
-    expect(m119.armed).toBeFalse();
-
-    const m120 = pull.onPointerMove(220, { scrollOffsetY: 0 });
-    expect(m120.visible).toBeTrue();
-    expect(m120.armed).toBeTrue();
-    expect(pull.armed()).toBeTrue();
-
-    // 2) Hysteresis: push back to 91dp keeps armed=true; release triggers refresh
-    const m91 = pull.onPointerMove(191, { scrollOffsetY: 0 });
-    expect(m91.armed).toBeTrue();
-    expect(pull.armed()).toBeTrue();
-
-    now = 1100;
-    expect(pull.onPointerUp(191, { scrollOffsetY: 0, nowMs: now })).toBeTrue();
-    expect(refreshes).toBe(1);
-    expect(pull.phase()).toBe('retracting');
-    expect(pull.retracting()).toBeTrue();
-    expect(pull.visible()).toBeTrue();
-
-    // 120ms retract progression
-    const startVis = pull.visibility();
-    expect(pull.step(1160)).toBeTrue();
-    expect(pull.phase()).toBe('retracting');
-    expect(pull.visibility()).toBeGreaterThan(0);
-    expect(pull.visibility()).toBeLessThan(startVis);
-    expect(pull.retractDy()).toBeLessThan(0);
-
-    expect(pull.step(1220)).toBeFalse();
-    expect(pull.phase()).toBe('idle');
-    expect(pull.visible()).toBeFalse();
-    expect(pull.visibility()).toBe(0);
-    expect(pull.offset()).toBe(0);
-
-    // 3) Hysteresis cancel: pull to 120dp -> push back to 90dp cancels armed; release does NOT refresh
-    now = 2000;
-    expect(
-      pull.onPointerDown(100, { scrollOffsetY: 0, isScrolling: false, nowMs: now }),
-    ).toBeTrue();
-    expect(pull.onPointerMove(220, { scrollOffsetY: 0 }).armed).toBeTrue();
-    const m90 = pull.onPointerMove(190, { scrollOffsetY: 0 });
-    expect(m90.armed).toBeFalse();
-    expect(m90.visible).toBeTrue();
-    expect(pull.onPointerUp(190, { scrollOffsetY: 0, nowMs: 2050 })).toBeFalse();
-    expect(refreshes).toBe(1);
-    expect(pull.phase()).toBe('retracting');
-    expect(pull.step(2170)).toBeFalse();
-    expect(pull.phase()).toBe('idle');
-
-    // 4) Final Up reversal directly from 125dp to 90dp without Move must NOT trigger refresh
-    expect(
-      pull.onPointerDown(100, { scrollOffsetY: 0, isScrolling: false, nowMs: 3000 }),
-    ).toBeTrue();
-    expect(pull.onPointerMove(225, { scrollOffsetY: 0 }).armed).toBeTrue();
-    expect(pull.onPointerUp(190, { scrollOffsetY: 0, nowMs: 3010 })).toBeFalse();
-    expect(refreshes).toBe(1);
-    pull.step(3130);
-
-    // 5) Push past touch start (dy <= 0) hands back to list scroll and stays inactive for same gesture
-    expect(
-      pull.onPointerDown(100, { scrollOffsetY: 0, isScrolling: false, nowMs: 4000 }),
-    ).toBeTrue();
-    expect(pull.onPointerMove(160, { scrollOffsetY: 0 }).consumed).toBeTrue();
-    const pastStart = pull.onPointerMove(90, { scrollOffsetY: 0, nowMs: 4020 });
-    expect(pastStart.consumed).toBeFalse();
-    expect(pastStart.listScrollDeltaY).toBe(10); // delta=70, -dy=10 -> min(70,10)=10
-    expect(pull.active()).toBeFalse();
-    expect(pull.retracting()).toBeTrue();
-
-    // Dragging down again during the same contact must NOT re-enter pull
-    const retrySameContact = pull.onPointerMove(260, { scrollOffsetY: 0 });
-    expect(retrySameContact.consumed).toBeFalse();
-    expect(pull.active()).toBeFalse();
-    expect(pull.onPointerUp(260)).toBeFalse();
-    expect(refreshes).toBe(1);
-    pull.step(4140);
-    expect(pull.phase()).toBe('idle');
-
-    // 6) Pointer cancel retracts over 120ms and never refreshes
-    expect(
-      pull.onPointerDown(100, { scrollOffsetY: 0, isScrolling: false, nowMs: 5000 }),
-    ).toBeTrue();
-    expect(pull.onPointerMove(230, { scrollOffsetY: 0 }).armed).toBeTrue();
-    pull.onPointerCancel(5050);
-    expect(pull.phase()).toBe('retracting');
-    expect(refreshes).toBe(1);
-    expect(pull.step(5170)).toBeFalse();
-    expect(pull.phase()).toBe('idle');
-
-    // 7) reducedMotion snaps immediately on release/cancel
-    reduced(true);
-    expect(
-      pull.onPointerDown(100, { scrollOffsetY: 0, isScrolling: false, nowMs: 6000 }),
-    ).toBeTrue();
-    expect(pull.onPointerMove(230, { scrollOffsetY: 0 }).armed).toBeTrue();
-    expect(pull.onPointerUp(230, { scrollOffsetY: 0, nowMs: 6010 })).toBeTrue();
-    expect(refreshes).toBe(2);
-    expect(pull.phase()).toBe('idle');
-    expect(pull.visible()).toBeFalse();
-  });
-
-  test('blocks pull entry when off-top, scrolling/inertial, edge-blocked, or fetching', () => {
-    let refreshes = 0;
-    const pull = createPullToRefresh({
-      onRefresh: () => {
-        refreshes += 1;
-      },
-    });
-
-    // Not at top
-    expect(pull.onPointerDown(100, { scrollOffsetY: 24, isScrolling: false })).toBeFalse();
-    expect(pull.onPointerMove(260, { scrollOffsetY: 0 }).consumed).toBeFalse();
-    expect(pull.onPointerUp(260)).toBeFalse();
-
-    // At top but inertia / returning to top (`isScrolling: true`)
-    expect(pull.onPointerDown(100, { scrollOffsetY: 0, isScrolling: true })).toBeFalse();
-    expect(pull.onPointerMove(260, { scrollOffsetY: 0 }).consumed).toBeFalse();
-    expect(pull.onPointerUp(260)).toBeFalse();
-
-    // System top edge gesture zone blocked
-    expect(
-      pull.onPointerDown(10, { scrollOffsetY: 0, isScrolling: false, edgeBlocked: true }),
-    ).toBeFalse();
-
-    // Already fetching
-    expect(
-      pull.onPointerDown(100, { scrollOffsetY: 0, isScrolling: false, isFetching: true }),
-    ).toBeFalse();
-
-    expect(refreshes).toBe(0);
-    expect(pull.phase()).toBe('idle');
-    expect(pull.visible()).toBeFalse();
   });
 });
 
@@ -1251,14 +1159,13 @@ describe('Home FeedGridView & mountHomePage', () => {
     expect(intents).toEqual([]);
   });
 
-  test('renders zero-reflow 40x40 floating pull-to-refresh indicator via Slot<Matrix> + Slot<Scalar> and cleans up after retract', () => {
+  test('renders zero-reflow 40x40 floating pull-to-refresh indicator via native lim-scroll-store slots and cleans up after retract', () => {
     const harness = setupHarness(390, 844);
     activeHarness = harness;
 
     const intents: UiIntent[] = [];
     setTestUiIntentSink((intent) => intents.push(intent));
 
-    let now = 500;
     const width = signal(390);
     const height = signal(844);
     const frame = signal(makeFeedFrame(390, 844, false));
@@ -1269,10 +1176,10 @@ describe('Home FeedGridView & mountHomePage', () => {
         showCategories: false,
         cards: [makeCard(0), makeCard(1)],
         loading: false,
+        hasMore: false,
       }),
     );
 
-    let pullCtrl: PullToRefreshController | null = null;
     activeApp = mountLimApp(
       (scope) =>
         FeedGridView(scope, {
@@ -1285,22 +1192,29 @@ describe('Home FeedGridView & mountHomePage', () => {
           store,
           interactions: harness.interactions,
           enablePullToRefresh: true,
-          nowMs: () => now,
-          onPullController: (ctrl) => {
-            pullCtrl = ctrl;
-          },
         }),
       { viewport: 1, root: harness.root },
     );
     flushAll();
+
+    const scrollId = getPrimaryScrollId()!;
+    expect(scrollId).toBeDefined();
+    expect(harness.scrollConfigs.get(scrollId)?.pull).toMatchObject({
+      deadzone: 12,
+      triggerDistance: 120,
+      cancelDistance: 90,
+      resistance: 0.45,
+      maxOffset: 84,
+      progressDistance: 54,
+    });
 
     const findIndicatorNode = (): NodeHandle | undefined =>
       harness.walkSubtree(harness.root).find((node) => {
         const st = harness.mock.getNodeStyle(node);
         const vis = harness.mock.getNodeVisual(node);
         return (
-          dimLength(st?.size?.width) === PULL_INDICATOR_SIZE &&
-          dimLength(st?.size?.height) === PULL_INDICATOR_SIZE &&
+          dimLength(st?.size?.width) === PULL_INDICATOR_CONTAINER_SIZE &&
+          dimLength(st?.size?.height) === PULL_INDICATOR_CONTAINER_SIZE &&
           vis?.transform !== undefined &&
           vis?.layer?.opacity !== undefined
         );
@@ -1309,122 +1223,89 @@ describe('Home FeedGridView & mountHomePage', () => {
     // Initially hidden (not mounted)
     expect(findIndicatorNode()).toBeUndefined();
 
-    // Pointer down at top + move 12dp -> still hidden
-    harness.interactions.dispatchPointer(
-      makePointer({ phase: 'down', viewportPos: [195, 120] }),
-      0.016,
-      true,
-    );
-    harness.interactions.dispatchPointer(
-      makePointer({ phase: 'move', viewportPos: [195, 132] }),
-      0.016,
-      true,
-    );
-    flushAll();
-    expect(findIndicatorNode()).toBeUndefined();
-
-    // Move to 70dp -> 40x40 indicator mounts with Slot<Matrix> + Slot<Scalar>
-    harness.interactions.dispatchPointer(
-      makePointer({ phase: 'move', viewportPos: [195, 190] }),
-      0.016,
-      true,
-    );
+    // Native pull starts -> 40x40 indicator mounts with Slot<Matrix> + Slot<Scalar>
+    dispatchScrollStateEvents([
+      {
+        id: scrollId,
+        offset: [0, 0],
+        targetOffset: [0, 0],
+        viewport: [390, 844],
+        content: [390, 3000],
+        maxOffset: [0, 2156],
+        reason: 'drag',
+        active: true,
+        settled: false,
+        pullActive: true,
+        pullArmed: false,
+        pullTriggered: false,
+        pullOffset: 24,
+      },
+    ]);
     flushAll();
     const indicatorNode = findIndicatorNode();
     expect(indicatorNode).toBeDefined();
-    const styleCountBeforeDrag = harness.mock.setStyleCalls.get(indicatorNode!)?.length ?? 0;
+    const styleCountBeforeArmed = harness.mock.setStyleCalls.get(indicatorNode!)?.length ?? 0;
 
-    // Continue dragging to 125dp (armed!) -> updates Spinner u_color slot with ZERO setStyle reflows
-    const readSpinnerColor = (): readonly number[] | undefined => {
-      const slot = harness.shaderColorSlots[harness.shaderColorSlots.length - 1];
-      if (slot === undefined) return undefined;
-      return harness.mock.core.engine.getSlot(slot) as readonly number[];
-    };
-    expect(readSpinnerColor()).toEqual(color4f(LIGHT_PALETTE.muted));
-
+    // Arm pull -> crossfades muted->accent icon alpha via lim-motion with ZERO setStyle reflows
     harness.slotUpdates.length = 0;
-    harness.interactions.dispatchPointer(
-      makePointer({ phase: 'move', viewportPos: [195, 245] }),
-      0.016,
-      true,
-    );
+    dispatchScrollStateEvents([
+      {
+        id: scrollId,
+        offset: [0, 0],
+        targetOffset: [0, 0],
+        viewport: [390, 844],
+        content: [390, 3000],
+        maxOffset: [0, 2156],
+        reason: 'drag',
+        active: true,
+        settled: false,
+        pullActive: true,
+        pullArmed: true,
+        pullTriggered: false,
+        pullOffset: 54,
+      },
+    ]);
     flushAll();
-    expect(pullCtrl!.armed()).toBeTrue();
-    expect(readSpinnerColor()).toEqual(color4f(LIGHT_PALETTE.accent));
-    expect(harness.mock.setStyleCalls.get(indicatorNode!)?.length ?? 0).toBe(styleCountBeforeDrag);
+    expect(harness.mock.setStyleCalls.get(indicatorNode!)?.length ?? 0).toBe(styleCountBeforeArmed);
     expect(harness.slotUpdates.length).toBeGreaterThanOrEqual(2);
 
-    // Dark theme switches armed pull indicator Spinner color to DARK_PALETTE.accent
-    dark(true);
-    flushAll();
-    expect(readSpinnerColor()).toEqual(color4f(DARK_PALETTE.accent));
-    dark(false);
-    flushAll();
-
-    // Release -> triggers refresh intent and starts 120ms retract
-    now = 1000;
-    harness.interactions.dispatchPointer(
-      makePointer({ phase: 'up', viewportPos: [195, 245] }),
-      0.016,
-      false,
-    );
+    // Release with pullTriggered=true -> emits feedAction refresh and begins 120ms retract
+    dispatchScrollStateEvents([
+      {
+        id: scrollId,
+        offset: [0, 0],
+        targetOffset: [0, 0],
+        viewport: [390, 844],
+        content: [390, 3000],
+        maxOffset: [0, 2156],
+        reason: 'drag',
+        active: false,
+        settled: true,
+        pullActive: false,
+        pullArmed: false,
+        pullTriggered: true,
+        pullOffset: 54,
+      },
+    ]);
     flushAll();
     expect(intents).toEqual([{ kind: 'feedAction', op: 'refresh' }]);
-    expect(pullCtrl!.retracting()).toBeTrue();
     expect(findIndicatorNode()).toBe(indicatorNode);
 
-    // Mid-retract at 60ms -> still zero setStyle reflows
-    expect(pullCtrl!.step(1060)).toBeTrue();
+    // Retract tween settles -> calls native resetPull() and unmounts indicator cleanly
+    dispatchMotionSettledEvents(
+      Array.from(harness.activeScalarTweens.keys()).map((controllerId) => ({
+        controllerId,
+        runId: 1,
+      })),
+    );
     flushAll();
-    expect(harness.mock.setStyleCalls.get(indicatorNode!)?.length ?? 0).toBe(styleCountBeforeDrag);
-
-    // Complete retract at 120ms -> indicator unmounts cleanly
-    expect(pullCtrl!.step(1120)).toBeFalse();
-    flushAll();
+    expect(harness.pullResetCount.get(scrollId)).toBe(1);
     expect(findIndicatorNode()).toBeUndefined();
 
-    // When list is scrolled off top OR still scrolling/inertial at top, passive pointer drag
-    // must NOT mount indicator or trigger refresh
-    intents.length = 0;
-    pullCtrl!.setScrollState(180, false);
-    harness.interactions.dispatchPointer(
-      makePointer({ phase: 'down', viewportPos: [195, 120] }),
-      0.016,
-      true,
-    );
-    harness.interactions.dispatchPointer(
-      makePointer({ phase: 'move', viewportPos: [195, 280] }),
-      0.016,
-      true,
-    );
-    harness.interactions.dispatchPointer(
-      makePointer({ phase: 'up', viewportPos: [195, 280] }),
-      0.016,
-      false,
-    );
+    // Loading disables native pull recognizer via setPullEnabled(false)
+    store.sync(makeHomeProjection({ showCategories: false, cards: [makeCard(0)], loading: true }));
     flushAll();
-    expect(findIndicatorNode()).toBeUndefined();
-    expect(intents).toEqual([]);
-
-    pullCtrl!.setScrollState(0, true);
-    harness.interactions.dispatchPointer(
-      makePointer({ phase: 'down', viewportPos: [195, 120] }),
-      0.016,
-      true,
-    );
-    harness.interactions.dispatchPointer(
-      makePointer({ phase: 'move', viewportPos: [195, 280] }),
-      0.016,
-      true,
-    );
-    harness.interactions.dispatchPointer(
-      makePointer({ phase: 'up', viewportPos: [195, 280] }),
-      0.016,
-      false,
-    );
-    flushAll();
-    expect(findIndicatorNode()).toBeUndefined();
-    expect(intents).toEqual([]);
+    expect(harness.pullEnabledState.get(scrollId)).toBe(false);
   });
 });
 

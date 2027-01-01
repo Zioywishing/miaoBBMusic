@@ -7,7 +7,6 @@ use super::*;
 use crate::{
     app::layout_metrics as chrome,
     bindings::{glass_motion::SearchFlightSample, stage_surface::StageSyncInput},
-    scene::{LivePosterFrame, PosterOverlay},
 };
 use lim_host::GpuImportContext;
 use lim_ui_core::{
@@ -78,6 +77,12 @@ pub(super) struct PendingSearchSoften {
 
 pub(super) struct LeavingSearchOverlay {
     pub rect: Rect,
+    pub mode: &'static str,
+    pub draft: String,
+    pub snapshot: Option<sk::Image>,
+    pub bg_alpha_start: f32,
+    pub body_alpha_start: f32,
+    pub chrome_alpha_start: f32,
 }
 
 /// Stable transition playback between structural changes. Intermediate frames
@@ -85,7 +90,12 @@ pub(super) struct LeavingSearchOverlay {
 /// QuickJS or reserializing shell state JSON.
 pub(super) struct Animation {
     playback: super::transition_motion::TransitionPlayback,
-    decor: Option<Rc<crate::scene::CoverDecor>>,
+    start_image: Option<sk::Image>,
+    cover_image: Option<sk::Image>,
+    pub(super) cover_image_is_fallback: bool,
+    pub(super) cover_url: Option<String>,
+    card_size: Option<[f32; 2]>,
+    last_cover_sample: Option<super::transition_motion::CoverOverlaySample>,
     composite: Option<super::cover::CompositeDraw>,
     pub(super) start: Instant,
     pub(super) motion: crate::script::Motion,
@@ -98,13 +108,95 @@ impl Animation {
         &mut self,
         engine: &mut UiEngine,
         scene: &mut Scene,
+        live_frame: Option<&sk::Image>,
     ) -> Option<super::transition_motion::CoverResume> {
-        let resume = super::transition_motion::CoverResume::from_motion(&self.motion)?;
+        let resume = self
+            .last_cover_sample
+            .as_ref()
+            .and_then(|sample| {
+                let start_img = if sample.live_handed_off {
+                    live_frame.cloned().or_else(|| self.start_image.clone())
+                } else {
+                    self.start_image.clone()
+                };
+                super::transition_motion::CoverResume::from_motion_with_overlay_and_images(
+                    &self.motion,
+                    sample,
+                    start_img,
+                    self.cover_image.clone(),
+                    sample.live_handed_off,
+                )
+            })
+            .or_else(|| super::transition_motion::CoverResume::from_motion(&self.motion))?;
         scene.script.clear_transition_mask(engine).ok()?;
         if let Some(composite) = &self.composite {
             composite.set_frame(None);
         }
         Some(resume)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_overlay(
+        &mut self,
+        engine: &mut UiEngine,
+        scene: &Scene,
+        elapsed_ms: f64,
+        hidden: bool,
+        live_frame: Option<&sk::Image>,
+        stage_aspect: &str,
+        stage_mirror: bool,
+    ) -> Result<()> {
+        let Some(slots) = scene.script.cover_overlay_slots() else {
+            return Ok(());
+        };
+        if hidden {
+            super::transition_motion::TransitionPlayback::clear_cover_overlay_slots(
+                engine, &slots,
+            )?;
+            self.last_cover_sample = None;
+            return Ok(());
+        }
+        if matches!(self.motion.kind.as_str(), "cover-in" | "cover-out") {
+            let start_img = if self.motion.kind == "cover-in" && self.motion.alpha < 1.0 {
+                live_frame.or(self.start_image.as_ref())
+            } else {
+                self.start_image.as_ref()
+            };
+            let input = super::transition_motion::CoverOverlayFrameInput {
+                start_image: start_img,
+                cover_image: self.cover_image.as_ref(),
+                card_size: self.card_size,
+                stage_aspect,
+                stage_mirror,
+            };
+            let sample = self.playback.apply_cover_overlay_slots(
+                engine,
+                &self.motion,
+                &slots,
+                elapsed_ms,
+                input,
+            )?;
+            self.last_cover_sample = Some(sample);
+        } else if matches!(
+            self.motion.kind.as_str(),
+            "fullscreen-in" | "fullscreen-out"
+        ) {
+            super::transition_motion::TransitionPlayback::clear_cover_overlay_slots(
+                engine, &slots,
+            )?;
+            super::transition_motion::TransitionPlayback::apply_reading_alpha_slot(
+                engine,
+                &self.motion,
+                slots.reading_alpha,
+            )?;
+            self.last_cover_sample = None;
+        } else {
+            super::transition_motion::TransitionPlayback::clear_cover_overlay_slots(
+                engine, &slots,
+            )?;
+            self.last_cover_sample = None;
+        }
+        Ok(())
     }
 
     fn advance(&mut self, engine: &mut UiEngine, scene: &mut Scene) -> Result<()> {
@@ -841,19 +933,19 @@ impl App {
             } else {
                 ""
             };
-            let leaving_rect = returning_search
-                .then(|| {
-                    self.leaving_search_overlay
-                        .as_ref()
-                        .map(|l| [l.rect.left, l.rect.top, l.rect.width(), l.rect.height()])
-                })
+            let leaving = returning_search
+                .then_some(self.leaving_search_overlay.as_ref())
                 .flatten();
+            let leaving_rect =
+                leaving.map(|l| [l.rect.left, l.rect.top, l.rect.width(), l.rect.height()]);
             json!({
                 "active": returning_search,
                 "rect": [button.left, button.top, button.width(), button.height()],
                 "leavingRect": leaving_rect,
                 "light": light,
                 "query": query,
+                "mode": leaving.map(|l| l.mode),
+                "draft": leaving.map(|l| l.draft.as_str()),
             })
         };
         let mut state = json!({
@@ -1324,11 +1416,14 @@ impl App {
                     &mut store,
                 )
             });
+            let fullscreen_transitioning =
+                matches!(self.media.transition, Some(Transition::Full { .. }));
             let watch_data = matches!(route.name, "detail" | "player").then(|| {
                 let mut store = self.scene.script.media_images().borrow_mut();
                 let stage_json =
                     self.build_stage_projection(&route, &page, in_stage, full, w, &mut store);
-                let disc_json = (!full).then(|| {
+                let keep_reading = !full || fullscreen_transitioning;
+                let disc_json = keep_reading.then(|| {
                     let disc_input = self.discussion.ts_snapshot_input();
                     crate::projections::discussion::discussion_projection(
                         &route,
@@ -1345,7 +1440,7 @@ impl App {
                         &mut store,
                     )
                 });
-                let tracks_json = (!full)
+                let tracks_json = keep_reading
                     .then(|| crate::projections::drawer::tracks_panel_projection(&self.tracks));
                 crate::projections::watch::watch_projection(
                     &route,
@@ -1445,6 +1540,7 @@ impl App {
                 "dpr": self.dpr,
                 "coarse": self.coarse,
                 "fullscreen": full,
+                "fullscreenTransitioning": fullscreen_transitioning,
                 "pip": self.pip,
                 "reduced": self.reduced,
                 "top": top,
@@ -1489,6 +1585,20 @@ impl App {
             };
 
             let backdrop_layer = self.scene.layer(engine, plan.backdrop, w, h);
+            let search_backdrop_parent = if route.name == "search" {
+                self.scene.add(
+                    engine,
+                    backdrop_layer,
+                    Rect::from_wh(w, h),
+                    VisualSpec {
+                        hit: HitMode::PassThroughSelf,
+                        transform: Prop::Slot(self.scene.backdrop_capture_hide),
+                        ..Default::default()
+                    },
+                )
+            } else {
+                backdrop_layer
+            };
             let active_search_bg = if route.name == "search" {
                 self.search_background.as_ref().or_else(|| {
                     self.previous
@@ -1558,7 +1668,7 @@ impl App {
             if opening_idle_search && let Some(sharp) = &self.outgoing {
                 self.scene.add(
                     engine,
-                    backdrop_layer,
+                    search_backdrop_parent,
                     Rect::from_wh(w, h),
                     VisualSpec {
                         hit: HitMode::IgnoreSubtree,
@@ -1576,7 +1686,7 @@ impl App {
                 mount_search_bg(
                     &mut self.scene,
                     engine,
-                    backdrop_layer,
+                    search_backdrop_parent,
                     background,
                     *ready,
                     &self.search_bg_draw,
@@ -1622,7 +1732,13 @@ impl App {
 
             let mut motion = layout.motion.clone();
             let mut composite_handle: Option<super::cover::CompositeDraw> = None;
-            let mut decor = None;
+            let mut cover_start_image: Option<sk::Image> = None;
+            let mut cover_target_image: Option<sk::Image> = None;
+            let mut cover_image_is_fallback = false;
+            let mut cover_target_url: Option<String> = None;
+            let mut cover_card_size: Option<[f32; 2]> = None;
+            let mut cover_overlay_keys: Option<Vec<String>> = None;
+            let mut cover_overlay_fallback: Option<[f32; 3]> = None;
             let mut pending_composite: Option<(sk::Picture, CoverAnchor, Option<sk::Image>)> = None;
             let mut fallback = false;
             let mut live_source = None;
@@ -1664,12 +1780,40 @@ impl App {
                             CoverSource::Card {
                                 scale,
                                 snapshot,
-                                decor: card_decor,
+                                instance_key,
+                                asset_key,
+                                card_size,
+                                card_radius,
                             } => {
-                                decor = card_decor.clone();
+                                cover_target_image = Some(img.clone());
+                                cover_card_size = Some(*card_size);
+                                let mut keys = Vec::with_capacity(3);
+                                if let Some(inst) = instance_key
+                                    && !inst.is_empty()
+                                {
+                                    keys.push(inst.clone());
+                                }
+                                if !key.is_empty() {
+                                    keys.push(key.clone());
+                                }
+                                if !asset_key.is_empty() {
+                                    keys.push(asset_key.clone());
+                                }
+                                cover_overlay_keys = Some(keys);
+                                cover_overlay_fallback =
+                                    Some([card_size[0], card_size[1], *card_radius]);
                                 (*scale, snapshot.clone(), false, None)
                             }
-                            CoverSource::Stage { live, resume } => (1., None, *live, *resume),
+                            CoverSource::Stage {
+                                live,
+                                resume,
+                                stage_snapshot,
+                            } => {
+                                cover_start_image = stage_snapshot.clone().or_else(|| {
+                                    resume.as_ref().and_then(|r| r.start_image.clone())
+                                });
+                                (1., None, *live, resume.clone())
+                            }
                         };
                         let bar_h = chrome::metrics(w, h, &route, &settings).0;
                         let to = if reverse {
@@ -1704,7 +1848,39 @@ impl App {
                                     self.media.clicked_media_instance.as_deref(),
                                 )
                                 .map(|hit| {
-                                    decor = hit.decor;
+                                    let real_target_cover = hit.image.clone().or_else(|| {
+                                        (!hit.card.cover.is_empty())
+                                            .then(|| self.images.request(&hit.card.cover, false))
+                                            .flatten()
+                                    });
+                                    cover_image_is_fallback = real_target_cover.is_none();
+                                    let target_cover = real_target_cover
+                                        .or_else(|| self.media.poster.clone())
+                                        .or_else(|| Some(img.clone()));
+                                    cover_target_image = target_cover;
+                                    if !hit.card.cover.is_empty() {
+                                        cover_target_url = Some(hit.card.cover.clone());
+                                    }
+                                    cover_card_size =
+                                        Some([hit.anchor.rect.width(), hit.anchor.rect.height()]);
+                                    let mut keys = Vec::with_capacity(3);
+                                    if let Some(inst) = &hit.instance_key
+                                        && !inst.is_empty()
+                                    {
+                                        keys.push(inst.clone());
+                                    }
+                                    if !key.is_empty() {
+                                        keys.push(key.clone());
+                                    }
+                                    if !hit.asset_key.is_empty() {
+                                        keys.push(hit.asset_key.clone());
+                                    }
+                                    cover_overlay_keys = Some(keys);
+                                    cover_overlay_fallback = Some([
+                                        hit.anchor.rect.width(),
+                                        hit.anchor.rect.height(),
+                                        hit.anchor.radius,
+                                    ]);
                                     hit.anchor
                                 })
                         } else {
@@ -1804,17 +1980,18 @@ impl App {
                                     prev.name == "player"
                                 });
                             let to_player = !reverse && route.name == "player";
+                            let cover_dim_img = cover_target_image.as_ref().unwrap_or(img);
                             cover_params = Some((
                                 reverse,
                                 xywh(from.rect),
                                 xywh(to_anchor.rect),
-                                [img.width() as f32, img.height() as f32],
+                                [cover_dim_img.width() as f32, cover_dim_img.height() as f32],
                                 scale,
                                 from.radius,
                                 to_anchor.radius,
                                 from_player || from_live,
                                 to_player || live_target,
-                                resume,
+                                resume.clone(),
                             ));
                             json!({
                                 "kind": if reverse { "cover-out" } else { "cover-in" },
@@ -1828,7 +2005,7 @@ impl App {
                                 "to": xywh(to_anchor.rect),
                                 "toRadius": to_anchor.radius,
                                 "resume": resume.as_ref().map(super::transition_motion::CoverResume::to_json),
-                                "image": [img.width(), img.height()]
+                                "image": [cover_dim_img.width(), cover_dim_img.height()]
                             })
                         }
                     }
@@ -1866,25 +2043,21 @@ impl App {
             let transition_spec = match motion.kind.as_str() {
                 "fullscreen-in" => match self.media.transition.as_ref() {
                     Some(Transition::Full { from, .. }) => {
-                        super::transition_motion::TransitionKindSpec::Fullscreen {
-                            back: false,
-                            from: *from,
-                            to: [0., 0., w, h],
+                        super::transition_motion::TransitionKindSpec::fullscreen(
+                            false,
+                            *from,
+                            [0., 0., w, h],
                             w,
                             h,
-                        }
+                        )
                     }
                     _ => super::transition_motion::TransitionKindSpec::None,
                 },
                 "fullscreen-out" => match (self.media.transition.as_ref(), stage) {
                     (Some(Transition::Full { from, .. }), Some(to)) => {
-                        super::transition_motion::TransitionKindSpec::Fullscreen {
-                            back: true,
-                            from: *from,
-                            to,
-                            w,
-                            h,
-                        }
+                        super::transition_motion::TransitionKindSpec::fullscreen(
+                            true, *from, to, w, h,
+                        )
                     }
                     _ => super::transition_motion::TransitionKindSpec::None,
                 },
@@ -1934,9 +2107,26 @@ impl App {
                 composite_cover: flat,
                 sheets: sheet_meta,
             };
+            if motion.kind == "cover-out"
+                && let Some(keys) = &cover_overlay_keys
+            {
+                let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+                let _ = self.scene.script.set_cover_overlay_payload(
+                    engine,
+                    Some(&key_refs),
+                    cover_overlay_fallback,
+                );
+            } else if motion.kind != "cover-in" {
+                let _ = self.scene.script.set_cover_overlay_payload(engine, None, None);
+            }
             self.animation = clock.map(|start| Animation {
                 playback,
-                decor,
+                start_image: cover_start_image,
+                cover_image: cover_target_image,
+                cover_image_is_fallback,
+                cover_url: cover_target_url,
+                card_size: cover_card_size,
+                last_cover_sample: None,
                 start,
                 motion: motion.clone(),
                 composite: composite_handle.clone(),
@@ -1978,7 +2168,6 @@ impl App {
                 self.scene.search_rect = Some(dock.search);
             }
 
-            let has_poster = matches!(self.media.transition, Some(Transition::Cover { .. }));
             self.scene.mount_overlays(
                 engine,
                 crate::scene::OverlayMount {
@@ -1987,7 +2176,6 @@ impl App {
                     w,
                     h,
                     composite: composite_handle.map(|c| Box::new(c) as Box<dyn NativeDraw>),
-                    has_poster,
                 },
             );
             self.rebuild = false;
@@ -2040,6 +2228,25 @@ impl App {
             .as_u64()
             .or_else(|| status.stream_info["buffered_ms"].as_u64())
             .unwrap_or(0);
+        let active_poster_asset = stage_store
+            .borrow()
+            .active_poster_asset()
+            .map(str::to_owned);
+        if let Some(asset_key) = active_poster_asset {
+            let resolved_url = self
+                .scene
+                .script
+                .media_images()
+                .borrow()
+                .resolve_asset(&asset_key)
+                .map(str::to_owned);
+            let resolved_img = resolved_url
+                .as_deref()
+                .and_then(|url| self.images.request(url, false));
+            stage_store
+                .borrow_mut()
+                .set_resolved_poster(&asset_key, resolved_img);
+        }
         let overlays = self.controllers.overlays(self.media.controller_epoch, pos);
         let mut store = stage_store.borrow_mut();
         store.sync_stage(
@@ -2063,6 +2270,7 @@ impl App {
                 color_matrix: self.media.color_matrix,
                 flight_rect: flight.map(|f| f.rect),
                 flight_radius: flight.map(|f| f.radius),
+                flight_progress: flight.map(|f| f.progress),
                 tracks: &self.tracks,
                 live_chat: &self.live_chat,
                 controller_overlays: overlays,
@@ -2080,7 +2288,7 @@ impl App {
         engine: &mut UiEngine,
         _bg: sk::Color,
         dark: bool,
-        top: f32,
+        _top: f32,
     ) -> Result<()> {
         let _scope = lim_ui_core::profile::scope("SyncSlots");
         let (w, h) = (self.w, self.h);
@@ -2127,19 +2335,37 @@ impl App {
                     flight.current.left - dest.left,
                     flight.current.center_y() - dest.center_y(),
                 ));
-                search_bg_alpha = if self.leaving_search_bg.is_some() {
-                    crate::motion::smooth(1. - tp)
+                let has_leaving_results_bg = self
+                    .leaving_search_overlay
+                    .as_ref()
+                    .is_some_and(|l| l.mode == "results" && l.snapshot.is_some());
+                let (bg_start, body_start, chrome_start) = self
+                    .leaving_search_overlay
+                    .as_ref()
+                    .map_or((1.0, 1.0, 1.0), |l| {
+                        (l.bg_alpha_start, l.body_alpha_start, l.chrome_alpha_start)
+                    });
+                search_bg_alpha = if self.leaving_search_bg.is_some() || has_leaving_results_bg {
+                    bg_start * crate::motion::smooth(1. - tp)
                 } else {
                     0.
                 };
-                search_chrome_alpha = crate::motion::smooth((1. - tp / 0.70).clamp(0., 1.));
-                search_body_alpha = crate::motion::smooth((1. - tp / 0.60).clamp(0., 1.));
+                search_chrome_alpha =
+                    chrome_start * crate::motion::smooth((1. - tp / 0.70).clamp(0., 1.));
+                search_body_alpha =
+                    body_start * crate::motion::smooth((1. - tp / 0.60).clamp(0., 1.));
                 body_motion = sk::Matrix::translate((0., 16. * p));
                 if let Some(leaving) = &self.leaving_search_overlay {
                     let lr = leaving.rect;
-                    let pivot_x = lr.right + 12. + lr.height() * 0.5;
+                    let (pivot_x, dx) = if leaving.mode == "results" {
+                        (lr.left - 28., (flight.current.left - lr.left).clamp(-14., 14.))
+                    } else {
+                        (
+                            lr.right + 12. + lr.height() * 0.5,
+                            (flight.current.right - lr.right).clamp(-14., 14.),
+                        )
+                    };
                     let pivot_y = lr.center_y();
-                    let dx = (flight.current.right - lr.right).clamp(-14., 14.);
                     let dy = (flight.current.center_y() - lr.center_y()).clamp(-14., 14.);
                     let s = 0.82 + 0.18 * search_chrome_alpha;
                     search_chrome_shift.set_scale_translate(
@@ -2177,26 +2403,22 @@ impl App {
                 } else {
                     crate::motion::smooth(tp)
                 };
-                let dest_local = dest.with_offset((0., -top));
                 let (pivot_x, dx) = if idle_search {
                     (
-                        dest_local.right + 12. + dest_local.height() * 0.5,
+                        dest.right + 12. + dest.height() * 0.5,
                         (field.right - dest.right).clamp(-14., 14.),
                     )
                 } else {
-                    (
-                        dest_local.left - 22.,
-                        (field.left - dest.left).clamp(-14., 14.),
-                    )
+                    (dest.left - 28., (field.left - dest.left).clamp(-14., 14.))
                 };
-                let pivot_y = dest_local.center_y();
+                let pivot_y = dest.center_y();
                 let dy = (field.center_y() - dest.center_y()).clamp(-14., 14.);
                 let s = 0.82 + 0.18 * search_chrome_alpha;
                 search_chrome_shift.set_scale_translate(
                     (s, s),
                     (pivot_x * (1. - s) + dx, pivot_y * (1. - s) + dy),
                 );
-                (origin.with_offset((0., -top)), dest.with_offset((0., -top)))
+                (origin, dest)
             } else {
                 (origin, dest)
             };
@@ -2219,6 +2441,7 @@ impl App {
         engine.set_slot(self.scene.search_chrome_alpha, search_chrome_alpha)?;
         engine.set_slot(self.scene.search_chrome_shift, search_chrome_shift)?;
         engine.set_slot(self.scene.search_body_alpha, search_body_alpha)?;
+        self.last_search_alphas = [search_bg_alpha, search_body_alpha, search_chrome_alpha];
         {
             let returning = chrome::primary(&self.screen.route)
                 && self
@@ -2226,6 +2449,20 @@ impl App {
                     .as_ref()
                     .is_some_and(|(from, _)| from.name == "search")
                 && flight_active;
+            if let Some(slot) = self.scene.script.search_leaving_snapshot_slot() {
+                let desired = if returning {
+                    self.leaving_search_overlay
+                        .as_ref()
+                        .and_then(|l| l.snapshot.as_ref())
+                } else {
+                    None
+                };
+                let desired_id = desired.map(sk::Image::unique_id);
+                if self.last_search_snapshot_id != desired_id {
+                    engine.set_slot(slot, desired.cloned())?;
+                    self.last_search_snapshot_id = desired_id;
+                }
+            }
             let active = self.screen.route.name == "search" && flight_active;
             let search_sample = SearchFlightSample {
                 active,
@@ -2238,6 +2475,7 @@ impl App {
                 text_motion,
                 body_motion,
                 search_body_alpha,
+                search_bg_alpha,
                 search_chrome_shift,
                 search_chrome_alpha,
             };
@@ -2365,7 +2603,35 @@ impl App {
         {
             engine.invalidate_node_visual(node, false)?;
         }
-        let poster = self.build_cover_poster();
+        let has_modal = self.has_active_modal();
+        let live_frame = (self.player.status.video_ready && !self.player.status.audio_only)
+            .then_some(self.media.frame.as_ref())
+            .flatten();
+        let stage_aspect = s(&self.tray_view["aspectRatio"]).to_owned();
+        let stage_mirror = self.tray_view["mirrorHorizontal"] == true;
+        if let Some(a) = self.animation.as_mut() {
+            if (a.cover_image.is_none() || a.cover_image_is_fallback)
+                && let Some(url) = a.cover_url.as_deref()
+                && let Some(img) = self.images.request(url, false)
+            {
+                a.cover_image = Some(img);
+                a.cover_image_is_fallback = false;
+            }
+            let elapsed_ms = crate::motion::elapsed(&a.start).as_secs_f64() * 1000.;
+            a.apply_overlay(
+                engine,
+                &self.scene,
+                elapsed_ms,
+                has_modal,
+                live_frame,
+                &stage_aspect,
+                stage_mirror,
+            )?;
+        } else if let Some(slots) = self.scene.script.cover_overlay_slots() {
+            super::transition_motion::TransitionPlayback::clear_cover_overlay_slots(
+                engine, &slots,
+            )?;
+        }
         let focus_id = if !is_composite {
             self.focus
                 .filter(|id| self.focusable_nodes(engine).contains(id))
@@ -2379,7 +2645,7 @@ impl App {
         } else {
             None
         };
-        self.scene.update_overlays(engine, poster, focus)?;
+        self.scene.update_overlays(engine, focus)?;
         self.dirty = false;
         if self
             .scene
@@ -2390,36 +2656,11 @@ impl App {
         {
             self.invalidate();
         }
+        if let Some(msg) = self.scene.script.take_pending_toast() {
+            self.notify(msg);
+        }
         self.acknowledge_visible_messages();
         Ok(())
-    }
-
-    fn build_cover_poster(&self) -> Option<PosterOverlay> {
-        if self.has_active_modal() {
-            return None;
-        }
-        let Transition::Cover { img, .. } = self.media.transition.as_ref()? else {
-            return None;
-        };
-        let a = self.animation.as_ref()?;
-        let live = if a.motion.alpha < 1.
-            && self.player.status.video_ready
-            && let Some(frame) = &self.media.frame
-        {
-            Some(LivePosterFrame {
-                image: frame.clone(),
-                aspect: s(&self.tray_view["aspectRatio"]).to_owned(),
-                mirror: self.tray_view["mirrorHorizontal"] == true,
-            })
-        } else {
-            None
-        };
-        Some(PosterOverlay {
-            decor: a.decor.clone(),
-            live,
-            image: img.clone(),
-            motion: a.motion.clone(),
-        })
     }
 
     pub(super) fn run_gpu_import(
@@ -2436,15 +2677,30 @@ impl App {
             self.media.frame = Some(frame);
             self.sync_stage_surface(engine)?;
             if matches!(self.media.transition, Some(Transition::Cover { .. })) {
-                if let Some(a) = self.animation.as_mut()
-                    && a.motion.kind == "cover-in"
-                    && self.player.status.video_ready
-                    && !self.player.status.paused
-                {
-                    a.playback.set_to_live(true);
+                let has_modal = self.has_active_modal();
+                let live_frame = (self.player.status.video_ready && !self.player.status.audio_only)
+                    .then_some(self.media.frame.as_ref())
+                    .flatten();
+                if let Some(a) = self.animation.as_mut() {
+                    if a.motion.kind == "cover-in"
+                        && self.player.status.video_ready
+                        && !self.player.status.paused
+                    {
+                        a.playback.set_to_live(true);
+                    }
+                    let elapsed_ms = crate::motion::elapsed(&a.start).as_secs_f64() * 1000.;
+                    let stage_aspect = s(&self.tray_view["aspectRatio"]).to_owned();
+                    let stage_mirror = self.tray_view["mirrorHorizontal"] == true;
+                    a.apply_overlay(
+                        engine,
+                        &self.scene,
+                        elapsed_ms,
+                        has_modal,
+                        live_frame,
+                        &stage_aspect,
+                        stage_mirror,
+                    )?;
                 }
-                let poster = self.build_cover_poster();
-                self.scene.update_poster(engine, poster)?;
             }
         }
         #[cfg(target_os = "android")]
@@ -2583,6 +2839,8 @@ impl App {
         self.search_background = None;
         self.leaving_search_bg = None;
         self.leaving_search_overlay = None;
+        self.last_search_snapshot_id = None;
+        self.interrupted_search_rect = None;
         self.previous = None;
         self.leaving_dialog = None;
         self.pending_search_soften = None;

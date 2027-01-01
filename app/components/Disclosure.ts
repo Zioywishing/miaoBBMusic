@@ -44,7 +44,6 @@ export interface DisclosureMotionHandle {
 type DisclosurePhase = 'closed' | 'opening' | 'open' | 'closing';
 
 const DEFAULT_SLIDE_Y = -6;
-const IMMEDIATE_CLOSE_MIN_ALPHA = 0.01;
 
 export function createDisclosureMotion(
   scope: Scope,
@@ -157,7 +156,9 @@ export function createDisclosureMotion(
       return;
     }
 
-    if (isReduced) {
+    const curOpacity = opacityTween.current();
+
+    if (isReduced || curOpacity <= 1e-4) {
       batch(() => {
         phase = 'closed';
         mountedSig(false);
@@ -169,8 +170,6 @@ export function createDisclosureMotion(
 
     if (phase !== 'closing') {
       phase = 'closing';
-      const curOpacity = opacityTween.current();
-      const fromOpacity = curOpacity <= 1e-4 ? IMMEDIATE_CLOSE_MIN_ALPHA : undefined;
       matrixTween.start(closedMatrix, {
         durationSecs,
         curve: 'ease',
@@ -181,7 +180,6 @@ export function createDisclosureMotion(
         {
           durationSecs,
           curve: 'ease',
-          ...(fromOpacity !== undefined ? { from: fromOpacity } : {}),
           reducedMotion: false,
         },
         handleCloseSettled,

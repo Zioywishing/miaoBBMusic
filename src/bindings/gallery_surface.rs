@@ -8,8 +8,9 @@
 //!   strictly after `removeNode` and `unbind`.
 //! - Zero per-frame QuickJS re-entry AND zero `PictureRecorder` re-recording:
 //!   each slide renders directly via native `DrawOp::Image` bound to
-//!   `Slot<Option<sk::Image>>`, `transform: Prop::Slot(Slot<sk::Matrix>)`, and
-//!   alpha-folded `layer.opacity: Prop::Slot(Slot<f32>)`.
+//!   `Slot<Option<sk::Image>>` (with a reactive `underlay_fade_slot`-alpha preview
+//!   `underlay` `DrawOp::Image` during 160 ms Original upgrades),
+//!   `transform: Prop::Slot(Slot<sk::Matrix>)`, and per-op alpha paints (zero `SaveLayer`).
 
 #![forbid(unsafe_code)]
 
@@ -27,7 +28,7 @@ use lim_rquickjs::{
 };
 use lim_ui_core::{
     BoundsPolicy, ClipScope, Dependency, DrawOp, HitMode, ImageSource, NodeId, NodeShape, Prop,
-    Reactive, SaveLayerSpec, Slot, UiEngine, VisualSpec,
+    Reactive, Slot, UiEngine, VisualSpec,
     skia_safe::{self as sk, RRect, Rect},
 };
 
@@ -59,7 +60,9 @@ struct SlideLoadState {
     asset_key: String,
     node: NodeId,
     slot: Slot<Option<sk::Image>>,
+    underlay_slot: Slot<Option<sk::Image>>,
     fade_slot: Slot<f32>,
+    underlay_fade_slot: Option<Slot<f32>>,
     transform_slot: Slot<sk::Matrix>,
     last_matrix: sk::Matrix,
     fade: ImageFade,
@@ -72,28 +75,82 @@ impl SlideLoadState {
     fn new(
         node: NodeId,
         slot: Slot<Option<sk::Image>>,
+        underlay_slot: Slot<Option<sk::Image>>,
         fade_slot: Slot<f32>,
+        underlay_fade_slot: Option<Slot<f32>>,
         transform_slot: Slot<sk::Matrix>,
     ) -> Self {
-        Self {
+        let mut state = Self {
             asset_key: String::new(),
             node,
             slot,
+            underlay_slot,
             fade_slot,
+            underlay_fade_slot,
             transform_slot,
             last_matrix: sk::Matrix::scale((0.0, 0.0)),
             fade: ImageFade::default(),
             stage: ImageStage::Empty,
             loaded_tier: None,
             awaiting: false,
-        }
+        };
+        state.fade.underlay = Some(underlay_slot);
+        state.fade.underlay_fade = underlay_fade_slot;
+        state
     }
 
     fn reset(&mut self) {
         self.stage = ImageStage::Empty;
         self.loaded_tier = None;
         self.fade = ImageFade::default();
+        self.fade.underlay = Some(self.underlay_slot);
+        self.fade.underlay_fade = self.underlay_fade_slot;
         self.awaiting = false;
+    }
+
+    fn apply_resolved_frame(
+        &mut self,
+        engine: &mut UiEngine,
+        image: sk::Image,
+        stage: ImageStage,
+        tier: Option<ImageTier>,
+        cached: bool,
+        effective_reduced: bool,
+    ) -> Result<()> {
+        let prev_image = engine
+            .get_slot(self.slot)
+            .ok()
+            .and_then(|opt| opt.clone());
+        let from_empty = prev_image.is_none();
+        let is_upgrade = !from_empty
+            && stage.is_full()
+            && prev_image
+                .as_ref()
+                .is_some_and(|prev| prev.unique_id() != image.unique_id());
+        if is_upgrade && !effective_reduced {
+            engine.set_slot(self.underlay_slot, prev_image)?;
+        } else if is_upgrade || from_empty {
+            engine.set_slot(self.underlay_slot, None)?;
+        }
+        engine.set_slot(self.slot, Some(image))?;
+        let _ = self.fade.reveal(
+            engine,
+            self.fade_slot,
+            from_empty || is_upgrade,
+            cached && !is_upgrade,
+            true,
+            effective_reduced,
+        )?;
+        self.stage = stage;
+        if stage.is_full() {
+            if let Some(t) = tier {
+                self.loaded_tier = Some(t);
+            }
+            self.awaiting = false;
+        } else {
+            self.awaiting = true;
+        }
+        Ok(())
     }
 }
 
@@ -307,9 +364,12 @@ impl GallerySurfaceStore {
             if !engine.contains_node(binding.node) {
                 continue;
             }
+            let effective_reduced = reduced || binding.reduced;
             for slide in &mut binding.slots {
                 if slide.fade.active() {
-                    dirty |= slide.fade.tick(engine, slide.fade_slot, now, reduced)?;
+                    dirty |= slide
+                        .fade
+                        .tick(engine, slide.fade_slot, now, effective_reduced)?;
                 }
             }
         }
@@ -376,6 +436,7 @@ impl GallerySurfaceStore {
                 dirty = true;
             }
 
+            let effective_reduced = reduced || binding.reduced;
             // Order center slide first in the fetch queue, then neighbours.
             for slot_idx in [1usize, 0, 2] {
                 let target_key = indices[slot_idx]
@@ -387,7 +448,11 @@ impl GallerySurfaceStore {
                     slot_state.asset_key = target_key.to_owned();
                     slot_state.reset();
                     engine.set_slot(slot_state.slot, None)?;
+                    engine.set_slot(slot_state.underlay_slot, None)?;
                     engine.set_slot(slot_state.fade_slot, 1.0)?;
+                    if let Some(u_fade) = slot_state.underlay_fade_slot {
+                        engine.set_slot(u_fade, 1.0)?;
+                    }
                     dirty = true;
                 }
                 if target_key.is_empty() {
@@ -415,27 +480,15 @@ impl GallerySurfaceStore {
                 }
                 let previous = slot_state.stage;
                 if let Some(frame) = images.request_progressive(url, role, target_tier, previous) {
-                    let from_empty = engine
-                        .get_slot(slot_state.slot)
-                        .ok()
-                        .is_none_or(Option::is_none);
                     let cached = !slot_state.awaiting;
-                    let _ = slot_state.fade.reveal(
+                    slot_state.apply_resolved_frame(
                         engine,
-                        slot_state.fade_slot,
-                        from_empty,
+                        frame.image,
+                        frame.stage,
+                        Some(frame.tier),
                         cached,
-                        true,
-                        reduced,
+                        effective_reduced,
                     )?;
-                    engine.set_slot(slot_state.slot, Some(frame.image))?;
-                    slot_state.stage = frame.stage;
-                    if frame.stage.is_full() {
-                        slot_state.loaded_tier = Some(frame.tier);
-                        slot_state.awaiting = false;
-                    } else {
-                        slot_state.awaiting = true;
-                    }
                     dirty = true;
                 } else if !slot_state.stage.is_full() {
                     slot_state.awaiting = true;
@@ -612,50 +665,83 @@ fn parse_bind_spec(val: &Value<'_>) -> std::result::Result<ParsedBindSpec, Strin
     })
 }
 
+#[derive(Clone, Copy)]
+struct SlideBindSlots {
+    pose: Slot<[f32; 4]>,
+    alpha: Slot<f32>,
+    cfg: Slot<f32>,
+    images: [Slot<Option<sk::Image>>; 3],
+    underlays: [Slot<Option<sk::Image>>; 3],
+    fades: [Slot<f32>; 3],
+    underlay_fades: [Option<Slot<f32>>; 3],
+    transforms: [Slot<sk::Matrix>; 3],
+}
+
 fn configure_slide_nodes(
     engine: &mut UiEngine,
     slide_nodes: [NodeId; 3],
     clip_node: NodeId,
-    pose_slot: Slot<[f32; 4]>,
-    alpha_slot: Slot<f32>,
-    cfg_slot: Slot<f32>,
-    image_slots: [Slot<Option<sk::Image>>; 3],
-    fade_slots: [Slot<f32>; 3],
-    transform_slots: [Slot<sk::Matrix>; 3],
+    slots: SlideBindSlots,
     render_cfg: Rc<RefCell<RenderSlideConfig>>,
 ) -> std::result::Result<(), lim_ui_core::EngineError> {
     let sampling = sk::SamplingOptions::new(sk::FilterMode::Linear, sk::MipmapMode::Linear);
+    let unit_rect = Rect::from_wh(1.0, 1.0);
     for slot_idx in 0..3 {
+        let fade_slot = slots.fades[slot_idx];
+        let underlay_paint = slots.underlay_fades[slot_idx].map(|underlay_fade_slot| {
+            Reactive::dynamic([underlay_fade_slot.into()], move |ctx| {
+                let alpha = ctx.read(underlay_fade_slot)?.clamp(0.0, 1.0);
+                let mut paint = sk::Paint::default();
+                paint.set_alpha_f(alpha);
+                Ok(paint)
+            })
+        });
         engine.set_visual(
             slide_nodes[slot_idx],
             VisualSpec {
                 shape: Reactive::Static(NodeShape::SelfBox),
                 clip: ClipScope::None,
                 hit: HitMode::IgnoreSubtree,
-                transform: Prop::Slot(transform_slots[slot_idx]),
+                transform: Prop::Slot(slots.transforms[slot_idx]),
                 transform_bounds: BoundsPolicy::Auto,
                 scroll: None,
-                layer: Some(SaveLayerSpec::alpha_only(Prop::Slot(fade_slots[slot_idx]))),
+                layer: None,
                 z_index: 0,
                 portal: None,
-                underlay: Vec::new(),
-                content: vec![DrawOp::Image {
-                    image: ImageSource::Slot(image_slots[slot_idx]),
+                underlay: vec![DrawOp::Image {
+                    image: ImageSource::Slot(slots.underlays[slot_idx]),
                     src: None,
-                    dst: Some(Reactive::Static(Rect::from_wh(1.0, 1.0))),
+                    dst: Some(Reactive::Static(unit_rect)),
                     sampling,
-                    paint: None,
-                    bounds: BoundsPolicy::Auto,
+                    paint: underlay_paint,
+                    bounds: BoundsPolicy::Envelope(unit_rect),
+                }],
+                content: vec![DrawOp::Image {
+                    image: ImageSource::Slot(slots.images[slot_idx]),
+                    src: None,
+                    dst: Some(Reactive::Static(unit_rect)),
+                    sampling,
+                    paint: Some(Reactive::dynamic([fade_slot.into()], move |ctx| {
+                        let alpha = ctx.read(fade_slot)?.clamp(0.0, 1.0);
+                        let mut paint = sk::Paint::default();
+                        paint.set_alpha_f(alpha);
+                        Ok(paint)
+                    })),
+                    bounds: BoundsPolicy::Envelope(unit_rect),
                 }],
                 overlay: Vec::new(),
             },
         )?;
     }
 
+    let pose_slot = slots.pose;
+    let alpha_slot = slots.alpha;
+    let center_image_slot = slots.images[1];
+    let cfg_slot = slots.cfg;
     let clip_deps: [Dependency; 4] = [
         pose_slot.into(),
         alpha_slot.into(),
-        image_slots[1].into(),
+        center_image_slot.into(),
         cfg_slot.into(),
     ];
     engine.set_visual(
@@ -669,7 +755,7 @@ fn configure_slide_nodes(
                 let Some(intrinsic) = cfg.slides[1] else {
                     return Ok(NodeShape::SelfBox);
                 };
-                let img = ctx.read(image_slots[1])?;
+                let img = ctx.read(center_image_slot)?;
                 let frame = Frame {
                     stage: cfg.stage,
                     intrinsic,
@@ -762,6 +848,13 @@ pub(crate) fn install<'js>(
                     let Some(img_arr) = img_arr_val.as_array() else {
                         return Err(throw_js(&ctx, "TypeMismatch: expected imageSlots array"));
                     };
+                    let underlay_arr_val: Value<'_> = slots_obj.get("underlaySlots")?;
+                    let Some(underlay_arr) = underlay_arr_val.as_array() else {
+                        return Err(throw_js(
+                            &ctx,
+                            "TypeMismatch: expected underlaySlots array",
+                        ));
+                    };
                     let fade_arr_val: Value<'_> = slots_obj.get("fadeSlots")?;
                     let Some(fade_arr) = fade_arr_val.as_array() else {
                         return Err(throw_js(&ctx, "TypeMismatch: expected fadeSlots array"));
@@ -773,16 +866,34 @@ pub(crate) fn install<'js>(
                             "TypeMismatch: expected transformSlots array",
                         ));
                     };
-                    if img_arr.len() != 3 || fade_arr.len() != 3 || xform_arr.len() != 3 {
+                    if img_arr.len() != 3
+                        || underlay_arr.len() != 3
+                        || fade_arr.len() != 3
+                        || xform_arr.len() != 3
+                    {
                         return Err(throw_js(
                             &ctx,
-                            "InvalidSpec: imageSlots, fadeSlots, and transformSlots must have length 3",
+                            "InvalidSpec: imageSlots, underlaySlots, fadeSlots, and transformSlots must have length 3",
                         ));
                     }
                     let image_slots = [
                         to_js_binding(&ctx, eng.extract_slot_image(&img_arr.get::<Value<'_>>(0)?))?,
                         to_js_binding(&ctx, eng.extract_slot_image(&img_arr.get::<Value<'_>>(1)?))?,
                         to_js_binding(&ctx, eng.extract_slot_image(&img_arr.get::<Value<'_>>(2)?))?,
+                    ];
+                    let underlay_slots = [
+                        to_js_binding(
+                            &ctx,
+                            eng.extract_slot_image(&underlay_arr.get::<Value<'_>>(0)?),
+                        )?,
+                        to_js_binding(
+                            &ctx,
+                            eng.extract_slot_image(&underlay_arr.get::<Value<'_>>(1)?),
+                        )?,
+                        to_js_binding(
+                            &ctx,
+                            eng.extract_slot_image(&underlay_arr.get::<Value<'_>>(2)?),
+                        )?,
                     ];
                     let fade_slots = [
                         to_js_binding(
@@ -798,6 +909,38 @@ pub(crate) fn install<'js>(
                             eng.extract_slot_scalar(&fade_arr.get::<Value<'_>>(2)?),
                         )?,
                     ];
+                    let underlay_fade_slots = match slots_obj.get::<_, Value<'_>>("underlayFadeSlots")
+                    {
+                        Ok(val) if !val.is_undefined() && !val.is_null() => {
+                            let Some(uf_arr) = val.as_array() else {
+                                return Err(throw_js(
+                                    &ctx,
+                                    "TypeMismatch: expected underlayFadeSlots array",
+                                ));
+                            };
+                            if uf_arr.len() != 3 {
+                                return Err(throw_js(
+                                    &ctx,
+                                    "InvalidSpec: underlayFadeSlots must have length 3",
+                                ));
+                            }
+                            [
+                                Some(to_js_binding(
+                                    &ctx,
+                                    eng.extract_slot_scalar(&uf_arr.get::<Value<'_>>(0)?),
+                                )?),
+                                Some(to_js_binding(
+                                    &ctx,
+                                    eng.extract_slot_scalar(&uf_arr.get::<Value<'_>>(1)?),
+                                )?),
+                                Some(to_js_binding(
+                                    &ctx,
+                                    eng.extract_slot_scalar(&uf_arr.get::<Value<'_>>(2)?),
+                                )?),
+                            ]
+                        }
+                        _ => [None, None, None],
+                    };
                     let transform_slots = [
                         to_js_binding(
                             &ctx,
@@ -820,6 +963,16 @@ pub(crate) fn install<'js>(
                         slides: [None, None, None],
                     }));
                     let cfg_clone = Rc::clone(&render_cfg);
+                    let bind_slots = SlideBindSlots {
+                        pose: pose_slot,
+                        alpha: alpha_slot,
+                        cfg: cfg_slot,
+                        images: image_slots,
+                        underlays: underlay_slots,
+                        fades: fade_slots,
+                        underlay_fades: underlay_fade_slots,
+                        transforms: transform_slots,
+                    };
                     to_js_binding(
                         &ctx,
                         eng.with_engine(|engine| {
@@ -827,12 +980,7 @@ pub(crate) fn install<'js>(
                                 engine,
                                 slide_nodes,
                                 clip_node,
-                                pose_slot,
-                                alpha_slot,
-                                cfg_slot,
-                                image_slots,
-                                fade_slots,
-                                transform_slots,
+                                bind_slots,
                                 cfg_clone,
                             )
                         }),
@@ -857,19 +1005,25 @@ pub(crate) fn install<'js>(
                                 SlideLoadState::new(
                                     slide_nodes[0],
                                     image_slots[0],
+                                    underlay_slots[0],
                                     fade_slots[0],
+                                    underlay_fade_slots[0],
                                     transform_slots[0],
                                 ),
                                 SlideLoadState::new(
                                     slide_nodes[1],
                                     image_slots[1],
+                                    underlay_slots[1],
                                     fade_slots[1],
+                                    underlay_fade_slots[1],
                                     transform_slots[1],
                                 ),
                                 SlideLoadState::new(
                                     slide_nodes[2],
                                     image_slots[2],
+                                    underlay_slots[2],
                                     fade_slots[2],
+                                    underlay_fade_slots[2],
                                     transform_slots[2],
                                 ),
                             ],
@@ -937,4 +1091,257 @@ pub(crate) fn install<'js>(
 
     ctx.globals().set("__lim_gallery_surface", ns)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lim_rquickjs::{EnginePhase, LimJsRuntime};
+    use lim_ui_core::{Background, RepaintRegion, ReplayRequest, ViewportId};
+    use std::time::Duration;
+
+    fn solid_rgba(width: u32, height: u32, rgba: [u8; 4]) -> sk::Image {
+        let mut bytes = Vec::with_capacity((width * height * 4) as usize);
+        for _ in 0..(width * height) {
+            bytes.extend_from_slice(&rgba);
+        }
+        lim_image::image_from_rgba8888(width, height, true, &bytes).unwrap()
+    }
+
+    fn render_center_color(
+        handle: &EngineHandle,
+        surface: &mut sk::Surface,
+    ) -> Result<sk::Color> {
+        handle.with_prepare_frame(|engine| {
+            let frame = engine.prepare_frame(ViewportId(0))?;
+            frame.replay_frame(
+                surface.canvas(),
+                ReplayRequest {
+                    repaint: RepaintRegion::Full,
+                    background: Background::Clear(sk::Color4f::new(0.0, 0.0, 0.0, 1.0)),
+                },
+            )?;
+            frame.commit_frame();
+            Ok(())
+        })?;
+        Ok(surface
+            .image_snapshot()
+            .peek_pixels()
+            .unwrap()
+            .get_color((100, 100)))
+    }
+
+    #[test]
+    fn c2_16_mid_fade_full_arrival_has_zero_brightness_jump_dual_blend_and_zero_picture_records()
+    -> Result<()> {
+        let handle = EngineHandle::new(UiEngine::new());
+        let vm = LimJsRuntime::new(handle.clone())?;
+        let store = Rc::new(RefCell::new(GallerySurfaceStore::new()));
+        {
+            let _phase = handle.enter_phase(EnginePhase::Script)?;
+            vm.with_ctx(|ctx| install(&ctx, handle.clone(), Rc::clone(&store)))
+                .map_err(|e| anyhow::anyhow!("install gallery_surface failed: {e}"))?;
+        }
+
+        let mut media_images = MediaImageStore::new();
+        let asset_key =
+            media_images.register_asset("http://127.0.0.1:18080/media/c216-gallery-mid-fade");
+
+        let bind_js = format!(
+            r#"(() => {{
+                const e = __lim_core.engine;
+                const t = __lim_core.taffy;
+                const root = e.createViewport(0, {{ width: 200, height: 200 }}, 1);
+                function fullBox() {{
+                    const st = t.Style.default();
+                    st.position = t.Position.Absolute;
+                    st.inset = {{
+                        left: t.LengthPercentageAuto.length(0),
+                        top: t.LengthPercentageAuto.length(0),
+                        right: t.LengthPercentageAuto.AUTO,
+                        bottom: t.LengthPercentageAuto.AUTO,
+                    }};
+                    st.size = {{ width: t.Dimension.length(200), height: t.Dimension.length(200) }};
+                    return st;
+                }}
+                const canvas = e.createNode(0, fullBox());
+                const clip = e.createNode(0, fullBox());
+                const s0 = e.createNode(0, fullBox());
+                const s1 = e.createNode(0, fullBox());
+                const s2 = e.createNode(0, fullBox());
+                e.appendChild(root, canvas);
+                e.appendChild(canvas, s0);
+                e.appendChild(canvas, s2);
+                e.appendChild(canvas, clip);
+                e.appendChild(clip, s1);
+
+                const zero = [0, 0, 0, 0, 0, 0, 0, 0, 1];
+                const slots = {{
+                    poseSlot: e.createSlot('vec4', [1, 0, 0, 0]),
+                    alphaSlot: e.createSlot('scalar', 1),
+                    loadedSlot: e.createSlot('scalar', 0),
+                    cfgSlot: e.createSlot('scalar', 0),
+                    imageSlots: [
+                        e.createSlot('image', null),
+                        e.createSlot('image', null),
+                        e.createSlot('image', null),
+                    ],
+                    underlaySlots: [
+                        e.createSlot('image', null),
+                        e.createSlot('image', null),
+                        e.createSlot('image', null),
+                    ],
+                    fadeSlots: [
+                        e.createSlot('scalar', 1),
+                        e.createSlot('scalar', 1),
+                        e.createSlot('scalar', 1),
+                    ],
+                    underlayFadeSlots: [
+                        e.createSlot('scalar', 1),
+                        e.createSlot('scalar', 1),
+                        e.createSlot('scalar', 1),
+                    ],
+                    transformSlots: [
+                        e.createSlot('matrix', zero),
+                        e.createSlot('matrix', zero),
+                        e.createSlot('matrix', zero),
+                    ],
+                }};
+                const res = __lim_gallery_surface.bind(
+                    canvas,
+                    [s0, s1, s2],
+                    clip,
+                    slots,
+                    {{
+                        slides: [{{ assetKey: {asset_key:?}, width: 200, height: 200 }}],
+                        index: 0,
+                        stageRect: [0, 0, 200, 200],
+                        reduced: false,
+                    }},
+                );
+                globalThis.__c216 = {{ res, slots }};
+                return res.id > 0;
+            }})()"#
+        );
+        assert!(vm.eval::<bool>(&bind_js)?);
+
+        let rt = tokio::runtime::Builder::new_current_thread().build()?;
+        let mut images = Images::new(rt.handle().clone())?;
+        let mut viewer = handle.with_engine(|engine| Ok(Viewer::new(engine)))?;
+
+        // Run production `scan_slides` once to initialize `render_cfg`, viewer mount, and awaiting state.
+        let _ = handle.with_engine(|engine| {
+            Ok(store.borrow_mut().scan_slides(
+                engine,
+                &media_images,
+                &mut images,
+                &mut viewer,
+                1.0,
+                false,
+            ))
+        })??;
+        assert_eq!(store.borrow().picture_record_count(), 0);
+
+        let preview_red = solid_rgba(200, 200, [240, 40, 40, 255]);
+        let full_green = solid_rgba(200, 200, [40, 220, 60, 255]);
+        let mut surface = sk::surfaces::raster_n32_premul((200, 200)).unwrap();
+
+        // 1. Async preview arrives and advances to t=40ms (mid-fade, progress=0.25, eased=0.4375).
+        let t0 = Instant::now();
+        handle.with_engine(|engine| {
+            let res: Result<()> = (|| {
+                let mut st = store.borrow_mut();
+                let binding = st.bindings.values_mut().next().unwrap();
+                binding.slots[1].apply_resolved_frame(
+                    engine,
+                    preview_red,
+                    ImageStage::Lqip,
+                    Some(ImageTier::Small),
+                    false,
+                    false,
+                )?;
+                binding.sync_slide_transforms(engine, viewer.pose_value(), viewer.alpha_value())?;
+                Ok(())
+            })();
+            Ok(res)
+        })??;
+        for ms in [0u64, 20, 40] {
+            let _ = handle.with_engine(|engine| {
+                Ok(store
+                    .borrow_mut()
+                    .animate(engine, t0 + Duration::from_millis(ms), false))
+            })??;
+        }
+        let pre_color = render_center_color(&handle, &mut surface)?;
+        assert!(
+            pre_color.r() > 80 && pre_color.r() < 130,
+            "preview at 40ms must be mid-fade red (~105), got {pre_color:?}"
+        );
+
+        // 2. Full original arrives while preview is mid-fade: 0ms composite brightness MUST NOT jump!
+        handle.with_engine(|engine| {
+            let res: Result<()> = (|| {
+                let mut st = store.borrow_mut();
+                let binding = st.bindings.values_mut().next().unwrap();
+                binding.slots[1].apply_resolved_frame(
+                    engine,
+                    full_green,
+                    ImageStage::Full,
+                    Some(ImageTier::Original),
+                    false,
+                    false,
+                )?;
+                binding.sync_slide_transforms(engine, viewer.pose_value(), viewer.alpha_value())?;
+                Ok(())
+            })();
+            Ok(res)
+        })??;
+        let at_0ms = render_center_color(&handle, &mut surface)?;
+        assert!(
+            (i32::from(at_0ms.r()) - i32::from(pre_color.r())).abs() <= 2
+                && (i32::from(at_0ms.g()) - i32::from(pre_color.g())).abs() <= 2
+                && (i32::from(at_0ms.b()) - i32::from(pre_color.b())).abs() <= 2,
+            "0ms after Full arrival must have zero brightness jump: before={pre_color:?} after={at_0ms:?}"
+        );
+
+        // 3. Advance 80ms into Full fade (+20ms anchor + 4x20ms steps): true dual-channel blend!
+        let mut t = t0 + Duration::from_millis(40);
+        for _ in 0..5 {
+            t += Duration::from_millis(20);
+            let _ = handle.with_engine(|engine| Ok(store.borrow_mut().animate(engine, t, false)))??;
+        }
+        let at_80ms = render_center_color(&handle, &mut surface)?;
+        assert!(
+            at_80ms.r() > 65 && at_80ms.g() > 140,
+            "80ms must show true dual-channel blend of red preview + green full, got {at_80ms:?}"
+        );
+
+        // 4. Complete full 160ms fade: lands 100% green, clears underlay, resets underlay_fade = 1.0,
+        //    and maintains picture_record_count() == 0 throughout.
+        for _ in 0..5 {
+            t += Duration::from_millis(20);
+            let _ = handle.with_engine(|engine| Ok(store.borrow_mut().animate(engine, t, false)))??;
+        }
+        assert!(!store.borrow().animating());
+        let at_end = render_center_color(&handle, &mut surface)?;
+        assert!(
+            (i32::from(at_end.r()) - 40).abs() <= 2
+                && (i32::from(at_end.g()) - 220).abs() <= 2
+                && (i32::from(at_end.b()) - 60).abs() <= 2,
+            "160ms end must settle to crisp green original, got {at_end:?}"
+        );
+        handle.with_engine_ref(|engine| {
+            let st = store.borrow();
+            let slide = &st.bindings.values().next().unwrap().slots[1];
+            assert!(engine.get_slot(slide.underlay_slot)?.is_none());
+            assert_eq!(*engine.get_slot(slide.fade_slot)?, 1.0);
+            assert_eq!(*engine.get_slot(slide.underlay_fade_slot.unwrap())?, 1.0);
+            Ok(())
+        })?;
+        assert_eq!(store.borrow().picture_record_count(), 0);
+
+        handle.with_engine(|engine| Ok(viewer.teardown(engine)))??;
+        store.borrow_mut().clear_bindings();
+        Ok(())
+    }
 }

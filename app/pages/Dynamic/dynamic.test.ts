@@ -33,7 +33,12 @@ import {
   type DynamicPostCardCallbacks,
 } from '../../features/community/DynamicPostCard';
 import { observedLayoutCount } from '../../native/layoutMeasure';
-import type { LimMediaImageGlobal, MediaImageBindOptions } from '../../native/mediaImage';
+import {
+  clearCoverDecorRegistry,
+  lookupCoverDecorEntry,
+  type LimMediaImageGlobal,
+  type MediaImageBindOptions,
+} from '../../native/mediaImage';
 import type { LimMotionGlobal } from '../../native/motion';
 import {
   clearPrimaryScrolls,
@@ -905,9 +910,11 @@ describe('DynamicPostCard shared community component', () => {
     expect(videoBinding).toBeDefined();
     expect(videoBinding!.opts?.mediaKey).toBe('BV1ATT000001');
     expect(videoBinding!.opts?.mediaTitle).toBe('附属视频卡片');
-    expect(videoBinding!.opts?.coverDecor?.rightText).toBeUndefined();
-    expect(videoBinding!.opts?.coverDecor?.badgeInset).toBeUndefined();
-    expect(videoBinding!.opts?.coverDecor?.borderColor).toBeDefined();
+    const videoDecor = lookupCoverDecorEntry(['BV1ATT000001', 'm:vid-cover'])?.spec;
+    expect(videoDecor?.rightText).toBeUndefined();
+    expect(videoDecor?.badgeInset).toBeUndefined();
+    expect(videoDecor?.borderColor).toBeDefined();
+    clearCoverDecorRegistry();
 
     // Narrow mode renders vertical full-width 16:9 video attachment (NOT tiny 136dp thumb)
     narrowSig(true);
