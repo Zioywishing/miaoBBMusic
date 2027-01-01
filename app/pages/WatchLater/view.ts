@@ -136,11 +136,11 @@ export function WatchLaterView(scope: Scope, props: WatchLaterViewProps): LimChi
     const coverHeight = coverWidth * WATCH_LATER_VIDEO_ASPECT_RATIO;
     const cardWidth = mobile ? contentWidth : coverWidth;
     const rowHeight = estimateWatchLaterRowHeight(w, contentWidth);
-    const filterSectionHeight = WATCH_LATER_FILTER_TOP_GAP + WATCH_LATER_FILTER_TABS_HEIGHT + 1;
-    const guestViewportHeight = Math.max(1, vpH - f.y - WATCH_LATER_TOP_TABS_HEIGHT - 1);
+    const filterSectionHeight = WATCH_LATER_FILTER_TOP_GAP + WATCH_LATER_FILTER_TABS_HEIGHT;
+    const guestViewportHeight = Math.max(1, vpH - f.y - WATCH_LATER_TOP_TABS_HEIGHT);
     const listViewportHeight = Math.max(
       1,
-      vpH - f.y - WATCH_LATER_TOP_TABS_HEIGHT - 1 - filterSectionHeight,
+      vpH - f.y - WATCH_LATER_TOP_TABS_HEIGHT - filterSectionHeight,
     );
     return {
       frameY: f.y,
@@ -276,18 +276,17 @@ export function WatchLaterView(scope: Scope, props: WatchLaterViewProps): LimChi
       {
         palette,
         width: contentWidth,
-        radius: RADIUS.card,
-        outlined: true,
+        radius: fixed(16),
         style: () => ({
           flexShrink: 0,
           justifyContent: t.JustifyContent.Center,
-          minSize: {
-            height: t.Dimension.length(Math.max(220, Math.floor(props.viewportHeight() * 0.42))),
-          },
         }),
       },
       EmptyState(emptyScope, {
         icon: fixed('later'),
+        iconTone: 'subtle',
+        compact: true,
+        minHeight: () => Math.max(220, Math.round(props.viewportHeight() * 0.45)),
         title: props.store.emptyText,
         description: () => {
           const hint = props.store.hintText().trim();

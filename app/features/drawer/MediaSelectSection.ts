@@ -143,23 +143,28 @@ interface InfoRow {
 
 function buildInfoRows(info: DrawerMediaInfo): readonly InfoRow[] {
   const rows: InfoRow[] = [];
-  if (info.offline) {
-    rows.push({ key: 'source', label: '播放来源', value: '本地离线缓存' });
-  } else if (info.live) {
-    rows.push({ key: 'source', label: '播放来源', value: '实时直播流' });
-  }
   const qText =
     info.qualityLabel.trim() ||
     (info.quality > 0 ? formatVideoQuality(info.quality, info.live) : '—');
-  rows.push({ key: 'quality', label: '清晰度', value: qText });
+  const hasQuality = info.qualityLabel.trim().length > 0 || info.quality > 0;
+  const hasDimensions = info.width > 0 && info.height > 0;
+
+  if (info.offline) {
+    rows.push({ key: 'source', label: '播放来源', value: '本地离线缓存' });
+  }
+  if (info.live && hasQuality && hasDimensions) {
+    rows.push({ key: 'quality', label: '画质', value: qText });
+  }
   if (info.live && info.lineLabel.trim().length > 0) {
-    rows.push({ key: 'line', label: '直播线路', value: info.lineLabel.trim() });
+    rows.push({ key: 'line', label: '线路', value: info.lineLabel.trim() });
   }
   const dimText = info.audioOnly
     ? '仅音频'
-    : info.width > 0 && info.height > 0
-      ? `${info.width} × ${info.height}${info.fps > 0 ? ` · ${Math.round(info.fps * 100) / 100} fps` : ''}`
-      : qText;
+    : hasDimensions
+      ? `${info.width} × ${info.height}${info.fps > 0 ? ` · ${Math.round(info.fps * 100) / 100}fps` : ''}`
+      : hasQuality
+        ? qText
+        : '—';
   rows.push({ key: 'dimensions', label: '视频规格', value: dimText });
   if (!info.audioOnly) {
     rows.push({ key: 'vcodec', label: '视频编码', value: info.videoCodec || '—' });
@@ -168,7 +173,7 @@ function buildInfoRows(info: DrawerMediaInfo): readonly InfoRow[] {
     info.audioCodec || (info.audioQuality > 0 ? formatAudioQuality(info.audioQuality) : '—');
   rows.push({
     key: 'acodec',
-    label: '音频编码',
+    label: '音频规格',
     value: info.hires && !audioBase.includes('FLAC') ? `${audioBase} · Hi-Res` : audioBase,
   });
   rows.push({

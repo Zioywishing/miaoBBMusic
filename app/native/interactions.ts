@@ -60,6 +60,12 @@ export interface ShellNavInspect {
   readonly miniActive: boolean;
 }
 
+export interface SearchOverlayState {
+  readonly open: boolean;
+  readonly active: boolean;
+  readonly closing: boolean;
+}
+
 export interface ShellMotionState {
   readonly navInspect: {
     readonly tracking: boolean;
@@ -79,6 +85,9 @@ export interface ShellMotionState {
   readonly drawerOpen: boolean;
   readonly drawerSplit: boolean;
   readonly drawerScrollId?: number | null | undefined;
+  readonly searchOpen?: boolean | undefined;
+  readonly searchActive?: boolean | undefined;
+  readonly searchClosing?: boolean | undefined;
 }
 
 export interface TsResourceStats {
@@ -106,6 +115,7 @@ export interface AppInteractionBridge extends StandardInteractionBridge {
   dispatchMenuKey(key: string): boolean;
   readNavInspect(): ShellNavInspect | null;
   readShellMotionState(): ShellMotionState | null;
+  readSearchOverlayState(): SearchOverlayState | null;
   readTsOverlayRoot(): NodeHandle | null;
   dismissTsOverlay(immediate?: boolean): boolean;
   submitTsOverlay(): boolean;
@@ -147,6 +157,7 @@ export interface AppInteractions {
   setMenuKeyHandler(handler: ((key: ShellMenuKey) => boolean) | null): void;
   setNavInspectReader(reader: (() => ShellNavInspect) | null): void;
   setShellMotionReader(reader: (() => ShellMotionState) | null): void;
+  setSearchOverlayReader(reader: (() => SearchOverlayState) | null): void;
   setTsOverlayControl(control: TsOverlayHostControl | null): void;
   setPageScrollableHandler(handler: ((scrollable: boolean) => void) | null): void;
   setClearTransitionMaskHandler(handler: (() => void) | null): void;
@@ -158,6 +169,7 @@ export function createAppInteractions(): AppInteractions {
   let menuKeyHandler: ((key: ShellMenuKey) => boolean) | null = null;
   let navInspectReader: (() => ShellNavInspect) | null = null;
   let shellMotionReader: (() => ShellMotionState) | null = null;
+  let searchOverlayReader: (() => SearchOverlayState) | null = null;
   let tsOverlayControl: TsOverlayHostControl | null = null;
   let pageScrollableHandler: ((scrollable: boolean) => void) | null = null;
   let clearTransitionMaskHandler: (() => void) | null = null;
@@ -181,6 +193,9 @@ export function createAppInteractions(): AppInteractions {
     },
     readShellMotionState(): ShellMotionState | null {
       return shellMotionReader !== null ? shellMotionReader() : null;
+    },
+    readSearchOverlayState(): SearchOverlayState | null {
+      return searchOverlayReader !== null ? searchOverlayReader() : null;
     },
     readTsOverlayRoot(): NodeHandle | null {
       return tsOverlayControl !== null ? tsOverlayControl.readRoot() : null;
@@ -286,6 +301,9 @@ export function createAppInteractions(): AppInteractions {
     setShellMotionReader(reader: (() => ShellMotionState) | null): void {
       shellMotionReader = reader;
     },
+    setSearchOverlayReader(reader: (() => SearchOverlayState) | null): void {
+      searchOverlayReader = reader;
+    },
     setTsOverlayControl(control: TsOverlayHostControl | null): void {
       tsOverlayControl = control;
     },
@@ -307,6 +325,7 @@ export function createAppInteractions(): AppInteractions {
         menuKeyHandler = null;
         navInspectReader = null;
         shellMotionReader = null;
+        searchOverlayReader = null;
         tsOverlayControl = null;
         pageScrollableHandler = null;
         clearTransitionMaskHandler = null;

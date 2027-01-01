@@ -30,6 +30,7 @@ import {
 } from '@lim/signals-widgets';
 import { ensureTextFonts } from '../native/fonts';
 import { observeNodeLayout } from '../native/layoutMeasure';
+import { mediaImageStatusRevision, resolveMediaImageStatus } from '../native/mediaImage';
 import { parseRichText, type RichEmoteDef, type RichLinkTarget } from '../utils/richTextParse';
 import { mergeTaffyStyle, resolveMaybeProp, type MaybeProp } from './Flex';
 import { Image } from './Image';
@@ -72,8 +73,9 @@ export function RichText(scope: Scope, props: RichTextProps): LimChild {
   const lineHeightVal = () => resolveMaybeProp(props.lineHeight) ?? fontSizeVal() * 1.6;
   const maxLinesVal = () => resolveMaybeProp(props.maxLines);
 
-  const parsed = computed(() =>
-    parseRichText({
+  const parsed = computed(() => {
+    mediaImageStatusRevision();
+    return parseRichText({
       text: resolveMaybeProp(props.text) ?? '',
       fontSize: fontSizeVal(),
       linkColor: props.linkColor(),
@@ -82,8 +84,9 @@ export function RichText(scope: Scope, props: RichTextProps): LimChild {
       videoWeight: props.videoWeight,
       emotes: resolveMaybeProp(props.emotes),
       mentions: resolveMaybeProp(props.mentions),
-    }),
-  );
+      isEmoteReady: (emote) => resolveMediaImageStatus(emote.assetKey) === 'ready',
+    });
+  });
 
   const placeholderRectsSig = signal<readonly RectTuple[]>([]);
   let paragraphHandle: LimTextHandle | null = null;
@@ -125,6 +128,27 @@ export function RichText(scope: Scope, props: RichTextProps): LimChild {
     }
   };
 
+  const textNode = LimText(scope, {
+    text: () => resolveMaybeProp(props.text) ?? '',
+    runs: () => {
+      const p = parsed();
+      return p.hasStyledContent ? p.runs : undefined;
+    },
+    fontSize: fontSizeVal,
+    lineHeight: lineHeightVal,
+    fontWeight: () => resolveMaybeProp(props.fontWeight) ?? 400,
+    maxLines: maxLinesVal,
+    ellipsis: () =>
+      maxLinesVal() === undefined ? false : (resolveMaybeProp(props.ellipsis) ?? true),
+    color: props.color,
+    textAlign: fixed(TextAlign.Left),
+    onParagraphReady: (handle) => {
+      paragraphHandle = handle;
+      syncLayoutMeasurements();
+    },
+  });
+
+  // Register AFTER `LimText` so paragraph runs update before we query `placeholderRects()`.
   watch(
     scope,
     () => [parsed(), maxLinesVal()] as const,
@@ -218,25 +242,7 @@ export function RichText(scope: Scope, props: RichTextProps): LimChild {
         wrapperNode = null;
       },
     },
-    LimText(scope, {
-      text: () => resolveMaybeProp(props.text) ?? '',
-      runs: () => {
-        const p = parsed();
-        return p.hasStyledContent ? p.runs : undefined;
-      },
-      fontSize: fontSizeVal,
-      lineHeight: lineHeightVal,
-      fontWeight: () => resolveMaybeProp(props.fontWeight) ?? 400,
-      maxLines: maxLinesVal,
-      ellipsis: () =>
-        maxLinesVal() === undefined ? false : (resolveMaybeProp(props.ellipsis) ?? true),
-      color: props.color,
-      textAlign: fixed(TextAlign.Left),
-      onParagraphReady: (handle) => {
-        paragraphHandle = handle;
-        syncLayoutMeasurements();
-      },
-    }),
+    textNode,
     Show({
       when: () => positionedEmotes().length > 0,
       children: () =>

@@ -356,17 +356,24 @@ export function MeView(scope: Scope, props: MeViewProps): LimChild {
                 For({
                   each: props.store.recentItems,
                   key: (item) => item.id,
-                  children: (cardScope, item) =>
+                  children: (cardScope, item, idx) =>
                     CoverCard(cardScope, {
                       width: recentCardWidth,
                       coverAsset: () => item().coverAsset,
                       title: () => item().title,
+                      mediaKey: () => {
+                        const cur = item();
+                        return cur.target.kind === 'detail' ? cur.target.videoId : undefined;
+                      },
+                      mediaTitle: () => item().title,
+                      mediaInstanceKey: () => `me:recent:${idx()}`,
                       progress: () => {
                         const cur = item();
                         return cur.durationMs > 0
                           ? Math.min(Math.max(0, cur.positionMs), cur.durationMs) / cur.durationMs
                           : null;
                       },
+                      progressTrackColor: fixed(color4f('#ffffff', 0.34)),
                       palette,
                       interactions: props.interactions,
                       reduced: props.reduced,

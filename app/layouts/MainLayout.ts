@@ -18,6 +18,7 @@ import {
   resolveNativeRoute,
 } from '../router/pages';
 import type { InteractionRegistry } from '@lim/signals-widgets';
+import { resolveWindowSafeInsets } from '../contracts/window';
 import type { DomainStores } from '../stores/domains';
 import type { ShellState } from './Shell';
 
@@ -108,9 +109,12 @@ export function MainLayout(
 
   const topBar = TopBar(scope, {
     width: () => address()?.w ?? 0,
-    safeTop: () => address()?.snapshot?.frame?.top ?? 0,
-    safeLeft: () => address()?.safeLeft ?? 0,
-    safeRight: () => address()?.safeRight ?? 0,
+    safeTop: () => {
+      const cur = address();
+      return cur?.snapshot?.frame?.top ?? resolveWindowSafeInsets(cur).top;
+    },
+    safeLeft: () => resolveWindowSafeInsets(address()).left,
+    safeRight: () => resolveWindowSafeInsets(address()).right,
     contentX: () => address()?.snapshot?.frame?.x ?? 0,
     title: () => nativeMeta()?.title ?? '',
     showBar: () => Boolean(nativeMeta()?.surface === 'scroll' && address()?.snapshot?.bar),

@@ -514,7 +514,10 @@ pub(crate) fn register_visual_bindings(
     if let Reactive::Dynamic { deps, .. } = &visual.shape {
         reg(
             BindingTarget::NodeShape,
-            BindingEffects::LOCAL_BOUNDS | BindingEffects::HIT_GEOMETRY | BindingEffects::MATERIAL,
+            BindingEffects::LOCAL_BOUNDS
+                | BindingEffects::HIT_GEOMETRY
+                | BindingEffects::MATERIAL
+                | BindingEffects::BACKDROP,
             deps,
         )?;
     }

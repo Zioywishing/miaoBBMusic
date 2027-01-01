@@ -31,6 +31,7 @@ import {
   type VisualSpec,
 } from '@lim/ui-core';
 import { useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
+import type { GlassSurfaceMode } from '../components';
 import { ImageViewerPanel } from '../features/community/ImageViewerPanel';
 import { SpaceRelationsPanel } from '../features/community/SpaceRelationsPanel';
 import { emitUiIntent } from '../native/uiIntents';
@@ -80,8 +81,12 @@ export interface RouteSheetsProps {
   readonly dark: Accessor<boolean>;
   readonly reduced?: Accessor<boolean> | undefined;
   readonly safeArea?: Accessor<readonly [number, number, number, number]> | undefined;
+  readonly dpr?: Accessor<number> | undefined;
+  readonly glassMode?: Accessor<GlassSurfaceMode> | undefined;
   readonly interactions: InteractionRegistry;
-  readonly stores?: Pick<DomainStores, 'space' | 'imageViewer'> | undefined;
+  readonly stores?:
+    | (Pick<DomainStores, 'space' | 'imageViewer'> & Partial<Pick<DomainStores, 'chrome'>>)
+    | undefined;
 }
 
 export function RouteSheets(scope: Scope, props: RouteSheetsProps) {
@@ -94,7 +99,15 @@ export function RouteSheets(scope: Scope, props: RouteSheetsProps) {
   const palette = computed(() => resolvePalette(props.dark()));
   const reducedAcc: Accessor<boolean> = props.reduced ?? (() => false);
   const safeTop = computed(() => props.safeArea?.()[0] ?? 0);
+  const safeRight = computed(() => props.safeArea?.()[1] ?? 0);
   const safeBottom = computed(() => props.safeArea?.()[2] ?? 0);
+  const safeLeft = computed(() => props.safeArea?.()[3] ?? 0);
+  const dprAcc: Accessor<number> = computed(
+    () => props.dpr?.() ?? props.stores?.chrome?.dpr() ?? 1,
+  );
+  const glassModeAcc: Accessor<GlassSurfaceMode> = computed(
+    () => props.glassMode?.() ?? props.stores?.chrome?.glassMode() ?? 'liquid',
+  );
 
   // Dual independent slot pairs so nested returns keep the parent sheet
   // completely opaque and static while only the departing child slides out.
@@ -274,8 +287,12 @@ export function RouteSheets(scope: Scope, props: RouteSheetsProps) {
                 store: props.stores!.imageViewer,
                 width,
                 height,
+                dpr: dprAcc,
+                glassMode: glassModeAcc,
                 safeTop,
+                safeRight,
                 safeBottom,
+                safeLeft,
                 palette,
                 reduced: reducedAcc,
                 interactions: props.interactions,

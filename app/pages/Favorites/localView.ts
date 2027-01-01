@@ -13,6 +13,7 @@ import {
   ClipScope,
   HitMode,
   taffy,
+  type NodeHandle,
   type NodeShape,
   type TaffyStyle,
   type VisualSpec,
@@ -441,6 +442,9 @@ export function LocalDetailPane(
               },
               EmptyState(emptyScope, {
                 icon: fixed('favorites'),
+                iconTone: 'subtle',
+                compact: true,
+                minHeight: () => Math.max(220, Math.round(props.viewportHeight() * 0.45)),
                 title: () =>
                   localData()?.emptyText ||
                   (props.store.localQuery().length > 0
@@ -641,6 +645,8 @@ export function LocalWideBranch(branchScope: Scope, props: FavoritesBranchShared
     const isSelected = computed(
       () => folder().active || folder().id === localData()?.activeFolderId,
     );
+    let rowHandle: NodeHandle | null = null;
+    let cancelledByScroll = false;
     const interactive = useInteractive(rowScope, props.interactions, {
       onClick: () => {
         props.store.selectFolder('local', folder().id, true);
@@ -650,7 +656,30 @@ export function LocalWideBranch(branchScope: Scope, props: FavoritesBranchShared
           props.store.openFolderMenu(
             'local',
             folder().id,
-            measureAnchorBox(handle, pointer, {
+            measureAnchorBox(handle ?? rowHandle, pointer, {
+              fallbackWidth: Math.max(1, railW()),
+              fallbackHeight: 60,
+            }),
+          );
+        }
+      },
+      onPressChange: (pressed, detail) => {
+        if (pressed) {
+          cancelledByScroll = false;
+        } else if (
+          detail?.reason === 'scroll' ||
+          detail?.reason === 'cancel' ||
+          detail?.reason === 'slop'
+        ) {
+          cancelledByScroll = true;
+        }
+      },
+      onLongPress: (pointer) => {
+        if (!cancelledByScroll && folder().hasMenu) {
+          props.store.openFolderMenu(
+            'local',
+            folder().id,
+            measureAnchorBox(rowHandle, pointer, {
               fallbackWidth: Math.max(1, railW()),
               fallbackHeight: 60,
             }),
@@ -703,6 +732,12 @@ export function LocalWideBranch(branchScope: Scope, props: FavoritesBranchShared
           return spec;
         },
         attach: interactive.attach,
+        onMountNode: (h) => {
+          rowHandle = h;
+        },
+        onUnmountNode: () => {
+          rowHandle = null;
+        },
       },
       LimNode(
         {

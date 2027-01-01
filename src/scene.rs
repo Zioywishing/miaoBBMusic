@@ -23,7 +23,7 @@ use skia_safe::{self as sk, Color, Rect};
 use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Instant};
 
 mod cover_decor;
-pub use cover_decor::CoverDecor;
+pub use cover_decor::{CoverDecor, CoverDecorSpec};
 
 pub type Offsets = HashMap<&'static str, [f32; 2]>;
 
@@ -209,6 +209,7 @@ pub struct MediaHit {
     pub scale: f32,
     pub image: Option<sk::Image>,
     pub card: Card,
+    pub instance_key: Option<String>,
 }
 
 pub struct Scene {
@@ -493,11 +494,10 @@ impl Scene {
         );
     }
 
-    pub fn update_overlays(
+    pub fn update_poster(
         &mut self,
         engine: &mut UiEngine,
         poster: Option<PosterOverlay>,
-        focus: Option<(Rect, Color)>,
     ) -> Result<()> {
         let poster_changed = match (self.poster_draw.borrow().as_ref(), poster.as_ref()) {
             (None, None) => false,
@@ -521,6 +521,16 @@ impl Scene {
                 engine.invalidate_node_visual(node, false)?;
             }
         }
+        Ok(())
+    }
+
+    pub fn update_overlays(
+        &mut self,
+        engine: &mut UiEngine,
+        poster: Option<PosterOverlay>,
+        focus: Option<(Rect, Color)>,
+    ) -> Result<()> {
+        self.update_poster(engine, poster)?;
 
         let now = crate::motion::now();
         let reduced = self.reduced;
@@ -639,7 +649,10 @@ impl Scene {
     }
 
     pub fn ui_motions_active(&self) -> bool {
-        self.viewer.active() || self.focus_alpha.active() || self.focus_rect_t.active()
+        self.viewer.active()
+            || self.focus_alpha.active()
+            || self.focus_rect_t.active()
+            || self.script.glass_motion().borrow().has_active_animations()
     }
 
     pub fn finish_ui_motions(&mut self) -> bool {
@@ -773,10 +786,28 @@ impl Scene {
         viewport: Rect,
         preferred_node: Option<NodeId>,
     ) -> Option<MediaHit> {
+        self.visible_media_with_instance(engine, key, viewport, preferred_node, None)
+    }
+
+    pub fn visible_media_with_instance(
+        &mut self,
+        engine: &mut UiEngine,
+        key: &str,
+        viewport: Rect,
+        preferred_node: Option<NodeId>,
+        preferred_instance: Option<&str>,
+    ) -> Option<MediaHit> {
         self.script
             .media_images()
             .borrow()
-            .visible_media_with_preference(engine, self.viewport, key, viewport, preferred_node)
+            .visible_media_with_instance_preference(
+                engine,
+                self.viewport,
+                key,
+                viewport,
+                preferred_node,
+                preferred_instance,
+            )
     }
 }
 

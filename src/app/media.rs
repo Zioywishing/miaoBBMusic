@@ -54,6 +54,7 @@ pub(super) struct Media {
     pub frame: Option<sk::Image>,
     pub serial: Option<u64>,
     pub poster: Option<sk::Image>,
+    pub clicked_media_instance: Option<String>,
     pub color_matrix: Option<[f32; 20]>,
     pub pending_screenshot: Option<PathBuf>,
 }
@@ -88,6 +89,7 @@ impl Media {
             frame: None,
             serial: None,
             poster: None,
+            clicked_media_instance: None,
             color_matrix: None,
             pending_screenshot: None,
         }
@@ -596,6 +598,7 @@ impl App {
                     }
                 ) {
                     self.return_page = None;
+                    self.media.clicked_media_instance = None;
                 }
                 self.media.transition = None;
                 self.animation = None;
@@ -801,6 +804,7 @@ impl App {
             "player.more" | "player.queue" | "player.sleep" => {
                 let raw_target = v
                     .as_str()
+                    .or_else(|| v["section"].as_str())
                     .filter(|value| {
                         value.len() <= 48 && value.bytes().all(|c| c.is_ascii_alphanumeric())
                     })
@@ -811,6 +815,19 @@ impl App {
                     _ if !raw_target.is_empty() => raw_target,
                     _ => "hub",
                 };
+                let payload_anchor = v["anchor"].as_array().and_then(|arr| {
+                    if arr.len() != 4 {
+                        return None;
+                    }
+                    let vals = [
+                        arr[0].as_f64()? as f32,
+                        arr[1].as_f64()? as f32,
+                        arr[2].as_f64()? as f32,
+                        arr[3].as_f64()? as f32,
+                    ];
+                    (vals.iter().all(|x| x.is_finite()) && vals[2] >= 0.0 && vals[3] >= 0.0)
+                        .then_some(vals)
+                });
                 if matches!(target, "subtitles" | "tracks" | "lyrics" | "chapters") {
                     result = self.tracks.handle("tracks.lines", json!({"page":0}));
                 }
@@ -826,7 +843,14 @@ impl App {
                     "tracks" | "lyrics" | "chapters" => "subtitles",
                     other => other,
                 };
-                self.open_drawer(normalized, false, None);
+                let anchor = payload_anchor
+                    .or_else(|| self.scene.script.take_drawer_anchor(target))
+                    .or_else(|| {
+                        (normalized != target)
+                            .then(|| self.scene.script.take_drawer_anchor(normalized))
+                            .flatten()
+                    });
+                self.open_drawer(normalized, false, anchor);
                 if normalized == "queue" {
                     self.page_intent(router::PageIntent::OpenQueue);
                 }

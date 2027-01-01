@@ -59,7 +59,7 @@ export function computeHistoryLayoutMetrics(
   const leftPad = Math.max(0, frame.x + (frame.width - contentWidth) * 0.5);
   const rightPad = Math.max(0, width - leftPad - contentWidth);
   const bottomPad = frame.bottom + 20;
-  const bodyViewportHeight = Math.max(1, viewportHeight - frame.y - HISTORY_TABS_HEIGHT - 1);
+  const bodyViewportHeight = Math.max(1, viewportHeight - frame.y - HISTORY_TABS_HEIGHT);
   return {
     frameY: frame.y,
     contentWidth,
@@ -87,13 +87,13 @@ export function estimateHistoryVirtualRowHeight(
         ? HISTORY_SMALL_MOBILE_COVER_WIDTH
         : HISTORY_MOBILE_COVER_WIDTH;
     const coverH = coverW * HISTORY_COVER_ASPECT_RATIO;
-    return Math.ceil(Math.max(coverH, 86) + HISTORY_MOBILE_ROW_GAP);
+    return Math.ceil(Math.max(coverH, 72) + HISTORY_MOBILE_ROW_GAP);
   }
 
   const cols = computeHistoryColumns(viewportWidth, contentWidth);
   const cardW = Math.max(1, (contentWidth - HISTORY_GRID_COLUMN_GAP * (cols - 1)) / cols);
   const coverH = cardW * HISTORY_COVER_ASPECT_RATIO;
-  return Math.ceil(coverH + 95 + HISTORY_DESKTOP_ROW_GAP);
+  return Math.ceil(coverH + 92 + HISTORY_DESKTOP_ROW_GAP);
 }
 
 export function readHistoryFrame(address: PageInput): PageFrame {

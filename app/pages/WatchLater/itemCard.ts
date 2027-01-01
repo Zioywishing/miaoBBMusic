@@ -36,6 +36,7 @@ import {
   Text,
 } from '../../components';
 import { measureAnchorBox } from '../../native/measureAnchor';
+import type { MediaCoverDecorSpec } from '../../native/mediaImage';
 import { createTactileScale } from '../../native/motion';
 import {
   WATCH_LATER_GRID_COL_GAP,
@@ -178,6 +179,31 @@ export function WatchLaterCard(scope: Scope, props: WatchLaterCardProps): LimChi
     props.item().unavailable ? '' : props.item().durationText.trim(),
   );
   const badgeBottomInset = computed(() => (progressRatio() !== null ? 9 : 6));
+  const coverDecor = computed<MediaCoverDecorSpec>(() => {
+    const cur = props.item();
+    const p = props.palette();
+    const dur = durationText();
+    const prog = progressRatio();
+    const borderColor = p.dark ? color4f('#ffffff', 20 / 255) : color4f('#0f172a', 20 / 255);
+    return {
+      ...(dur.length > 0 ? { rightText: dur } : {}),
+      badgeInset: 6,
+      badgeRadius: 6,
+      badgeFontSize: 11,
+      ...(prog !== null
+        ? {
+            progress: prog,
+            progressColor: color4f(p.accent),
+            progressHeight: PROGRESS_HEIGHT,
+            progressInsetX: 0,
+            progressBottom: 0,
+            progressRadius: 0,
+          }
+        : {}),
+      borderColor,
+      ...(cur.effectiveWatched ? { tintColor: color4f(p.bg, 71 / 255) } : {}),
+    };
+  });
   const titleText = computed(() => {
     const raw = props.item().title.trim();
     if (raw.length > 0) return raw;
@@ -379,6 +405,11 @@ export function WatchLaterCard(scope: Scope, props: WatchLaterCardProps): LimChi
           backdrop: () => color4f(props.palette().soft),
           mediaKey: () => props.item().mediaKey,
           mediaTitle: titleText,
+          mediaInstanceKey: () => {
+            const cur = props.item();
+            return `watchLater:${cur.index}:${cur.mediaKey}`;
+          },
+          coverDecor,
         }),
         Show({
           when: () => props.item().effectiveWatched,

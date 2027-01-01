@@ -1,7 +1,7 @@
 /**
  * Pure TS Signals native page entrypoint for `Following` (`mountFollowingPage`).
  *
- * Keeps the followed-creator strip and 3 feed tabs (`视频投稿` / `综合动态` / `图文专栏`)
+ * Keeps the followed-creator strip and 3 feed tabs (`视频` / `全部动态` / `图文`)
  * pinned above the scrollable content viewport, renders video grids via `VirtualGrid` +
  * `VideoCard`, dynamic streams via `VirtualList` + `DynamicPostCard`, unifies `RetryState`
  * across initial/refresh/append phases, and explicitly registers `primaryScroll`.
@@ -26,7 +26,6 @@ import {
   Button,
   Card,
   Column,
-  Divider,
   EmptyState,
   Grid,
   Icon,
@@ -53,6 +52,7 @@ import type { LoadIssue, PageFrame } from '../../contracts/page';
 import type { PageInput } from '../../contracts/sections';
 import {
   DynamicPostCard,
+  estimateDynamicPostCardHeight,
   type DynamicPostCardCallbacks,
 } from '../../features/community/DynamicPostCard';
 import type { ScrollControllerHandle } from '../../native/scroll';
@@ -85,7 +85,53 @@ export const FOLLOWING_MOBILE_BREAKPOINT = 600;
 const EMPTY_VIDEOS: readonly FeedCardProjection[] = Object.freeze([]);
 const EMPTY_DYNAMICS: readonly DynamicPostProjection[] = Object.freeze([]);
 const DYNAMIC_SKELETON_KEYS: readonly number[] = Object.freeze([0, 1, 2]);
-const FOLLOWING_TAB_ITEMS: readonly TabItem<FollowingFeedType>[] = FOLLOWING_FEED_TABS;
+const FOLLOWING_TAB_UNDERLINE_WIDTH: Readonly<Record<FollowingFeedType, number>> = Object.freeze({
+  video: 24,
+  all: 52,
+  draw: 24,
+});
+
+export type FollowingTabItem = TabItem<FollowingFeedType> & {
+  readonly underlineWidth?: number | undefined;
+};
+
+export const FOLLOWING_TABS: readonly FollowingTabItem[] = Object.freeze(
+  FOLLOWING_FEED_TABS.map((tab) => ({
+    ...tab,
+    underlineWidth: FOLLOWING_TAB_UNDERLINE_WIDTH[tab.id],
+  })),
+);
+
+function FollowingEmptyState(
+  scope: Scope,
+  props: {
+    readonly message: string;
+    readonly width: Accessor<number>;
+    readonly palette: Accessor<ThemePalette>;
+  },
+): LimChild {
+  return Column(
+    scope,
+    {
+      width: props.width,
+      align: 'center',
+      justify: 'center',
+      shrink: 0,
+      style: fixed<TaffyStyle>({
+        minSize: { height: taffy().Dimension.length(224) },
+      }),
+      visual: fixed({ hit: HitMode.IgnoreSubtree }),
+    },
+    Text(scope, {
+      text: fixed(props.message),
+      fontSize: fixed(TYPOGRAPHY.label),
+      fontWeight: fixed(400),
+      color: () => color4f(props.palette().muted),
+      align: fixed('center'),
+      maxLines: fixed(2),
+    }),
+  );
+}
 
 export type FollowingPageAddress = PageInput & {
   readonly viewportHeight: number;
@@ -204,26 +250,7 @@ export function toFollowingProjection(address: FollowingPageAddress): FollowingP
 }
 
 export function estimateDynamicCardHeight(post: DynamicPostProjection, narrow: boolean): number {
-  let height = narrow ? 128 : 136;
-  const textLen = post.text.length + post.title.length;
-  if (textLen > 0) {
-    const charsPerLine = narrow ? 22 : 38;
-    const lines = Math.min(8, Math.max(1, Math.ceil(textLen / charsPerLine)));
-    height += lines * 22;
-  }
-  if (post.images.length === 1) {
-    height += 220;
-  } else if (post.images.length > 1) {
-    const rows = Math.ceil(Math.min(9, post.images.length) / (post.images.length <= 4 ? 2 : 3));
-    height += rows * (narrow ? 104 : 132);
-  }
-  if (post.attachments.length > 0) {
-    height += post.attachments.length * 108;
-  }
-  if (post.orig !== null) {
-    height += post.orig.deleted ? 64 : 128;
-  }
-  return height;
+  return estimateDynamicPostCardHeight(post, narrow);
 }
 
 function FollowingIssueBanner(
@@ -477,13 +504,13 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
   const streamRightPad = computed(() =>
     Math.max(0, props.width() - streamLeftPad() - streamWidth()),
   );
-  const stripSectionGap = computed(() => (narrow() ? 10 : 14));
+  const stripSectionGap = computed(() => (narrow() ? 16 : 18));
   const pinnedHeaderHeight = computed(() => {
     const f = props.frame();
     if (props.store.showLoginGate()) {
       return f.y;
     }
-    return f.y + upStripHeight(narrow()) + stripSectionGap() + FOLLOWING_TABS_HEIGHT + 1;
+    return f.y + upStripHeight(narrow()) + stripSectionGap() + FOLLOWING_TABS_HEIGHT;
   });
   const bodyViewportHeight = computed(() =>
     Math.max(1, props.viewportHeight() - pinnedHeaderHeight()),
@@ -789,17 +816,10 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
           Show({
             when: () => initialFailure() === null && props.store.mode() === 'empty',
             children: (emptyScope) =>
-              EmptyState(emptyScope, {
-                icon: fixed('following'),
-                title: fixed('关注列表暂时没有新的视频投稿'),
-                actionLabel: fixed('刷新'),
-                onAction: () => props.store.refresh(),
-                secondaryActionLabel: () =>
-                  props.store.hostMid().length > 0 ? '查看全部关注' : undefined,
-                onSecondaryAction: () => props.store.selectCreator(''),
+              FollowingEmptyState(emptyScope, {
+                message: '关注列表暂时没有新的视频投稿',
+                width: contentWidth,
                 palette,
-                interactions: props.interactions,
-                reduced: props.reduced,
               }),
           }),
           Show({
@@ -885,6 +905,7 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
           post,
           narrow,
           coarse: props.store.coarse,
+          cardWidth: streamWidth,
           palette,
           reduced: props.reduced,
           interactions: props.interactions,
@@ -919,17 +940,10 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
           Show({
             when: () => initialFailure() === null && props.store.mode() === 'empty',
             children: (emptyScope) =>
-              EmptyState(emptyScope, {
-                icon: fixed('following'),
-                title: fixed('关注动态暂时为空'),
-                actionLabel: fixed('刷新'),
-                onAction: () => props.store.refresh(),
-                secondaryActionLabel: () =>
-                  props.store.hostMid().length > 0 ? '查看全部关注' : undefined,
-                onSecondaryAction: () => props.store.selectCreator(''),
+              FollowingEmptyState(emptyScope, {
+                message: '关注动态暂时为空',
+                width: streamWidth,
                 palette,
-                interactions: props.interactions,
-                reduced: props.reduced,
               }),
           }),
           Show({
@@ -1044,18 +1058,19 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
               visual: fixed({ hit: HitMode.PassThroughSelf }),
             },
             Tabs<FollowingFeedType>(headerScope, {
-              items: () => FOLLOWING_TAB_ITEMS,
+              items: () => FOLLOWING_TABS,
               activeId: props.store.feedType,
               onSelect: (nextType) => props.store.selectFeedType(nextType),
-              width: () => Math.min(contentWidth(), 300),
               height: FOLLOWING_TABS_HEIGHT,
               variant: 'underline',
+              layout: 'compact',
+              gap: 28,
+              fontSize: 16,
               palette,
               interactions: props.interactions,
               reduced: props.reduced,
             }),
           ),
-          Divider(headerScope, { palette }),
         ),
     }),
     Column(

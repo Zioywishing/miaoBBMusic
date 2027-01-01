@@ -41,6 +41,14 @@ export interface MiniPlayerProjection {
   readonly coarse: boolean;
 }
 
+export interface ReturningSearchProjection {
+  readonly active: boolean;
+  readonly rect: readonly [number, number, number, number];
+  readonly leavingRect?: readonly [number, number, number, number] | null | undefined;
+  readonly light: boolean;
+  readonly query: string;
+}
+
 export interface ChromeSyncInput {
   readonly width: number;
   readonly height: number;
@@ -59,6 +67,7 @@ export interface ChromeSyncInput {
   readonly unread: number;
   readonly pageScrollable: boolean;
   readonly mini: MiniPlayerProjection | null;
+  readonly returningSearch?: ReturningSearchProjection | null | undefined;
   readonly nowMs: number;
 }
 
@@ -98,6 +107,7 @@ export interface ChromeStore {
   readonly unread: Accessor<number>;
   readonly pageScrollable: Accessor<boolean>;
   readonly mini: Accessor<MiniPlayerProjection | null>;
+  readonly returningSearch: Accessor<ReturningSearchProjection | null>;
   readonly nowMs: Accessor<number>;
   readonly synced: Accessor<boolean>;
   readonly dock: Accessor<DockGeometry>;
@@ -298,6 +308,30 @@ function sameMini(a: MiniPlayerProjection | null, b: MiniPlayerProjection | null
   );
 }
 
+function sameRectTuple(
+  a: readonly [number, number, number, number] | null | undefined,
+  b: readonly [number, number, number, number] | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (a == null || b == null) return false;
+  return a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
+}
+
+function sameReturningSearch(
+  a: ReturningSearchProjection | null,
+  b: ReturningSearchProjection | null,
+): boolean {
+  if (a === b) return true;
+  if (a === null || b === null) return false;
+  return (
+    a.active === b.active &&
+    a.light === b.light &&
+    a.query === b.query &&
+    sameRectTuple(a.rect, b.rect) &&
+    sameRectTuple(a.leavingRect, b.leavingRect)
+  );
+}
+
 function primaryTabIndex(route: string): number {
   for (let i = 0; i < destinations.length; i++) {
     if (destinations[i] === route) return i;
@@ -323,6 +357,7 @@ export function createChromeStore(initial?: ChromeSyncInput): ChromeStore {
   const unreadSig = signal(0);
   const pageScrollableSig = signal(true);
   const miniSig = signal<MiniPlayerProjection | null>(null);
+  const returningSearchSig = signal<ReturningSearchProjection | null>(null);
   const nowMsSig = signal(0);
   const syncedSig = signal(false);
 
@@ -360,6 +395,7 @@ export function createChromeStore(initial?: ChromeSyncInput): ChromeStore {
   const unread: Accessor<number> = () => unreadSig();
   const pageScrollable: Accessor<boolean> = () => pageScrollableSig();
   const mini: Accessor<MiniPlayerProjection | null> = () => miniSig();
+  const returningSearch: Accessor<ReturningSearchProjection | null> = () => returningSearchSig();
   const nowMs: Accessor<number> = () => nowMsSig();
   const synced: Accessor<boolean> = () => syncedSig();
   const selectedIndex: Accessor<number> = () => selectedSig();
@@ -562,6 +598,7 @@ export function createChromeStore(initial?: ChromeSyncInput): ChromeStore {
     const nextUnread = Math.max(0, Number.isFinite(input.unread) ? Math.trunc(input.unread) : 0);
     const nextScrollable = Boolean(input.pageScrollable);
     const nextMini = input.mini;
+    const nextReturningSearch = input.returningSearch ?? null;
     const nextNowMs = Number.isFinite(input.nowMs) ? input.nowMs : 0;
 
     const nextEnabled = isPrimary(nextRoute) && !nextFullscreen;
@@ -585,6 +622,12 @@ export function createChromeStore(initial?: ChromeSyncInput): ChromeStore {
       if (untrack(unreadSig) !== nextUnread) unreadSig(nextUnread);
       if (untrack(pageScrollableSig) !== nextScrollable) pageScrollableSig(nextScrollable);
       if (!sameMini(untrack(miniSig), nextMini)) miniSig(nextMini);
+      if (
+        input.returningSearch !== undefined &&
+        !sameReturningSearch(untrack(returningSearchSig), nextReturningSearch)
+      ) {
+        returningSearchSig(nextReturningSearch);
+      }
       if (untrack(nowMsSig) !== nextNowMs) nowMsSig(nextNowMs);
 
       if (!nextEnabled) {
@@ -659,6 +702,7 @@ export function createChromeStore(initial?: ChromeSyncInput): ChromeStore {
     unread,
     pageScrollable,
     mini,
+    returningSearch,
     nowMs,
     synced,
     dock,

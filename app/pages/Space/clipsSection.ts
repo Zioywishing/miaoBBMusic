@@ -21,14 +21,13 @@ import type { InteractionRegistry } from '@lim/signals-widgets';
 import {
   Column,
   Grid,
-  PillButton,
-  Row,
   Skeleton,
   TextInput,
   VideoCard,
   computeVideoCardHeight,
   type VideoCardAnchorRect,
 } from '../../components';
+import { FilterPills } from '../../components/Tabs';
 import type { FeedCardProjection } from '../../contracts/feed';
 import type { SpaceOrder, SpaceTab } from '../../contracts/space';
 import type { AnchorBoxTuple } from '../../native/uiIntents';
@@ -148,28 +147,18 @@ export function SpaceVideosFilterBar(scope: Scope, props: SpaceVideosFilterBarPr
     }
   });
 
-  const orderPills = Row(
-    scope,
-    {
-      align: 'center',
-      gap: SPACING.sm,
-      wrap: true,
-      visual: fixed({ hit: HitMode.PassThroughSelf }),
-    },
-    ...SPACE_ORDER_OPTIONS.map((opt) =>
-      PillButton(scope, {
-        label: fixed(opt.label),
-        variant: fixed('soft'),
-        active: () => props.order() === opt.id,
-        height: () => (props.coarse() || props.mobile() ? 38 : 34),
-        hitHeight: fixed(HIT_TARGET_MIN),
-        palette: props.palette,
-        reduced: props.reduced,
-        interactions: props.interactions,
-        onClick: () => props.onSelectOrder(opt.id),
-      }),
-    ),
-  );
+  const orderHeight = untrack(props.coarse) || untrack(props.mobile) ? HIT_TARGET_MIN : 36;
+  const searchInitialHeight = untrack(props.coarse) || untrack(props.mobile) ? HIT_TARGET_MIN : 38;
+
+  const orderPills = FilterPills<SpaceOrder>(scope, {
+    items: () => SPACE_ORDER_OPTIONS,
+    activeId: props.order,
+    onSelect: (order) => props.onSelectOrder(order),
+    height: orderHeight,
+    palette: props.palette,
+    interactions: props.interactions,
+    reduced: props.reduced,
+  });
 
   const searchInput = TextInput(scope, {
     value: draft,
@@ -183,7 +172,8 @@ export function SpaceVideosFilterBar(scope: Scope, props: SpaceVideosFilterBarPr
     leadingIcon: fixed('search'),
     clearable: fixed(true),
     imeAction: 'search',
-    height: fixed(HIT_TARGET_MIN),
+    height: () => (props.coarse() || props.mobile() ? HIT_TARGET_MIN : 38),
+    radius: searchInitialHeight * 0.5,
     width: () => (props.mobile() ? '100%' : 280),
     a11yLabel: fixed('搜索投稿'),
     palette: props.palette,

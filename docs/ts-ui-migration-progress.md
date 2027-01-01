@@ -686,6 +686,68 @@
 
 ---
 
+## Wave 6（0.4.1 高保真还原 · 动效、通用液态玻璃、播放页 Taffy 重构与 0.4.0 视觉对齐）已交付资产清单
+
+> **范围覆盖**：对照真实 `0.4.0 @ 6d8dfca`（含 `3ff08dc` `CoverDecor`）LIM 黄金基线与 `0.4.1-beta` 独立双审报告，一并闭合 P0-1..P0-5 与 P1-1..P1-2 全部 8 大板块。严守禁区零改动（`src/core/`、`src/host/`、`tests/host_driver.rs`、`app/theme/tokens.ts` 调色板色值及 `miaoBBMusic` 零触碰）与 100% 通用 LIM 背后图层液态玻璃死线（零视频专有采样 / 零 PixelCopy）。
+
+### 1. 100% 领域无关 LIM 最小原语反哺（全绿通过 `check-lim`）
+- [lim/crates/lim-ui-core/src/node.rs](../lim/crates/lim-ui-core/src/node.rs) & [self_rrect_and_layer.rs](../lim/crates/lim-ui-core/tests/self_rrect_and_layer.rs)：为 `BindingTarget::NodeShape` 补齐 `BindingEffects::BACKDROP`，确保动态圆角形状变更时背后图层采样与局部 damage 脏区精确失效、零残影。
+- [lim/bindings/lim-rquickjs/src/visual.rs](../lim/bindings/lim-rquickjs/src/visual.rs)、[w31b_primitives.rs](../lim/bindings/lim-rquickjs/tests/w31b_primitives.rs) & [lim/bindings/js/ui-core/src/types.ts](../lim/bindings/js/ui-core/src/types.ts)：新增领域无关 `NodeShapeKind.SlotRRect`（支持 `Slot<Vec4>` 矩形、`Slot<Scalar>` 圆角与非负 `inset`）。
+
+### 2. 八大板块核心交付
+1. **P0-1 · 统一窗口事实源**：[src/app/render.rs](../src/app/render.rs) 补齐页面 `view` 窗口字段（`dpr`、`chrome.glassMode`/`chrome.gpu`、`coarse`、`fullscreen`、`pip`、`reduced`、`top`/`bottom` 及原始 `safeInsets` 与组合 `frame.bottom` 分离）；新增 [app/contracts/window.ts](../app/contracts/window.ts) 统一全站消费。
+2. **P0-2 · 搜索框双向液态玻璃飞行 & 消除 `+8dp` 错位**：彻底删除 `Search/view.ts` 越权 `entranceSlots` 与 `render.rs` `Mode::Tint` 空壳替身；新增通用 Rust Slot 步进器 [src/bindings/glass_motion.rs](../src/bindings/glass_motion.rs)（`__lim_glass_motion`）与 TS 封装 [app/native/glassMotion.ts](../app/native/glassMotion.ts)、[app/layouts/SearchTransitionOverlay.ts](../app/layouts/SearchTransitionOverlay.ts)，双端接入通用 [GlassSurface.ts](../app/components/GlassSurface.ts) 动态 `GlassSpace(dpr)` 契约（2 节点透明层 / 1 节点 `DrawOp::Backdrop`）与关闭搜索单帧原子隐藏交接（0 双圆钮叠影、0 逐帧 JS 重入）；同时修复 [NavigationBar.ts](../app/layouts/NavigationBar.ts) 首帧 `darkToneAlphaRef`/`lightToneAlphaRef` 初始值与 `page_scrollable` 浅色底栏对比度。
+3. **P0-3 · 视频中央暂停通用液态玻璃**：[PlayerControls.ts](../app/features/playback/PlayerControls.ts) `PauseCenterBadge` 完整接入通用 `GlassSurface`（`SaveLayerSpec::backdrop` 采样 LIM 背后图层，零视频专有采样），还原窗口宽度直径（`60/72/76/88 dp`，44% 舞台上限）、`0.26 -> ~1.07 -> 1.0 -> 0.26` 双向 320ms 可逆弹簧、全屏中心跟随与无画面回落半透明圆。
+4. **P0-4 · 视频封面飞入/飞回全链路 & `CoverDecor` 还原**：恢复 [src/scene/cover_decor.rs](../src/scene/cover_decor.rs) 与 [src/bindings/media_image.rs](../src/bindings/media_image.rs) `CoverDecor` 数据透传与转场绘制（静止卡片绝不双绘，仅用于 `PosterOverlay` + `evenOdd` 挖孔）；补齐 `DynamicPostCard` 与 `Me` 最近观看 `mediaKey`、`Space`/`Collection` 顶层 `initialScrollY` / `scrollResetToken` 与返回长列表先同步滚动再查 `visible_media`；修复 `active_stage_rect` 映射失败返回 `None` 及播放中退场视频帧捕获。
+5. **P0-5 · 播放页 0.4.0 布局、舞台局部安全区、播控 Taffy 重构与 Drawer 宿主**：
+   - 新增 [app/features/playback/stageSafeArea.ts](../app/features/playback/stageSafeArea.ts)（`localTop = max(0, safeTop - stageTop)`、`localBottom = max(0, stageBottom - (vh - safeBottom))`），根治双倍 `safeTop` 与内嵌误叠 `safeBottom`（同步修复 `VideoDetail` 与 `Live/roomView.ts`）；
+   - 宽屏 `VideoDetail` 还原左侧全高通边直角（`radius = 0`）纯黑大舞台 + 右侧暖灰 `WatchInfoHeader` + 白底阅读栏；窄屏还原黑色安全区融合、自然测量可收起信息区与吸顶标签行；
+   - [PlayerStageView.ts](../app/features/playback/PlayerStageView.ts) 收敛为唯一稳定实例，全屏过渡全元素槽同步且保持 A1 含有效弹幕+字幕全周期 `+0` `PictureRecorder` 重录；[PlayerControls.ts](../app/features/playback/PlayerControls.ts) 转为外层单一 Taffy Flex `Column(SpaceBetween)` 驱动；[PlayerDrawerHost.ts](../app/features/drawer/PlayerDrawerHost.ts) 修复窄屏底边展开、宽屏 368/416 对齐、`SubtitlesSection`/`QueueSection` 自动滚至高亮项及直播画质/线路真实锚点。
+6. **P1-1 · 公共组件 1:1 还原 0.4.0**：还原 [Tabs.ts](../app/components/Tabs.ts) 左对齐紧凑自然宽 + `FilterPills` 白底激活轻浮胶囊、评论三件套（`CommentListPanel` / `CommentRow` / `CommentComposer` + 无边框 [ThumbnailStrip.ts](../app/components/ThumbnailStrip.ts)）与 [VideoCard.ts](../app/components/VideoCard.ts) 紧凑行距（`1280x800 home-dark` diff 从 `46.2%` 降至 `3.11%`，零改动 `app/theme/tokens.ts`）。
+7. **P1-2 · 全站页面 0.4.0 对齐**：收口 `VideoDetail`（齿轮设置、`expand` 斜箭头全屏、无前导零时间、4 项无边框互动与 `YYYY-MM-DD` 日期）、`Following`（四宫格“全部”、直播头像环、左对齐 `视频/全部动态/图文`、`DynamicPostCard`）、`Space`（人像默认头像、单行统计项、通栏黑底关注、`space-drawer` 右侧 Sheet）、`Live`（`关注主播/热门直播` 与横排紧凑卡）、`Image`（统一 `GlassSurface` + 160ms 原图交叉淡入 + 仅背景透明 + 四边安全区）、`Collection`、`History`、`Favorites`/`PGC`、`WatchLater`、`Downloads`、`Messages`、`Me`、`Groups` 及 Drawer 9 面板。
+
+### 3. Wave 6 门禁、回归测试与 0.4.0 视觉核验摘要
+- **新增自动化回归**：
+  - [src/app/tests.rs](../src/app/tests.rs) 6 项可见节点与关键帧回归（`wave6_p01..p06`，全部通过）；
+  - [tests/test_host_projection_contract.py](../tests/test_host_projection_contract.py) 5 项宿主投影/跨层契约回归（5/5 OK）；
+  - [tests/verify_040_baseline.py](../tests/verify_040_baseline.py) 严格锁定 6 个真实 `0.4.0 @ 6d8dfca` LIM 基线目录（50 用例 / 146 组合 / 145 项 ROI 与几何断言），产出保留于未入库目录 `artifacts/wave6-verify/` 供人工目检。
+- **全量门禁全绿**：
+  - **`check-lim`**（`lim` Rust 全工作区单测、`lim-ui-core --features profiling,ganesh`、`clippy -D warnings`、`rustdoc -D warnings`、`lim/bindings/js` fmt/lint/typecheck/44 tests）：**0 警告、0 失败**；
+  - **TS / Python / MBX**：`tsc --noEmit` 0 errors、`oxlint` 418 文件 0 warnings / 0 errors、`oxfmt --check app` 415 文件全过、`bun test ./app` **617 pass / 0 fail / 20,488 assertions**、`ownership.py --check` PASS、`unittest discover -s tests` **50/50 OK**、`extensions/tests/mbx/run.sh` PASS；
+  - **Rust 全工作区测试**：`cargo +1.95.0 test --locked --workspace --features fixtures`（`miaobili-lim` **478 lib + 2 bin + 12/12 `tests/host_driver.rs`** + `mbx_runtime` + `miaobb_contracts` + `miaobb_native_core` 全绿）；
+  - **转场与性能基准**：`examples/transition --first-cover` 9/9 trial 全过；`examples/perf --release` 全三视口 `idle tick p50/p95 = 0.001 ms`、`home replay p50 = 0.010–0.013 ms`。
+- **视觉对照摘要（`artifacts/wave6-verify/`，对比真实 `0.4.0 @ 6d8dfca` LIM 截图）**：
+  - 重点页面显著回归基线：`1280x800 home-dark` `46.2% → 3.11%`、`home` `3.15%`、`following` `0.92%`、`following-dark` `0.98%`、`live` `0.58%`、`messages` `0.79%`、`image` `0.18%`（390×844 `0.35%`）、`detail` `4.45%`（`right_rail_white_top_y` 与 `top_right_stage_icons` 通过）、`390x844 detail` 5/5 ROI 全过、`390x844 following` `7.21% → 2.34%`、`390x844 search-no-results` `26.9% → 1.75%` PASS、`390x844 history` `0.53%` PASS、`390x844 downloads` `1.26%`、`space` `22.2% → 10.1%`（单行统计 + 通栏关注）、`space-drawer` `97.4% → 9.27%`、`search-bangumi/ft/live/user` 桌面端全过（`< 1.7%`）。
+
+### 4. Wave 6 唯一一轮双审定向收口（GPT-6.3-Astra Max `e0c67ee1`）
+> 严格跳过 `NavigationBar` 套壳重构与全部类别 3 项；`lim/`、`src/core/`、`src/host/`、`tests/host_driver.rs`、`app/theme/tokens.ts` 本轮 **0 diff**。
+
+- **类别 1 · 规范级与显著 0.4.0 偏离（9.5/9.5 闭合）**：
+  - `C1-01`：[src/bindings/glass_motion.rs](../src/bindings/glass_motion.rs) 暂停回弹直用黄金 `crate::motion::back(a)`（移除重复 `0.26 + 0.74 * back(a)`），收紧 [src/app/tests.rs](../src/app/tests.rs) `wave6_p03` 曲线断言（红 `0.4524` → 绿 `0.26 / 1.070 / 1.0`）。
+  - `C1-02`：[VideoDetail/view.ts](../app/pages/VideoDetail/view.ts) 与 [Live/roomView.ts](../app/pages/Live/roomView.ts) 宽屏统一顶部避让 `safeTop` 并收敛为标准 Taffy `Display.Grid` 两列 `[1fr, railWidth]`。
+  - `C1-03`：[VideoDetail/view.ts](../app/pages/VideoDetail/view.ts)、[readingTabs.ts](../app/pages/VideoDetail/readingTabs.ts) & [CommentListPanel.ts](../app/features/discussion/CommentListPanel.ts) 解除滚动期 Taffy 布局改写，使用原生 `headerShiftSlot` + `composerShiftSlot` + `SlotRRect` 顶圆角驱动吸顶收起，同时分离共享 `foldY` 与各 Tab 阅读偏移。
+  - `C1-04`（后半）& `C1-10`：[ImageViewerPanel.ts](../app/features/community/ImageViewerPanel.ts) 全按钮传入真实物理 `viewportOrigin`；恢复左上角可点页码（触屏弹切图菜单）、右上角更多+关闭、底部纯文本重试，并以原生 `Clock` 旋转驱动真实加载弧。
+  - `C1-05`：[app/stores/search/index.ts](../app/stores/search/index.ts) 筛选展开仅由 `routeFilterOpen` 决定；[Search/view.ts](../app/pages/Search/view.ts)、[Following/view.ts](../app/pages/Following/view.ts)、[Downloads/view.ts](../app/pages/Downloads/view.ts)、[History/view.ts](../app/pages/History/view.ts) 移除多余大圆空态图标。
+  - `C1-06`：[Following/view.ts](../app/pages/Following/view.ts) 恢复 `24 / 52 / 24 dp` 特化下划线；[Tabs.ts](../app/components/Tabs.ts) 指示器位移/宽度（`SlotRRect`）与内容淡入统一 160ms `smooth` 曲线；[PlayerDrawerHost.ts](../app/features/drawer/PlayerDrawerHost.ts) 子视图切换补齐 `±14dp -> 0` 轻横移。
+  - `C1-07`：[Tabs.ts](../app/components/Tabs.ts)、`FilterPills`、[History/headerSection.ts](../app/pages/History/headerSection.ts)、[Favorites/cloudView.ts](../app/pages/Favorites/cloudView.ts) 与 [CommentRow.ts](../app/features/discussion/CommentRow.ts)（32×32 头像）保持视觉尺寸与行距零变化，真实可点热区扩展至 `≥ 44×44 dp`。
+  - `C1-08`：[src/projections/community.rs](../src/projections/community.rs) 投射 `danmakuCount`；[DynamicPostCard.ts](../app/features/community/DynamicPostCard.ts) 恢复 `04:00 · 125.7万播放 · 320弹幕` 副标题并移除封面右下深色角标与 `coverDecor.rightText`。
+  - `C1-09`：[ProfileHeaderCard.ts](../app/features/community/ProfileHeaderCard.ts) 宽屏移除常驻 `...`（屏蔽归位头像菜单并使用真实 `measureAnchorRect`）；[Favorites/localView.ts](../app/pages/Favorites/localView.ts) & [shared.ts](../app/pages/Favorites/shared.ts) 移除重复常驻 `...`，保留右键/长按/悬停菜单。
+
+- **类别 2 · 正常用户路径缺陷（10/10 先红后绿闭合）**：
+  - `C2-01`（暂停退全屏二次缩小/跳变）：`controls-ui.test.ts` & `src/app/tests.rs::w6fix_c201_paused_fullscreen_exit_no_double_shrink_or_jump`（红：`321ms` 跳回 `72.0` → 绿：窄 `72→60` & 宽 `88→76` 全程单调无跳变）。
+  - `C2-02`（全屏退场阅读区遮挡舞台）：`detail.test.ts` / `live.test.ts` & `w6fix_c202_fullscreen_exit_stage_not_occluded_by_reading_area`（Taffy Grid/窄屏舞台置后绘制顺序高于阅读区，0/40/120ms 真像素验证绿色视频帧未被遮挡）。
+  - `C2-03`（全屏伴随控件同步 + 手机 `390×844` 全屏往返）：`controls-ui.test.ts` & `w6fix_c203_fullscreen_flight_companion_controls_and_mobile_roundtrip`（红：加载环停在 `x=640` 未随 `flight_rect` → 绿：`spinnerShiftSlot` / `titleClipRectSlot` / `trackMatrixSlot` 命中同步 / 控制栏显隐轻位移，且手机 `390×844@2.25` 含有效弹幕+字幕全屏往返 `StageSurface == 1` & `+0 PictureRecorder`）。
+  - `C2-04`（搜索结果返回文字锚点 & 80ms 中途取消）：`search-page.test.ts` & `w6fix_c204_search_results_return_text_anchor_and_midflight_cancel`（红：结果页 `leaving_search_overlay` 为 `None` → 绿：结果页文字锚点对齐 + 80ms 在途平滑反向且零双圆钮）。
+  - `C2-05`（关闭迷你播放器播放中返回取实时帧）：`w6fix_c205_playing_return_without_mini_captures_live_frame_not_poster`（红：退场图取到旧封面 → 绿：先捕获蓝色实时 `media.frame` 再 `stop_media()`）。
+  - `C2-06`（`Collection` & `Me` `CoverDecor` 静/飞一致性）：`collection.test.ts` / `primitives.test.ts` / `me.test.ts` & `w6fix_c206_collection_and_me_cover_decor_pixel_continuity`（红：`Collection` 误传 `"05:18"` & `Me` 进度底轨为深色 `(148,14,16,17)` → 绿：统一半透明白轨且 `static / 0ms / 319.999ms / 321ms` RGBA 像素连续）。
+  - `C2-07`（短关注页误用深色底栏）：`w6fix_c207_short_following_list_uses_light_nav_glass`（移除 `home` 卡片短路，`sync_all_bounds` 后真实 `max_offset_y > 0.5` 回写 `chrome`/`NavigationBar`；`390x844 following` diff `7.21% → 2.34%`）。
+  - `C2-08`（`QueueSection`/`SubtitlesSection`/`episodesTab` 等布局边界就绪再滚入）：`drawer-ui.test.ts` / `detail.test.ts` & `w6fix_c208_queue_and_episodes_auto_reveal_waits_for_bounds`（红→绿：30 集播第 20 集首次打开自动滚入视口，手动拖动不抢滚）。
+  - `C2-09`（抽屉退场内容冻结 & 390dp 直播工具栏不重叠）：`drawer-ui.test.ts` / `controls-ui.test.ts` & `w6fix_c209_live_390_toolbar_no_overlap_and_drawer_exit_freeze`（红→绿：80ms 退场中途保留 `"选集 (6)"` 冻结态；390dp 多线路多画质+弹幕全控件不越界不相交）。
+  - `C2-10`（评论/动态/专栏 `[doge]` 表情加载失败保留原文）：`primitives.test.ts` / `comments.test.ts` / `dynamic.test.ts`（红→绿：`__lim_media_image.status`/`statusRevision` + `RichText` 失败/加载中渲染原文 `[doge]`、解码就绪切换单枚表情图且后续链接 UTF-16 偏移精确）。
+- **收口全量门禁**：`tsc` 0 errors、`oxlint` 418 文件 0 warnings/errors、`oxfmt --check app` PASS、`bun test ./app` **637/637 pass**（20,981 assertions）、`ownership.py --check` PASS、`unittest discover -s tests` **50/50 OK**、`mbx/run.sh` PASS、`cargo +1.95.0 test --locked --workspace --features fixtures`（`miaobili-lim` **487/487 lib + 2/2 bin + 12/12 `host_driver`** 及全工作区 crate 全绿）、146 项 `verify_040_baseline.py` 刷新产出保留于未入库 `artifacts/wave6-verify/`。
+
+---
+
 ## 踩坑备忘（每波必读，避免重复踩坑）
 
 1. **Taffy 0.16 包含块**：含 `Position.Absolute` 角标/浮层的容器必须显式写 `position: t.Position.Relative`，否则绝对定位子节点会逃逸到祖先容器。

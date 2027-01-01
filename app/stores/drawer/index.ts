@@ -79,7 +79,9 @@ export interface DrawerStore {
   readonly sceneDraft: Accessor<string>;
   readonly sceneManageMode: Accessor<boolean>;
   readonly pluginOrderExpanded: Accessor<boolean>;
+  readonly isExitFrozen: Accessor<boolean>;
   sync(next: PlayerDrawerProjection | null): void;
+  settleExit(): void;
   reset(): void;
   close(): void;
   selectSection(section: DrawerSectionId): void;
@@ -196,6 +198,7 @@ export function createDrawerStore(
   const emit: UiIntentEmitter = deps?.emitIntent ?? emitUiIntent;
 
   const projectionSig = signal<PlayerDrawerProjection | null>(initial);
+  const frozenProjectionSig = signal<PlayerDrawerProjection | null>(null);
   const selectedPartIdsSig = signal<readonly string[]>(EMPTY_IDS);
   const explicitQualitySig = signal<number | null>(null);
   const downloadAudioOnlySig = signal(false);
@@ -213,16 +216,23 @@ export function createDrawerStore(
 
   let lastCandidateScope = '';
 
+  const effectiveProjection = computed<PlayerDrawerProjection | null>(() => {
+    const cur = projectionSig();
+    if (cur !== null && cur.open) return cur;
+    return frozenProjectionSig() ?? cur;
+  });
+  const isExitFrozen = computed<boolean>(() => frozenProjectionSig() !== null);
+
   const downloadQuality = computed<number>(() => {
     const explicit = explicitQualitySig();
-    const p = projectionSig();
+    const p = effectiveProjection();
     const allowed = p?.download.qualities ?? [];
     if (explicit !== null && (allowed.length === 0 || allowed.includes(explicit))) return explicit;
     return p?.download.defaultQuality ?? allowed[0] ?? 80;
   });
 
   const eligibleDownloadPartIds = computed<readonly string[]>((prev) => {
-    const p = projectionSig();
+    const p = effectiveProjection();
     if (p === null) return EMPTY_IDS;
     const audioOnly = downloadAudioOnlySig();
     const ids = p.download.candidates
@@ -247,7 +257,7 @@ export function createDrawerStore(
   });
 
   const availableQueueTabs = computed<readonly EpisodeListTabId[]>(() => {
-    const p = projectionSig();
+    const p = effectiveProjection();
     if (p === null) return ['queue'];
     if (p.queue.availableTabs !== undefined) return p.queue.availableTabs;
     const tabs: EpisodeListTabId[] = [];
@@ -259,7 +269,7 @@ export function createDrawerStore(
   });
 
   const queueTab = computed<EpisodeListTabId>(() => {
-    const p = projectionSig();
+    const p = effectiveProjection();
     const avail = availableQueueTabs();
     const override = localQueueTabSig();
     if (override !== null && avail.includes(override)) return override;
@@ -273,7 +283,7 @@ export function createDrawerStore(
   });
 
   function reconcileDownloadSelection(next: PlayerDrawerProjection | null): void {
-    if (next === null) {
+    if (next === null || !next.open) {
       lastCandidateScope = '';
       selectedPartIdsSig(EMPTY_IDS);
       return;
@@ -293,19 +303,54 @@ export function createDrawerStore(
 
   function sync(next: PlayerDrawerProjection | null): void {
     batch(() => {
-      const prevSection = untrack(projectionSig)?.section ?? null;
+      const prev = untrack(projectionSig);
+      const prevActive = prev !== null && prev.open ? prev : untrack(frozenProjectionSig);
+      const prevSection = prevActive?.section ?? null;
+
+      if (next !== null && next.open) {
+        frozenProjectionSig(null);
+        projectionSig(next);
+        reconcileDownloadSelection(next);
+        if (prevSection !== next.section) {
+          if (next.section !== 'queue') {
+            queueSearchQuerySig('');
+            queueReorderModeSig(false);
+          }
+          if (next.section !== 'subtitles') subtitleSearchQuerySig('');
+        }
+        return;
+      }
+
+      // Closing (`open: true -> false | null`): freeze active section, sub-tab, download/plugin
+      // selections & modes until `PlayerDrawerHost` finishes exit animation and calls `settleExit()`.
+      if (prev !== null && prev.open) {
+        frozenProjectionSig(prev);
+        projectionSig(next);
+        return;
+      }
+
       projectionSig(next);
-      reconcileDownloadSelection(next);
-      if (next === null || !next.open) {
+      if (untrack(frozenProjectionSig) === null) {
+        reconcileDownloadSelection(next);
         queueReorderModeSig(false);
         sceneManageModeSig(false);
-      } else if (prevSection !== next.section) {
-        if (next.section !== 'queue') {
-          queueSearchQuerySig('');
-          queueReorderModeSig(false);
-        }
-        if (next.section !== 'subtitles') subtitleSearchQuerySig('');
+        pluginOrderExpandedSig(false);
       }
+    });
+  }
+
+  function settleExit(): void {
+    batch(() => {
+      const cur = untrack(projectionSig);
+      if (cur !== null && cur.open) return;
+      frozenProjectionSig(null);
+      queueReorderModeSig(false);
+      sceneManageModeSig(false);
+      pluginOrderExpandedSig(false);
+      localQueueTabSig(null);
+      queueSearchQuerySig('');
+      subtitleSearchQuerySig('');
+      reconcileDownloadSelection(cur);
     });
   }
 
@@ -313,6 +358,7 @@ export function createDrawerStore(
     batch(() => {
       lastCandidateScope = '';
       projectionSig(null);
+      frozenProjectionSig(null);
       selectedPartIdsSig(EMPTY_IDS);
       explicitQualitySig(null);
       downloadAudioOnlySig(false);
@@ -414,7 +460,9 @@ export function createDrawerStore(
     sceneDraft: sceneDraftSig,
     sceneManageMode: sceneManageModeSig,
     pluginOrderExpanded: pluginOrderExpandedSig,
+    isExitFrozen,
     sync,
+    settleExit,
     reset,
     close: () => emit({ kind: 'drawerAction', op: 'close' }),
     selectSection: (section) => emit({ kind: 'drawerAction', op: 'selectSection', section }),

@@ -14,6 +14,7 @@ import {
   HitMode,
   taffy,
   type DrawOp,
+  type NodeHandle,
   type NodeShape,
   type TaffyStyle,
   type VisualSpec,
@@ -22,7 +23,6 @@ import { A11yRole, useInteractive } from '@lim/signals-widgets';
 import {
   Button,
   Card,
-  Chip,
   Column,
   Divider,
   EmptyState,
@@ -36,11 +36,13 @@ import {
   ScrollView,
   Skeleton,
   Spacer,
+  Tabs,
   Text,
   TextInput,
   VirtualList,
   createTabContentFade,
   type SpacingInput,
+  type TabItem,
 } from '../../components';
 import { measureAnchorBox } from '../../native/measureAnchor';
 import type { CloudOrderId, FavoritesFolderCardItem } from '../../stores/favorites';
@@ -229,6 +231,18 @@ export function CloudDetailPane(
       props.isMobile() ? opts.paneWidth() : Math.min(288, opts.paneWidth()),
     );
 
+    const orderItems = computed<readonly TabItem<CloudOrderId>[]>(() =>
+      (cloudData()?.orders ?? []).map((opt) => ({
+        id: opt.id as CloudOrderId,
+        label: opt.label,
+      })),
+    );
+    const activeOrderId = computed<CloudOrderId>(() => {
+      const orders = cloudData()?.orders ?? [];
+      const active = orders.find((opt) => opt.active) ?? orders[0];
+      return (active?.id as CloudOrderId | undefined) ?? props.store.cloudOrder();
+    });
+
     return Show({
       when: showControls,
       children: () =>
@@ -245,24 +259,25 @@ export function CloudDetailPane(
                 gap: () => (props.isMobile() ? 8.8 : 10.4),
                 shrink: 0,
               },
-              Row(
-                barScope,
-                { wrap: true, align: 'center', gap: 6, shrink: 0 },
-                For({
-                  each: () => cloudData()?.orders ?? [],
-                  key: (opt) => opt.id,
-                  children: (chipScope, opt) =>
-                    Chip(chipScope, {
-                      label: () => opt().label,
-                      selected: () => opt().active,
-                      palette: props.palette,
-                      interactions: props.interactions,
-                      reduced: props.reduced,
-                      pressInScroll: true,
-                      onClick: () => props.store.setCloudOrder(opt().id as CloudOrderId),
-                    }),
+              Tabs(barScope, {
+                items: orderItems,
+                activeId: activeOrderId,
+                onSelect: (id) => props.store.setCloudOrder(id),
+                variant: 'capsule',
+                layout: 'compact',
+                height: HIT_TARGET_MIN,
+                gap: 6,
+                fontSize: 13,
+                palette: props.palette,
+                interactions: props.interactions,
+                reduced: props.reduced,
+                style: fixed({
+                  margin: {
+                    top: t.LengthPercentageAuto.length(-4),
+                    bottom: t.LengthPercentageAuto.length(-4),
+                  },
                 }),
-              ),
+              }),
               Show({
                 when: showSearch,
                 children: (searchScope) =>
@@ -356,12 +371,20 @@ export function CloudDetailPane(
                 fontSize: fixed(13),
                 fontWeight: fixed(500),
                 color: () => props.palette().muted,
-                minHitHeight: 40,
+                minHitHeight: HIT_TARGET_MIN,
                 palette: props.palette,
                 interactions: props.interactions,
                 reduced: props.reduced,
                 onClick: () => props.store.back(),
                 style: fixed({
+                  minSize: {
+                    width: t.Dimension.length(HIT_TARGET_MIN),
+                    height: t.Dimension.length(HIT_TARGET_MIN),
+                  },
+                  margin: {
+                    top: t.LengthPercentageAuto.length(-2),
+                    bottom: t.LengthPercentageAuto.length(-2),
+                  },
                   gap: { width: t.LengthPercentage.length(5.6) },
                   padding: { right: t.LengthPercentage.length(12) },
                 }),
@@ -467,6 +490,9 @@ export function CloudDetailPane(
               },
               EmptyState(errScope, {
                 icon: fixed('cloud'),
+                iconTone: 'subtle',
+                compact: true,
+                minHeight: () => Math.max(220, Math.round(props.viewportHeight() * 0.45)),
                 title: fixed('暂时无法加载收藏夹视频'),
                 actionLabel: fixed('重试'),
                 onAction: () => props.store.refresh(),
@@ -498,6 +524,9 @@ export function CloudDetailPane(
               },
               EmptyState(emptyScope, {
                 icon: fixed('cloud'),
+                iconTone: 'subtle',
+                compact: true,
+                minHeight: () => Math.max(220, Math.round(props.viewportHeight() * 0.45)),
                 title: () => {
                   const c = cloudData();
                   if (c !== null && c.emptyText.length > 0) return c.emptyText;
@@ -656,6 +685,9 @@ export function CloudMobileFoldersBranch(
                   },
                   EmptyState(emptyScope, {
                     icon: fixed('cloud'),
+                    iconTone: 'subtle',
+                    compact: true,
+                    minHeight: () => Math.max(220, Math.round(props.viewportHeight() * 0.45)),
                     title: fixed('还没有创建 B 站收藏夹'),
                     actionLabel: () => (cloudData()?.canCreate ? '新建收藏夹' : undefined),
                     onAction: () => props.store.createFolder('cloud'),
@@ -821,6 +853,8 @@ export function CloudWideSplitBranch(
     const isSelected = computed(
       () => folder().active || folder().id === cloudData()?.activeFolderId,
     );
+    let rowHandle: NodeHandle | null = null;
+    let cancelledByScroll = false;
     const interactive = useInteractive(rowScope, props.interactions, {
       onClick: () => {
         props.store.selectFolder('cloud', folder().id, true);
@@ -830,7 +864,30 @@ export function CloudWideSplitBranch(
           props.store.openFolderMenu(
             'cloud',
             folder().id,
-            measureAnchorBox(handle, pointer, {
+            measureAnchorBox(handle ?? rowHandle, pointer, {
+              fallbackWidth: Math.max(1, railInnerW),
+              fallbackHeight: 56,
+            }),
+          );
+        }
+      },
+      onPressChange: (pressed, detail) => {
+        if (pressed) {
+          cancelledByScroll = false;
+        } else if (
+          detail?.reason === 'scroll' ||
+          detail?.reason === 'cancel' ||
+          detail?.reason === 'slop'
+        ) {
+          cancelledByScroll = true;
+        }
+      },
+      onLongPress: (pointer) => {
+        if (!cancelledByScroll && folder().hasMenu) {
+          props.store.openFolderMenu(
+            'cloud',
+            folder().id,
+            measureAnchorBox(rowHandle, pointer, {
               fallbackWidth: Math.max(1, railInnerW),
               fallbackHeight: 56,
             }),
@@ -903,6 +960,12 @@ export function CloudWideSplitBranch(
           return spec;
         },
         attach: interactive.attach,
+        onMountNode: (h) => {
+          rowHandle = h;
+        },
+        onUnmountNode: () => {
+          rowHandle = null;
+        },
       },
       LimNode(
         {
@@ -1235,6 +1298,9 @@ export function CloudWideSplitBranch(
                 },
                 EmptyState(cardScope, {
                   icon: fixed('cloud'),
+                  iconTone: 'subtle',
+                  compact: true,
+                  minHeight: () => Math.max(220, Math.round(props.viewportHeight() * 0.45)),
                   title: fixed('还没有创建 B 站收藏夹'),
                   actionLabel: () => (cloudData()?.canCreate ? '新建收藏夹' : undefined),
                   onAction: () => props.store.createFolder('cloud'),

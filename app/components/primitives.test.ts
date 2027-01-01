@@ -19,19 +19,24 @@ import {
   mountLimApp,
   signal,
 } from '@lim/signals-runtime';
-import { TextAlign } from '@lim/signals-widgets';
+import { TextAffinity, TextAlign } from '@lim/signals-widgets';
 import type { LimTextGlobal, ParagraphSpec, StandardInteractionBridge } from '@lim/signals-widgets';
 import { createStrictMockLimCore } from '../../lim/bindings/js/signals-runtime/tests/mockLimCore';
 import { DARK_PALETTE, LIGHT_PALETTE, color4f } from '../theme/tokens';
 import type { ThemePalette } from '../theme/tokens';
+import { resolveWindowGlassMode, resolveWindowSafeInsets } from '../contracts/window';
+import { computeLocalStageSafeArea } from '../features/playback/stageSafeArea';
 import { createGlassEffects } from '../native/glass';
 import type { GlassBackdropSlots, GlassBackdropSpec, LimLiquidGlassGlobal } from '../native/glass';
 import { createAppInteractions } from '../native/interactions';
 import { observedLayoutCount } from '../native/layoutMeasure';
-import type {
-  LimMediaImageGlobal,
-  MediaImageBindOptions,
-  MediaImageRole,
+import {
+  bumpMediaImageStatusRevision,
+  type LimMediaImageGlobal,
+  type MediaCoverDecorSpec,
+  type MediaImageBindOptions,
+  type MediaImageRole,
+  type MediaImageStatus,
 } from '../native/mediaImage';
 import {
   createElasticController,
@@ -46,15 +51,17 @@ import type { LimUiIntentsGlobal, UiIntent } from '../native/uiIntents';
 import { Avatar } from './Avatar';
 import { Button } from './Button';
 import { Card } from './Card';
+import { CoverCard } from './CoverCard';
 import { Column, Flex, Row, Spacer } from './Flex';
 import { GlassSurface } from './GlassSurface';
 import type { GlassSurfaceMode } from './GlassSurface';
 import { Grid } from './Grid';
 import { Image } from './Image';
+import { RichText, type RichLinkTarget } from './RichText';
 import { ScrollView } from './ScrollView';
 import { Skeleton } from './Skeleton';
 import { Text } from './Text';
-import { VideoCard } from './VideoCard';
+import { VideoCard, computeVideoCardHeight } from './VideoCard';
 
 interface TestGlobals {
   __lim_core?: LimCoreGlobal | undefined;
@@ -1061,6 +1068,504 @@ describe('layout and surface UI primitives', () => {
     app.unmount();
     flushDeferredDisposals();
     expect(observedLayoutCount()).toBe(0);
+    assertZeroLeaks(mock);
+  });
+
+  test('Image forwards coverDecor & mediaInstanceKey without drawing coverDecor statically', () => {
+    const { mock, root } = setupMockCore();
+
+    const boundOpts: Array<MediaImageBindOptions | undefined> = [];
+    const updatedOpts: Array<MediaImageBindOptions | undefined> = [];
+    let nextId = 1;
+
+    g.__lim_media_image = {
+      bind(_node, _key, _role, _img, _alpha, opts) {
+        const id = nextId++;
+        boundOpts.push(opts);
+        const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
+        return { id, picture };
+      },
+      update(_id, _key, _role, opts) {
+        updatedOpts.push(opts);
+        return true;
+      },
+      unbind() {
+        return true;
+      },
+    };
+
+    const decorSig = signal<MediaCoverDecorSpec | null>({
+      leftText: '1.2万',
+      leftIcon: 'play',
+      rightText: '04:20',
+      progress: 0.5,
+      progressColor: color4f('#181a1f'),
+      borderColor: color4f('#0f172a', 20 / 255),
+    });
+    const instKeySig = signal<string | undefined>('home:row0:col1');
+
+    const app = mountLimApp(
+      (s) =>
+        Image(s, {
+          assetKey: fixed('cover:bv42'),
+          role: fixed('cover'),
+          width: fixed(173),
+          height: fixed(97),
+          radius: fixed(16),
+          mediaKey: fixed('BV1xx411c7mD'),
+          mediaTitle: fixed('测试标题'),
+          mediaInstanceKey: instKeySig,
+          coverDecor: decorSig,
+        }),
+      { viewport: 0, root },
+    );
+
+    expect(boundOpts).toHaveLength(1);
+    expect(boundOpts[0]?.mediaInstanceKey).toBe('home:row0:col1');
+    expect(boundOpts[0]?.coverDecor).toMatchObject({
+      leftText: '1.2万',
+      leftIcon: 'play',
+      rightText: '04:20',
+      progress: 0.5,
+    });
+    // Image itself NEVER draws coverDecor statically (only the single native Picture op).
+    const imgNode = mock.core.engine.children(root)[0]!;
+    expect(mock.getNodeVisual(imgNode)?.content).toHaveLength(1);
+    expect(mock.getNodeVisual(imgNode)?.overlay).toBeUndefined();
+
+    // Structurally identical coverDecor object must NOT spuriously trigger update.
+    decorSig({
+      leftText: '1.2万',
+      leftIcon: 'play',
+      rightText: '04:20',
+      progress: 0.5,
+      progressColor: color4f('#181a1f'),
+      borderColor: color4f('#0f172a', 20 / 255),
+    });
+    flushAll();
+    expect(updatedOpts).toHaveLength(0);
+
+    // Changing progress or instance key triggers update.
+    batch(() => {
+      decorSig({
+        leftText: '1.2万',
+        leftIcon: 'play',
+        rightText: '04:20',
+        progress: 0.75,
+        progressColor: color4f('#edeef0'),
+      });
+      instKeySig('home:row0:col2');
+    });
+    expect(updatedOpts).toHaveLength(1);
+    expect(updatedOpts[0]?.mediaInstanceKey).toBe('home:row0:col2');
+    expect(updatedOpts[0]?.coverDecor?.progress).toBe(0.75);
+
+    // Clearing coverDecor sends explicit `null` to native.
+    decorSig(null);
+    flushAll();
+    expect(updatedOpts).toHaveLength(2);
+    expect(updatedOpts[1]?.coverDecor).toBeNull();
+
+    app.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
+  });
+
+  test('VideoCard matches 0.4.0 compact row pitch and forwards coverDecor & mediaInstanceKey, and CoverCard forwards mediaKey & coverDecor', () => {
+    const { mock, root } = setupMockCore();
+    const interactions = createAppInteractions();
+
+    // 390x844 mobile 2-col cardWidth = 173, rowGap = 20 -> row pitch ~165-167dp (down from 189dp)
+    const mobileCardH = computeVideoCardHeight(173);
+    expect(mobileCardH).toBeCloseTo(173 * (9 / 16) + 50, 4);
+    expect(mobileCardH + 20).toBeGreaterThanOrEqual(165);
+    expect(mobileCardH + 20).toBeLessThanOrEqual(169);
+    expect(computeVideoCardHeight(173, { hasEditorialNote: true })).toBeCloseTo(
+      mobileCardH + 32,
+      4,
+    );
+
+    const bound: Array<{ key: string; opts?: MediaImageBindOptions | undefined }> = [];
+    let nextId = 1;
+    g.__lim_media_image = {
+      bind(_node, assetKey, _role, _img, _alpha, opts) {
+        const id = nextId++;
+        bound.push({ key: assetKey, opts });
+        const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
+        return { id, picture };
+      },
+      update() {
+        return true;
+      },
+      unbind() {
+        return true;
+      },
+    };
+
+    const app = mountLimApp(
+      (s) =>
+        Column(
+          s,
+          { gap: 12 },
+          VideoCard(s, {
+            width: () => 173,
+            coverAsset: () => 'cover:v1',
+            title: () => '测试视频',
+            author: () => '测试UP主',
+            mediaKey: () => 'BV1test0001',
+            mediaInstanceKey: () => 'feed:0',
+            playCount: () => 25000,
+            duration: () => 245,
+            badgeText: () => '热门',
+            progress: () => 0.35,
+            palette: () => LIGHT_PALETTE,
+            interactions: interactions.registry,
+            reduced: () => false,
+            onClick: () => {},
+          }),
+          CoverCard(s, {
+            width: () => 200,
+            coverAsset: () => 'cover:c1',
+            title: () => '继续观看',
+            mediaKey: () => 'BV1recent01',
+            mediaTitle: () => '继续观看封面',
+            mediaInstanceKey: () => 'me:recent:0',
+            progress: () => 0.6,
+            palette: () => DARK_PALETTE,
+            interactions: interactions.registry,
+            reduced: () => false,
+            onClick: () => {},
+          }),
+        ),
+      { viewport: 0, root },
+    );
+
+    expect(bound).toHaveLength(2);
+    expect(bound[0]?.opts).toMatchObject({
+      mediaKey: 'BV1test0001',
+      mediaTitle: '测试视频',
+      mediaInstanceKey: 'feed:0',
+      coverDecor: {
+        leftText: '2.5万',
+        leftIcon: 'play',
+        rightText: '04:05',
+        topLeftText: '热门',
+        progress: 0.35,
+        progressColor: color4f(LIGHT_PALETTE.accent),
+        borderColor: color4f('#0f172a', 20 / 255),
+      },
+    });
+    expect(bound[1]?.opts).toMatchObject({
+      mediaKey: 'BV1recent01',
+      mediaTitle: '继续观看封面',
+      mediaInstanceKey: 'me:recent:0',
+      coverDecor: {
+        progress: 0.6,
+        progressColor: color4f('#ffffff'),
+        progressHeight: 2,
+        progressInsetX: 10,
+        progressBottom: 4,
+        progressRadius: 1,
+        borderColor: color4f('#ffffff', 20 / 255),
+      },
+    });
+
+    app.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
+  });
+
+  test('window contract helpers and computeLocalStageSafeArea sanitize and clamp accurately', () => {
+    expect(resolveWindowSafeInsets(null)).toEqual({ top: 0, right: 0, bottom: 0, left: 0 });
+    expect(
+      resolveWindowSafeInsets({
+        top: 44,
+        bottom: -5,
+        safeLeft: 12,
+        safeRight: Number.NaN,
+      }),
+    ).toEqual({ top: 44, right: 0, bottom: 0, left: 12 });
+    expect(
+      resolveWindowSafeInsets({
+        safeInsets: { top: 24, right: 8, bottom: 34, left: 8 },
+        top: 99,
+      }),
+    ).toEqual({ top: 24, right: 8, bottom: 34, left: 8 });
+
+    expect(resolveWindowGlassMode({ glassMode: 'liquid', gpu: false })).toBe('liquid');
+    expect(resolveWindowGlassMode({ glassMode: 'liquidPerformance', gpu: true })).toBe(
+      'performance',
+    );
+    expect(resolveWindowGlassMode({ glassMode: 'blur', gpu: true })).toBe('blur');
+    expect(resolveWindowGlassMode({ glassMode: 'tint', gpu: true })).toBe('tint');
+    expect(resolveWindowGlassMode({ glassMode: 'auto', gpu: true })).toBe('liquid');
+    expect(resolveWindowGlassMode({ glassMode: 'auto', gpu: false }, 100_000)).toBe('blur');
+    expect(resolveWindowGlassMode({ glassMode: 'auto', gpu: false }, 250_000)).toBe('tint');
+
+    // Fullscreen stage inherits full window safe insets
+    expect(
+      computeLocalStageSafeArea({ x: 0, y: 0, width: 844, height: 390 }, 844, 390, {
+        top: 12,
+        right: 44,
+        bottom: 21,
+        left: 44,
+      }),
+    ).toEqual({ top: 12, right: 44, bottom: 21, left: 44 });
+
+    // Top-docked phone portrait stage overlaps top/left/right safe insets, zero bottom overlap
+    expect(
+      computeLocalStageSafeArea({ x: 0, y: 0, width: 390, height: 264 }, 390, 844, {
+        top: 44,
+        right: 0,
+        bottom: 34,
+        left: 0,
+      }),
+    ).toEqual({ top: 44, right: 0, bottom: 0, left: 0 });
+
+    // Embedded wide-screen stage inset inside safe margins has zero local safe insets
+    expect(
+      computeLocalStageSafeArea({ x: 84, y: 40, width: 720, height: 405 }, 1280, 800, {
+        top: 24,
+        right: 16,
+        bottom: 24,
+        left: 16,
+      }),
+    ).toEqual({ top: 0, right: 0, bottom: 0, left: 0 });
+
+    // Non-finite / negative values clamp safely
+    expect(
+      computeLocalStageSafeArea({ x: Number.NaN, y: -10, width: 100, height: 50 }, 100, 50, {
+        top: 80,
+        right: -10,
+        bottom: Number.POSITIVE_INFINITY,
+        left: 120,
+      }),
+    ).toEqual({ top: 50, right: 0, bottom: 0, left: 100 });
+  });
+
+  test('c2_06: CoverCard unifies progressTrackColor (default 0.34 white) across static progress track and coverDecor', () => {
+    const { mock, root } = setupMockCore();
+    const interactions = createAppInteractions();
+    const boundOpts: Array<MediaImageBindOptions | undefined> = [];
+    let nextId = 1;
+
+    g.__lim_media_image = {
+      bind(_node, _key, _role, _img, _alpha, opts) {
+        boundOpts.push(opts);
+        const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
+        return { id: nextId++, picture };
+      },
+      update() {
+        return true;
+      },
+      unbind() {
+        return true;
+      },
+    };
+
+    const app = mountLimApp(
+      (s) =>
+        CoverCard(s, {
+          width: () => 200,
+          coverAsset: () => 'cover:recent-1',
+          title: () => '最近观看卡片',
+          mediaKey: () => 'BV1recent99',
+          progress: () => 0.5,
+          palette: () => LIGHT_PALETTE,
+          interactions: interactions.registry,
+          reduced: () => false,
+          onClick: () => {},
+        }),
+      { viewport: 0, root },
+    );
+
+    const expectedTrack = color4f('#ffffff', 0.34);
+    expect(boundOpts[0]?.coverDecor?.progressTrackColor).toEqual(expectedTrack);
+
+    const cardNode = mock.core.engine.children(root)[0]!;
+    const coverContainer = mock.core.engine.children(cardNode)[0]!;
+    const progressBarNode = mock.core.engine.children(coverContainer)[1]!;
+    const trackOp = mock.getNodeVisual(progressBarNode)?.content?.[0];
+    expect(trackOp).toMatchObject({
+      op: 'shape',
+      paint: { color: expectedTrack },
+    });
+
+    app.unmount();
+    flushDeferredDisposals();
+
+    // Custom progressTrackColor is forwarded identically to both coverDecor and static track.
+    const customTrack = color4f('#123456', 0.5);
+    const appCustom = mountLimApp(
+      (s) =>
+        CoverCard(s, {
+          width: () => 200,
+          coverAsset: () => 'cover:recent-2',
+          title: () => '自定义进度底轨',
+          mediaKey: () => 'BV1recent98',
+          progress: () => 0.25,
+          progressTrackColor: customTrack,
+          palette: () => DARK_PALETTE,
+          interactions: interactions.registry,
+          reduced: () => false,
+          onClick: () => {},
+        }),
+      { viewport: 0, root },
+    );
+    expect(boundOpts[1]?.coverDecor?.progressTrackColor).toEqual(customTrack);
+    const customCard = mock.core.engine.children(root)[0]!;
+    const customCover = mock.core.engine.children(customCard)[0]!;
+    const customBar = mock.core.engine.children(customCover)[1]!;
+    expect(mock.getNodeVisual(customBar)?.content?.[0]).toMatchObject({
+      op: 'shape',
+      paint: { color: customTrack },
+    });
+
+    appCustom.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
+  });
+
+  test('c2_10: RichText falls back to raw [doge] text when status is failed/pending and swaps to emote image on ready + bumpMediaImageStatusRevision with exact link UTF-16 hit offsets', () => {
+    const { mock, root } = setupMockCore();
+    const interactions = createAppInteractions();
+
+    let emoteStatus: MediaImageStatus = 'failed';
+    const activeEmotes = new Map<number, string>();
+    let nextMediaId = 1;
+    g.__lim_media_image = {
+      bind(_node, assetKey, role) {
+        const id = nextMediaId++;
+        if (role === 'emote') activeEmotes.set(id, assetKey);
+        const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
+        return { id, picture };
+      },
+      update(id, assetKey, role) {
+        if (role === 'emote') activeEmotes.set(id, assetKey);
+        return true;
+      },
+      unbind(id) {
+        activeEmotes.delete(id);
+        return true;
+      },
+      status(assetKey) {
+        return assetKey === 'm:emote-doge' ? emoteStatus : 'ready';
+      },
+    };
+
+    const paragraphSpecs = new Map<number, ParagraphSpec>();
+    let nextParaId = 1;
+    g.__lim_text = {
+      bindParagraph(_node, spec) {
+        const id = nextParaId++;
+        paragraphSpecs.set(id, spec);
+        const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
+        return { id, picture, width: 200, height: 22 };
+      },
+      updateParagraph(id, _node, spec) {
+        paragraphSpecs.set(id, spec);
+        const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
+        return { picture, width: 200, height: 22 };
+      },
+      destroyParagraph(id) {
+        paragraphSpecs.delete(id);
+      },
+      placeholderRects(id) {
+        const spec = paragraphSpecs.get(id);
+        const count = (spec?.runs ?? []).filter((r) => r.kind === 'placeholder').length;
+        return Array.from({ length: count }, (_, i) => [28 + i * 24, 2, 48 + i * 24, 22] as const);
+      },
+      hitTestPosition(_id, x, _y) {
+        // Encode UTF-16 offset directly in x for deterministic hit-testing.
+        return { offset: Math.round(x), affinity: TextAffinity.Downstream };
+      },
+    };
+
+    const clickedLinks: RichLinkTarget[] = [];
+    const app = mountLimApp(
+      (s) =>
+        RichText(s, {
+          text: '前文[doge]后文 BV1xx411c7mD',
+          emotes: [{ text: '[doge]', assetKey: 'm:emote-doge', size: 1 }],
+          color: () => color4f(LIGHT_PALETTE.ink),
+          linkColor: () => color4f('#43657d'),
+          interactions: interactions.registry,
+          onLinkClick: (target) => clickedLinks.push(target),
+        }),
+      { viewport: 0, root },
+    );
+
+    const wrapperNode = mock.core.engine.children(root)[0]!;
+    const dispatchClickAtOffset = (utf16Offset: number): void => {
+      interactions.bridge.dispatchNodeClick(wrapperNode, {
+        pointerId: 1,
+        device: 'mouse',
+        phase: 'up',
+        viewportPos: [utf16Offset, 10],
+        downPos: [utf16Offset, 10],
+        localPos: [utf16Offset, 10],
+        timestampSecs: 1,
+        shift: false,
+        secondary: false,
+      });
+    };
+
+    // 1. status = 'failed': raw [doge] text preserved, 0 placeholder runs, 0 emote images, link at offset 11..23.
+    const failedSpec = paragraphSpecs.get(1)!;
+    const failedPlaceholders = (failedSpec.runs ?? []).filter((r) => r.kind === 'placeholder');
+    expect(failedPlaceholders).toHaveLength(0);
+    expect(activeEmotes.size).toBe(0);
+    const failedText = (failedSpec.runs ?? [])
+      .filter((r) => r.kind === 'text')
+      .map((r) => r.text)
+      .join('');
+    expect(failedText).toBe('前文[doge]后文 BV1xx411c7mD');
+
+    dispatchClickAtOffset(11);
+    expect(clickedLinks).toHaveLength(1);
+    expect(clickedLinks[0]).toEqual({
+      kind: 'video',
+      videoId: 'BV1xx411c7mD',
+      label: 'BV1xx411c7mD',
+    });
+
+    // 2. status = 'pending': still raw [doge] text, 0 placeholder runs, 0 emote images, link at offset 11..23.
+    emoteStatus = 'pending';
+    bumpMediaImageStatusRevision();
+    flushAll();
+    const pendingSpec = paragraphSpecs.get(1)!;
+    expect((pendingSpec.runs ?? []).filter((r) => r.kind === 'placeholder')).toHaveLength(0);
+    expect(activeEmotes.size).toBe(0);
+    clickedLinks.length = 0;
+    dispatchClickAtOffset(11);
+    expect(clickedLinks).toHaveLength(1);
+
+    // 3. status = 'ready' + bumpMediaImageStatusRevision(): swaps to 1 placeholder + 1 emote <Image>, no raw [doge], link at offset 6..18.
+    emoteStatus = 'ready';
+    bumpMediaImageStatusRevision();
+    flushAll();
+    const readySpec = paragraphSpecs.get(1)!;
+    expect((readySpec.runs ?? []).filter((r) => r.kind === 'placeholder')).toHaveLength(1);
+    const readyText = (readySpec.runs ?? [])
+      .filter((r) => r.kind === 'text')
+      .map((r) => r.text)
+      .join('');
+    expect(readyText).toBe('前文后文 BV1xx411c7mD');
+    expect(readyText.includes('[doge]')).toBe(false);
+    expect(Array.from(activeEmotes.values())).toEqual(['m:emote-doge']);
+
+    clickedLinks.length = 0;
+    dispatchClickAtOffset(6);
+    expect(clickedLinks).toHaveLength(1);
+    expect(clickedLinks[0]).toEqual({
+      kind: 'video',
+      videoId: 'BV1xx411c7mD',
+      label: 'BV1xx411c7mD',
+    });
+
+    app.unmount();
+    flushDeferredDisposals();
+    expect(activeEmotes.size).toBe(0);
     assertZeroLeaks(mock);
   });
 });

@@ -562,7 +562,7 @@ describe('MessagesStore domain state, optimistic like, and semantic intents', ()
     expect(item.timeText).toBe('3分钟前');
     expect(item.canOpenBody).toBeTrue();
     expect(item.controls).toEqual([
-      { controlIndex: 0, kind: 'like', active: false, label: '赞', icon: 'heart' },
+      { controlIndex: 0, kind: 'like', active: false, label: '赞', icon: 'thumb-up' },
       { controlIndex: 1, kind: 'reply', active: false, label: '回复', icon: 'message-circle' },
     ]);
 
@@ -695,7 +695,7 @@ describe('MessagesStore domain state, optimistic like, and semantic intents', ()
       kind: 'like',
       active: true,
       label: '已赞',
-      icon: 'heart',
+      icon: 'thumb-up',
     });
 
     // 2. Host rollback (authoritative snapshot still active: false) overwrites optimistic state

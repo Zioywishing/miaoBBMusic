@@ -6,6 +6,7 @@
  */
 
 import type {
+  Matrix3,
   ReactiveImageFilterHandle,
   ReactivePaintHandle,
   RectTuple,
@@ -91,6 +92,45 @@ export function hostLiquidGlass(): LimLiquidGlassGlobal | null {
 export function clampGlassDpr(dpr: number): number {
   if (!Number.isFinite(dpr)) return 1.0;
   return Math.max(1.0, Math.min(4.0, dpr));
+}
+
+function roundHalfAwayFromZero(v: number): number {
+  return v < 0 ? -Math.round(-v) : Math.round(v);
+}
+
+/**
+ * Resolves the `GlassSpace` coordinate scale factor (`dpr` for `'liquid'` with an active filter,
+ * otherwise `1`).
+ */
+export function computeGlassSpaceScale(
+  mode: 'liquid' | 'performance' | 'blur' | 'tint',
+  dpr: number,
+  hasFilter: boolean,
+): number {
+  return mode === 'liquid' && hasFilter ? clampGlassDpr(dpr) : 1;
+}
+
+/**
+ * Computes the pixel-aligned `GlassSpace(spaceScale)` local transform matching
+ * `6d8dfca:src/glass.rs::GlassSpace::transform` (scale `1 / spaceScale` with translation snapping
+ * `(originX, originY)` onto the physical pixel grid).
+ */
+export function computeGlassSpaceMatrix(
+  originX: number,
+  originY: number,
+  spaceScale: number,
+): Matrix3 {
+  if (!Number.isFinite(spaceScale) || spaceScale <= 1) {
+    return [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  }
+  const ox = Number.isFinite(originX) ? originX : 0;
+  const oy = Number.isFinite(originY) ? originY : 0;
+  const inv = 1 / spaceScale;
+  const rawTx = roundHalfAwayFromZero(ox * spaceScale) / spaceScale - ox;
+  const rawTy = roundHalfAwayFromZero(oy * spaceScale) / spaceScale - oy;
+  const tx = rawTx === 0 ? 0 : rawTx;
+  const ty = rawTy === 0 ? 0 : rawTy;
+  return [inv, 0, tx, 0, inv, ty, 0, 0, 1];
 }
 
 export function computeGlassOptics(

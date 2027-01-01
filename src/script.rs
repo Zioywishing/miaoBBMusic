@@ -181,14 +181,16 @@ pub struct Motion {
 pub(crate) struct FullscreenFrame {
     pub rect: [f32; 4],
     pub radius: f32,
+    pub progress: f32,
 }
 
 impl Motion {
     pub(crate) fn fullscreen_frame(&self) -> Option<FullscreenFrame> {
-        let _ = self.fullscreen_progress?;
+        let progress = self.fullscreen_progress?;
         Some(FullscreenFrame {
             rect: self.rect?,
             radius: self.radius,
+            progress,
         })
     }
 
@@ -272,6 +274,7 @@ pub struct Script {
     media_images: Rc<RefCell<crate::bindings::media_image::MediaImageStore>>,
     gallery_surface: Rc<RefCell<crate::bindings::gallery_surface::GallerySurfaceStore>>,
     stage_surface: Rc<RefCell<crate::bindings::stage_surface::StageSurfaceStore>>,
+    glass_motion: Rc<RefCell<crate::bindings::glass_motion::GlassMotionStore>>,
     extension_panel_host:
         Rc<RefCell<crate::bindings::extension_panel_host::ExtensionPanelHostStore>>,
     ui_intents: Rc<RefCell<crate::bindings::ui_intents::UiIntentStore>>,
@@ -303,6 +306,7 @@ pub struct Script {
     sheet_motion_meta: Option<SheetTransitionState>,
     transition_direction: f32,
     transition_clip_top: f32,
+    last_page_scrollable: Option<bool>,
 }
 
 impl Script {
@@ -336,6 +340,9 @@ impl Script {
         ));
         let stage_surface = Rc::new(RefCell::new(
             crate::bindings::stage_surface::StageSurfaceStore::default(),
+        ));
+        let glass_motion = Rc::new(RefCell::new(
+            crate::bindings::glass_motion::GlassMotionStore::new(),
         ));
         let extension_panel_host = Rc::new(RefCell::new(
             crate::bindings::extension_panel_host::ExtensionPanelHostStore::new(),
@@ -438,6 +445,13 @@ impl Script {
                 )
                 .catch(&ctx)
                 .map_err(|e| anyhow!("install LIM stage surface: {e}"))?;
+                crate::bindings::glass_motion::install(
+                    &ctx,
+                    handle.clone(),
+                    Rc::clone(&glass_motion),
+                )
+                .catch(&ctx)
+                .map_err(|e| anyhow!("install LIM glass motion: {e}"))?;
                 crate::bindings::extension_panel_host::install(
                     &ctx,
                     handle.clone(),
@@ -483,6 +497,7 @@ impl Script {
             media_images,
             gallery_surface,
             stage_surface,
+            glass_motion,
             extension_panel_host,
             ui_intents,
             clock,
@@ -513,6 +528,7 @@ impl Script {
             sheet_motion_meta: None,
             transition_direction: 1.0,
             transition_clip_top: 0.0,
+            last_page_scrollable: None,
         })
     }
 
@@ -908,6 +924,12 @@ impl Script {
         &self.stage_surface
     }
 
+    pub(crate) fn glass_motion(
+        &self,
+    ) -> &Rc<RefCell<crate::bindings::glass_motion::GlassMotionStore>> {
+        &self.glass_motion
+    }
+
     pub(crate) fn extension_panel_host(
         &self,
     ) -> &Rc<RefCell<crate::bindings::extension_panel_host::ExtensionPanelHostStore>> {
@@ -1017,9 +1039,41 @@ impl Script {
         self.ui_intents.borrow_mut().take_all()
     }
 
+    pub(crate) fn take_drawer_anchor(&self, section: &str) -> Option<[f32; 4]> {
+        self.ui_intents.borrow_mut().take_drawer_anchor(section)
+    }
+
     #[cfg(test)]
     pub(crate) fn push_ui_intent_for_test(&self, intent: crate::bindings::ui_intents::UiIntent) {
         self.ui_intents.borrow_mut().push_for_test(intent);
+    }
+
+    /// Synchronously pushes post-layout `pageScrollable` into `ChromeStore` only
+    /// when the laid-out scroll bounds disagree with the last dispatched value.
+    pub(crate) fn dispatch_page_scrollable(
+        &mut self,
+        engine: &mut UiEngine,
+        scrollable: bool,
+    ) -> Result<bool> {
+        if self.last_page_scrollable == Some(scrollable) {
+            return Ok(false);
+        }
+        let handle = self.vm.engine();
+        let shell = self.call(engine, |ctx, _| {
+            let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
+                return Ok(None);
+            };
+            let Ok(handler) = bridge.get::<_, Function<'_>>("syncPageScrollable") else {
+                return Ok(None);
+            };
+            let _: rquickjs::Value<'_> = handler.call((scrollable,))?;
+            Ok(ShellMotionSnapshot::read_from_bridge(&bridge, &handle))
+        })?;
+        self.last_page_scrollable = Some(scrollable);
+        if let Some(snap) = shell {
+            self.apply_shell_motion_snapshot(snap);
+        }
+        Ok(true)
     }
 
     pub(crate) fn dispatch_scroll_events(
@@ -1412,6 +1466,9 @@ impl Script {
         self.sheet_motion_meta = sync.sheet_motion_meta;
         self.transition_direction = sync.transition_direction;
         self.transition_clip_top = sync.transition_clip_top;
+        if let Some(scrollable) = state["chrome"]["pageScrollable"].as_bool() {
+            self.last_page_scrollable = Some(scrollable);
+        }
         Ok(sync.layout)
     }
 
@@ -1431,6 +1488,7 @@ impl Script {
             .retain_lease_scopes(&HashSet::new());
         self.gallery_surface.borrow_mut().clear_bindings();
         self.stage_surface.borrow_mut().clear_bindings();
+        self.glass_motion.borrow_mut().clear_bindings();
         self.extension_panel_host.borrow_mut().clear_pictures();
         self.a11y_store.borrow_mut().tree_mut().set_focus(None);
         self.primary_scroll_id.set(None);
@@ -1459,6 +1517,7 @@ impl Script {
         self.sheet_motion_meta = None;
         self.transition_direction = 1.0;
         self.transition_clip_top = 0.0;
+        self.last_page_scrollable = None;
         Ok(())
     }
 }

@@ -14,6 +14,7 @@ import {
   batch,
   computed,
   fixed,
+  signal,
   untrack,
   watch,
   type Accessor,
@@ -26,27 +27,30 @@ import {
   Button,
   Card,
   Column,
-  Divider,
   EmptyState,
   Icon,
+  Menu,
   RetryState,
   Row,
   Skeleton,
-  Tabs,
   Text,
   VirtualGrid,
   VirtualList,
   createTabContentFade,
+  type MenuItemSpec,
+  type RectBox,
   type TabItem,
   type VirtualGridController,
   type VirtualListController,
 } from '../../components';
+import { FilterPills } from '../../components/Tabs';
 import type { DynamicPostProjection } from '../../contracts/community';
 import { normalizeLoadFailure, type LoadFailure } from '../../contracts/loadFailure';
 import type { FeedCardProjection } from '../../contracts/feed';
 import type { PageFrame } from '../../contracts/page';
 import type { PageInput } from '../../contracts/sections';
 import type { SpaceOrder, SpaceProjection, SpaceTab } from '../../contracts/space';
+import { resolveWindowSafeInsets, type WindowSafeInsets } from '../../contracts/window';
 import {
   DynamicPostCard,
   estimateDynamicPostCardHeight,
@@ -62,10 +66,11 @@ import {
   SPACING,
   TYPOGRAPHY,
   color4f,
+  edgeMargin,
   resolvePalette,
   type ThemePalette,
 } from '../../theme/tokens';
-import { readPageFrame } from '../../utils/collections';
+import { readPageFrame, sanitizeNonNegative } from '../../utils/collections';
 import {
   SpaceClipCardItem,
   SpaceClipSkeletonGrid,
@@ -111,16 +116,54 @@ export interface SpaceViewProps {
   readonly height: Accessor<number>;
   readonly viewportHeight: Accessor<number>;
   readonly frame: Accessor<PageFrame>;
+  readonly safeInsets?: Accessor<WindowSafeInsets> | undefined;
   readonly coarse: Accessor<boolean>;
   readonly dark: Accessor<boolean>;
   readonly reduced: Accessor<boolean>;
   readonly store: SpaceStore;
   readonly interactions: InteractionRegistry;
   readonly onGridController?: ((ctrl: VirtualGridController) => void) | undefined;
+  readonly onDynamicsController?: ((ctrl: VirtualListController) => void) | undefined;
 }
 
 const EMPTY_VIDEOS: readonly FeedCardProjection[] = Object.freeze([]);
 const DYNAMIC_SKELETONS = [0, 1, 2] as const;
+
+function readSpaceInitialScrollY(data: SpaceProjection | null | undefined): number {
+  const raw = (data as unknown as { readonly initialScrollY?: unknown } | null | undefined)
+    ?.initialScrollY;
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0;
+}
+
+function readSpaceResetToken(data: SpaceProjection | null | undefined): number {
+  const raw = (data as unknown as { readonly scrollResetToken?: unknown } | null | undefined)
+    ?.scrollResetToken;
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+}
+
+export function resolveSpaceFrame(address: SpacePageAddress): PageFrame {
+  if (address.snapshot?.frame !== undefined) {
+    return readPageFrame(address);
+  }
+  const safe = resolveWindowSafeInsets(address);
+  const margin = edgeMargin(address.w);
+  const left = margin + safe.left;
+  const right = margin + safe.right;
+  const top = Math.max(sanitizeNonNegative(address.top), safe.top);
+  const bottom = Math.max(
+    sanitizeNonNegative(address.bottom) + sanitizeNonNegative(address.mini),
+    safe.bottom,
+  );
+  const vpH = address.viewportHeight > 0 ? address.viewportHeight : address.h;
+  return {
+    x: left,
+    y: top,
+    width: Math.max(1, sanitizeNonNegative(address.w) - left - right),
+    height: Math.max(1, sanitizeNonNegative(vpH) - top),
+    top,
+    bottom,
+  };
+}
 
 function isVideoTab(tab: SpaceTab): boolean {
   return tab === 'videos' || tab === 'coins' || tab === 'likes';
@@ -323,6 +366,44 @@ export function SpaceView(scope: Scope, props: SpaceViewProps): LimChild {
 
   let gridCtrl: VirtualGridController | null = null;
   let dynamicsListCtrl: VirtualListController | null = null;
+  let tabSwitched = false;
+  let lastResetToken = readSpaceResetToken(untrack(props.store.data));
+  const initialScrollOffset = readSpaceInitialScrollY(untrack(props.store.data));
+  const profileMenuMounted = signal(false);
+  const profileMenuAnchor = signal<RectBox | null>(null);
+  const profileMenuKey = signal(0);
+
+  const openProfileOverflowMenu = (anchor: readonly [number, number, number, number]): void => {
+    batch(() => {
+      profileMenuMounted(true);
+      profileMenuKey(untrack(profileMenuKey) + 1);
+      profileMenuAnchor({
+        x: anchor[0],
+        y: anchor[1],
+        width: anchor[2],
+        height: anchor[3],
+      });
+    });
+  };
+
+  const dismissProfileOverflowMenu = (): void => {
+    profileMenuAnchor(null);
+  };
+
+  const profileMenuItems = computed<readonly MenuItemSpec[]>(() => {
+    const cur = props.store.data();
+    const blocked = cur?.profileBlocked === true;
+    return [
+      {
+        key: blocked ? 'unblock' : 'block',
+        label: blocked ? '取消屏蔽' : '屏蔽此 UP 主',
+        icon: 'ban',
+        danger: !blocked,
+        group: 0,
+      },
+    ];
+  });
+
   const EMPTY_DYNAMICS: readonly DynamicPostProjection[] = Object.freeze([]);
   const spaceDynamics = computed<readonly DynamicPostProjection[]>(() => {
     const cur = props.store.data();
@@ -339,9 +420,29 @@ export function SpaceView(scope: Scope, props: SpaceViewProps): LimChild {
   });
 
   watch(scope, activeTab, () => {
+    tabSwitched = true;
+    profileMenuAnchor(null);
     gridCtrl?.scrollToOffset(0, false);
     dynamicsListCtrl?.scrollToOffset(0, false);
   });
+
+  watch(
+    scope,
+    () => readSpaceResetToken(props.store.data()),
+    (nextToken) => {
+      if (nextToken <= lastResetToken) {
+        lastResetToken = nextToken;
+        return;
+      }
+      lastResetToken = nextToken;
+      const animated = !untrack(props.reduced);
+      if (untrack(activeTab) === 'dynamics') {
+        dynamicsListCtrl?.scrollToOffset(0, animated);
+      } else {
+        gridCtrl?.scrollToOffset(0, animated);
+      }
+    },
+  );
 
   const rootStyle = computed<TaffyStyle>(() => ({
     display: t.Display.Flex,
@@ -359,12 +460,13 @@ export function SpaceView(scope: Scope, props: SpaceViewProps): LimChild {
 
   const gridPadding = computed(() => {
     const f = props.frame();
-    const rightPad = Math.max(0, props.width() - f.x - f.width);
+    const safe = props.safeInsets?.();
+    const rightPad = Math.max(0, props.width() - f.x - f.width, safe?.right ?? 0);
     return {
-      left: Math.max(0, f.x),
+      left: Math.max(0, f.x, safe?.left ?? 0),
       right: rightPad,
-      top: Math.max(0, f.y),
-      bottom: Math.max(0, f.bottom) + 20,
+      top: Math.max(0, f.y, safe?.top ?? 0),
+      bottom: Math.max(0, f.bottom, safe?.bottom ?? 0) + 20,
     };
   });
 
@@ -416,15 +518,22 @@ export function SpaceView(scope: Scope, props: SpaceViewProps): LimChild {
           {
             width: props.width,
             height: props.viewportHeight,
-            padding: () => ({ top: Math.max(0, props.frame().y) }),
+            padding: () => ({
+              top: Math.max(0, props.frame().y, props.safeInsets?.().top ?? 0),
+            }),
             visual: fixed({ hit: HitMode.PassThroughSelf }),
           },
           SpaceRelationsPanel(relScope, {
             data: props.store.data,
             store: props.store,
             width: props.width,
-            height: () => Math.max(120, props.viewportHeight() - Math.max(0, props.frame().y)),
-            safeBottom: () => props.frame().bottom,
+            height: () =>
+              Math.max(
+                120,
+                props.viewportHeight() -
+                  Math.max(0, props.frame().y, props.safeInsets?.().top ?? 0),
+              ),
+            safeBottom: () => Math.max(props.frame().bottom, props.safeInsets?.().bottom ?? 0),
             coarse: props.coarse,
             palette,
             reduced: props.reduced,
@@ -460,6 +569,7 @@ export function SpaceView(scope: Scope, props: SpaceViewProps): LimChild {
                 props.store.toggleFollow(mid, following, name),
               onOpenGroups: (mid) => props.store.openGroups(mid),
               onToggleBlock: (mid, blocked, name) => props.store.toggleBlock(mid, blocked, name),
+              onOpenOverflowMenu: openProfileOverflowMenu,
             }),
             Show({
               when: () => {
@@ -490,22 +600,16 @@ export function SpaceView(scope: Scope, props: SpaceViewProps): LimChild {
                   pressInScroll: true,
                 }),
             }),
-            Column(
-              headerScope,
-              { width: contentWidth, shrink: 0, visual: fixed({ hit: HitMode.PassThroughSelf }) },
-              Tabs<MainSpaceTab>(headerScope, {
-                items: () => SPACE_MAIN_TABS,
-                activeId: activeMainTab,
-                onSelect: (tab) => props.store.selectTab(tab),
-                variant: 'underline',
-                height: HIT_TARGET_MIN,
-                width: contentWidth,
-                palette,
-                interactions: props.interactions,
-                reduced: props.reduced,
-              }),
-              Divider(headerScope, { palette }),
-            ),
+            FilterPills<MainSpaceTab>(headerScope, {
+              items: () => SPACE_MAIN_TABS,
+              activeId: activeMainTab,
+              onSelect: (tab) => props.store.selectTab(tab),
+              height: untrack(props.coarse) || untrack(isNarrow) ? HIT_TARGET_MIN : 36,
+              width: contentWidth,
+              palette,
+              interactions: props.interactions,
+              reduced: props.reduced,
+            }),
             Show({
               when: () => activeMainTab() === 'videos',
               children: (filterScope) =>
@@ -543,19 +647,24 @@ export function SpaceView(scope: Scope, props: SpaceViewProps): LimChild {
 
         return Show({
           when: () => activeTab() === 'dynamics',
-          children: (dynTabScope) =>
-            VirtualList<DynamicPostProjection>(dynTabScope, {
+          children: (dynTabScope) => {
+            const dynInitialOffset = !tabSwitched
+              ? Math.max(initialScrollOffset, readSpaceInitialScrollY(untrack(props.store.data)))
+              : 0;
+            return VirtualList<DynamicPostProjection>(dynTabScope, {
               items: spaceDynamics,
               keyOf: (post, idx) => (post.id.length > 0 ? post.id : `dyn:${idx}`),
               itemHeightOf: (post) => estimateDynamicPostCardHeight(post, untrack(isNarrow)),
               primary: true,
               width: props.width,
               viewportHeight: props.viewportHeight,
+              ...(dynInitialOffset > 0 ? { initialOffset: dynInitialOffset } : {}),
               padding: gridPadding,
               gap: SPACING.md,
               overscan: 3,
               onController: (ctrl) => {
                 dynamicsListCtrl = ctrl;
+                props.onDynamicsController?.(ctrl);
               },
               onEndReached: () => {
                 const cur = untrack(props.store.data);
@@ -726,9 +835,13 @@ export function SpaceView(scope: Scope, props: SpaceViewProps): LimChild {
                       }),
                   }),
                 ),
-            }),
-          fallback: (gridScope) =>
-            VirtualGrid<FeedCardProjection>(gridScope, {
+            });
+          },
+          fallback: (gridScope) => {
+            const gridInitialOffset = !tabSwitched
+              ? Math.max(initialScrollOffset, readSpaceInitialScrollY(untrack(props.store.data)))
+              : 0;
+            return VirtualGrid<FeedCardProjection>(gridScope, {
               items: gridVideos,
               keyOf: (card) =>
                 card.mediaKey.length > 0
@@ -742,6 +855,7 @@ export function SpaceView(scope: Scope, props: SpaceViewProps): LimChild {
               primary: true,
               width: props.width,
               viewportHeight: props.viewportHeight,
+              ...(gridInitialOffset > 0 ? { initialOffset: gridInitialOffset } : {}),
               padding: gridPadding,
               onController: (ctrl) => {
                 gridCtrl = ctrl;
@@ -1057,9 +1171,42 @@ export function SpaceView(scope: Scope, props: SpaceViewProps): LimChild {
                       }),
                   }),
                 ),
-            }),
+            });
+          },
         });
       },
+    }),
+    Show({
+      when: profileMenuMounted,
+      children: (menuScope) =>
+        Menu(menuScope, {
+          open: () => profileMenuAnchor() !== null,
+          presentationKey: profileMenuKey,
+          items: profileMenuItems,
+          anchor: () => profileMenuAnchor() ?? { x: 0, y: 0, width: 44, height: 44 },
+          viewport: () => ({
+            x: 0,
+            y: 0,
+            width: Math.max(1, props.width()),
+            height: Math.max(1, props.viewportHeight()),
+          }),
+          viewportWidth: props.width,
+          viewportHeight: props.viewportHeight,
+          coarse: props.coarse,
+          kind: () => 'follow',
+          palette,
+          reduced: props.reduced,
+          interactions: props.interactions,
+          onDismiss: dismissProfileOverflowMenu,
+          onSelect: (index) => {
+            dismissProfileOverflowMenu();
+            if (index !== 0) return;
+            const cur = untrack(props.store.data);
+            const profile = cur?.profile;
+            if (!cur || !profile) return;
+            props.store.toggleBlock(profile.mid, cur.profileBlocked === true, profile.name);
+          },
+        }).node,
     }),
   );
 }
@@ -1137,7 +1284,8 @@ export function mountSpacePage(scope: Scope, ctx: SpacePageContext): MountedSpac
     width: () => ctx.address().w,
     height: () => ctx.address().h,
     viewportHeight: () => ctx.address().viewportHeight,
-    frame: () => readPageFrame(ctx.address()),
+    frame: () => resolveSpaceFrame(ctx.address()),
+    safeInsets: () => resolveWindowSafeInsets(ctx.address()),
     coarse: () => ctx.address().coarse === true,
     dark: ctx.dark,
     reduced: ctx.reduced,

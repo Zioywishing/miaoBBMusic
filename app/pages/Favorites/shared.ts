@@ -26,7 +26,6 @@ import {
   Card,
   Column,
   CoverOverlayBadge,
-  Divider,
   EmptyState,
   Flex,
   Grid,
@@ -47,6 +46,7 @@ import type { LoadFailure } from '../../contracts/loadFailure';
 import type { PageFrame } from '../../contracts/page';
 import type { PageInput } from '../../contracts/sections';
 import { measureAnchorBox } from '../../native/measureAnchor';
+import type { MediaCoverDecorSpec } from '../../native/mediaImage';
 import { createTactileScale } from '../../native/motion';
 import type { AnchorBoxTuple } from '../../native/uiIntents';
 import type {
@@ -80,7 +80,7 @@ export const FAVORITES_FOLDER_SKELETON_COUNT = 4;
 
 export const FAVORITES_VIDEO_ASPECT_RATIO = 9 / 16;
 export const FAVORITES_RAIL_GAP = 24;
-export const FAVORITES_TOP_TABS_TOTAL_HEIGHT = FAVORITES_TOP_TABS_HEIGHT + 1 + 16;
+export const FAVORITES_TOP_TABS_TOTAL_HEIGHT = FAVORITES_TOP_TABS_HEIGHT + 16;
 export const FAVORITES_FOLDER_SKELETON_INDICES = [0, 1, 2, 3] as const;
 
 export interface FavoritesContentGeometry {
@@ -326,19 +326,14 @@ export function FavoritesTopTabs(props: FavoritesTopTabsProps): LimChild {
           activeId: props.store.activeTopTab,
           onSelect: (id) => props.store.switchTopTab(id),
           variant: 'underline',
+          layout: 'compact',
+          fontSize: 15,
           height: FAVORITES_TOP_TABS_HEIGHT,
           width: props.contentWidth,
-          itemWidth: () => {
-            const count = Math.max(1, props.topTabItems().length);
-            return props.isMobile()
-              ? props.contentWidth() / count
-              : Math.min(104, props.contentWidth() / count);
-          },
           palette: props.palette,
           interactions: props.interactions,
           reduced: props.reduced,
         }),
-        Divider(tabsScope, { palette: props.palette }),
       ),
   });
 }
@@ -622,6 +617,28 @@ export function LibraryVideoTile(scope: Scope, props: LibraryVideoTileProps): Li
   const progressRatio = computed<number | null>(() => props.item().progress);
   const badgeBottomInset = computed(() => (progressRatio() !== null ? 9 : 6));
   const actionBtnVisualSize = computed(() => (touchControls() ? HIT_TARGET_MIN : 30));
+  const coverDecor = computed<MediaCoverDecorSpec>(() => {
+    const cur = props.item();
+    const dur = !cur.unavailable && cur.durationText.length > 0 ? cur.durationText : '';
+    const prog = progressRatio();
+    return {
+      ...(dur.length > 0 ? { rightText: dur } : {}),
+      badgeInset: 6,
+      badgeRadius: 6,
+      badgeFontSize: 11,
+      ...(prog !== null
+        ? {
+            progress: prog,
+            progressColor: color4f(props.palette().accent),
+            progressHeight: 3,
+            progressInsetX: 0,
+            progressBottom: 0,
+            progressRadius: 0,
+          }
+        : {}),
+      borderColor: resolveInnerBorderColor(props.palette()),
+    };
+  });
 
   let cardHandle: NodeHandle | null = null;
   let cancelledByScroll = false;
@@ -758,6 +775,11 @@ export function LibraryVideoTile(scope: Scope, props: LibraryVideoTileProps): Li
           backdrop: () => color4f(props.palette().soft),
           mediaKey: () => props.item().mediaKey,
           mediaTitle: () => props.item().title,
+          mediaInstanceKey: () => {
+            const cur = props.item();
+            return `favorites:${props.scopeKind}:${cur.index}:${cur.mediaKey}`;
+          },
+          coverDecor,
         }),
       children: (unavailScope) => UnavailableBadge(unavailScope, props.palette),
     }),
@@ -880,7 +902,12 @@ export function LibraryVideoTile(scope: Scope, props: LibraryVideoTileProps): Li
           }),
       }),
       Show({
-        when: () => !isUnavailable() && props.item().hasMenu,
+        when: () =>
+          !isUnavailable() &&
+          props.item().hasMenu &&
+          !isMobile() &&
+          !props.coarse() &&
+          interactive.hovered(),
         children: (menuScope) =>
           IconActionButton(menuScope, {
             icon: fixed('more'),
@@ -1070,12 +1097,36 @@ export function StackedFolderCard(scope: Scope, props: StackedFolderCardProps): 
     Math.min(quantizeDp(props.cardWidth() * FAVORITES_VIDEO_ASPECT_RATIO), 182),
   );
 
+  let cardHandle: NodeHandle | null = null;
+  let cancelledByScroll = false;
+
   const interactive = useInteractive(scope, props.interactions, {
     onClick: () => props.onSelect(),
     onContextMenu: (handle, pointer) => {
       if (props.folder().hasMenu) {
         props.onMenu(
-          measureAnchorBox(handle, pointer, {
+          measureAnchorBox(handle ?? cardHandle, pointer, {
+            fallbackWidth: Math.max(1, props.cardWidth()),
+            fallbackHeight: Math.max(1, coverH()),
+          }),
+        );
+      }
+    },
+    onPressChange: (pressed, detail) => {
+      if (pressed) {
+        cancelledByScroll = false;
+      } else if (
+        detail?.reason === 'scroll' ||
+        detail?.reason === 'cancel' ||
+        detail?.reason === 'slop'
+      ) {
+        cancelledByScroll = true;
+      }
+    },
+    onLongPress: (pointer) => {
+      if (!cancelledByScroll && props.folder().hasMenu) {
+        props.onMenu(
+          measureAnchorBox(cardHandle, pointer, {
             fallbackWidth: Math.max(1, props.cardWidth()),
             fallbackHeight: Math.max(1, coverH()),
           }),
@@ -1126,6 +1177,12 @@ export function StackedFolderCard(scope: Scope, props: StackedFolderCardProps): 
         transform: tactileScale.handle,
       }),
       attach: interactive.attach,
+      onMountNode: (h) => {
+        cardHandle = h;
+      },
+      onUnmountNode: () => {
+        cardHandle = null;
+      },
     },
     LimNode(
       {
@@ -1227,63 +1284,38 @@ export function StackedFolderCard(scope: Scope, props: StackedFolderCardProps): 
         }),
       ),
     ),
-    Row(
+    Column(
       scope,
-      {
-        width: props.cardWidth,
-        align: 'start',
-        justify: 'between',
-        padding: { top: 8 },
-        gap: 4,
-      },
-      Column(
+      { width: props.cardWidth, gap: 4, padding: { top: 8 } },
+      Row(
         scope,
-        { grow: 1, shrink: 1, minWidth: 0, gap: 4 },
-        Row(
-          scope,
-          { width: '100%', align: 'center', gap: 4 },
-          Text(scope, {
-            text: () => props.folder().title,
-            fontSize: fixed(15),
-            fontWeight: fixed(600),
-            color: () => color4f(props.palette().ink),
-            maxLines: fixed(1),
-            ellipsis: fixed(true),
-            style: fixed({ flexShrink: 1, minSize: { width: t.Dimension.length(0) } }),
-          }),
-          Show({
-            when: () => props.folder().isPrivate,
-            children: (lockScope) =>
-              Icon(lockScope, {
-                name: fixed('lock'),
-                size: fixed(13),
-                color: () => color4f(props.palette().muted),
-              }),
-          }),
-        ),
+        { width: '100%', align: 'center', gap: 4 },
         Text(scope, {
-          text: () => props.folder().countText || props.folder().meta,
-          fontSize: fixed(13),
-          color: () => color4f(props.palette().muted),
+          text: () => props.folder().title,
+          fontSize: fixed(15),
+          fontWeight: fixed(600),
+          color: () => color4f(props.palette().ink),
           maxLines: fixed(1),
           ellipsis: fixed(true),
+          style: fixed({ flexShrink: 1, minSize: { width: t.Dimension.length(0) } }),
+        }),
+        Show({
+          when: () => props.folder().isPrivate,
+          children: (lockScope) =>
+            Icon(lockScope, {
+              name: fixed('lock'),
+              size: fixed(13),
+              color: () => color4f(props.palette().muted),
+              style: fixed({ flexShrink: 0 }),
+            }),
         }),
       ),
-      Show({
-        when: () => props.folder().hasMenu,
-        children: (menuScope) =>
-          IconActionButton(menuScope, {
-            icon: fixed('more'),
-            iconSize: fixed(18),
-            size: fixed(HIT_TARGET_MIN),
-            tone: fixed('ghost'),
-            label: () => `收藏夹操作 ${props.folder().title}`,
-            palette: props.palette,
-            interactions: props.interactions,
-            reduced: props.reduced,
-            pressInScroll: true,
-            onTrigger: props.onMenu,
-          }),
+      Text(scope, {
+        text: () => props.folder().countText || props.folder().meta,
+        fontSize: fixed(13),
+        color: () => color4f(props.palette().muted),
+        maxLines: fixed(1),
+        ellipsis: fixed(true),
       }),
     ),
   );
@@ -1421,6 +1453,7 @@ export function PosterFrame(scope: Scope, props: PosterFrameProps): LimChild {
       backdrop: () => color4f(props.palette().soft),
       mediaKey: props.mediaKey,
       mediaTitle: props.mediaTitle,
+      coverDecor: () => ({ borderColor: resolveInnerBorderColor(props.palette()) }),
     }),
   );
 }

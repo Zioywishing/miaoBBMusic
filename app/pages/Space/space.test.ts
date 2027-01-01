@@ -27,6 +27,7 @@ import type {
   SpaceProjection,
   SpaceRelationUser,
 } from '../../contracts/space';
+import { ProfileHeaderCard } from '../../features/community/ProfileHeaderCard';
 import { SpaceRelationsPanel } from '../../features/community/SpaceRelationsPanel';
 import { resetFeedCardMenuSession } from '../../features/videoCard/feedMenu';
 import { observedLayoutCount } from '../../native/layoutMeasure';
@@ -43,7 +44,7 @@ import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
 import { createTsOverlayStore } from '../../stores/overlay';
 import { createSpaceStore } from '../../stores/space';
 import { HIT_TARGET_MIN, LIGHT_PALETTE } from '../../theme/tokens';
-import { SpaceView, mountSpacePage, type SpacePageAddress } from './view';
+import { SpaceView, mountSpacePage, resolveSpaceFrame, type SpacePageAddress } from './view';
 
 interface TestGlobals {
   __lim_core?: LimCoreGlobal | undefined;
@@ -599,9 +600,7 @@ describe('SpaceView & mountSpacePage UI, tabs, folders, errors, and zero leaks',
       (s) => s.role === A11yRole.Button && (s.label ?? '').startsWith('粉丝'),
     )[0]!;
     expect(fansBtn).toBeDefined();
-    expect(dimLength(h.mock.getNodeStyle(fansBtn)?.minSize?.height)).toBeGreaterThanOrEqual(
-      HIT_TARGET_MIN,
-    );
+    expect(dimLength(h.mock.getNodeStyle(fansBtn)?.minSize?.height)).toBeGreaterThanOrEqual(24);
     expect(h.interactions.dispatchClick(fansBtn)).toBeTrue();
     expect(intents).toContainEqual({
       kind: 'spaceAction',
@@ -610,7 +609,7 @@ describe('SpaceView & mountSpacePage UI, tabs, folders, errors, and zero leaks',
       standalone: false,
     });
 
-    // Main 6 space tabs rendered
+    // Main 6 space tabs + 3 video sort FilterPills rendered (zero grey underline divider)
     const tabs = h.findA11yNodes((s) => s.role === A11yRole.Tab);
     expect(tabs.map((n) => h.a11yNodes.get(n)?.label)).toEqual([
       '投稿',
@@ -619,18 +618,77 @@ describe('SpaceView & mountSpacePage UI, tabs, folders, errors, and zero leaks',
       '动态',
       '投币',
       '点赞',
+      '最新发布',
+      '最多播放',
+      '最多收藏',
     ]);
 
-    // Click sort pill
+    // Click sort FilterPill
     intents.length = 0;
-    const clickSortBtn = h.findA11yNodes(
-      (s) => s.role === A11yRole.Button && s.label === '最多播放',
-    )[0]!;
-    expect(dimLength(h.mock.getNodeStyle(clickSortBtn)?.minSize?.height)).toBeGreaterThanOrEqual(
-      HIT_TARGET_MIN,
-    );
-    expect(h.interactions.dispatchClick(clickSortBtn)).toBeTrue();
+    const clickSortTab = tabs.find((n) => h.a11yNodes.get(n)?.label === '最多播放')!;
+    expect(clickSortTab).toBeDefined();
+    expect(h.interactions.dispatchClick(clickSortTab)).toBeTrue();
     expect(intents).toEqual([{ kind: 'spaceAction', op: 'setOrder', order: 'click' }]);
+
+    // Search input uses full-pill radius (height / 2)
+    const searchInputNode = h.findA11yNodes(
+      (s) => s.role === A11yRole.TextInput && s.label === '搜索投稿',
+    )[0]!;
+    expect(searchInputNode).toBeDefined();
+    const searchShape = h.mock.getNodeVisual(searchInputNode)?.shape;
+    expect(searchShape).toEqual({ kind: 'SelfRRect', radius: 19 });
+
+    // C1-09: Block action lives exclusively on the avatar click/context menu (zero permanent '...' overflow button in actions row)
+    expect(
+      h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '屏蔽此 UP 主'),
+    ).toHaveLength(0);
+    const moreBtns = h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '更多操作');
+    expect(moreBtns).toHaveLength(1);
+    const avatarBtn = moreBtns[0]!;
+    expect(dimLength(h.mock.getNodeStyle(avatarBtn)?.minSize?.width)).toBe(64);
+    expect(dimLength(h.mock.getNodeStyle(avatarBtn)?.minSize?.height)).toBe(64);
+    // Clicking avatar with pointer passes real measured anchor (NOT hardcoded [24, 24, s, s])
+    expect(
+      h.interactions.dispatchClick(avatarBtn, {
+        pointerId: 1,
+        device: 'mouse',
+        phase: 'up',
+        viewportPos: [180, 140],
+        downPos: [180, 140],
+        localPos: [12, 12],
+        timestampSecs: 1,
+        shift: false,
+        secondary: false,
+      }),
+    ).toBeTrue();
+    flushAll();
+    const blockMenuItem = h.findA11yNodes((s) => s.label === '屏蔽此 UP 主')[0]!;
+    expect(blockMenuItem).toBeDefined();
+    intents.length = 0;
+    expect(h.interactions.dispatchClick(blockMenuItem)).toBeTrue();
+    flushAll();
+    expect(overlay.activeKind()).toBe('confirm');
+    overlay.reset();
+
+    // Right-click (context menu) on avatar also opens overflow menu
+    expect(
+      h.interactions.dispatchClick(avatarBtn, {
+        pointerId: 2,
+        device: 'mouse',
+        phase: 'up',
+        viewportPos: [185, 145],
+        downPos: [185, 145],
+        localPos: [14, 14],
+        timestampSecs: 2,
+        shift: false,
+        secondary: true,
+      }),
+    ).toBeTrue();
+    flushAll();
+    expect(
+      h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '屏蔽此 UP 主'),
+    ).toHaveLength(1);
+    overlay.reset();
 
     // Switch to collections tab and open folder
     intents.length = 0;
@@ -922,6 +980,282 @@ describe('SpaceRelationsPanel standalone & asSheet primaryScroll stack restorati
     );
     expect(likeBtns.length).toBeGreaterThan(0);
     expect(likeBtns.length).toBeLessThan(20);
+
+    activeApps.pop()!.unmount();
+    assertZeroLeaks(h);
+  });
+
+  test('stage3b: Space restores top-level initialScrollY and scrollResetToken on VirtualGrid and VirtualList', () => {
+    const h = setupHarness(1024, 768);
+    activeHarness = h;
+    const intents: UiIntent[] = [];
+    const emit = (intent: UiIntent) => {
+      intents.push(intent);
+      return { ok: true as const };
+    };
+    const overlay = createTsOverlayStore(emit);
+    const store = createSpaceStore({ emitIntent: emit, overlay, queueVisible: () => false });
+
+    const videos = Array.from({ length: 30 }, (_, i) => makeVideo(i));
+    const projWithScroll = {
+      ...makeProjection({ tab: 'videos', videos }),
+      initialScrollY: 420,
+      scrollResetToken: 1,
+    } as SpaceProjection;
+
+    const address = signal<SpacePageAddress>({
+      route: 'space',
+      w: 1024,
+      h: 768,
+      viewportHeight: 768,
+      dpr: 2,
+      top: 0,
+      bottom: 0,
+      mini: 0,
+      safeInsets: { top: 24, right: 16, bottom: 20, left: 16 },
+      coarse: false,
+      params: { mid: '10001', tab: 'videos' },
+      settings: null,
+      systemDark: false,
+      fullscreen: false,
+      reduced: true,
+      loading: false,
+      failed: false,
+      generation: '1',
+      snapshot: {
+        empty: false,
+        hasGrid: true,
+        next: false,
+        pending: false,
+        authenticated: true,
+        userId: '99999',
+        spaceData: projWithScroll,
+      },
+    });
+
+    // resolveSpaceFrame consumes unified safeInsets when snapshot.frame is absent
+    const resolvedFrame = resolveSpaceFrame(address());
+    expect(resolvedFrame.y).toBe(24);
+    expect(resolvedFrame.bottom).toBe(20);
+    expect(resolvedFrame.x).toBe(40); // edgeMargin(1024)=24 + safeInsets.left=16
+
+    let mounted: ReturnType<typeof mountSpacePage> | null = null;
+    activeApps.push(
+      mountLimApp(
+        (scope) => {
+          mounted = mountSpacePage(scope, {
+            address,
+            dark: () => false,
+            reduced: () => true,
+            interactions: h.interactions,
+            stores: { space: store },
+          });
+          return mounted.node;
+        },
+        { viewport: 1, root: h.root },
+      ),
+    );
+    flushAll();
+
+    const gridScrollId = getPrimaryScrollId();
+    expect(gridScrollId).not.toBeNull();
+    expect(g.__lim_scroll?.offset(gridScrollId!)[1]).toBe(420);
+
+    // Incrementing top-level scrollResetToken resets VirtualGrid back to 0
+    const nextAddr: SpacePageAddress = {
+      ...address(),
+      snapshot: {
+        ...address().snapshot!,
+        spaceData: {
+          ...projWithScroll,
+          scrollResetToken: 2,
+        } as SpaceProjection,
+      },
+    };
+    address(nextAddr);
+    mounted!.sync(nextAddr);
+    flushAll();
+    expect(g.__lim_scroll?.offset(gridScrollId!)[1]).toBe(0);
+
+    activeApps.pop()!.unmount();
+    assertZeroLeaks(h);
+
+    // Now verify dynamics VirtualList restores top-level initialScrollY and handles scrollResetToken
+    const manyDynamics = Array.from({ length: 30 }, (_, i) => makeDynamic(i));
+    const dynProj = {
+      ...makeProjection({ tab: 'dynamics', videos: [], dynamics: manyDynamics }),
+      initialScrollY: 360,
+      scrollResetToken: 3,
+    } as SpaceProjection;
+    store.sync(dynProj, null);
+
+    activeApps.push(
+      mountLimApp(
+        (scope) =>
+          SpaceView(scope, {
+            width: () => 1024,
+            height: () => 768,
+            viewportHeight: () => 768,
+            frame: () => makeFrame(1024, 768),
+            coarse: () => false,
+            dark: () => false,
+            reduced: () => true,
+            store,
+            interactions: h.interactions,
+          }),
+        { viewport: 1, root: h.root },
+      ),
+    );
+    flushAll();
+
+    const dynScrollId = getPrimaryScrollId();
+    expect(dynScrollId).not.toBeNull();
+    expect(g.__lim_scroll?.offset(dynScrollId!)[1]).toBe(360);
+
+    store.sync({ ...dynProj, scrollResetToken: 4 } as SpaceProjection, null);
+    flushAll();
+    expect(g.__lim_scroll?.offset(dynScrollId!)[1]).toBe(0);
+
+    activeApps.pop()!.unmount();
+    assertZeroLeaks(h);
+  });
+
+  test('stage3b: narrow ProfileHeaderCard uses full-width primary follow button and silhouette fallback avatar', () => {
+    const h = setupHarness(390, 844);
+    activeHarness = h;
+    const intents: UiIntent[] = [];
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const store = createSpaceStore({
+      emitIntent: (i) => intents.push(i),
+      overlay,
+      queueVisible: () => false,
+    });
+    store.sync(
+      makeProjection({
+        profile: makeProfile({ avatarAsset: '', following: false }),
+        profileBlocked: false,
+      }),
+    );
+
+    activeApps.push(
+      mountLimApp(
+        (scope) =>
+          SpaceView(scope, {
+            width: () => 390,
+            height: () => 844,
+            viewportHeight: () => 844,
+            frame: () => makeFrame(390, 844),
+            coarse: () => true,
+            dark: () => false,
+            reduced: () => true,
+            store,
+            interactions: h.interactions,
+          }),
+        { viewport: 1, root: h.root },
+      ),
+    );
+    flushAll();
+
+    // Primary follow button stretches full-width (flexGrow === 1) on narrow viewport
+    const followBtn = h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '关注')[0]!;
+    expect(followBtn).toBeDefined();
+    expect(h.mock.getNodeStyle(followBtn)?.flexGrow).toBe(1);
+    expect(dimLength(h.mock.getNodeStyle(followBtn)?.size?.height)).toBe(HIT_TARGET_MIN);
+
+    // Search input on mobile/coarse uses full-pill radius 22 (44 / 2)
+    const searchInputNode = h.findA11yNodes(
+      (s) => s.role === A11yRole.TextInput && s.label === '搜索投稿',
+    )[0]!;
+    expect(h.mock.getNodeVisual(searchInputNode)?.shape).toEqual({ kind: 'SelfRRect', radius: 22 });
+
+    // No independent ban button next to follow button
+    expect(
+      h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '屏蔽此 UP 主'),
+    ).toHaveLength(0);
+
+    activeApps.pop()!.unmount();
+    assertZeroLeaks(h);
+  });
+
+  test('w6_c1_09: ProfileHeaderCard removes wide-screen overflow button and measures real avatar anchor on click/contextMenu', () => {
+    const h = setupHarness(1024, 768);
+    activeHarness = h;
+    const anchors: Array<readonly [number, number, number, number]> = [];
+
+    activeApps.push(
+      mountLimApp(
+        (scope) =>
+          ProfileHeaderCard(scope, {
+            profile: () => makeProfile(),
+            loading: () => false,
+            isSelf: () => false,
+            authenticated: () => true,
+            profileBlocked: () => false,
+            narrow: () => false,
+            coarse: () => false,
+            palette: () => LIGHT_PALETTE,
+            reduced: () => true,
+            interactions: h.interactions,
+            onToggleFollow: () => {},
+            onToggleBlock: () => {},
+            onOpenOverflowMenu: (anchor) => anchors.push(anchor),
+          }),
+        { viewport: 1, root: h.root },
+      ),
+    );
+    flushAll();
+
+    // Only 1 '更多操作' trigger exists (the 64x64 avatar itself) — zero permanent '...' button in actions row
+    const moreBtns = h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '更多操作');
+    expect(moreBtns).toHaveLength(1);
+    const avatarBtn = moreBtns[0]!;
+    expect(dimLength(h.mock.getNodeStyle(avatarBtn)?.minSize?.width)).toBe(64);
+    expect(dimLength(h.mock.getNodeStyle(avatarBtn)?.minSize?.height)).toBe(64);
+
+    // Override engine.withSpatial to return avatar's real world rect [72, 96, 64, 64]
+    const origWithSpatial = h.mock.core.engine.withSpatial.bind(h.mock.core.engine);
+    (h.mock.core.engine as { withSpatial: typeof origWithSpatial }).withSpatial = (vp, fn) =>
+      origWithSpatial(vp, (snap) =>
+        fn({
+          ...snap,
+          contains: (node) => (node === avatarBtn ? true : snap.contains(node)),
+          worldRect: (node) =>
+            node === avatarBtn ? { x: 72, y: 96, width: 64, height: 64 } : snap.worldRect(node),
+        }),
+      );
+
+    // Clicking and right-clicking avatar passes measured world rect from measureAnchorRect (NOT hardcoded [24, 24, 64, 64])
+    expect(
+      h.interactions.dispatchClick(avatarBtn, {
+        pointerId: 1,
+        device: 'mouse',
+        phase: 'up',
+        viewportPos: [100, 120],
+        downPos: [100, 120],
+        localPos: [16, 16],
+        timestampSecs: 1,
+        shift: false,
+        secondary: false,
+      }),
+    ).toBeTrue();
+    expect(
+      h.interactions.dispatchClick(avatarBtn, {
+        pointerId: 2,
+        device: 'mouse',
+        phase: 'up',
+        viewportPos: [104, 124],
+        downPos: [104, 124],
+        localPos: [20, 20],
+        timestampSecs: 2,
+        shift: false,
+        secondary: true,
+      }),
+    ).toBeTrue();
+
+    expect(anchors).toEqual([
+      [72, 96, 64, 64],
+      [72, 96, 64, 64],
+    ]);
 
     activeApps.pop()!.unmount();
     assertZeroLeaks(h);

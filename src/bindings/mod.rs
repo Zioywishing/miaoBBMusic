@@ -10,6 +10,7 @@ use std::rc::Rc;
 
 pub(crate) mod extension_panel_host;
 pub(crate) mod gallery_surface;
+pub(crate) mod glass_motion;
 pub(crate) mod media_image;
 mod reply;
 pub(crate) use reply::{Controller, Decision};

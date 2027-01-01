@@ -25,6 +25,17 @@ export interface StageSurfaceSlots {
   readonly danmakuMatrixSlot: SlotHandle<SlotKind.Matrix>;
   readonly subtitleMatrixSlot: SlotHandle<SlotKind.Matrix>;
   readonly barsAlphaSlot: SlotHandle<SlotKind.Scalar>;
+  readonly flightClipRectSlot?: SlotHandle<SlotKind.Vec4> | undefined;
+  readonly flightClipRadiusSlot?: SlotHandle<SlotKind.Scalar> | undefined;
+  readonly topScrimMatrixSlot?: SlotHandle<SlotKind.Matrix> | undefined;
+  readonly bottomScrimMatrixSlot?: SlotHandle<SlotKind.Matrix> | undefined;
+  readonly topStartShiftSlot?: SlotHandle<SlotKind.Matrix> | undefined;
+  readonly topEndShiftSlot?: SlotHandle<SlotKind.Matrix> | undefined;
+  readonly bottomStartShiftSlot?: SlotHandle<SlotKind.Matrix> | undefined;
+  readonly bottomEndShiftSlot?: SlotHandle<SlotKind.Matrix> | undefined;
+  readonly leftCenterShiftSlot?: SlotHandle<SlotKind.Matrix> | undefined;
+  readonly spinnerShiftSlot?: SlotHandle<SlotKind.Matrix> | undefined;
+  readonly titleClipRectSlot?: SlotHandle<SlotKind.Vec4> | undefined;
 }
 
 export interface StageSurfaceSpec {
@@ -34,6 +45,10 @@ export interface StageSurfaceSpec {
   readonly mirror: boolean;
   readonly active: boolean;
   readonly audioOnly: boolean;
+  readonly topScrimHeight?: number | undefined;
+  readonly bottomScrimHeight?: number | undefined;
+  readonly topRightToolsWidth?: number | undefined;
+  readonly topLeftReserveWidth?: number | undefined;
 }
 
 export interface StageTimelineNodes {
@@ -47,6 +62,7 @@ export interface StageTimelineSlots {
   readonly playedMatrixSlot: SlotHandle<SlotKind.Matrix>;
   readonly bufferedMatrixSlot: SlotHandle<SlotKind.Matrix>;
   readonly thumbMatrixSlot: SlotHandle<SlotKind.Matrix>;
+  readonly trackMatrixSlot?: SlotHandle<SlotKind.Matrix> | undefined;
 }
 
 export interface StageTimelineSpec {

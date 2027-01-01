@@ -13,7 +13,9 @@ import {
   Show,
   computed,
   fixed,
+  shallowArrayEqual,
   untrack,
+  watch,
   type Accessor,
   type LimChild,
   type Scope,
@@ -35,6 +37,7 @@ import {
   VirtualList,
   type MenuItemSpec,
   type TabItem,
+  type VirtualListController,
 } from '../../components';
 import type {
   EpisodeListTabId,
@@ -82,6 +85,110 @@ const PLAY_MODE_LABELS: Readonly<Record<'order' | 'single' | 'shuffle', string>>
   single: '单曲循环',
   shuffle: '随机播放',
 };
+
+interface EpisodesAutoRevealOptions {
+  readonly listKey: Accessor<string>;
+  readonly itemCount: Accessor<number>;
+  readonly activeIndex: Accessor<number>;
+  readonly itemHeight: number;
+  readonly gap: number;
+  readonly paddingTop: number;
+  readonly suppressed: Accessor<boolean>;
+  readonly reduced: Accessor<boolean>;
+}
+
+/**
+ * Waits for real laid-out scroll bounds (`viewport[1] > 0 && content[1] > 0`) before revealing
+ * the active episode/part/chapter/queue row, and never hijacks user scroll/drag or filtering.
+ */
+function createEpisodesAutoReveal(
+  listScope: Scope,
+  opts: EpisodesAutoRevealOptions,
+): (ctrl: VirtualListController) => void {
+  let ctrl: VirtualListController | null = null;
+  let unsubscribeScroll: (() => void) | null = null;
+  let lastRevealedKey = '';
+  let userInteracted = false;
+
+  const tryReveal = (): void => {
+    if (ctrl === null) return;
+    if (untrack(opts.suppressed)) return;
+    const native = ctrl.nativeController();
+    const snap = native?.state();
+    if (snap?.dragging === true || userInteracted) return;
+
+    const vpH = snap?.viewport[1] ?? 0;
+    const contentH = snap?.content[1] ?? 0;
+    if (vpH <= 0 || contentH <= 0) return;
+
+    const count = untrack(opts.itemCount);
+    const idx = untrack(opts.activeIndex);
+    if (count <= 0 || idx < 0 || idx >= count) return;
+
+    const key = `${untrack(opts.listKey)}|${count}|${idx}`;
+    if (key === lastRevealedKey) return;
+
+    const stride = opts.itemHeight + opts.gap;
+    const rowTop = opts.paddingTop + idx * stride;
+    const rowBottom = rowTop + opts.itemHeight;
+    const totalHeight = Math.max(
+      contentH,
+      opts.paddingTop + count * opts.itemHeight + Math.max(0, count - 1) * opts.gap,
+    );
+    const maxScroll =
+      snap && snap.maxOffset[1] > 0 ? snap.maxOffset[1] : Math.max(0, totalHeight - vpH);
+    lastRevealedKey = key;
+    if (maxScroll <= 0) return;
+
+    const scrollY = snap ? snap.offset[1] : untrack(ctrl.offsetY);
+    if (rowTop >= scrollY && rowBottom <= scrollY + vpH) return;
+
+    const targetY = Math.max(0, Math.min(maxScroll, rowTop - (vpH - opts.itemHeight) * 0.38));
+    ctrl.scrollToOffset(targetY, !untrack(opts.reduced));
+  };
+
+  const cleanupSub = (): void => {
+    unsubscribeScroll?.();
+    unsubscribeScroll = null;
+  };
+
+  listScope.onCleanup(() => {
+    cleanupSub();
+    ctrl = null;
+    lastRevealedKey = '';
+    userInteracted = false;
+  });
+
+  watch(
+    listScope,
+    () => [opts.listKey(), opts.itemCount(), opts.activeIndex()] as const,
+    () => {
+      userInteracted = false;
+      tryReveal();
+    },
+    { equals: shallowArrayEqual },
+  );
+
+  return (nextCtrl) => {
+    cleanupSub();
+    ctrl = nextCtrl;
+    lastRevealedKey = '';
+    userInteracted = false;
+    const native = nextCtrl.nativeController();
+    if (native !== null) {
+      unsubscribeScroll = native.subscribe((ev) => {
+        if (ev.reason === 'drag' || ev.reason === 'wheel') {
+          userInteracted = true;
+          return;
+        }
+        if ((ev.reason === 'bounds' || ev.reason === 'restore') && ev.viewport[1] > 0) {
+          tryReveal();
+        }
+      }, 0);
+    }
+    tryReveal();
+  };
+}
 
 function rowVisual(
   active: Accessor<boolean>,
@@ -411,6 +518,9 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
 
   const listViewportHeight = computed(() => Math.max(120, props.height() - controlsHeight()));
   const currentPosMs = computed(() => proj()?.currentPositionMs ?? 0);
+  const autoRevealSuppressed = computed(
+    () => props.store.queueReordering() || props.store.episodeFilterQuery().trim().length > 0,
+  );
   const listPadding = () => ({
     left: props.paddingX(),
     right: props.paddingX(),
@@ -616,8 +726,18 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
     Divider(scope, { palette: props.palette }),
     Show({
       when: () => activeList() === 'parts',
-      children: (pScope) =>
-        VirtualList<WatchPartItem>(pScope, {
+      children: (pScope) => {
+        const onPartsController = createEpisodesAutoReveal(pScope, {
+          listKey: () => `parts:${proj()?.detail?.videoId ?? ''}`,
+          itemCount: () => episodesState()?.parts.length ?? 0,
+          activeIndex: () => (episodesState()?.parts ?? []).findIndex((p) => p.active),
+          itemHeight: 48,
+          gap: 4,
+          paddingTop: SPACING.sm,
+          suppressed: autoRevealSuppressed,
+          reduced: props.reduced,
+        });
+        return VirtualList<WatchPartItem>(pScope, {
           primary: props.primary,
           items: () => episodesState()?.parts ?? [],
           keyOf: (item) => `part:${item.id}`,
@@ -626,6 +746,7 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
           viewportHeight: listViewportHeight,
           padding: listPadding,
           initialOffset: props.store.getTabScrollOffset('queue:parts'),
+          onController: onPartsController,
           onScrollOffsetChange: (y) => {
             props.store.setTabScrollOffset('queue:parts', y);
             props.onScrollOffsetChange?.(y);
@@ -644,7 +765,8 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
               interactions: props.interactions,
               onClick: () => props.store.selectPart(itemAcc().id),
             }),
-        }),
+        });
+      },
     }),
     Show({
       when: () => activeList() === 'season',
@@ -659,8 +781,19 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
               interactions: props.interactions,
               reduced: props.reduced,
             }),
-          children: (listScope) =>
-            VirtualList<WatchEpisodeItem>(listScope, {
+          children: (listScope) => {
+            const onSeasonController = createEpisodesAutoReveal(listScope, {
+              listKey: () =>
+                `season:${episodesState()?.selectedSectionIndex ?? 0}:${episodesState()?.seasons.find((x) => x.active)?.seasonId ?? ''}`,
+              itemCount: () => episodesState()?.episodes.length ?? 0,
+              activeIndex: () => (episodesState()?.episodes ?? []).findIndex((e) => e.active),
+              itemHeight: 52,
+              gap: 4,
+              paddingTop: SPACING.sm,
+              suppressed: autoRevealSuppressed,
+              reduced: props.reduced,
+            });
+            return VirtualList<WatchEpisodeItem>(listScope, {
               primary: props.primary,
               items: () => episodesState()?.episodes ?? [],
               keyOf: (item, idx) => `ep:${item.id}:${idx}`,
@@ -669,6 +802,7 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
               viewportHeight: listViewportHeight,
               padding: listPadding,
               initialOffset: props.store.getTabScrollOffset('queue:season'),
+              onController: onSeasonController,
               onScrollOffsetChange: (y) => {
                 props.store.setTabScrollOffset('queue:season', y);
                 props.onScrollOffsetChange?.(y);
@@ -690,13 +824,32 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
                   interactions: props.interactions,
                   onClick: () => props.store.selectEpisode(itemAcc().id),
                 }),
-            }),
+            });
+          },
         }),
     }),
     Show({
       when: () => activeList() === 'chapters',
-      children: (chScope) =>
-        VirtualList<WatchChapterItem>(chScope, {
+      children: (chScope) => {
+        const onChaptersController = createEpisodesAutoReveal(chScope, {
+          listKey: () => `chapters:${proj()?.detail?.videoId ?? ''}`,
+          itemCount: () => episodesState()?.chapters.length ?? 0,
+          activeIndex: () => {
+            const pos = currentPosMs();
+            const list = episodesState()?.chapters ?? [];
+            for (let i = list.length - 1; i >= 0; i--) {
+              const ch = list[i]!;
+              if (pos >= ch.fromMs && (ch.toMs <= ch.fromMs || pos < ch.toMs)) return i;
+            }
+            return -1;
+          },
+          itemHeight: 48,
+          gap: 4,
+          paddingTop: SPACING.sm,
+          suppressed: autoRevealSuppressed,
+          reduced: props.reduced,
+        });
+        return VirtualList<WatchChapterItem>(chScope, {
           primary: props.primary,
           items: () => episodesState()?.chapters ?? [],
           keyOf: (item) => `ch:${item.id}:${item.fromMs}`,
@@ -705,6 +858,7 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
           viewportHeight: listViewportHeight,
           padding: listPadding,
           initialOffset: props.store.getTabScrollOffset('queue:chapters'),
+          onController: onChaptersController,
           onScrollOffsetChange: (y) => {
             props.store.setTabScrollOffset('queue:chapters', y);
             props.onScrollOffsetChange?.(y);
@@ -726,7 +880,8 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
               interactions: props.interactions,
               onClick: () => props.store.seekChapter(itemAcc().fromMs),
             }),
-        }),
+        });
+      },
     }),
     Show({
       when: () => activeList() === 'queue',
@@ -741,8 +896,25 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
               interactions: props.interactions,
               reduced: props.reduced,
             }),
-          children: (listScope) =>
-            VirtualList<WatchQueueItem>(listScope, {
+          children: (listScope) => {
+            const onQueueController = createEpisodesAutoReveal(listScope, {
+              listKey: () => 'queue',
+              itemCount: () => episodesState()?.queueItems.length ?? 0,
+              activeIndex: () => {
+                const eps = episodesState();
+                if (eps === null) return -1;
+                if (eps.currentQueueIndex >= 0 && eps.currentQueueIndex < eps.queueItems.length) {
+                  return eps.currentQueueIndex;
+                }
+                return eps.queueItems.findIndex((it) => it.current);
+              },
+              itemHeight: 56,
+              gap: 4,
+              paddingTop: SPACING.sm,
+              suppressed: autoRevealSuppressed,
+              reduced: props.reduced,
+            });
+            return VirtualList<WatchQueueItem>(listScope, {
               primary: props.primary,
               items: () => episodesState()?.queueItems ?? [],
               keyOf: (item) => `q:${item.index}:${item.videoId}:${item.partId}`,
@@ -751,6 +923,7 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
               viewportHeight: listViewportHeight,
               padding: listPadding,
               initialOffset: props.store.getTabScrollOffset('queue:queue'),
+              onController: onQueueController,
               onScrollOffsetChange: (y) => {
                 props.store.setTabScrollOffset('queue:queue', y);
                 props.onScrollOffsetChange?.(y);
@@ -767,7 +940,8 @@ export function EpisodesTab(scope: Scope, props: EpisodesTabProps): LimChild {
                   onRemove: (item) => props.store.queueRemove(item),
                   onMove: (item, to) => props.store.queueMove(item, to),
                 }),
-            }),
+            });
+          },
         }),
     }),
   );

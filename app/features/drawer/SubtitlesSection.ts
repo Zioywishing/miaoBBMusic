@@ -11,8 +11,10 @@ import {
   Show,
   computed,
   fixed,
+  shallowArrayEqual,
   signal,
   untrack,
+  watch,
   type Accessor,
   type LimChild,
   type Scope,
@@ -30,6 +32,7 @@ import {
   Text,
   TextInput,
   VirtualList,
+  type VirtualListController,
 } from '../../components';
 import type { TrackCueLineItem, TracksPanelProjection } from '../../contracts/drawer';
 import { UI_INTENT_LIMITS, emitUiIntent } from '../../native/uiIntents';
@@ -911,7 +914,7 @@ export function SubtitlesSection(scope: Scope, props: SubtitlesSectionProps): Li
                 }),
               ),
               Show({
-                when: () => tData().cues.length >= 10,
+                when: () => tData().cues.length >= 15,
                 children: (qs) =>
                   TextInput(qs, {
                     value: searchQuery,
@@ -929,25 +932,138 @@ export function SubtitlesSection(scope: Scope, props: SubtitlesSectionProps): Li
               Show({
                 when: () => filteredCues().length > 0,
                 children: (cs) => {
+                  const CUE_GAP = 4;
+                  const cueHeight = (cue: TrackCueLineItem, editable: boolean): number =>
+                    editable
+                      ? 88
+                      : cue.secondaryText.length > 0 || cue.localTranslation.length > 0
+                        ? 68
+                        : 48;
                   const cueListHeight = computed(() =>
                     Math.min(
                       360,
                       Math.max(120, filteredCues().length * (canEditLines() ? 92 : 60)),
                     ),
                   );
+
+                  let cueListCtrl: VirtualListController | null = null;
+                  let unsubscribeCueScroll: (() => void) | null = null;
+                  let lastRevealedKey = '';
+                  let userInteracted = false;
+
+                  const cleanupCueSub = (): void => {
+                    unsubscribeCueScroll?.();
+                    unsubscribeCueScroll = null;
+                  };
+
+                  const revealActiveCue = (): void => {
+                    if (cueListCtrl === null) return;
+                    // Never disturb reading position during active search or user drag/scroll.
+                    if (untrack(searchQuery).trim().length > 0) return;
+                    const native = cueListCtrl.nativeController();
+                    const snap = native?.state();
+                    if (snap?.dragging === true || userInteracted) return;
+
+                    // Wait for real laid-out scroll bounds before firing reveal or marking `lastRevealedKey`.
+                    const vpH = snap?.viewport[1] ?? 0;
+                    const contentH = snap?.content[1] ?? 0;
+                    if (vpH <= 0 || contentH <= 0) return;
+
+                    const list = untrack(filteredCues);
+                    const targetCueIdx = untrack(activeCueIndex);
+                    if (targetCueIdx < 0 || list.length === 0) return;
+                    const pos = list.findIndex((c) => c.index === targetCueIdx);
+                    if (pos < 0) return;
+
+                    const data = untrack(tData);
+                    const revealKey = `${data.primaryChoice ?? ''}|${data.secondaryChoice ?? ''}|${list.length}|${targetCueIdx}`;
+                    if (revealKey === lastRevealedKey) return;
+
+                    const editable = untrack(canEditLines);
+                    let rowTop = 0;
+                    let rowHeight = 48;
+                    let totalHeight = 0;
+                    for (let i = 0; i < list.length; i++) {
+                      const h = cueHeight(list[i]!, editable);
+                      if (i === pos) {
+                        rowTop = totalHeight;
+                        rowHeight = h;
+                      }
+                      totalHeight += h + (i + 1 < list.length ? CUE_GAP : 0);
+                    }
+
+                    const effectiveTotal = Math.max(contentH, totalHeight);
+                    const maxScroll =
+                      snap && snap.maxOffset[1] > 0
+                        ? snap.maxOffset[1]
+                        : Math.max(0, effectiveTotal - vpH);
+                    lastRevealedKey = revealKey;
+                    if (maxScroll <= 0) return;
+
+                    const scrollY = snap ? snap.offset[1] : untrack(cueListCtrl.offsetY);
+                    const rowBottom = rowTop + rowHeight;
+                    if (rowTop >= scrollY && rowBottom <= scrollY + vpH) return;
+
+                    const targetY = Math.max(
+                      0,
+                      Math.min(maxScroll, rowTop - (vpH - rowHeight) * 0.42),
+                    );
+                    cueListCtrl.scrollToOffset(targetY, !untrack(reduced));
+                  };
+
+                  cs.onCleanup(() => {
+                    cleanupCueSub();
+                    cueListCtrl = null;
+                    lastRevealedKey = '';
+                    userInteracted = false;
+                  });
+
+                  watch(
+                    cs,
+                    () =>
+                      [
+                        tData().primaryChoice,
+                        tData().secondaryChoice,
+                        tData().cues.length,
+                        activeCueIndex(),
+                      ] as const,
+                    () => {
+                      userInteracted = false;
+                      revealActiveCue();
+                    },
+                    { equals: shallowArrayEqual },
+                  );
+
                   return VirtualList(cs, {
                     items: filteredCues,
                     keyOf: (cue) => cue.index,
-                    itemHeightOf: (cue) =>
-                      untrack(canEditLines)
-                        ? 88
-                        : cue.secondaryText.length > 0 || cue.localTranslation.length > 0
-                          ? 68
-                          : 48,
-                    gap: 4,
+                    itemHeightOf: (cue) => cueHeight(cue, untrack(canEditLines)),
+                    gap: CUE_GAP,
                     overscan: 4,
                     viewportHeight: cueListHeight,
                     drawer: props.embedded !== true,
+                    onController: (ctrl) => {
+                      cleanupCueSub();
+                      cueListCtrl = ctrl;
+                      lastRevealedKey = '';
+                      userInteracted = false;
+                      const native = ctrl.nativeController();
+                      if (native !== null) {
+                        unsubscribeCueScroll = native.subscribe((ev) => {
+                          if (ev.reason === 'drag' || ev.reason === 'wheel') {
+                            userInteracted = true;
+                            return;
+                          }
+                          if (
+                            (ev.reason === 'bounds' || ev.reason === 'restore') &&
+                            ev.viewport[1] > 0
+                          ) {
+                            revealActiveCue();
+                          }
+                        }, 0);
+                      }
+                      revealActiveCue();
+                    },
                     renderItem: (rs, cue) =>
                       CueRow(rs, {
                         cue,

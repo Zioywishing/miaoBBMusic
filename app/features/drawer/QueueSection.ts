@@ -8,6 +8,9 @@ import {
   Show,
   computed,
   fixed,
+  shallowArrayEqual,
+  untrack,
+  watch,
   type Accessor,
   type LimChild,
   type Scope,
@@ -29,6 +32,7 @@ import {
   VirtualList,
   type IconName,
   type TabItem,
+  type VirtualListController,
 } from '../../components';
 import type { PlayerDrawerProjection } from '../../contracts/drawer';
 import type { EpisodeListTabId, WatchQueueItem } from '../../contracts/watch';
@@ -51,6 +55,116 @@ function playModeMeta(mode: 'order' | 'single' | 'shuffle'): { label: string; ic
   if (mode === 'single') return { label: '单曲循环', icon: 'repeat-1' };
   if (mode === 'shuffle') return { label: '随机播放', icon: 'shuffle' };
   return { label: '顺序播放', icon: 'repeat' };
+}
+
+interface AutoRevealOptions {
+  readonly listKey: Accessor<string>;
+  readonly itemCount: Accessor<number>;
+  readonly activeIndex: Accessor<number>;
+  readonly itemHeight: number;
+  readonly gap: number;
+  readonly viewportHeight: Accessor<number>;
+  readonly suppressed: Accessor<boolean>;
+  readonly reduced: Accessor<boolean>;
+}
+
+/**
+ * Reveals the active queue/episode/part/chapter row on mount, list switch, or active index
+ * change ONLY after the native scroll controller reports real laid-out bounds (`viewport[1] > 0`
+ * and `content[1] > 0`) and ONLY when the row is partially or fully outside the visible viewport,
+ * while never hijacking user scroll/drag, search filtering, or reorder mode.
+ */
+function createAutoRevealController(
+  listScope: Scope,
+  opts: AutoRevealOptions,
+): (ctrl: VirtualListController) => void {
+  let ctrl: VirtualListController | null = null;
+  let unsubscribeScroll: (() => void) | null = null;
+  let lastRevealedKey = '';
+  let userInteracted = false;
+
+  const currentRevealKey = (): string =>
+    `${untrack(opts.listKey)}|${untrack(opts.itemCount)}|${untrack(opts.activeIndex)}`;
+
+  const tryReveal = (): void => {
+    if (ctrl === null) return;
+    if (untrack(opts.suppressed)) return;
+    const native = ctrl.nativeController();
+    const snap = native?.state();
+    if (snap?.dragging === true || userInteracted) return;
+
+    // Wait for real laid-out scroll bounds before firing reveal or marking `lastRevealedKey`.
+    const vpH = snap?.viewport[1] ?? 0;
+    const contentH = snap?.content[1] ?? 0;
+    if (vpH <= 0 || contentH <= 0) return;
+
+    const count = untrack(opts.itemCount);
+    const idx = untrack(opts.activeIndex);
+    if (count <= 0 || idx < 0 || idx >= count) return;
+
+    const key = currentRevealKey();
+    if (key === lastRevealedKey) return;
+
+    const stride = opts.itemHeight + opts.gap;
+    const rowTop = idx * stride;
+    const rowBottom = rowTop + opts.itemHeight;
+    const totalHeight = Math.max(
+      contentH,
+      count * opts.itemHeight + Math.max(0, count - 1) * opts.gap,
+    );
+    const maxScroll =
+      snap && snap.maxOffset[1] > 0 ? snap.maxOffset[1] : Math.max(0, totalHeight - vpH);
+    lastRevealedKey = key;
+    if (maxScroll <= 0) return;
+
+    const scrollY = snap ? snap.offset[1] : untrack(ctrl.offsetY);
+    if (rowTop >= scrollY && rowBottom <= scrollY + vpH) return;
+
+    const targetY = Math.max(0, Math.min(maxScroll, rowTop - (vpH - opts.itemHeight) * 0.38));
+    ctrl.scrollToOffset(targetY, !untrack(opts.reduced));
+  };
+
+  const cleanupSub = (): void => {
+    unsubscribeScroll?.();
+    unsubscribeScroll = null;
+  };
+
+  listScope.onCleanup(() => {
+    cleanupSub();
+    ctrl = null;
+    lastRevealedKey = '';
+    userInteracted = false;
+  });
+
+  watch(
+    listScope,
+    () => [opts.listKey(), opts.itemCount(), opts.activeIndex()] as const,
+    () => {
+      userInteracted = false;
+      tryReveal();
+    },
+    { equals: shallowArrayEqual },
+  );
+
+  return (nextCtrl) => {
+    cleanupSub();
+    ctrl = nextCtrl;
+    lastRevealedKey = '';
+    userInteracted = false;
+    const native = nextCtrl.nativeController();
+    if (native !== null) {
+      unsubscribeScroll = native.subscribe((ev) => {
+        if (ev.reason === 'drag' || ev.reason === 'wheel') {
+          userInteracted = true;
+          return;
+        }
+        if ((ev.reason === 'bounds' || ev.reason === 'restore') && ev.viewport[1] > 0) {
+          tryReveal();
+        }
+      }, 0);
+    }
+    tryReveal();
+  };
 }
 
 function SelectableRow(
@@ -250,11 +364,18 @@ export function QueueSection(scope: Scope, props: QueueSectionProps): LimChild {
   const showSearch = computed(() => {
     const tab = drawer.queueTab();
     return (
-      (tab === 'parts' && q().parts.length >= 10) ||
-      (tab === 'season' && q().episodes.length >= 10) ||
-      (tab === 'chapters' && q().chapters.length >= 10)
+      (tab === 'parts' && q().parts.length >= 15) ||
+      (tab === 'season' && q().episodes.length >= 15) ||
+      (tab === 'chapters' && q().chapters.length >= 15)
     );
   });
+  const searchPlaceholder = computed(() => {
+    const tab = drawer.queueTab();
+    if (tab === 'chapters') return '筛章节…';
+    if (tab === 'parts') return '筛分 P…';
+    return '筛合集…';
+  });
+  const autoRevealSuppressed = computed(() => queryLower().length > 0 || drawer.queueReorderMode());
 
   return Column(
     scope,
@@ -324,7 +445,7 @@ export function QueueSection(scope: Scope, props: QueueSectionProps): LimChild {
         TextInput(s, {
           value: drawer.queueSearchQuery,
           onChange: (val) => drawer.setQueueSearchQuery(val),
-          placeholder: fixed('筛选分集或章节…'),
+          placeholder: searchPlaceholder,
           leadingIcon: fixed('search'),
           clearable: fixed(true),
           height: HIT_TARGET_MIN,
@@ -336,8 +457,22 @@ export function QueueSection(scope: Scope, props: QueueSectionProps): LimChild {
     }),
     Show({
       when: () => drawer.queueTab() === 'season',
-      children: (s) =>
-        Column(
+      children: (s) => {
+        const epViewportH = computed(() =>
+          Math.min(380, Math.max(96, filteredEpisodes().length * 52)),
+        );
+        const onSeasonController = createAutoRevealController(s, {
+          listKey: () =>
+            `season:${q().selectedSectionIndex}:${q().seasons.find((x) => x.active)?.seasonId ?? ''}`,
+          itemCount: () => filteredEpisodes().length,
+          activeIndex: () => filteredEpisodes().findIndex((ep) => ep.active),
+          itemHeight: 48,
+          gap: 4,
+          viewportHeight: epViewportH,
+          suppressed: autoRevealSuppressed,
+          reduced,
+        });
+        return Column(
           s,
           { width: contentWidth, gap: 8, shrink: 0 },
           Show({
@@ -403,9 +538,8 @@ export function QueueSection(scope: Scope, props: QueueSectionProps): LimChild {
             gap: 4,
             overscan: 4,
             drawer: true,
-            viewportHeight: computed(() =>
-              Math.min(380, Math.max(96, filteredEpisodes().length * 52)),
-            ),
+            viewportHeight: epViewportH,
+            onController: onSeasonController,
             renderItem: (rs, ep, idx) =>
               SelectableRow(rs, {
                 prefix: () => String(idx() + 1).padStart(2, '0'),
@@ -419,12 +553,26 @@ export function QueueSection(scope: Scope, props: QueueSectionProps): LimChild {
                 onClick: () => drawer.selectEpisode(ep().id),
               }),
           }),
-        ),
+        );
+      },
     }),
     Show({
       when: () => drawer.queueTab() === 'parts',
-      children: (s) =>
-        Column(
+      children: (s) => {
+        const partsViewportH = computed(() =>
+          Math.min(380, Math.max(96, filteredParts().length * 52)),
+        );
+        const onPartsController = createAutoRevealController(s, {
+          listKey: () => 'parts',
+          itemCount: () => filteredParts().length,
+          activeIndex: () => filteredParts().findIndex((part) => part.active),
+          itemHeight: 48,
+          gap: 4,
+          viewportHeight: partsViewportH,
+          suppressed: autoRevealSuppressed,
+          reduced,
+        });
+        return Column(
           s,
           { width: contentWidth, gap: 4, shrink: 0 },
           Show({
@@ -452,9 +600,8 @@ export function QueueSection(scope: Scope, props: QueueSectionProps): LimChild {
             gap: 4,
             overscan: 4,
             drawer: true,
-            viewportHeight: computed(() =>
-              Math.min(380, Math.max(96, filteredParts().length * 52)),
-            ),
+            viewportHeight: partsViewportH,
+            onController: onPartsController,
             renderItem: (rs, part) =>
               SelectableRow(rs, {
                 prefix: () => `P${part().pageNumber}`,
@@ -466,12 +613,34 @@ export function QueueSection(scope: Scope, props: QueueSectionProps): LimChild {
                 onClick: () => drawer.selectPart(part().id),
               }),
           }),
-        ),
+        );
+      },
     }),
     Show({
       when: () => drawer.queueTab() === 'chapters',
-      children: (s) =>
-        Column(
+      children: (s) => {
+        const chaptersViewportH = computed(() =>
+          Math.min(380, Math.max(96, filteredChapters().length * 52)),
+        );
+        const onChaptersController = createAutoRevealController(s, {
+          listKey: () => 'chapters',
+          itemCount: () => filteredChapters().length,
+          activeIndex: () => {
+            const pos = projection().positionMs;
+            const list = filteredChapters();
+            for (let i = list.length - 1; i >= 0; i--) {
+              const ch = list[i]!;
+              if (ch.fromMs <= pos && (ch.toMs <= ch.fromMs || pos < ch.toMs)) return i;
+            }
+            return -1;
+          },
+          itemHeight: 48,
+          gap: 4,
+          viewportHeight: chaptersViewportH,
+          suppressed: autoRevealSuppressed,
+          reduced,
+        });
+        return Column(
           s,
           { width: contentWidth, gap: 4, shrink: 0 },
           VirtualList(s, {
@@ -481,9 +650,8 @@ export function QueueSection(scope: Scope, props: QueueSectionProps): LimChild {
             gap: 4,
             overscan: 4,
             drawer: true,
-            viewportHeight: computed(() =>
-              Math.min(380, Math.max(96, filteredChapters().length * 52)),
-            ),
+            viewportHeight: chaptersViewportH,
+            onController: onChaptersController,
             renderItem: (rs, ch) =>
               SelectableRow(rs, {
                 prefix: () => formatDurationMs(ch().fromMs),
@@ -497,7 +665,8 @@ export function QueueSection(scope: Scope, props: QueueSectionProps): LimChild {
                 onClick: () => drawer.seekChapter(ch().fromMs),
               }),
           }),
-        ),
+        );
+      },
     }),
     Show({
       when: () => drawer.queueTab() === 'queue',
@@ -521,25 +690,33 @@ export function QueueSection(scope: Scope, props: QueueSectionProps): LimChild {
                 Row(
                   os,
                   { gap: 6, shrink: 0 },
-                  Chip(os, {
-                    label: () => (drawer.queueReorderMode() ? '完成排序' : '排序'),
-                    selected: drawer.queueReorderMode,
-                    palette,
-                    interactions,
-                    reduced,
-                    onClick: () => drawer.toggleQueueReorderMode(),
+                  Show({
+                    when: () => q().items.length > 1,
+                    children: (ts) =>
+                      Chip(ts, {
+                        label: () => (drawer.queueReorderMode() ? '完成' : '排序'),
+                        selected: drawer.queueReorderMode,
+                        palette,
+                        interactions,
+                        reduced,
+                        onClick: () => drawer.toggleQueueReorderMode(),
+                      }),
                   }),
-                  Chip(os, {
-                    label: fixed('清空'),
-                    palette,
-                    interactions,
-                    reduced,
-                    onClick: () =>
-                      overlay.openConfirm({
-                        title: '清空播放队列',
-                        message: '确认移除播放队列中的全部视频？',
-                        danger: true,
-                        onConfirm: () => drawer.queueClear(),
+                  Show({
+                    when: () => !drawer.queueReorderMode(),
+                    children: (cs) =>
+                      Chip(cs, {
+                        label: fixed('清空'),
+                        palette,
+                        interactions,
+                        reduced,
+                        onClick: () =>
+                          overlay.openConfirm({
+                            title: '清空播放队列',
+                            message: '清空播放队列？',
+                            danger: true,
+                            onConfirm: () => drawer.queueClear(),
+                          }),
                       }),
                   }),
                 ),
@@ -557,15 +734,34 @@ export function QueueSection(scope: Scope, props: QueueSectionProps): LimChild {
           }),
           Show({
             when: () => q().items.length > 0,
-            children: (ls) =>
-              VirtualList<WatchQueueItem>(ls, {
+            children: (ls) => {
+              const queueViewportH = computed(() =>
+                Math.min(380, Math.max(112, q().items.length * 60)),
+              );
+              const onQueueController = createAutoRevealController(ls, {
+                listKey: () => 'queue',
+                itemCount: () => q().items.length,
+                activeIndex: () => {
+                  const items = q().items;
+                  const idx = q().currentIndex;
+                  if (idx >= 0 && idx < items.length) return idx;
+                  return items.findIndex((it) => it.current);
+                },
+                itemHeight: 56,
+                gap: 4,
+                viewportHeight: queueViewportH,
+                suppressed: autoRevealSuppressed,
+                reduced,
+              });
+              return VirtualList<WatchQueueItem>(ls, {
                 items: () => q().items,
                 keyOf: (item) => `${item.videoId}::${item.partId}::${item.index}`,
                 fixedItemHeight: 56,
                 gap: 4,
                 overscan: 4,
                 drawer: true,
-                viewportHeight: computed(() => Math.min(380, Math.max(112, q().items.length * 60))),
+                viewportHeight: queueViewportH,
+                onController: onQueueController,
                 renderItem: (rs, item: Accessor<WatchQueueItem>) =>
                   SelectableRow(rs, {
                     title: () => item().title || item().videoId,
@@ -635,7 +831,8 @@ export function QueueSection(scope: Scope, props: QueueSectionProps): LimChild {
                         }),
                     }),
                   }),
-              }),
+              });
+            },
             fallback: (ems) =>
               Card(
                 ems,
@@ -648,11 +845,12 @@ export function QueueSection(scope: Scope, props: QueueSectionProps): LimChild {
                   padding: 18,
                 },
                 Text(ems, {
-                  text: () => (q().ready ? '播放队列为空' : '正在加载播放队列…'),
+                  text: () =>
+                    q().ready ? '队列为空，可从视频详情或收藏添加。' : '正在加载播放队列…',
                   fontSize: fixed(TYPOGRAPHY.caption),
                   align: fixed('center'),
                   color: () => color4f(palette().muted),
-                  maxLines: fixed(1),
+                  maxLines: fixed(2),
                 }),
               ),
           }),

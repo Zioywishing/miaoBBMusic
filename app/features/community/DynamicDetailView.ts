@@ -420,10 +420,11 @@ function renderAuthorBar(
       children: (followScope) =>
         PillButton(followScope, {
           label: () => (data().authorFollowing === true ? '已关注' : '关注'),
-          leadingIcon: () => (data().authorFollowing === true ? 'user-check' : 'user-plus'),
           variant: () => (data().authorFollowing === true ? 'soft' : 'filled'),
-          height: fixed(36),
+          height: fixed(34),
           hitHeight: fixed(HIT_TARGET_MIN),
+          minWidth: () => (data().authorFollowing === true ? 82 : 72),
+          fontSize: fixed(13),
           disabled: () => data().pending,
           palette,
           reduced: props.reduced,
@@ -660,9 +661,9 @@ function renderLoadingSkeleton(
       children: (titleScope, title) =>
         Text(titleScope, {
           text: title,
-          fontSize: fixed(20),
+          fontSize: fixed(19),
           fontWeight: fixed(600),
-          lineHeight: fixed(20 * 1.4),
+          lineHeight: fixed(19 * 1.4),
           color: () => color4f(palette().ink),
         }),
     }),
@@ -825,9 +826,9 @@ function renderBodySection(
             children: (titleScope, title) =>
               Text(titleScope, {
                 text: title,
-                fontSize: fixed(20),
+                fontSize: fixed(19),
                 fontWeight: fixed(600),
-                lineHeight: fixed(20 * 1.4),
+                lineHeight: fixed(19 * 1.4),
                 color: () => color4f(palette().ink),
                 a11yRole: fixed(A11yRole.Heading),
                 a11yLevel: fixed(1),
@@ -859,6 +860,7 @@ function renderBodySection(
                     attachment: () => entry().att,
                     narrow,
                     nested: false,
+                    availableWidth: contentWidth,
                     palette,
                     interactions: props.interactions,
                     onSelect: () => props.store.openAttachment(entry().index, false),
@@ -871,6 +873,7 @@ function renderBodySection(
               DynamicOrigCard(origScope, {
                 orig: origAcc,
                 narrow,
+                availableWidth: contentWidth,
                 palette,
                 interactions: props.interactions,
                 onOpenOrig: () => props.store.openOrig(),
@@ -927,7 +930,7 @@ function renderNarrowComposerBar(
     pressInScroll: false,
     a11y: () => ({
       role: A11yRole.Button,
-      label: isAuthenticated() ? '发一条友善的评论' : '登录后发表评论',
+      label: isAuthenticated() ? '说点什么…' : '登录后发表评论',
     }),
   });
 
@@ -1011,7 +1014,7 @@ function renderNarrowComposerBar(
         color: () => color4f(palette().muted),
       }),
       Text(scope, {
-        text: () => (isAuthenticated() ? '发一条友善的评论…' : '登录后发表评论'),
+        text: () => (isAuthenticated() ? '说点什么…' : '登录后发表评论'),
         fontSize: fixed(13.5),
         color: () => color4f(palette().muted),
         maxLines: fixed(1),

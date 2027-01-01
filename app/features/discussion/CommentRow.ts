@@ -26,16 +26,10 @@ import {
   ThumbnailStrip,
   type RichLinkTarget,
 } from '../../components';
+import { layoutCommentThumbnails } from '../../components/ThumbnailStrip';
 import type { CommentItemProjection } from '../../contracts/discussion';
 import type { AnchorBoxTuple } from '../../native/uiIntents';
-import {
-  HIT_TARGET_MIN,
-  RADIUS,
-  SPACING,
-  TYPOGRAPHY,
-  color4f,
-  type ThemePalette,
-} from '../../theme/tokens';
+import { HIT_TARGET_MIN, RADIUS, TYPOGRAPHY, color4f, type ThemePalette } from '../../theme/tokens';
 import { formatCount, formatRelativeTime } from '../../utils/format';
 
 export interface CommentRowProps {
@@ -58,7 +52,11 @@ export interface CommentRowProps {
   readonly onOpenThread?: ((rootRpid: string) => void) | undefined;
 }
 
-const AVATAR_SIZE = 34;
+// Exact 0.4.0 @ 6d8dfca:src/watch.rs:4554 comment column geometry (`diameter=32, gap=12 -> 44dp`).
+export const COMMENT_AVATAR_SIZE = 32;
+export const COMMENT_AVATAR_GAP = 12;
+export const COMMENT_AVATAR_COL_WIDTH = COMMENT_AVATAR_SIZE + COMMENT_AVATAR_GAP;
+const COMMENT_AVATAR_HIT_OUTSET = Math.max(0, (HIT_TARGET_MIN - COMMENT_AVATAR_SIZE) * 0.5);
 const LIGHT_LINK_HEX = '#43657d';
 const DARK_LINK_HEX = '#a5c5db';
 const LIGHT_HIGHLIGHT_ACCENT = '#bd335d';
@@ -80,7 +78,7 @@ export function estimateCommentRowHeight(
   width: number,
   isThreadReply = false,
 ): number {
-  const bodyW = Math.max(140, width - 56);
+  const bodyW = Math.max(120, width - COMMENT_AVATAR_COL_WIDTH);
   const charsPerLine = Math.max(12, Math.floor(bodyW / 14.5));
   const raw = item.message;
   const paragraphs = raw.length > 0 ? raw.split(/\r?\n/u) : [''];
@@ -91,17 +89,101 @@ export function estimateCommentRowHeight(
   }
   const hasLargeEmote = item.emotes.some((e) => e.size > 1 && !e.isText);
   const lineH = hasLargeEmote ? 30 : 22;
-  let h = 16 + 44 + Math.max(1, msgLines) * lineH + 44;
+  // Padding (16) + author header (24) + message body + vertical gaps (12) + footer (44) + divider (2)
+  let h = 98 + Math.max(1, msgLines) * lineH;
   if (item.pictures.length > 0) {
-    const rows = Math.max(1, Math.ceil((item.pictures.length * 100) / Math.max(100, bodyW)));
-    h += rows * 92;
+    const thumbLayout = layoutCommentThumbnails(item.pictures, bodyW);
+    if (thumbLayout.height > 0) {
+      h += 8 + thumbLayout.height;
+    }
   }
   if (item.upLiked) h += 28;
   if (!isThreadReply && (item.replyCount > 0 || item.repliesPreview.length > 0)) {
-    const previewLines = Math.min(2, item.repliesPreview.length);
-    h += 24 + previewLines * 24 + (item.replyCount > previewLines ? 24 : 0);
+    const previewItems = item.repliesPreview.slice(0, 2);
+    const previewW = Math.max(100, bodyW - 12);
+    const previewCharsPerLine = Math.max(10, Math.floor(previewW / 13.5));
+    let previewH = 6;
+    for (let i = 0; i < previewItems.length; i++) {
+      const r = previewItems[i]!;
+      const body = r.message.replace(/[\r\n]+/g, ' ').trim() || (r.hasPictures ? '[图片]' : '');
+      const textLen = r.memberName.length + 2 + body.length;
+      const lines = Math.min(2, Math.max(1, Math.ceil(textLen / previewCharsPerLine)));
+      previewH += lines * 20 + 4;
+    }
+    const totalReplies = Math.max(item.replyCount, item.repliesPreview.length);
+    if (totalReplies > previewItems.length) {
+      previewH += 26;
+    }
+    h += Math.max(HIT_TARGET_MIN, previewH) + 4;
   }
   return h;
+}
+
+/**
+ * Exact `0.4.0 @ 6d8dfca:src/watch.rs:4589-4625` inline author tag badge (`UP`, plain-text `置顶`, `LV{n}`).
+ */
+function CommentTagBadge(
+  scope: Scope,
+  props: {
+    readonly text: Accessor<string>;
+    readonly kind: 'up' | 'pin' | 'level';
+    readonly palette: Accessor<ThemePalette>;
+  },
+): LimChild {
+  const t = taffy();
+  const isLevel = props.kind === 'level';
+  const isPin = props.kind === 'pin';
+  const padX = isLevel ? 5 : isPin ? 7 : 6;
+  const height = isPin ? 19 : 17;
+
+  return LimNode(
+    {
+      style: fixed<TaffyStyle>({
+        display: t.Display.Flex,
+        flexDirection: t.FlexDirection.Row,
+        alignItems: t.AlignItems.Center,
+        justifyContent: t.JustifyContent.Center,
+        flexShrink: 0,
+        size: { width: t.Dimension.auto(), height: t.Dimension.length(height) },
+        padding: {
+          left: t.LengthPercentage.length(padX),
+          right: t.LengthPercentage.length(padX),
+        },
+      }),
+      visual: (): VisualSpec => {
+        const p = props.palette();
+        return {
+          shape: { kind: 'SelfRRect', radius: 6 },
+          hit: HitMode.IgnoreSubtree,
+          underlay: [
+            { op: 'shape', paint: { color: color4f(p.soft), antiAlias: true } },
+            ...(isPin
+              ? [
+                  {
+                    op: 'shape' as const,
+                    geometry: { kind: 'SelfRRect' as const, radius: 6, inset: 0.5 },
+                    paint: {
+                      style: 'Stroke' as const,
+                      strokeWidth: 1,
+                      color: color4f(p.line),
+                      antiAlias: true,
+                    },
+                  },
+                ]
+              : []),
+          ],
+        };
+      },
+    },
+    Text(scope, {
+      text: props.text,
+      fontSize: fixed(11),
+      fontWeight: fixed(isLevel ? 400 : 600),
+      lineHeight: fixed(height),
+      maxLines: fixed(1),
+      color: () => color4f(isLevel ? props.palette().muted : props.palette().secondary),
+    }),
+  );
 }
 
 export function CommentRow(scope: Scope, props: CommentRowProps): LimChild {
@@ -110,7 +192,9 @@ export function CommentRow(scope: Scope, props: CommentRowProps): LimChild {
 
   const isHighlighted = computed<boolean>(() => props.highlighted?.() === true);
   const linkColor = computed(() => color4f(props.palette().dark ? DARK_LINK_HEX : LIGHT_LINK_HEX));
-  const bodyWidth = computed(() => Math.max(120, props.width() - HIT_TARGET_MIN - SPACING.sm));
+  const bodyWidth = computed(() =>
+    Math.max(120, props.width() - (isHighlighted() ? 18 : 0) - COMMENT_AVATAR_COL_WIDTH),
+  );
 
   const handleLinkClick = (target: RichLinkTarget): void => {
     const cur = props.item();
@@ -204,12 +288,15 @@ export function CommentRow(scope: Scope, props: CommentRowProps): LimChild {
     position: t.Position.Relative,
     size: { width: t.Dimension.percent(1), height: t.Dimension.auto() },
     padding: {
-      top: t.LengthPercentage.length(8),
-      bottom: t.LengthPercentage.length(8),
+      top: t.LengthPercentage.length(12),
+      bottom: t.LengthPercentage.length(6),
       left: t.LengthPercentage.length(isHighlighted() ? 10 : 0),
       right: t.LengthPercentage.length(isHighlighted() ? 8 : 0),
     },
-    gap: { width: t.LengthPercentage.length(SPACING.sm), height: t.LengthPercentage.length(0) },
+    gap: {
+      width: t.LengthPercentage.length(COMMENT_AVATAR_GAP),
+      height: t.LengthPercentage.length(0),
+    },
   }));
 
   const containerVisual = (): VisualSpec => {
@@ -266,7 +353,7 @@ export function CommentRow(scope: Scope, props: CommentRowProps): LimChild {
           },
         }),
     }),
-    // Left clickable avatar (44 x 44 dp hit target)
+    // Left clickable avatar (32 dp visual diameter centered inside 44x44 dp hit box with -6 dp margin -> 32 dp layout slot + 12 dp gap = 44 dp column)
     LimNode(
       {
         style: fixed<TaffyStyle>({
@@ -278,6 +365,16 @@ export function CommentRow(scope: Scope, props: CommentRowProps): LimChild {
             width: t.Dimension.length(HIT_TARGET_MIN),
             height: t.Dimension.length(HIT_TARGET_MIN),
           },
+          minSize: {
+            width: t.Dimension.length(HIT_TARGET_MIN),
+            height: t.Dimension.length(HIT_TARGET_MIN),
+          },
+          margin: {
+            top: t.LengthPercentageAuto.length(-COMMENT_AVATAR_HIT_OUTSET),
+            right: t.LengthPercentageAuto.length(-COMMENT_AVATAR_HIT_OUTSET),
+            bottom: t.LengthPercentageAuto.length(-COMMENT_AVATAR_HIT_OUTSET),
+            left: t.LengthPercentageAuto.length(-COMMENT_AVATAR_HIT_OUTSET),
+          },
         }),
         visual: () => ({
           hit: HitMode.Auto,
@@ -286,7 +383,7 @@ export function CommentRow(scope: Scope, props: CommentRowProps): LimChild {
         attach: authorInteractive.attach,
       },
       Avatar(scope, {
-        size: fixed(AVATAR_SIZE),
+        size: fixed(COMMENT_AVATAR_SIZE),
         variant: fixed('initial'),
         assetKey: () => props.item().memberAvatarAsset,
         name: () => props.item().memberName,
@@ -303,7 +400,7 @@ export function CommentRow(scope: Scope, props: CommentRowProps): LimChild {
         gap: 4,
         visual: fixed({ hit: HitMode.PassThroughSelf }),
       },
-      // Header row: member name + pinned badge
+      // Header row: member name + UP + plain-text 置顶 + LV{n} badges (0.4.0 @ 6d8dfca:src/watch.rs:4589-4625)
       Row(
         scope,
         {
@@ -322,7 +419,7 @@ export function CommentRow(scope: Scope, props: CommentRowProps): LimChild {
               flexShrink: 1,
               minSize: {
                 width: t.Dimension.length(0),
-                height: t.Dimension.length(HIT_TARGET_MIN),
+                height: t.Dimension.length(22),
               },
             }),
             visual: () => ({
@@ -336,16 +433,37 @@ export function CommentRow(scope: Scope, props: CommentRowProps): LimChild {
             fontSize: fixed(TYPOGRAPHY.caption),
             fontWeight: fixed(600),
             maxLines: fixed(1),
-            color: () => color4f(props.palette().secondary),
+            color: () => color4f(props.palette().muted),
           }),
         ),
         Show({
+          when: () => props.item().isUp === true,
+          children: (upScope) =>
+            CommentTagBadge(upScope, {
+              text: () => 'UP',
+              kind: 'up',
+              palette: props.palette,
+            }),
+        }),
+        Show({
           when: () => props.item().pinned,
-          children: (badgeScope) =>
-            Badge(badgeScope, {
-              text: fixed('置顶'),
-              icon: fixed('pin'),
-              tone: fixed('neutral'),
+          children: (pinScope) =>
+            CommentTagBadge(pinScope, {
+              text: () => '置顶',
+              kind: 'pin',
+              palette: props.palette,
+            }),
+        }),
+        Show({
+          when: () => {
+            if (!props.showBadges()) return null;
+            const lv = props.item().memberLevel ?? 0;
+            return lv > 0 ? `LV${lv}` : null;
+          },
+          children: (lvScope, lvText) =>
+            CommentTagBadge(lvScope, {
+              text: lvText,
+              kind: 'level',
               palette: props.palette,
             }),
         }),
@@ -506,7 +624,7 @@ export function CommentRow(scope: Scope, props: CommentRowProps): LimChild {
           }),
         ),
       ),
-      // Replies preview card (main comment list only)
+      // Replies preview (0.4.0 @ 6d8dfca:src/watch/comments.rs:253-318: 2dp vertical left bar + 12dp left pad, no box)
       Show({
         when: showPreviewCard,
         children: (previewScope) => {
@@ -525,29 +643,46 @@ export function CommentRow(scope: Scope, props: CommentRowProps): LimChild {
               style: fixed<TaffyStyle>({
                 display: t.Display.Flex,
                 flexDirection: t.FlexDirection.Column,
+                position: t.Position.Relative,
                 size: { width: t.Dimension.percent(1), height: t.Dimension.auto() },
                 minSize: { height: t.Dimension.length(HIT_TARGET_MIN) },
                 justifyContent: t.JustifyContent.Center,
                 padding: {
-                  top: t.LengthPercentage.length(8),
-                  bottom: t.LengthPercentage.length(8),
+                  top: t.LengthPercentage.length(2),
+                  bottom: t.LengthPercentage.length(4),
                   left: t.LengthPercentage.length(12),
-                  right: t.LengthPercentage.length(12),
+                  right: t.LengthPercentage.length(0),
                 },
                 gap: { height: t.LengthPercentage.length(4) },
               }),
-              visual: () => {
-                const p = props.palette();
-                const bg = previewInteractive.hovered() && !props.reduced() ? p.hover : p.soft;
-                return {
-                  shape: { kind: 'SelfRRect', radius: RADIUS.thumb },
-                  hit: HitMode.Auto,
-                  underlay: [{ op: 'shape', paint: { color: color4f(bg), antiAlias: true } }],
-                  ...(previewInteractive.pressed() ? { layer: { opacity: 0.8 } } : {}),
-                };
-              },
+              visual: () => ({
+                hit: HitMode.Auto,
+                ...(previewInteractive.pressed() ? { layer: { opacity: 0.78 } } : {}),
+              }),
               attach: previewInteractive.attach,
             },
+            // 2 dp left vertical bar (`radius: 1`, `inset top: 2, bottom: 3`, `color: palette.strong`)
+            LimNode({
+              style: fixed<TaffyStyle>({
+                position: t.Position.Absolute,
+                inset: {
+                  left: t.LengthPercentageAuto.length(0),
+                  top: t.LengthPercentageAuto.length(2),
+                  bottom: t.LengthPercentageAuto.length(3),
+                },
+                size: { width: t.Dimension.length(2), height: t.Dimension.auto() },
+              }),
+              visual: () => ({
+                shape: { kind: 'SelfRRect', radius: 1 },
+                hit: HitMode.IgnoreSubtree,
+                content: [
+                  {
+                    op: 'shape',
+                    paint: { color: color4f(props.palette().strong), antiAlias: true },
+                  },
+                ],
+              }),
+            }),
             For({
               each: visiblePreviews,
               key: (reply) => reply.rpid,
@@ -557,10 +692,10 @@ export function CommentRow(scope: Scope, props: CommentRowProps): LimChild {
                     const r = reply();
                     const msg = r.message.replace(/[\r\n]+/g, ' ').trim();
                     const body = msg.length > 0 ? msg : r.hasPictures ? '[图片]' : '';
-                    return `${r.memberName}：${body}`;
+                    return `${r.memberName}  ${body}`;
                   },
                   fontSize: fixed(TYPOGRAPHY.caption),
-                  lineHeight: fixed(19),
+                  lineHeight: fixed(20),
                   maxLines: fixed(2),
                   color: () => color4f(props.palette().secondary),
                 }),
@@ -571,7 +706,7 @@ export function CommentRow(scope: Scope, props: CommentRowProps): LimChild {
                 Text(moreScope, {
                   text: () => `查看全部 ${formatCount(totalReplies())} 条回复 ›`,
                   fontSize: fixed(TYPOGRAPHY.caption),
-                  fontWeight: fixed(500),
+                  lineHeight: fixed(24),
                   maxLines: fixed(1),
                   color: linkColor,
                 }),

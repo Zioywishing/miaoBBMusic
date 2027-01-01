@@ -101,7 +101,10 @@ interface TestHarness {
   readonly activeSlots: Set<SlotHandle>;
   readonly activeScrolls: Set<number>;
   readonly activeMediaBindings: Map<number, MediaBindingRecord>;
-  readonly paragraphNodes: Map<number, { readonly node: NodeHandle; readonly text: string }>;
+  readonly paragraphNodes: Map<
+    number,
+    { readonly node: NodeHandle; readonly text: string; readonly fontSize?: number | undefined }
+  >;
   findA11yNodes(predicate: (spec: LimA11yNodeSpec) => boolean): NodeHandle[];
   clickA11yLabel(label: string): NodeHandle;
   walkSubtree(node: NodeHandle): NodeHandle[];
@@ -171,17 +174,20 @@ function setupHarness(width = 1280, height = 800): TestHarness {
   let nextElasticId = 1;
   let nextMediaId = 1;
   let nextParaId = 1;
-  const paragraphNodes = new Map<number, { readonly node: NodeHandle; readonly text: string }>();
+  const paragraphNodes = new Map<
+    number,
+    { readonly node: NodeHandle; readonly text: string; readonly fontSize?: number | undefined }
+  >();
 
   g.__lim_text = {
     bindParagraph(node, spec) {
       const id = nextParaId++;
-      paragraphNodes.set(id, { node, text: spec.text });
+      paragraphNodes.set(id, { node, text: spec.text, fontSize: spec.fontSize });
       const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
       return { id, picture, width: 120, height: 22 };
     },
     updateParagraph(id, node, spec) {
-      paragraphNodes.set(id, { node, text: spec.text });
+      paragraphNodes.set(id, { node, text: spec.text, fontSize: spec.fontSize });
       const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
       return { picture, width: 120, height: 22 };
     },
@@ -528,8 +534,9 @@ function makePostProjection(overrides: Partial<DynamicPostProjection> = {}): Dyn
         aid: 11,
         title: '附属视频卡片',
         coverAsset: 'm:vid-cover',
-        durationMs: 125_000,
-        playCount: 18_500,
+        durationMs: 240_000,
+        playCount: 1_257_000,
+        danmakuCount: 320,
         authorName: '音乐现场',
         authorId: '10001',
       },
@@ -790,6 +797,7 @@ describe('DynamicPostCard shared community component', () => {
           post: postSig,
           narrow: narrowSig,
           coarse: coarseSig,
+          cardWidth: () => (narrowSig() ? 358 : 736),
           palette: paletteSig,
           reduced: reducedSig,
           interactions: harness.interactions,
@@ -851,14 +859,71 @@ describe('DynamicPostCard shared community component', () => {
 
     const likeBtn = harness.clickA11yLabel('点赞');
     const commentBtn = harness.clickA11yLabel('查看评论');
-    const moreBtn = harness.clickA11yLabel('更多操作');
-    for (const btn of [likeBtn, commentBtn, moreBtn]) {
+    // 0.4.0 clean 3-item action bar: NO extra '...' more button on DynamicPostCard
+    expect(harness.findA11yNodes((s) => s.label === '更多操作')).toHaveLength(0);
+    for (const btn of [likeBtn, commentBtn]) {
       const style = harness.mock.getNodeStyle(btn);
       const minH = dimLength(style?.minSize?.height) ?? dimLength(style?.size?.height) ?? 0;
       const minW = dimLength(style?.minSize?.width) ?? dimLength(style?.size?.width) ?? 0;
       expect(minH).toBeGreaterThanOrEqual(HIT_TARGET_MIN);
       expect(minW).toBeGreaterThanOrEqual(HIT_TARGET_MIN);
     }
+
+    // 0.4.0 same-row header: author and `· 2小时前` sit in the same horizontal Row
+    const timePara = Array.from(harness.paragraphNodes.values()).find((p) =>
+      p.text.includes('· 2小时前'),
+    );
+    expect(timePara).toBeDefined();
+    const authorBtn = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '前往 音乐现场 的空间',
+    )[0]!;
+    const headerRow = harness
+      .walkSubtree(harness.root)
+      .find(
+        (node) =>
+          harness.mock.core.engine.children(node).includes(authorBtn) &&
+          harness.mock.core.engine.children(node).includes(timePara!.node),
+      );
+    expect(headerRow).toBeDefined();
+    expect(harness.mock.getNodeStyle(headerRow!)?.flexDirection).toBe(
+      harness.mock.core.taffy.FlexDirection.Row,
+    );
+
+    // C1-08: Video attachment subtitle uses `04:00 · 125.7万播放 · 320弹幕`, no cover duration badge,
+    // and coverDecor keeps borderColor only (no rightText) so static & flight match 1:1
+    const videoMetaPara = Array.from(harness.paragraphNodes.values()).find(
+      (p) => p.text === '04:00 · 125.7万播放 · 320弹幕',
+    );
+    expect(videoMetaPara).toBeDefined();
+    expect(
+      Array.from(harness.paragraphNodes.values()).filter((p) => p.text === '04:00'),
+    ).toHaveLength(0);
+
+    const videoBinding = Array.from(harness.activeMediaBindings.values()).find(
+      (b) => b.assetKey === 'm:vid-cover',
+    );
+    expect(videoBinding).toBeDefined();
+    expect(videoBinding!.opts?.mediaKey).toBe('BV1ATT000001');
+    expect(videoBinding!.opts?.mediaTitle).toBe('附属视频卡片');
+    expect(videoBinding!.opts?.coverDecor?.rightText).toBeUndefined();
+    expect(videoBinding!.opts?.coverDecor?.badgeInset).toBeUndefined();
+    expect(videoBinding!.opts?.coverDecor?.borderColor).toBeDefined();
+
+    // Narrow mode renders vertical full-width 16:9 video attachment (NOT tiny 136dp thumb)
+    narrowSig(true);
+    flushAll();
+    const narrowVideoAtt = harness.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '附属视频卡片',
+    )[0]!;
+    expect(harness.mock.getNodeStyle(narrowVideoAtt)?.flexDirection).toBe(
+      harness.mock.core.taffy.FlexDirection.Column,
+    );
+    const narrowVideoBinding = Array.from(harness.activeMediaBindings.values()).find(
+      (b) => b.assetKey === 'm:vid-cover',
+    );
+    expect(narrowVideoBinding?.opts?.width).toBe(304);
+    expect(narrowVideoBinding?.opts?.height).toBe(171);
+    expect(narrowVideoBinding?.opts?.mediaKey).toBe('BV1ATT000001');
 
     expect(events).toEqual([
       'author:10001',
@@ -871,7 +936,6 @@ describe('DynamicPostCard shared community component', () => {
       'att:555666777:0:1',
       'like:555666777:1',
       'comments:555666777',
-      'menu:555666777',
     ]);
 
     // Switching to hasFullArticle + deleted orig shows 阅读全文 and hides orig attachments
@@ -1037,7 +1101,7 @@ describe('Dynamic & Article pages (wide grid, narrow flow, thread switch, RetryS
     flushAll();
 
     expect(getPrimaryScrollId()).not.toBeNull();
-    const composerTrigger = harness.clickA11yLabel('发一条友善的评论');
+    const composerTrigger = harness.clickA11yLabel('说点什么…');
     expect(
       dimLength(harness.mock.getNodeStyle(composerTrigger)?.minSize?.height),
     ).toBeGreaterThanOrEqual(HIT_TARGET_MIN);
@@ -1065,7 +1129,7 @@ describe('Dynamic & Article pages (wide grid, narrow flow, thread switch, RetryS
     addrSig(threadAddr);
     pageSync!(threadAddr);
     flushAll();
-    expect(harness.findA11yNodes((s) => s.label === '发一条友善的评论')).toHaveLength(0);
+    expect(harness.findA11yNodes((s) => s.label === '说点什么…')).toHaveLength(0);
     expect(getPrimaryScrollId()).not.toBeNull();
 
     // Initial load failure renders RetryState and emits retry intent
@@ -1132,7 +1196,7 @@ describe('Dynamic & Article pages (wide grid, narrow flow, thread switch, RetryS
     pageSync!(closedAddr);
     flushAll();
     expect(
-      harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '发一条友善的评论'),
+      harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '说点什么…'),
     ).toHaveLength(0);
 
     activeApp.unmount();
@@ -1189,8 +1253,10 @@ describe('Dynamic & Article pages (wide grid, narrow flow, thread switch, RetryS
     harness.clickA11yLabel('排练室机位实拍');
     expect(intents).toEqual([{ kind: 'dynamicAction', op: 'openImage', index: 0 }]);
 
-    // Clicking 已关注 opens unfollow confirm via overlay
-    harness.clickA11yLabel('已关注');
+    // Clicking 已关注 opens unfollow confirm via overlay and renders plain text (no leading icon)
+    const followBtn = harness.clickA11yLabel('已关注');
+    const pillInner = harness.mock.core.engine.children(followBtn)[0]!;
+    expect(harness.mock.core.engine.children(pillInner)).toHaveLength(1);
     expect(overlay.activeKind()).toBe('confirm');
     overlay.confirmActive();
     expect(intents).toContainEqual({
@@ -1198,6 +1264,16 @@ describe('Dynamic & Article pages (wide grid, narrow flow, thread switch, RetryS
       op: 'toggleFollowAuthor',
       follow: false,
     });
+
+    // Verify 0.4.0 article title (19dp) and heading block (16dp) typography hierarchy
+    const titlePara = Array.from(harness.paragraphNodes.values()).find(
+      (p) => p.text === '不插电现场录制全流程记录',
+    );
+    const headingPara = Array.from(harness.paragraphNodes.values()).find(
+      (p) => p.text === '一、现场拾音与摆位',
+    );
+    expect(titlePara?.fontSize).toBe(19);
+    expect(headingPara?.fontSize).toBe(16);
 
     activeApp.unmount();
     activeApp = null;
@@ -1340,6 +1416,115 @@ describe('Dynamic & Article pages (wide grid, narrow flow, thread switch, RetryS
     );
     expect(replyBtns.length).toBeGreaterThan(0);
     expect(replyBtns.length).toBeLessThan(20);
+
+    activeApp.unmount();
+    activeApp = null;
+    assertZeroLeaks(harness);
+  });
+
+  test('c2_10: DynamicPostCard and ArticleBlocks pass image emotes through RichText and fall back to text for isText/blank-asset emotes', () => {
+    const harness = setupHarness(720, 800);
+    activeHarness = harness;
+    // Return enough placeholder rects for up to 3 emotes per paragraph
+    g.__lim_text = {
+      ...g.__lim_text!,
+      placeholderRects: () => [
+        [4, 4, 24, 24],
+        [32, 4, 52, 24],
+        [60, 4, 80, 24],
+      ],
+    };
+
+    const post = makePostProjection({
+      text: '主正文 [doge] [热词] [空白]',
+      emotes: [
+        { text: '[doge]', assetKey: 'm:emote-doge', size: 1, isText: false },
+        { text: '[热词]', assetKey: 'm:emote-text-only', size: 1, isText: true },
+        { text: '[空白]', assetKey: '   ', size: 1 },
+      ],
+      images: [],
+      attachments: [],
+      orig: {
+        deleted: false,
+        deletedReason: '',
+        id: '777',
+        authorMid: '20002',
+        authorName: '原动态作者',
+        text: '转发 [doge] [原热词]',
+        emotes: [
+          { text: '[doge]', assetKey: 'm:orig-doge', size: 1 },
+          { text: '[原热词]', assetKey: 'm:orig-text-only', size: 1, isText: true },
+        ],
+        mentions: {},
+        images: [],
+        attachments: [],
+      },
+    });
+    const blocks: readonly ArticleBlockProjection[] = [
+      {
+        kind: 'text',
+        text: '专栏正文 [art_ok] [art_text] [art_blank]',
+        emotes: [
+          { text: '[art_ok]', assetKey: 'm:art-emote-ok', size: 1 },
+          { text: '[art_text]', assetKey: 'm:art-emote-text', size: 1, isText: true },
+          { text: '[art_blank]', assetKey: '  ', size: 1 },
+        ],
+        mentions: {},
+      },
+    ];
+    const noopCallbacks: DynamicPostCardCallbacks = {
+      onOpenAuthor() {},
+      onOpenCard() {},
+      onOpenVideo() {},
+      onOpenImage() {},
+      onOpenRichLink() {},
+      onOpenVideoLink() {},
+      onOpenAttachment() {},
+      onOpenComments() {},
+      onToggleLike() {},
+      onOpenMenu() {},
+    };
+
+    activeApp = mountLimApp(
+      (scope) => [
+        DynamicPostCard(scope, {
+          post: () => post,
+          narrow: () => false,
+          coarse: () => false,
+          palette: () => LIGHT_PALETTE,
+          reduced: () => true,
+          interactions: harness.interactions,
+          callbacks: noopCallbacks,
+        }),
+        ArticleBlocks(scope, {
+          blocks: () => blocks,
+          contentWidth: () => 640,
+          palette: () => LIGHT_PALETTE,
+          interactions: harness.interactions,
+          onOpenImage() {},
+          onOpenRichLink() {},
+          onOpenAuthor() {},
+          onOpenVideoLink() {},
+        }),
+      ],
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    const emoteAssets = Array.from(harness.activeMediaBindings.values())
+      .filter((b) => b.role === 'emote')
+      .map((b) => b.assetKey);
+
+    // Valid image emotes pass through RichText
+    expect(emoteAssets).toContain('m:emote-doge');
+    expect(emoteAssets).toContain('m:orig-doge');
+    expect(emoteAssets).toContain('m:art-emote-ok');
+
+    // Text-only (`isText: true`) and blank-assetKey emotes MUST NOT bind broken emote images
+    expect(emoteAssets).not.toContain('m:emote-text-only');
+    expect(emoteAssets).not.toContain('m:orig-text-only');
+    expect(emoteAssets).not.toContain('m:art-emote-text');
+    expect(emoteAssets.some((k) => k.trim().length === 0)).toBeFalse();
 
     activeApp.unmount();
     activeApp = null;

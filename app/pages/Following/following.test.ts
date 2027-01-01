@@ -42,6 +42,7 @@ import { createFollowingStore } from '../../stores/following';
 import { createTsOverlayStore } from '../../stores/overlay';
 import { edgeMargin } from '../../theme/tokens';
 import {
+  FOLLOWING_TABS,
   FollowingView,
   estimateDynamicCardHeight,
   mountFollowingPage,
@@ -562,17 +563,29 @@ describe('FollowingView & mountFollowingPage', () => {
     h.clickNode(liveCreatorNodes[0]!);
     expect(intents).toEqual([{ kind: 'followingAction', op: 'openAuthor', mid: '10001' }]);
 
-    // Clicking "全部关注" opens standalone relations page (openRelations per UI spec).
+    // Clicking "全部" opens standalone relations page (openRelations per UI spec).
     const allCreatorNodes = h.findA11yNodes(
-      (s) => s.role === A11yRole.Button && (s.label === '全部' || s.label === '全部关注'),
+      (s) => s.role === A11yRole.Button && s.label === '全部',
     );
     expect(allCreatorNodes.length).toBe(1);
     intents.length = 0;
     h.clickNode(allCreatorNodes[0]!);
     expect(intents).toEqual([{ kind: 'followingAction', op: 'openRelations' }]);
 
-    // Clicking tab '综合动态' emits selectFeedType('all').
-    const allTabNodes = h.findA11yNodes((s) => s.role === A11yRole.Tab && s.label === '综合动态');
+    // Verify restored 0.4.0 tab labels ('视频' / '全部动态' / '图文') and compact layout.
+    const tabLabels = h
+      .findA11yNodes((s) => s.role === A11yRole.Tab)
+      .map((node) => h.a11yNodes.get(node)?.label);
+    expect(tabLabels).toEqual(['视频', '全部动态', '图文']);
+    const tabListNodes = h.findA11yNodes((s) => s.role === A11yRole.TabList);
+    expect(tabListNodes.length).toBe(1);
+    expect(h.mock.getNodeStyle(tabListNodes[0]!)?.size?.width).not.toEqual({
+      tag: 'length',
+      value: 300,
+    });
+
+    // Clicking tab '全部动态' emits selectFeedType('all').
+    const allTabNodes = h.findA11yNodes((s) => s.role === A11yRole.Tab && s.label === '全部动态');
     expect(allTabNodes.length).toBe(1);
     intents.length = 0;
     h.clickNode(allTabNodes[0]!);
@@ -760,9 +773,7 @@ describe('FollowingView & mountFollowingPage', () => {
     flushAll();
 
     // Clicking "全部" must open standalone followings/followers page (NOT selectCreator).
-    const allBtn = h.findA11yNodes(
-      (s) => s.role === A11yRole.Button && (s.label === '全部' || s.label === '全部关注'),
-    );
+    const allBtn = h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '全部');
     expect(allBtn.length).toBe(1);
     intents.length = 0;
     h.clickNode(allBtn[0]!);
@@ -770,13 +781,111 @@ describe('FollowingView & mountFollowingPage', () => {
       { kind: 'followingAction', op: 'openRelations' } as unknown as UiIntent,
     ]);
 
+    // Verify 0.4.0 "全部" circle visual: soft bg + 4 solid RRect grid squares, no Icon child.
+    const allChildren = h.mock.core.engine.children(allBtn[0]!);
+    expect(allChildren.length).toBe(2);
+    const allCircleVisual = h.mock.getNodeVisual(allChildren[0]!);
+    expect(allCircleVisual?.underlay?.length).toBe(5);
+    expect(h.mock.core.engine.children(allChildren[0]!).length).toBe(0);
+
     // Clicking a live UP avatar must navigate to creator space (openAuthor, NOT selectCreator).
     const liveCreatorBtn = h.findA11yNodes(
       (s) => s.role === A11yRole.Button && (s.label ?? '').includes('直播主播'),
     );
     expect(liveCreatorBtn.length).toBe(1);
+    // Verify crisp explicit RRect circular live dot (10x10 r=5 outer, 6x6 r=3 inner).
+    const liveChildren = h.mock.core.engine.children(liveCreatorBtn[0]!);
+    const ringChildren = h.mock.core.engine.children(liveChildren[0]!);
+    const liveDotNode = ringChildren[ringChildren.length - 1]!;
+    const liveDotVisual = h.mock.getNodeVisual(liveDotNode);
+    expect(liveDotVisual?.shape).toEqual({
+      kind: 'RRect',
+      rect: { x: 0, y: 0, width: 10, height: 10 },
+      radius: 5,
+    });
+    expect(liveDotVisual?.underlay?.[1]).toMatchObject({
+      op: 'shape',
+      geometry: {
+        kind: 'RRect',
+        rect: { x: 2, y: 2, width: 6, height: 6 },
+        radius: 3,
+      },
+    });
     intents.length = 0;
     h.clickNode(liveCreatorBtn[0]!);
     expect(intents).toEqual([{ kind: 'followingAction', op: 'openAuthor', mid: '10001' }]);
+
+    // Verify narrow video dynamic height estimator accounts for vertical 16:9 cover.
+    const videoPost = makeDynamic({
+      attachments: [
+        {
+          kind: 'video',
+          videoId: 'BV1EST000001',
+          aid: 1,
+          title: '竖排封面估高测试',
+          coverAsset: 'm:cover-est',
+          durationMs: 180_000,
+          playCount: 1000,
+          authorName: '音乐台',
+          authorId: '10001',
+        },
+      ],
+    });
+    expect(estimateDynamicCardHeight(videoPost, true)).toBeGreaterThan(
+      estimateDynamicCardHeight(videoPost, false),
+    );
+  });
+
+  test('w6_c1_05_c1_06: FOLLOWING_TABS sets 0.4.0 underlineWidth and empty states use clean muted text without circular icon', () => {
+    // C1-06: Exact 0.4.0 underline widths matching 6d8dfca:src/social_ui.rs:2361-2369
+    expect(FOLLOWING_TABS.map((tab) => [tab.id, tab.label, tab.underlineWidth])).toEqual([
+      ['video', '视频', 24],
+      ['all', '全部动态', 52],
+      ['draw', '图文', 24],
+    ]);
+
+    // C1-05: Video & dynamic empty states render clean centered muted text without heavy circular medallion or refresh button
+    const h = setupHarness(1280, 800);
+    activeHarness = h;
+    const overlay = createTsOverlayStore(() => {});
+    const store = createFollowingStore({
+      emitIntent: () => {},
+      overlay,
+      queueVisible: () => false,
+    });
+
+    store.sync(makeProjection({ feedType: 'video', videos: [], dynamics: [], loading: false }));
+
+    activeApp = mountLimApp(
+      (scope) =>
+        FollowingView(scope, {
+          width: () => 1280,
+          height: () => 800,
+          viewportHeight: () => 800,
+          frame: () => makeFrame(1280, 800),
+          dark: () => false,
+          reduced: () => true,
+          store,
+          interactions: h.interactions,
+        }),
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+
+    const videoEmptyText = h.findA11yNodes((s) => s.label === '关注列表暂时没有新的视频投稿');
+    expect(videoEmptyText).toHaveLength(1);
+    expect(h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '刷新')).toHaveLength(
+      0,
+    );
+
+    // Switch to dynamic empty state
+    store.sync(makeProjection({ feedType: 'all', videos: [], dynamics: [], loading: false }));
+    flushAll();
+
+    const dynEmptyText = h.findA11yNodes((s) => s.label === '关注动态暂时为空');
+    expect(dynEmptyText).toHaveLength(1);
+    expect(h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '刷新')).toHaveLength(
+      0,
+    );
   });
 });

@@ -892,7 +892,19 @@ impl App {
         if !changed {
             return false;
         }
-        self.search_flight = None;
+        let mut prev_search_flight = self.search_flight.take();
+        if let (Some(prev), Some(dest)) = (&mut prev_search_flight, self.scene.search_rect)
+            && !prev.finished()
+        {
+            let _ = prev.sample(dest, now);
+        }
+        let active_search_rect = prev_search_flight
+            .as_ref()
+            .filter(|f| !f.finished() && f.current.width() > 0.5 && f.current.height() > 0.5)
+            .map(|f| f.current);
+        let reversing_search = self.screen.route.name == "search"
+            && (next.name == "search" || chrome::primary(next))
+            && active_search_rect.is_some();
         self.tile_menu_facts = None;
         let interrupted = self.previous.is_some()
             || self.media.transition.is_some()
@@ -900,26 +912,26 @@ impl App {
                 .last_leave
                 .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(120));
         self.last_leave = Some(now);
-        let animate = !self.reduced && (!interrupted || gallery);
+        let animate = !self.reduced && (!interrupted || gallery || reversing_search);
+        let leaving_search_to_primary =
+            self.screen.route.name == "search" && chrome::primary(next);
         let leaving_idle_search = self.screen.route.name == "search"
             && s(&self.screen.route.params["query"]).is_empty()
             && (next.name != "search" || !s(&next.params["query"]).is_empty());
         if animate && leaving_idle_search {
             self.leaving_search_bg = self.search_background.take();
-            self.leaving_search_overlay = if chrome::primary(next) {
-                self.scene
-                    .search_rect
-                    .map(|rect| render::LeavingSearchOverlay { rect })
-            } else {
-                None
-            };
         } else {
             self.leaving_search_bg = None;
-            self.leaving_search_overlay = None;
             if next.name != "search" || !s(&next.params["query"]).is_empty() {
                 self.search_background = None;
             }
         }
+        let start_search_rect = active_search_rect.or(self.scene.search_rect);
+        self.leaving_search_overlay = if animate && leaving_search_to_primary {
+            start_search_rect.map(|rect| render::LeavingSearchOverlay { rect })
+        } else {
+            None
+        };
         self.media.transition = None;
         self.animation = None;
         self.previous = None;
@@ -929,7 +941,7 @@ impl App {
             && self.screen.route.name == "search"
             && (next.name == "search" || chrome::primary(next))
         {
-            self.search_flight = self.scene.search_rect.map(render::SearchFlight::new);
+            self.search_flight = start_search_rect.map(render::SearchFlight::new);
         }
         animate
     }
@@ -1045,10 +1057,11 @@ impl App {
             let id = s(&new.route.params["videoId"]);
             let viewport = self.page_viewport();
             let preferred = self.last_ts_click_node.take();
-            if let Some(hit) = self
+            let hit = self
                 .scene
-                .visible_media_with_preference(engine, id, viewport, preferred)
-            {
+                .visible_media_with_preference(engine, id, viewport, preferred);
+            self.media.clicked_media_instance = hit.as_ref().and_then(|h| h.instance_key.clone());
+            if let Some(hit) = hit {
                 let anchor = hit.anchor;
                 let mut hero = hit.card;
                 hero.action = Action::Play {
@@ -1262,22 +1275,45 @@ impl App {
             on_stage && !stop && self.player.status.video_ready && !self.player.status.paused;
         // A detail page can have a poster before autoplay, with autoplay
         // disabled, or while a different part is playing in the mini bar.
+        // Fall back to `self.media.poster` or live `self.media.frame` BEFORE
+        // `self.stop_media()` clears them so returning while playing never
+        // drops the reverse flight or flashes to a stale static image.
+        let video_visible_on_stage =
+            on_stage && self.player.status.video_ready && !self.player.status.audio_only;
+        let live_frame = (video_visible_on_stage && resume.is_none())
+            .then(|| self.media.frame.clone())
+            .flatten();
         let cover = if changes_view
             && !id.is_empty()
             && matches!(self.screen.route.name, "detail" | "player")
         {
             let viewport = self.page_viewport();
             let hero = self.scene.visible_media(engine, &id, viewport);
-            let poster = if resume.is_some() {
-                self.media.poster.clone()
-            } else {
-                hero.as_ref()
-                    .and_then(|hit| hit.image.clone())
-                    .or_else(|| on_stage.then(|| self.media.poster.clone()).flatten())
+            let fallback_img = || {
+                self.media
+                    .poster
+                    .clone()
+                    .or_else(|| self.media.frame.clone())
             };
-            hero.map(|hit| hit.anchor)
-                .or_else(|| self.media.stage.map(CoverAnchor::stage))
-                .zip(poster)
+            let poster = if resume.is_some() {
+                fallback_img()
+            } else {
+                live_frame
+                    .or_else(|| hero.as_ref().and_then(|hit| hit.image.clone()))
+                    .or_else(|| on_stage.then(fallback_img).flatten())
+                    .or_else(fallback_img)
+            };
+            let anchor = if video_visible_on_stage {
+                self.media
+                    .rect
+                    .or(self.media.stage)
+                    .map(CoverAnchor::stage)
+                    .or_else(|| hero.map(|hit| hit.anchor))
+            } else {
+                hero.map(|hit| hit.anchor)
+                    .or_else(|| self.media.rect.or(self.media.stage).map(CoverAnchor::stage))
+            };
+            anchor.zip(poster)
         } else {
             None
         };

@@ -53,7 +53,14 @@ import { ProgressBar, type ProgressBarTone } from './ProgressBar';
 import { SectionHeader } from './SectionHeader';
 import { Spinner } from './Spinner';
 import { Switch } from './Switch';
-import { SegmentedControl, Tabs, createTabContentFade, type TabItem } from './Tabs';
+import {
+  FilterPillBar,
+  FilterPills,
+  SegmentedControl,
+  Tabs,
+  createTabContentFade,
+  type TabItem,
+} from './Tabs';
 import { Text } from './Text';
 
 interface TestGlobals {
@@ -589,14 +596,157 @@ describe('Tabs, SegmentedControl, and createTabContentFade', () => {
     );
     const capRoot = mock.core.engine.children(root)[0]!;
     const [capIndicator] = mock.core.engine.children(capRoot);
-    const capSlot = mock.getNodeVisual(capIndicator!)?.transform as SlotHandle<'matrix'>;
-    expect(mock.core.engine.getSlot(capSlot)).toEqual([1, 0, 90, 0, 1, 0, 0, 0, 1]);
+    const capShape = mock.getNodeVisual(capIndicator!)?.shape;
+    expect(capShape?.kind).toBe(NodeShapeKind.SlotRRect);
+    const capRectSlot = (
+      capShape as { readonly kind: 'SlotRRect'; readonly rect: SlotHandle<'vec4'> }
+    ).rect;
+    expect(mock.core.engine.getSlot(capRectSlot)).toEqual([92, 4, 86, 36]);
     capActive('a');
     flushAll();
-    expect(mock.core.engine.getSlot(capSlot)).toEqual([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    stepMockTweens(0.16);
+    expect(mock.core.engine.getSlot(capRectSlot)).toEqual([2, 4, 86, 36]);
 
     appCapsule.unmount();
     flushDeferredDisposals();
+    assertZeroLeaks(mock);
+  });
+
+  test('Tabs compact layout left-aligns natural-width tabs with inline countText and slides underline across measured tabs', () => {
+    const { mock, root } = setupMockCore();
+    const { boundSpecs } = installMockText(mock);
+    const motion = installMockMotion(mock);
+    const interactions = createAppInteractions();
+    const t = mock.core.taffy;
+
+    type WatchTab = 'comments' | 'queue' | 'related';
+    const activeSig = signal<WatchTab>('comments');
+    const reducedSig = signal(false);
+
+    const app = mountLimApp(
+      (s) =>
+        Tabs(s, {
+          items: () => [
+            { id: 'comments', label: '评论', countText: '128' },
+            { id: 'queue', label: '选集' },
+            { id: 'related', label: '推荐' },
+          ],
+          activeId: activeSig,
+          onSelect: (id) => activeSig(id),
+          palette: () => LIGHT_PALETTE,
+          interactions: interactions.registry,
+          reduced: reducedSig,
+          layout: 'compact',
+          gap: 20,
+          fontSize: 16,
+        }),
+      { viewport: 0, root },
+    );
+
+    const container = mock.core.engine.children(root)[0]!;
+    const containerStyle = mock.getNodeStyle(container) as TaffyStyleFull;
+    expect(containerStyle.justifyContent).toBe(t.JustifyContent.FlexStart);
+    expect(containerStyle.gap.width).toEqual(t.LengthPercentage.length(20));
+
+    const [tab0, tab1, tab2, indicator] = mock.core.engine.children(container);
+    const tab0Style = mock.getNodeStyle(tab0!) as TaffyStyleFull;
+    expect(tab0Style.flexGrow).toBe(0);
+    expect(tab0Style.flexShrink).toBe(0);
+
+    // Inline muted count text rendered cleanly beside label (not heavy badge pill).
+    expect(boundSpecs.some((s) => s.text === '评论' && s.fontSize === 16)).toBe(true);
+    expect(
+      boundSpecs.some(
+        (s) =>
+          s.text === '128' &&
+          s.fontSize === 12 &&
+          s.color?.[0] === color4f(LIGHT_PALETTE.tertiary)[0],
+      ),
+    ).toBe(true);
+    expect(observedLayoutCount()).toBe(3);
+
+    // Clicking tab1 slides indicator smoothly via setElasticTarget
+    interactions.bridge.dispatchNodeClick(tab1!);
+    expect(activeSig()).toBe('queue');
+    expect(motion.calls.some((c) => c.startsWith('setElasticTarget:1:'))).toBe(true);
+
+    // Clicking tab2 under reducedMotion snaps immediately
+    reducedSig(true);
+    interactions.bridge.dispatchNodeClick(tab2!);
+    expect(activeSig()).toBe('related');
+    expect(motion.calls.some((c) => c.startsWith('snapElastic:1:'))).toBe(true);
+    expect(mock.getNodeVisual(indicator!)?.shape).toMatchObject({
+      kind: NodeShapeKind.SlotRRect,
+      radius: 1.5,
+    });
+
+    app.unmount();
+    flushDeferredDisposals();
+    expect(observedLayoutCount()).toBe(0);
+    expect(motion.liveElastics.size).toBe(0);
+    assertZeroLeaks(mock);
+  });
+
+  test('FilterPills renders white elevated active pill over transparent borderless inactive labels', () => {
+    const { mock, root } = setupMockCore();
+    const motion = installMockMotion(mock);
+    const interactions = createAppInteractions();
+
+    expect(FilterPillBar).toBe(FilterPills);
+
+    type SortId = 'pubdate' | 'click' | 'stow';
+    const activeSig = signal<SortId>('pubdate');
+    const paletteSig = signal<ThemePalette>(LIGHT_PALETTE);
+
+    const app = mountLimApp(
+      (s) =>
+        FilterPills(s, {
+          items: () => [
+            { id: 'pubdate', label: '最新发布' },
+            { id: 'click', label: '最多播放' },
+            { id: 'stow', label: '最多收藏' },
+          ],
+          activeId: activeSig,
+          onSelect: (id) => activeSig(id),
+          palette: paletteSig,
+          interactions: interactions.registry,
+          reduced: () => false,
+        }),
+      { viewport: 0, root },
+    );
+
+    const container = mock.core.engine.children(root)[0]!;
+    const [indicator, pill0, pill1] = mock.core.engine.children(container);
+
+    // Light mode active pill: white surface fill + subtle border + SlotRRect capsule
+    const lightIndVis = mock.getNodeVisual(indicator!)!;
+    expect(lightIndVis.shape).toMatchObject({ kind: NodeShapeKind.SlotRRect });
+    const lightFillOp = lightIndVis.content?.find(
+      (op) => op.op === 'shape' && !('style' in (op.paint as PaintSpec)),
+    ) as ShapeDrawOp | undefined;
+    expect((lightFillOp?.paint as PaintSpec | undefined)?.color).toEqual(
+      color4f(LIGHT_PALETTE.surface),
+    );
+
+    // Inactive pill has transparent borderless visual (zero underlay at rest)
+    expect(mock.getNodeVisual(pill1!)?.underlay).toBeUndefined();
+    expect(mock.getNodeVisual(pill0!)?.underlay).toBeUndefined();
+
+    // Dark mode active pill uses surfaceElevated
+    paletteSig(DARK_PALETTE);
+    flushAll();
+    const darkIndVis = mock.getNodeVisual(indicator!)!;
+    expect(firstShapeColor(darkIndVis.content)).toEqual(color4f(DARK_PALETTE.surfaceElevated));
+
+    // Selecting another pill updates activeId and slides indicator
+    interactions.bridge.dispatchNodeClick(pill1!);
+    expect(activeSig()).toBe('click');
+    expect(motion.calls.some((c) => c.startsWith('setElasticTarget:1:'))).toBe(true);
+
+    app.unmount();
+    flushDeferredDisposals();
+    expect(observedLayoutCount()).toBe(0);
+    expect(motion.liveElastics.size).toBe(0);
     assertZeroLeaks(mock);
   });
 
@@ -649,10 +799,10 @@ describe('Tabs, SegmentedControl, and createTabContentFade', () => {
 
     const [indicator, seg0, seg1, seg2] = mock.core.engine.children(container);
     const indVis = mock.getNodeVisual(indicator!)!;
-    expect(indVis.shape).toEqual({ kind: NodeShapeKind.SelfRRect, radius: 9 });
+    expect(indVis.shape).toMatchObject({ kind: NodeShapeKind.SlotRRect, radius: 9 });
     expect(firstShapeColor(indVis.content)).toEqual(color4f(LIGHT_PALETTE.surface));
-    expect((indVis.content?.[1] as ShapeDrawOp | undefined)?.geometry).toEqual({
-      kind: NodeShapeKind.SelfRRect,
+    expect((indVis.content?.[1] as ShapeDrawOp | undefined)?.geometry).toMatchObject({
+      kind: NodeShapeKind.SlotRRect,
       radius: 9,
       inset: 0.5,
     });
@@ -715,6 +865,158 @@ describe('Tabs, SegmentedControl, and createTabContentFade', () => {
 
     s.dispose();
     expect(motion.liveSprings.size).toBe(0);
+    assertZeroLeaks(mock);
+  });
+
+  test('C1-06: Tabs underlineWidth (24/52/24), SlotRRect x+width 160ms smooth tween, and createTabContentFade animate in lockstep with zero reflow', () => {
+    const { mock, root } = setupMockCore();
+    const interactions = createAppInteractions();
+
+    type FeedTab = 'video' | 'all' | 'draw';
+    const activeSig = signal<FeedTab>('video');
+    const reducedSig = signal(false);
+
+    let fadeHandle: ReturnType<typeof createTabContentFade> | null = null;
+    const app = mountLimApp(
+      (s) => {
+        fadeHandle = createTabContentFade(s, activeSig, reducedSig);
+        return Tabs<FeedTab>(s, {
+          items: () => [
+            { id: 'video', label: '视频', underlineWidth: 24 },
+            { id: 'all', label: '全部动态', underlineWidth: 52 },
+            { id: 'draw', label: '图文', underlineWidth: 24 },
+          ],
+          activeId: activeSig,
+          onSelect: (id) => activeSig(id),
+          palette: () => LIGHT_PALETTE,
+          interactions: interactions.registry,
+          reduced: reducedSig,
+          layout: 'compact',
+          gap: 28,
+          fontSize: 16,
+        });
+      },
+      { viewport: 0, root },
+    );
+
+    const container = mock.core.engine.children(root)[0]!;
+    const [, tab1, tab2, indicator] = mock.core.engine.children(container);
+    const shape = mock.getNodeVisual(indicator!)?.shape;
+    expect(shape?.kind).toBe(NodeShapeKind.SlotRRect);
+    const rectSlot = (shape as { readonly kind: 'SlotRRect'; readonly rect: SlotHandle<'vec4'> })
+      .rect;
+
+    const startRect = mock.core.engine.getSlot(rectSlot);
+    expect(startRect[2]).toBe(24);
+    expect(startRect[3]).toBe(3);
+    expect(fadeHandle!.active()).toBe(false);
+    expect(fadeHandle!.get()).toBe(1);
+
+    const indStyleCountBefore = mock.setStyleCalls.get(indicator!)?.length ?? 0;
+
+    // Switch from `video` (24dp) -> `all` (52dp): both rect [x, w] AND content fade animate smoothly over 160ms
+    interactions.bridge.dispatchNodeClick(tab1!);
+    expect(activeSig()).toBe('all');
+    expect(mock.setStyleCalls.get(indicator!)?.length ?? 0).toBe(indStyleCountBefore);
+    expect(fadeHandle!.active()).toBe(true);
+    expect(fadeHandle!.get()).toBeCloseTo(0.45, 4);
+
+    // Mid-flight at 80ms (t = 0.5, smoothstep(0.5) = 0.5): width is halfway (38dp), opacity halfway (0.725)
+    stepMockTweens(0.08);
+    const midRect = mock.core.engine.getSlot(rectSlot);
+    expect(midRect[0]).toBeGreaterThan(startRect[0]);
+    expect(midRect[2]).toBeCloseTo(38, 2);
+    expect(fadeHandle!.get()).toBeCloseTo(0.725, 2);
+    expect(fadeHandle!.active()).toBe(true);
+
+    // Settle at 160ms: width reaches 52dp, opacity reaches 1.0, fade layer deactivates!
+    stepMockTweens(0.08);
+    const endRect = mock.core.engine.getSlot(rectSlot);
+    expect(endRect[2]).toBeCloseTo(52, 4);
+    expect(fadeHandle!.get()).toBeCloseTo(1.0, 4);
+    expect(fadeHandle!.active()).toBe(false);
+
+    // Reduced motion snaps width back to 24dp immediately without fade dip
+    reducedSig(true);
+    interactions.bridge.dispatchNodeClick(tab2!);
+    expect(mock.core.engine.getSlot(rectSlot)[2]).toBe(24);
+    expect(fadeHandle!.get()).toBe(1);
+    expect(fadeHandle!.active()).toBe(false);
+    expect(mock.setStyleCalls.get(indicator!)?.length ?? 0).toBe(indStyleCountBefore);
+
+    app.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
+  });
+
+  test('C1-07: compact Tabs (36dp) and FilterPills (34dp) enforce >= 44x44dp interactive hit targets while keeping container and visual pill heights exact', () => {
+    const { mock, root } = setupMockCore();
+    const interactions = createAppInteractions();
+    const t = mock.core.taffy;
+
+    const app = mountLimApp(
+      (s) => [
+        Tabs(s, {
+          items: () => [
+            { id: 'a', label: '视频' },
+            { id: 'b', label: '动态' },
+          ],
+          activeId: () => 'a',
+          onSelect: () => {},
+          palette: () => LIGHT_PALETTE,
+          interactions: interactions.registry,
+          reduced: () => true,
+          layout: 'compact',
+          variant: 'underline',
+        }),
+        FilterPills(s, {
+          items: () => [
+            { id: 'hot', label: '最热' },
+            { id: 'new', label: '最新' },
+          ],
+          activeId: () => 'hot',
+          onSelect: () => {},
+          palette: () => LIGHT_PALETTE,
+          interactions: interactions.registry,
+          reduced: () => true,
+        }),
+      ],
+      { viewport: 0, root },
+    );
+
+    const [tabsContainer, pillsContainer] = mock.core.engine.children(root);
+
+    // Compact underline Tabs: container height stays exact 36dp, interactive tabs >= 44x44dp
+    const tabsStyle = mock.getNodeStyle(tabsContainer!) as TaffyStyleFull;
+    expect(tabsStyle.size.height).toEqual(t.Dimension.length(36));
+    const [tab0, tab1] = mock.core.engine.children(tabsContainer!);
+    for (const tabNode of [tab0!, tab1!]) {
+      const st = mock.getNodeStyle(tabNode) as TaffyStyleFull;
+      expect(st.minSize.width).toEqual(t.Dimension.length(44));
+      expect(st.minSize.height).toEqual(t.Dimension.length(44));
+      expect(st.size.height).toEqual(t.Dimension.length(44));
+      expect(st.margin.top).toEqual(t.LengthPercentageAuto.length(-4));
+      expect(st.margin.bottom).toEqual(t.LengthPercentageAuto.length(-4));
+    }
+
+    // FilterPills: container height stays exact 34dp, inner visual pill stays 34dp, interactive pill >= 44x44dp
+    const pillsStyle = mock.getNodeStyle(pillsContainer!) as TaffyStyleFull;
+    expect(pillsStyle.size.height).toEqual(t.Dimension.length(34));
+    const [, pill0, pill1] = mock.core.engine.children(pillsContainer!);
+    for (const pillNode of [pill0!, pill1!]) {
+      const st = mock.getNodeStyle(pillNode) as TaffyStyleFull;
+      expect(st.minSize.width).toEqual(t.Dimension.length(44));
+      expect(st.minSize.height).toEqual(t.Dimension.length(44));
+      expect(st.size.height).toEqual(t.Dimension.length(44));
+      expect(st.margin.top).toEqual(t.LengthPercentageAuto.length(-5));
+      expect(st.margin.bottom).toEqual(t.LengthPercentageAuto.length(-5));
+      const innerVisualPill = mock.core.engine.children(pillNode)[0]!;
+      const innerStyle = mock.getNodeStyle(innerVisualPill) as TaffyStyleFull;
+      expect(innerStyle.size.height).toEqual(t.Dimension.length(34));
+    }
+
+    app.unmount();
+    flushDeferredDisposals();
     assertZeroLeaks(mock);
   });
 });
@@ -1035,6 +1337,44 @@ describe('SectionHeader and EmptyState primitives', () => {
     );
     expect(mock.core.engine.children(mock.core.engine.children(root)[0]!)).toHaveLength(1);
     appMinimal.unmount();
+    flushDeferredDisposals();
+    assertZeroLeaks(mock);
+
+    // Compact 0.4.0 library EmptyState with minHeight + subtle unboxed icon
+    const minHSig = signal(320);
+    const appCompact = mountLimApp(
+      (s) =>
+        EmptyState(s, {
+          icon: 'downloads',
+          title: '还没有离线缓存',
+          description: '在视频详情页可将喜欢的视频缓存到本地',
+          minHeight: minHSig,
+          compact: true,
+          iconTone: 'subtle',
+          palette: () => LIGHT_PALETTE,
+          interactions: interactions.registry,
+          reduced: () => false,
+        }),
+      { viewport: 0, root },
+    );
+    const compactContainer = mock.core.engine.children(root)[0]!;
+    const compactStyle = mock.getNodeStyle(compactContainer) as TaffyStyleFull;
+    expect(compactStyle.minSize.height).toEqual(mock.core.taffy.Dimension.length(320));
+    const compactChildren = mock.core.engine.children(compactContainer);
+    // Direct Icon (no circular medallion RRect wrapper), title, description
+    expect(compactChildren).toHaveLength(3);
+    expect(mock.getNodeVisual(compactChildren[0]!)?.underlay).toBeUndefined();
+    expect(
+      boundSpecs.some((s) => s.text === '还没有离线缓存' && s.fontSize === 14 && s.weight === 400),
+    ).toBe(true);
+
+    minHSig(380);
+    flushAll();
+    expect((mock.getNodeStyle(compactContainer) as TaffyStyleFull).minSize.height).toEqual(
+      mock.core.taffy.Dimension.length(380),
+    );
+
+    appCompact.unmount();
     flushDeferredDisposals();
     assertZeroLeaks(mock);
   });

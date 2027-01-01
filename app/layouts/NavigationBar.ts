@@ -111,6 +111,7 @@ export interface NavigationBarHandle {
   readonly active: () => boolean;
   readonly navShiftSlot: SlotHandle<'matrix'>;
   readonly miniShiftSlot: SlotHandle<'matrix'>;
+  readonly searchShiftSlot: SlotHandle<'matrix'>;
 }
 
 type VisibilityPhase = 'hidden' | 'showing' | 'shown' | 'hiding';
@@ -544,11 +545,18 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
   const lensGeomRef = createSlot(scope, SlotKind.Vec4, [0, 0, 0, 0]);
   const lensLiftRef = createSlot(scope, SlotKind.Scalar, 0.28);
 
+  // Initial state (resolved before tone slots so frame 0 matches `initialLight` with zero flash).
+  let initialized = untrack(store.synced);
+  const initialEnabled = initialized && untrack(store.navEnabled);
+  const initialSelected = untrack(store.selectedIndex);
+  const initialLight = untrack(store.navLight);
+  const initialTone = initialLight ? 1 : 0;
+
   // Native visual slots for lens oval, press lift overlay, and dark/light glass tone crossfade.
   const lensMatrixRef = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
   const lensLiftAlphaRef = createSlot(scope, SlotKind.Scalar, 0);
-  const darkToneAlphaRef = createSlot(scope, SlotKind.Scalar, 1);
-  const lightToneAlphaRef = createSlot(scope, SlotKind.Scalar, 0);
+  const darkToneAlphaRef = createSlot(scope, SlotKind.Scalar, 1 - initialTone);
+  const lightToneAlphaRef = createSlot(scope, SlotKind.Scalar, initialTone);
 
   // Structural nav dock layout: ignores `mini` changes on primary <-> secondary transitions and
   // preserves pre-IME coordinates while sliding out into search. Zero `setStyle` on drag/tab switch.
@@ -573,12 +581,6 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
     };
   });
 
-  // Initial state.
-  let initialized = untrack(store.synced);
-  const initialEnabled = initialized && untrack(store.navEnabled);
-  const initialSelected = untrack(store.selectedIndex);
-  const initialLight = untrack(store.navLight);
-  const initialTone = initialLight ? 1 : 0;
   const initialDock = untrack(navDock);
   const initialLens = lensTransformVec(initialDock, initialSelected, 0);
 
@@ -2104,5 +2106,6 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
     active,
     navShiftSlot: navShiftRef.handle,
     miniShiftSlot: miniShiftRef.handle,
+    searchShiftSlot: searchShiftRef.handle,
   };
 }

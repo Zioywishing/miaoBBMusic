@@ -32,6 +32,7 @@ import {
   Text,
 } from '../../components';
 import { measureAnchorBox } from '../../native/measureAnchor';
+import type { MediaCoverDecorSpec } from '../../native/mediaImage';
 import { createTactileScale } from '../../native/motion';
 import type {
   HistoryGroupHeaderRow,
@@ -155,6 +156,31 @@ export function HistoryVideoRowView(
       return cur.durationText.trim();
     });
     const badgeBottomInset = computed(() => (progressRatio() !== null ? 9 : 6));
+    const coverDecor = computed<MediaCoverDecorSpec>(() => {
+      const cur = item();
+      const p = ctx.palette();
+      const dur = durationText();
+      const prog = progressRatio();
+      const borderColor = p.dark ? color4f('#ffffff', 20 / 255) : color4f('#0f172a', 20 / 255);
+      return {
+        ...(dur.length > 0 ? { rightText: dur } : {}),
+        badgeInset: 6,
+        badgeRadius: 6,
+        badgeFontSize: 11,
+        ...(prog !== null
+          ? {
+              progress: prog,
+              progressColor: color4f(p.accent),
+              progressHeight: PROGRESS_BAR_HEIGHT,
+              progressInsetX: 0,
+              progressBottom: 0,
+              progressRadius: 0,
+            }
+          : {}),
+        borderColor,
+        ...(cur.watched ? { tintColor: color4f(p.bg, 71 / 255) } : {}),
+      };
+    });
 
     return LimNode(
       {
@@ -245,6 +271,11 @@ export function HistoryVideoRowView(
               backdrop: () => color4f(ctx.palette().soft),
               mediaKey: () => item().mediaKey,
               mediaTitle: () => item().title,
+              mediaInstanceKey: () => {
+                const cur = item();
+                return `history:${cur.index}:${cur.mediaKey}`;
+              },
+              coverDecor,
             }),
             Show({
               when: progressRatio,
@@ -582,11 +613,13 @@ export function HistoryVideoRowView(
     });
   };
 
+  const hasCardAction = (item: Accessor<HistoryVideoItem>): boolean => {
+    const cur = item();
+    return cur.unavailable ? cur.canRemove : cur.hasMenu;
+  };
+
   const buildCardActionButton = (cardScope: Scope, item: Accessor<HistoryVideoItem>): LimChild => {
-    const showAction = computed(() => {
-      const cur = item();
-      return cur.unavailable ? cur.canRemove : cur.hasMenu;
-    });
+    const showAction = computed(() => hasCardAction(item));
     const actionVisualSize = computed(() =>
       ctx.isTouch() ? TOUCH_CARD_ACTION_SIZE : DESKTOP_CARD_ACTION_SIZE,
     );
@@ -605,6 +638,13 @@ export function HistoryVideoRowView(
           interactions: ctx.interactions,
           reduced: ctx.reduced,
           pressInScroll: true,
+          style: computed<TaffyStyle>(() => ({
+            position: t.Position.Absolute,
+            inset: {
+              top: t.LengthPercentageAuto.length(ctx.isTouch() ? -10 : -4),
+              right: t.LengthPercentageAuto.length(ctx.isTouch() ? -8 : -4),
+            },
+          })),
           onTrigger: (anchor) => {
             const cur = item();
             if (cur.unavailable) {
@@ -717,6 +757,7 @@ export function HistoryVideoRowView(
           width: '100%',
           gap: 4,
           shrink: 0,
+          style: fixed({ position: t.Position.Relative }),
           visual: fixed({ hit: HitMode.PassThroughSelf }),
         },
         Row(
@@ -724,8 +765,7 @@ export function HistoryVideoRowView(
           {
             width: '100%',
             align: 'start',
-            justify: 'between',
-            gap: 4,
+            padding: () => ({ right: hasCardAction(item) ? 34 : 0 }),
             shrink: 0,
             visual: fixed({ hit: HitMode.PassThroughSelf }),
           },
@@ -743,8 +783,8 @@ export function HistoryVideoRowView(
               minSize: { width: t.Dimension.length(0) },
             }),
           }),
-          buildCardActionButton(cardScope, item),
         ),
+        buildCardActionButton(cardScope, item),
         buildAuthorLiveRow(cardScope, item, TYPOGRAPHY.caption),
         buildProgressTimeRow(cardScope, item),
       ),
@@ -858,6 +898,7 @@ export function HistoryVideoRowView(
           shrink: 1,
           minWidth: 0,
           gap: 4,
+          style: fixed({ position: t.Position.Relative }),
           visual: fixed({ hit: HitMode.PassThroughSelf }),
         },
         Row(
@@ -865,8 +906,7 @@ export function HistoryVideoRowView(
           {
             width: '100%',
             align: 'start',
-            justify: 'between',
-            gap: 4,
+            padding: () => ({ right: hasCardAction(item) ? 34 : 0 }),
             visual: fixed({ hit: HitMode.PassThroughSelf }),
           },
           Text(cardScope, {
@@ -883,8 +923,8 @@ export function HistoryVideoRowView(
               minSize: { width: t.Dimension.length(0) },
             }),
           }),
-          buildCardActionButton(cardScope, item),
         ),
+        buildCardActionButton(cardScope, item),
         buildAuthorLiveRow(cardScope, item, TYPOGRAPHY.micro),
         buildProgressTimeRow(cardScope, item),
       ),

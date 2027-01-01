@@ -49,6 +49,7 @@ import { Column } from '../../components/Flex';
 import { Image } from '../../components/Image';
 import { Text } from '../../components/Text';
 import type { PlayerStageProjection } from '../../contracts/player';
+import { observeNodeLayout } from '../../native/layoutMeasure';
 import { hostStageSurface, type StageTimelineSpec } from '../../native/stageSurface';
 import type { PlayerActionIntent } from '../../native/uiIntents';
 import type { PlayerControlsStore } from '../../stores/player/controls';
@@ -58,7 +59,8 @@ import { formatDurationMs } from '../../utils/format';
 export interface PlayerTimelineProps {
   readonly stage: Accessor<PlayerStageProjection>;
   readonly controls: PlayerControlsStore;
-  readonly width: Accessor<number>;
+  readonly width?: Accessor<number> | '100%' | undefined;
+  readonly fallbackWidth?: Accessor<number> | undefined;
   readonly interactions: InteractionRegistry;
   readonly reduced: Accessor<boolean>;
   readonly timeLabelNode?: Accessor<NodeHandle | null> | undefined;
@@ -109,17 +111,32 @@ export function PlayerTimeline(scope: Scope, props: PlayerTimelineProps): LimChi
   const playedMatrixSlot = createSlot(scope, SlotKind.Matrix, scaleXMatrix(0));
   const bufferedMatrixSlot = createSlot(scope, SlotKind.Matrix, scaleXMatrix(0));
   const thumbMatrixSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const trackMatrixSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
 
   const playedNodeSig = signal<NodeHandle | null>(null);
   const bufferedNodeSig = signal<NodeHandle | null>(null);
   const thumbNodeSig = signal<NodeHandle | null>(null);
   const internalTimeLabelNodeSig = signal<NodeHandle | null>(null);
+  const measuredTrackWidth = signal<number | null>(null);
+
+  let unobserveTrack: (() => void) | undefined;
+  const cleanupTrackObserver = (): void => {
+    unobserveTrack?.();
+    unobserveTrack = undefined;
+  };
+  scope.onCleanup(cleanupTrackObserver);
 
   const resolvedTimeLabelNode = computed<NodeHandle | null>(() =>
     props.timeLabelNode !== undefined ? props.timeLabelNode() : internalTimeLabelNodeSig(),
   );
 
-  const trackWidth = computed<number>(() => Math.max(1, props.width()));
+  const trackWidth = computed<number>(() => {
+    const measured = measuredTrackWidth();
+    if (measured !== null && measured > 0) return measured;
+    if (typeof props.width === 'function') return Math.max(1, props.width());
+    if (props.fallbackWidth !== undefined) return Math.max(1, props.fallbackWidth());
+    return 1;
+  });
   const durationMs = computed<number>(() => Math.max(0, props.stage().durationMs));
   const isPip = computed<boolean>(() => props.stage().pip);
   const showTotal = computed<boolean>(() =>
@@ -192,6 +209,7 @@ export function PlayerTimeline(scope: Scope, props: PlayerTimelineProps): LimChi
           playedMatrixSlot: playedMatrixSlot.handle,
           bufferedMatrixSlot: bufferedMatrixSlot.handle,
           thumbMatrixSlot: thumbMatrixSlot.handle,
+          trackMatrixSlot: trackMatrixSlot.handle,
         },
         buildSpec(),
       );
@@ -337,7 +355,10 @@ export function PlayerTimeline(scope: Scope, props: PlayerTimelineProps): LimChi
   const containerStyle = computed<TaffyStyle>(() => ({
     position: t.Position.Relative,
     size: {
-      width: t.Dimension.length(trackWidth()),
+      width:
+        typeof props.width === 'function'
+          ? t.Dimension.length(Math.max(1, props.width()))
+          : t.Dimension.percent(1),
       height: t.Dimension.length(HIT_TARGET_MIN),
     },
     flexShrink: 0,
@@ -350,7 +371,7 @@ export function PlayerTimeline(scope: Scope, props: PlayerTimelineProps): LimChi
       top: t.LengthPercentageAuto.length(railTop()),
     },
     size: {
-      width: t.Dimension.length(trackWidth()),
+      width: t.Dimension.percent(1),
       height: t.Dimension.length(railHeight()),
     },
   }));
@@ -390,94 +411,134 @@ export function PlayerTimeline(scope: Scope, props: PlayerTimelineProps): LimChi
     };
   });
 
+  const trackStretchStyle = fixed<TaffyStyle>({
+    position: t.Position.Absolute,
+    inset: {
+      left: t.LengthPercentageAuto.length(0),
+      top: t.LengthPercentageAuto.length(0),
+    },
+    size: {
+      width: t.Dimension.percent(1),
+      height: t.Dimension.percent(1),
+    },
+  });
+
   return LimNode(
     {
       style: containerStyle,
-      visual: () => ({
-        hit: interactiveEnabled() ? HitMode.SelfOnly : HitMode.IgnoreSubtree,
-      }),
-      attach: interactive.attach,
+      visual: fixed<VisualSpec>({ hit: HitMode.PassThroughSelf }),
+      onMountNode: (handle) => {
+        if (typeof props.width === 'function') return;
+        cleanupTrackObserver();
+        unobserveTrack = observeNodeLayout(handle, (box) => {
+          if (box.width > 0) {
+            const prev = untrack(measuredTrackWidth);
+            if (prev === null || Math.abs(prev - box.width) > 0.25) {
+              measuredTrackWidth(box.width);
+            }
+          }
+        });
+      },
+      onUnmountNode: () => {
+        cleanupTrackObserver();
+        measuredTrackWidth(null);
+      },
     },
-    // 1. Background rail
-    LimNode({ style: fullRailStyle, visual: trackBgVisual }),
-    // 2. Native-slot-driven buffered bar
-    LimNode({
-      style: fullRailStyle,
-      visual: bufferedVisual,
-      onMountNode: (h) => bufferedNodeSig(h),
-      onUnmountNode: () => bufferedNodeSig(null),
-    }),
-    // 3. Native-slot-driven played bar
-    LimNode({
-      style: fullRailStyle,
-      visual: playedVisual,
-      onMountNode: (h) => playedNodeSig(h),
-      onUnmountNode: () => playedNodeSig(null),
-    }),
-    // 4. Optional A-B loop segment highlight
-    Show({
-      when: loopRange,
-      children: (_loopScope, range) =>
-        LimNode({
-          style: computed<TaffyStyle>(() => ({
-            position: t.Position.Absolute,
-            inset: {
-              left: t.LengthPercentageAuto.length(range().left),
-              top: t.LengthPercentageAuto.length(railTop()),
-            },
-            size: {
-              width: t.Dimension.length(range().width),
-              height: t.Dimension.length(railHeight()),
-            },
-          })),
-          visual: fixed({
-            hit: HitMode.IgnoreSubtree,
-            shape: { kind: 'SelfRRect', radius: 2.5 },
-            content: [{ op: 'shape', paint: { color: color4f('#edeef0', 0.72), antiAlias: true } }],
-          }),
+    // Interactive hit/scrub container shares `trackMatrixSlot` with rendered rail/thumb so hit target matches 1:1 during fullscreen flight
+    LimNode(
+      {
+        style: trackStretchStyle,
+        visual: (): VisualSpec => ({
+          hit: interactiveEnabled() ? HitMode.SelfOnly : HitMode.IgnoreSubtree,
+          transform: trackMatrixSlot.handle,
         }),
-    }),
-    // 5. Chapter marker ticks
-    For({
-      each: chapterTicks,
-      key: (item) => item.key,
-      children: (_tickScope, item) =>
-        LimNode({
-          style: computed<TaffyStyle>(() => ({
-            position: t.Position.Absolute,
-            inset: {
-              left: t.LengthPercentageAuto.length(item().ratio * trackWidth() - 1),
-              top: t.LengthPercentageAuto.length((HIT_TARGET_MIN - 6) * 0.5),
-            },
-            size: {
-              width: t.Dimension.length(2),
-              height: t.Dimension.length(6),
-            },
-          })),
-          visual: fixed({
-            hit: HitMode.IgnoreSubtree,
-            shape: { kind: 'SelfRRect', radius: 1 },
-            content: [{ op: 'shape', paint: { color: color4f('#0e0f12', 0.78), antiAlias: true } }],
-          }),
-        }),
-    }),
-    // 6. Native-slot-driven thumb knob
-    LimNode({
-      style: fixed<TaffyStyle>({
-        position: t.Position.Absolute,
-        inset: {
-          left: t.LengthPercentageAuto.length(0),
-          top: t.LengthPercentageAuto.length(thumbTop),
-        },
-        size: {
-          width: t.Dimension.length(THUMB_SIZE),
-          height: t.Dimension.length(THUMB_SIZE),
-        },
+        attach: interactive.attach,
+      },
+      // 1. Background rail
+      LimNode({ style: fullRailStyle, visual: trackBgVisual }),
+      // 2. Native-slot-driven buffered bar
+      LimNode({
+        style: fullRailStyle,
+        visual: bufferedVisual,
+        onMountNode: (h) => bufferedNodeSig(h),
+        onUnmountNode: () => bufferedNodeSig(null),
       }),
-      visual: thumbVisual,
-      onMountNode: (h) => thumbNodeSig(h),
-      onUnmountNode: () => thumbNodeSig(null),
-    }),
+      // 3. Native-slot-driven played bar
+      LimNode({
+        style: fullRailStyle,
+        visual: playedVisual,
+        onMountNode: (h) => playedNodeSig(h),
+        onUnmountNode: () => playedNodeSig(null),
+      }),
+      // 4. Optional A-B loop segment highlight
+      Show({
+        when: loopRange,
+        children: (_loopScope, range) =>
+          LimNode({
+            style: computed<TaffyStyle>(() => ({
+              position: t.Position.Absolute,
+              inset: {
+                left: t.LengthPercentageAuto.length(range().left),
+                top: t.LengthPercentageAuto.length(railTop()),
+              },
+              size: {
+                width: t.Dimension.length(range().width),
+                height: t.Dimension.length(railHeight()),
+              },
+            })),
+            visual: fixed({
+              hit: HitMode.IgnoreSubtree,
+              shape: { kind: 'SelfRRect', radius: 2.5 },
+              content: [
+                { op: 'shape', paint: { color: color4f('#edeef0', 0.72), antiAlias: true } },
+              ],
+            }),
+          }),
+      }),
+      // 5. Chapter marker ticks
+      For({
+        each: chapterTicks,
+        key: (item) => item.key,
+        children: (_tickScope, item) =>
+          LimNode({
+            style: computed<TaffyStyle>(() => ({
+              position: t.Position.Absolute,
+              inset: {
+                left: t.LengthPercentageAuto.length(item().ratio * trackWidth() - 1),
+                top: t.LengthPercentageAuto.length((HIT_TARGET_MIN - 6) * 0.5),
+              },
+              size: {
+                width: t.Dimension.length(2),
+                height: t.Dimension.length(6),
+              },
+            })),
+            visual: fixed({
+              hit: HitMode.IgnoreSubtree,
+              shape: { kind: 'SelfRRect', radius: 1 },
+              content: [
+                { op: 'shape', paint: { color: color4f('#0e0f12', 0.78), antiAlias: true } },
+              ],
+            }),
+          }),
+      }),
+      // 6. Native-slot-driven thumb knob
+      LimNode({
+        style: fixed<TaffyStyle>({
+          position: t.Position.Absolute,
+          inset: {
+            left: t.LengthPercentageAuto.length(0),
+            top: t.LengthPercentageAuto.length(thumbTop),
+          },
+          size: {
+            width: t.Dimension.length(THUMB_SIZE),
+            height: t.Dimension.length(THUMB_SIZE),
+          },
+        }),
+        visual: thumbVisual,
+        onMountNode: (h) => thumbNodeSig(h),
+        onUnmountNode: () => thumbNodeSig(null),
+      }),
+    ),
     // 7. Internal time label node fallback when mounted standalone (outside PlayerControls)
     Show({
       when: () => props.timeLabelNode === undefined,

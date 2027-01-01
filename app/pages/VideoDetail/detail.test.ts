@@ -28,6 +28,8 @@ import { createDiscussionStore } from '../../stores/discussion';
 import { createTsOverlayStore } from '../../stores/overlay';
 import { createPlayerControlsStore } from '../../stores/player/controls';
 import { createWatchStore } from '../../stores/watch';
+import { computeLocalStageSafeArea } from '../../features/playback/stageSafeArea';
+import { formatFullPublishDate } from './infoHeader';
 import { mountPlayerPage } from './index';
 import {
   WATCH_RAIL_MEDIUM_WIDTH,
@@ -621,7 +623,17 @@ describe('Watch responsive three-breakpoint geometry', () => {
     expect(narrow.stageHeight).toBeLessThanOrEqual(Math.floor((844 - 44) * 0.52));
     expect(narrow.stageRadius).toBe(0);
     expect(narrow.stageTopInset).toBe(44);
+    expect(narrow.stageRect).toEqual({ x: 0, y: 44, width: 390, height: narrow.stageHeight });
     expect(narrow.readingMounted).toBe(true);
+    // Narrow stage sits below the 44dp black safeTop bar, so localSafeArea.top MUST be 0 (zero double-safeTop!).
+    expect(
+      computeLocalStageSafeArea(narrow.stageRect, 390, 844, {
+        top: 44,
+        right: 0,
+        bottom: 34,
+        left: 0,
+      }),
+    ).toEqual({ top: 0, right: 0, bottom: 0, left: 0 });
 
     // Tall-capped narrow screen hits 52% ceiling
     const shortNarrow = computeWatchLayout({
@@ -635,10 +647,11 @@ describe('Watch responsive three-breakpoint geometry', () => {
     expect(shortNarrow.mode).toBe('narrow');
     expect(shortNarrow.stageHeight).toBe(Math.floor(500 * 0.52));
 
+    // 0.4.0 medium wide (1138x711, safeTop=32 -> 770x679 stage at y=32, 368dp rail, matching Live/roomView.ts)
     const medium = computeWatchLayout({
-      width: 1024,
-      viewportHeight: 768,
-      safeTop: 24,
+      width: 1138,
+      viewportHeight: 711,
+      safeTop: 32,
       safeBottom: 0,
       fullscreen: false,
       pip: false,
@@ -646,19 +659,29 @@ describe('Watch responsive three-breakpoint geometry', () => {
     expect(medium.mode).toBe('medium');
     expect(medium.railWidth).toBe(WATCH_RAIL_MEDIUM_WIDTH);
     expect(medium.readingWidth).toBe(368);
-    expect(medium.stageRadius).toBe(16);
+    expect(medium.stageWidth).toBe(770);
+    expect(medium.stageHeight).toBe(679);
+    expect(medium.stageRadius).toBe(0);
+    expect(medium.stageTopInset).toBe(32);
+    expect(medium.stageRect).toEqual({ x: 0, y: 32, width: 770, height: 679 });
 
+    // 0.4.0 wide (1280x800, safeTop=24 -> 864x776 stage at y=24, 416dp rail)
     const wide = computeWatchLayout({
-      width: 1440,
-      viewportHeight: 900,
-      safeTop: 0,
-      safeBottom: 0,
+      width: 1280,
+      viewportHeight: 800,
+      safeTop: 24,
+      safeBottom: 16,
       fullscreen: false,
       pip: false,
     });
     expect(wide.mode).toBe('wide');
     expect(wide.railWidth).toBe(WATCH_RAIL_WIDE_WIDTH);
     expect(wide.readingWidth).toBe(416);
+    expect(wide.stageWidth).toBe(864);
+    expect(wide.stageHeight).toBe(776);
+    expect(wide.stageRadius).toBe(0);
+    expect(wide.stageTopInset).toBe(24);
+    expect(wide.stageRect).toEqual({ x: 0, y: 24, width: 864, height: 776 });
 
     const fs = computeWatchLayout({
       width: 1280,
@@ -1109,6 +1132,44 @@ describe('VideoDetail & Player mounted view integration', () => {
         Array.from(harness!.mock.setStyleCalls.keys()).map((n) => harness!.mock.getNodeStyle(n)),
       );
     const beforeStyles = snapshotStyles();
+    const walk = (n: NodeHandle): NodeHandle[] => {
+      const out: NodeHandle[] = [n];
+      for (const c of harness!.mock.core.engine.children(n)) out.push(...walk(c));
+      return out;
+    };
+    const sheetNode = walk(harness!.root).find(
+      (n) => harness!.mock.getNodeVisual(n)?.shape?.kind === 'SlotRRect',
+    );
+    expect(sheetNode).toBeDefined();
+    const sheetVisual = harness!.mock.getNodeVisual(sheetNode!)!;
+    const shiftSlot = sheetVisual.transform as SlotHandle<'matrix'>;
+    const cornerRadiusSlot =
+      sheetVisual.shape?.kind === 'SlotRRect'
+        ? (sheetVisual.shape.radius as SlotHandle<'scalar'>)
+        : undefined;
+    expect(shiftSlot).toBeDefined();
+    expect(cornerRadiusSlot).toBeDefined();
+    expect(harness!.mock.core.engine.getSlot(cornerRadiusSlot!)).toBe(20);
+
+    // Mid-fold (final 20dp of 100dp header -> y=90): corner radius interpolates smoothly 20dp -> 10dp
+    dispatchScrollStateEvents([
+      {
+        id: primaryId!,
+        offset: [0, 90],
+        targetOffset: [0, 90],
+        viewport: [390, 500],
+        content: [390, 1800],
+        maxOffset: [0, 1300],
+        reason: 'drag',
+        active: false,
+        settled: true,
+      },
+    ]);
+    flushAll();
+    expect(snapshotStyles()).toBe(beforeStyles);
+    expect(harness!.mock.core.engine.getSlot(shiftSlot)[5]).toBe(-90);
+    expect(harness!.mock.core.engine.getSlot(cornerRadiusSlot!)).toBe(10);
+
     dispatchScrollStateEvents([
       {
         id: primaryId!,
@@ -1124,8 +1185,12 @@ describe('VideoDetail & Player mounted view integration', () => {
     ]);
     flushAll();
     const afterStyles = snapshotStyles();
-    // Collapse progress must shrink the header container height when reading tab scrolls.
-    expect(afterStyles).not.toBe(beforeStyles);
+    // C1-03: Scrolling MUST perform ZERO Taffy layout mutations on the header/reading sheet!
+    expect(afterStyles).toBe(beforeStyles);
+    // Native Slot<Matrix> translation shifts header/sheet upward by full header height and SlotRRect corner radius collapses to 0dp!
+    const shiftedMat = harness!.mock.core.engine.getSlot(shiftSlot);
+    expect(shiftedMat[5]).toBeLessThanOrEqual(-100);
+    expect(harness!.mock.core.engine.getSlot(cornerRadiusSlot!)).toBe(0);
 
     app.unmount();
     app = null;
@@ -1365,5 +1430,349 @@ describe('VideoDetail & Player mounted view integration', () => {
       }
       harness.assertZeroLeaks();
     }
+  });
+
+  test('maintains UNIQUE STABLE PlayerStageView identity across fullscreen toggle and narrow/wide breakpoint resize, and enforces 0.4.0 infoHeader/readingTabs parity', () => {
+    expect(formatFullPublishDate(1_700_000_000_000)).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+
+    harness = setupHarness(1280, 800);
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((i) => intents.push(i));
+
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const watch = createWatchStore({ emitIntent: (i) => intents.push(i), overlay });
+    const discussion = createDiscussionStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+    const playerControls = createPlayerControlsStore();
+
+    let bindCount = 0;
+    let unbindCount = 0;
+    let lastStageRect: readonly number[] = [];
+    const gAny = globalThis as unknown as { __lim_stage_surface?: unknown };
+    gAny.__lim_stage_surface = {
+      bindStage(_nodes: unknown, _slots: unknown, spec: { stageRect: number[] }) {
+        bindCount += 1;
+        lastStageRect = spec.stageRect;
+        return { id: bindCount };
+      },
+      updateStage(_id: number, spec: { stageRect: number[] }) {
+        lastStageRect = spec.stageRect;
+      },
+      unbindStage() {
+        unbindCount += 1;
+        return true;
+      },
+      bindTimeline() {
+        return { id: 1 };
+      },
+      updateTimeline() {},
+      unbindTimeline() {
+        return true;
+      },
+    };
+
+    try {
+      const base = sampleWatch();
+      const wideAddr: WatchPageAddress = {
+        ...makeAddress(base, 1280, 800),
+        bottom: 92, // composite chrome bottom (should NOT override raw safeInsets.bottom)
+        safeInsets: { top: 24, right: 0, bottom: 16, left: 0 },
+      };
+      const addr = signal<WatchPageAddress>(wideAddr);
+      let mountedRef: ReturnType<typeof mountVideoDetailPage> | null = null;
+
+      app = mountLimApp(
+        (scope) => {
+          mountedRef = mountVideoDetailPage(scope, {
+            address: addr,
+            dark: () => false,
+            reduced: () => true,
+            interactions: harness!.interactions,
+            stores: { watch, discussion, playerControls, overlay },
+          });
+          return mountedRef.node;
+        },
+        { viewport: 1, root: harness.root },
+      );
+      flushAll();
+
+      // Wide 1280x800 with safeTop=24: stage reserves safeTop -> 864x776, single bindStage!
+      expect(bindCount).toBe(1);
+      expect(unbindCount).toBe(0);
+      expect(lastStageRect).toEqual([0, 0, 864, 776]);
+
+      // Exact 4 borderless action items: 点赞 / 投币 / 收藏 / ... (NO standalone 稍后再看 button!)
+      expect(harness.hasLabel('点赞')).toBe(true);
+      expect(harness.hasLabel('投币')).toBe(true);
+      expect(harness.hasLabel('收藏')).toBe(true);
+      expect(harness.hasLabel('更多视频操作')).toBe(true);
+      expect(harness.hasLabel('加入稍后再看')).toBe(false);
+
+      // Watch-later lives inside `...` menu!
+      harness.clickLabel('更多视频操作');
+      const activeMenu = overlay.active();
+      expect(activeMenu?.kind).toBe('menu');
+      const menuItems = activeMenu?.kind === 'menu' ? activeMenu.items : [];
+      expect(menuItems.some((m) => m.label.includes('稍后再看'))).toBe(true);
+      overlay.dismiss();
+      flushAll();
+
+      // Comments tab has right-aligned sort dropdown (`评论排序：最热`) -> switches sort to `time`.
+      harness.clickLabel('评论排序：最热');
+      expect(overlay.activeKind()).toBe('menu');
+      overlay.selectMenu(1);
+      expect(intents).toContainEqual({ kind: 'discussionAction', op: 'setSort', sort: 'time' });
+
+      // Related tab shows `自动连播` switch on tab bar.
+      watch.selectTab('related');
+      flushAll();
+      expect(harness.hasLabel('自动连播')).toBe(true);
+
+      // Toggle fullscreen ON -> OFF -> resize to narrow 390x844 -> resize back to wide 1138x711:
+      // PlayerStageView MUST NEVER unmount/remount (`bindCount === 1`, `unbindCount === 0`)!
+      const fsAddr = makeAddress(sampleWatch({ fullscreen: true }), 1280, 800);
+      addr(fsAddr);
+      mountedRef!.sync(fsAddr);
+      flushAll();
+      expect(bindCount).toBe(1);
+      expect(unbindCount).toBe(0);
+      expect(lastStageRect).toEqual([0, 0, 1280, 800]);
+
+      const narrowAddr = makeAddress(base, 390, 844);
+      addr(narrowAddr);
+      mountedRef!.sync(narrowAddr);
+      flushAll();
+      expect(bindCount).toBe(1);
+      expect(unbindCount).toBe(0);
+      expect(lastStageRect).toEqual([0, 0, 390, Math.floor((390 * 9) / 16)]);
+
+      const medAddr = makeAddress(base, 1138, 711);
+      addr(medAddr);
+      mountedRef!.sync(medAddr);
+      flushAll();
+      expect(bindCount).toBe(1);
+      expect(unbindCount).toBe(0);
+      expect(lastStageRect).toEqual([0, 0, 770, 711]);
+    } finally {
+      gAny.__lim_stage_surface = undefined;
+      if (app !== null) {
+        app.unmount();
+        app = null;
+      }
+      harness.assertZeroLeaks();
+    }
+  });
+
+  test('C2-02: VideoDetail uses Taffy Grid in wide mode and paints Stage AFTER Reading area with ClipScope.None in wide and narrow modes (zero reparenting)', () => {
+    harness = setupHarness(1138, 711);
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((i) => intents.push(i));
+
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const watch = createWatchStore({ emitIntent: (i) => intents.push(i), overlay });
+    const discussion = createDiscussionStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+    const playerControls = createPlayerControlsStore();
+
+    let bindCount = 0;
+    let unbindCount = 0;
+    let clipNode: NodeHandle | null = null;
+    const gAny = globalThis as unknown as { __lim_stage_surface?: unknown };
+    gAny.__lim_stage_surface = {
+      bindStage(nodes: { clipNode: NodeHandle }) {
+        bindCount += 1;
+        clipNode = nodes.clipNode;
+        return { id: bindCount };
+      },
+      updateStage() {},
+      unbindStage() {
+        unbindCount += 1;
+        return true;
+      },
+      bindTimeline() {
+        return { id: 1 };
+      },
+      updateTimeline() {},
+      unbindTimeline() {
+        return true;
+      },
+    };
+
+    try {
+      const base = sampleWatch();
+      const wideAddr: WatchPageAddress = {
+        ...makeAddress(base, 1138, 711),
+        safeInsets: { top: 32, right: 0, bottom: 0, left: 0 },
+      };
+      const addr = signal<WatchPageAddress>(wideAddr);
+      let mountedRef: ReturnType<typeof mountVideoDetailPage> | null = null;
+      app = mountLimApp(
+        (scope) => {
+          mountedRef = mountVideoDetailPage(scope, {
+            address: addr,
+            dark: () => false,
+            reduced: () => true,
+            interactions: harness!.interactions,
+            stores: { watch, discussion, playerControls, overlay },
+          });
+          return mountedRef.node;
+        },
+        { viewport: 1, root: harness.root },
+      );
+      flushAll();
+
+      expect(clipNode).not.toBeNull();
+      const t = harness.mock.core.taffy;
+      const stageRoot = harness.mock.core.engine.parent(clipNode!)!;
+      const stageWrapper = harness.mock.core.engine.parent(stageRoot)!;
+      const mainContainer = harness.mock.core.engine.parent(stageWrapper)!;
+      const containerStyle = harness.mock.getNodeStyle(mainContainer)!;
+      const siblings = harness.mock.core.engine.children(mainContainer);
+
+      // Wide mode: standard Taffy Grid with Stage wrapper AFTER Reading column and ClipScope.None
+      expect(containerStyle.display).toBe(t.Display.Grid);
+      expect(containerStyle.gridTemplateColumns?.length).toBe(2);
+      expect(containerStyle.gridTemplateRows?.length).toBe(1);
+      const stageIdx = siblings.indexOf(stageWrapper);
+      expect(stageIdx).toBe(siblings.length - 1);
+      expect(stageIdx).toBeGreaterThan(0);
+      const readingWrapper = siblings[stageIdx - 1]!;
+      expect(harness.mock.getNodeStyle(readingWrapper)?.gridColumn?.start).toEqual({
+        kind: 'line',
+        value: 2,
+      });
+      expect(harness.mock.getNodeStyle(stageWrapper)?.gridColumn?.start).toEqual({
+        kind: 'line',
+        value: 1,
+      });
+      expect(harness.mock.getNodeVisual(stageWrapper)?.clip).toBe('None');
+
+      // Narrow mode (390x844, safeTop = 44): Stage wrapper STILL after Reading area, Position.Absolute top=44, ClipScope.None, ZERO reparenting
+      const narrowAddr: WatchPageAddress = {
+        ...makeAddress(base, 390, 844),
+        safeInsets: { top: 44, right: 0, bottom: 34, left: 0 },
+      };
+      addr(narrowAddr);
+      mountedRef!.sync(narrowAddr);
+      flushAll();
+
+      expect(bindCount).toBe(1);
+      expect(unbindCount).toBe(0);
+      const narrowSiblings = harness.mock.core.engine.children(mainContainer);
+      const narrowStageIdx = narrowSiblings.indexOf(stageWrapper);
+      expect(narrowStageIdx).toBe(narrowSiblings.length - 1);
+      expect(narrowStageIdx).toBeGreaterThan(0);
+      const narrowStageStyle = harness.mock.getNodeStyle(stageWrapper)!;
+      expect(narrowStageStyle.position).toBe(t.Position.Absolute);
+      expect(narrowStageStyle.inset?.top).toEqual(t.LengthPercentageAuto.length(44));
+      expect(harness.mock.getNodeVisual(stageWrapper)?.clip).toBe('None');
+    } finally {
+      gAny.__lim_stage_surface = undefined;
+      if (app !== null) {
+        app.unmount();
+        app = null;
+      }
+      harness.assertZeroLeaks();
+    }
+  });
+
+  test('C2-08: EpisodesTab waits for laid-out scroll bounds before auto-reveal and preserves user scroll', () => {
+    harness = setupHarness(1280, 800);
+    const intents: UiIntent[] = [];
+    setTestUiIntentSink((i) => intents.push(i));
+
+    const overlay = createTsOverlayStore((i) => intents.push(i));
+    const watch = createWatchStore({ emitIntent: (i) => intents.push(i), overlay });
+    const discussion = createDiscussionStore({
+      emitIntent: (i) => {
+        intents.push(i);
+        return { ok: true };
+      },
+      overlay,
+    });
+    const playerControls = createPlayerControlsStore();
+
+    const scrollCalls: Array<{ id: number; kind: 'scrollTo' | 'animateTo'; y: number }> = [];
+    const origScroll = g.__lim_scroll!;
+    g.__lim_scroll = {
+      ...origScroll,
+      scrollTo(id, off) {
+        scrollCalls.push({ id, kind: 'scrollTo', y: off[1] });
+      },
+      animateTo(id, target) {
+        scrollCalls.push({ id, kind: 'animateTo', y: target[1] });
+      },
+    };
+
+    const manyParts = Array.from({ length: 30 }, (_, idx) => ({
+      id: `p-${idx + 1}`,
+      pageNumber: idx + 1,
+      title: `Part ${idx + 1}`,
+      durationMs: 120_000,
+      active: idx === 22,
+    }));
+    const proj = sampleWatch({
+      activeTab: 'queue',
+      episodes: {
+        ...sampleWatch().episodes,
+        activeList: 'parts',
+        availableLists: ['parts'],
+        currentPartIndex: 22,
+        parts: manyParts,
+      },
+    });
+    const addr = signal<WatchPageAddress>(makeAddress(proj, 1280, 800));
+    app = mountLimApp(
+      (scope) =>
+        mountVideoDetailPage(scope, {
+          address: addr,
+          dark: () => false,
+          reduced: () => true,
+          interactions: harness!.interactions,
+          stores: { watch, discussion, playerControls, overlay },
+        }).node,
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+
+    // Before native layout bounds arrive -> ZERO auto-scroll calls!
+    expect(scrollCalls.length).toBe(0);
+
+    const primaryId = getPrimaryScrollId();
+    expect(primaryId).not.toBeNull();
+    const { dispatchScrollStateEvents } =
+      require('../../native/scroll') as typeof import('../../native/scroll');
+
+    // Deliver real bounds -> reveals active part 22 (out of view at offset 0)!
+    dispatchScrollStateEvents([
+      {
+        id: primaryId!,
+        offset: [0, 0],
+        targetOffset: [0, 0],
+        viewport: [416, 400],
+        content: [416, 1600],
+        maxOffset: [0, 1200],
+        reason: 'bounds',
+        active: false,
+        settled: true,
+      },
+    ]);
+    flushAll();
+    expect(scrollCalls.length).toBe(1);
+    expect(scrollCalls[0]!.y).toBeGreaterThan(700);
+
+    app.unmount();
+    app = null;
+    harness.assertZeroLeaks();
   });
 });

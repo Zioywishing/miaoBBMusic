@@ -9,8 +9,10 @@ import {
   LimNode,
   Show,
   fixed,
+  readProp,
   type Accessor,
   type LimChild,
+  type Prop,
   type Scope,
 } from '@lim/signals-runtime';
 import { HitMode, taffy, type TaffyStyle, type VisualSpec } from '@lim/ui-core';
@@ -30,6 +32,12 @@ export interface EmptyStateProps {
   readonly onAction?: (() => void) | undefined;
   readonly secondaryActionLabel?: MaybeProp<string | undefined> | undefined;
   readonly onSecondaryAction?: (() => void) | undefined;
+  /** Optional minimum height (e.g. `() => Math.max(220, viewportHeight() * 0.45)`) matching 0.4.0 library empty cards. */
+  readonly minHeight?: Prop<number | undefined> | undefined;
+  /** Compact 0.4.0 library styling (14dp regular title, 12dp hint, tighter vertical rhythm). */
+  readonly compact?: boolean | undefined;
+  /** `'subtle'` renders a lightweight unboxed icon instead of the circular soft medallion. */
+  readonly iconTone?: 'subtle' | 'default' | undefined;
   readonly palette: Accessor<ThemePalette>;
   readonly interactions: InteractionRegistry;
   readonly reduced: Accessor<boolean>;
@@ -39,10 +47,13 @@ export interface EmptyStateProps {
 const MEDALLION_SIZE = 56;
 const MEDALLION_RADIUS = 28;
 const MEDALLION_ICON_SIZE = 26;
+const SUBTLE_ICON_SIZE = 24;
 const DESCRIPTION_MAX_WIDTH = 380;
 
 export function EmptyState(scope: Scope, props: EmptyStateProps): LimChild {
   const t = taffy();
+  const isCompact = props.compact === true;
+  const iconTone = props.iconTone ?? (isCompact ? 'subtle' : 'default');
 
   const hasPrimaryAction = (): boolean => {
     if (props.onAction === undefined) return false;
@@ -85,37 +96,64 @@ export function EmptyState(scope: Scope, props: EmptyStateProps): LimChild {
     ],
   });
 
+  const containerStyle = (): TaffyStyle | undefined => {
+    const extra = resolveMaybeProp(props.style);
+    const rawMinH = props.minHeight !== undefined ? readProp(props.minHeight) : undefined;
+    const minH =
+      typeof rawMinH === 'number' && Number.isFinite(rawMinH) && rawMinH > 0 ? rawMinH : null;
+    if (minH === null) {
+      return extra;
+    }
+    return {
+      ...extra,
+      minSize: {
+        ...extra?.minSize,
+        height: extra?.minSize?.height ?? t.Dimension.length(minH),
+      },
+    };
+  };
+
   return Column(
     scope,
     {
       width: '100%',
       align: 'center',
       justify: 'center',
-      gap: 10,
-      padding: { top: 40, right: 24, bottom: 40, left: 24 },
-      ...(props.style !== undefined ? { style: props.style } : {}),
+      gap: isCompact ? 8 : 10,
+      padding: isCompact
+        ? { top: 24, right: 21, bottom: 24, left: 21 }
+        : { top: 40, right: 24, bottom: 40, left: 24 },
+      ...(props.style !== undefined || props.minHeight !== undefined
+        ? { style: containerStyle }
+        : {}),
       visual: fixed({ hit: HitMode.PassThroughSelf }),
     },
     Show({
       when: () => resolveMaybeProp(props.icon) ?? null,
       children: (iconScope, iconName) =>
-        LimNode(
-          {
-            style: medallionStyle,
-            visual: medallionVisual,
-          },
-          Icon(iconScope, {
-            name: iconName,
-            size: fixed(MEDALLION_ICON_SIZE),
-            color: () => color4f(props.palette().muted),
-          }),
-        ),
+        iconTone === 'subtle'
+          ? Icon(iconScope, {
+              name: iconName,
+              size: fixed(SUBTLE_ICON_SIZE),
+              color: () => color4f(props.palette().tertiary),
+            })
+          : LimNode(
+              {
+                style: medallionStyle,
+                visual: medallionVisual,
+              },
+              Icon(iconScope, {
+                name: iconName,
+                size: fixed(MEDALLION_ICON_SIZE),
+                color: () => color4f(props.palette().muted),
+              }),
+            ),
     }),
     Text(scope, {
       text: props.title,
-      fontSize: fixed(TYPOGRAPHY.h2),
-      fontWeight: fixed(600),
-      color: () => color4f(props.palette().ink),
+      fontSize: fixed(isCompact ? TYPOGRAPHY.label : TYPOGRAPHY.h2),
+      fontWeight: fixed(isCompact ? 400 : 600),
+      color: () => color4f(isCompact ? props.palette().secondary : props.palette().ink),
       align: fixed('center'),
       maxLines: fixed(2),
       a11yRole: fixed(A11yRole.Heading),
@@ -129,7 +167,7 @@ export function EmptyState(scope: Scope, props: EmptyStateProps): LimChild {
       children: (descScope, descText) =>
         Text(descScope, {
           text: descText,
-          fontSize: fixed(TYPOGRAPHY.label),
+          fontSize: fixed(isCompact ? TYPOGRAPHY.micro : TYPOGRAPHY.label),
           fontWeight: fixed(400),
           color: () => color4f(props.palette().muted),
           align: fixed('center'),

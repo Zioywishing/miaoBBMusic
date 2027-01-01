@@ -3,6 +3,8 @@
  * Zero business logic, zero host paths/URLs/credentials.
  */
 
+export type StageRectTuple = readonly [x: number, y: number, width: number, height: number];
+
 export interface GestureHudProjection {
   readonly mode: 'seek' | 'volume' | 'brightness' | 'doubleTapSeek' | 'doubleTapToggle';
   readonly targetMs?: number | undefined;
@@ -81,6 +83,8 @@ export interface PlayerStageProjection {
   readonly safeRight: number;
   readonly safeBottom: number;
   readonly safeLeft: number;
+  readonly stageRect?: StageRectTuple | null | undefined;
+  readonly anchorRect?: StageRectTuple | null | undefined;
 }
 
 export interface CommandPaletteHostFacts {

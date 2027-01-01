@@ -1287,6 +1287,17 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
       );
       expect(harness.hasText(expectedTitle)).toBeTrue();
       expect(harness.hasText(DOWNLOADS_EMPTY_HINT)).toBeTrue();
+      // EmptyState uses 0.45 * viewportHeight proportional minHeight (360dp on 1280x800) with no heavy icon (C1-05)
+      const emptyMinH = harness
+        .walkSubtree(harness.root)
+        .map((n) => dimLength(harness.mock.getNodeStyle(n)?.minSize?.height))
+        .find((h) => h === Math.max(280, Math.round(800 * 0.45)));
+      expect(emptyMinH).toBe(360);
+      const hasHeavyMedallion = harness.walkSubtree(harness.root).some((n) => {
+        const st = harness.mock.getNodeStyle(n);
+        return dimLength(st?.size?.width) === 56 && dimLength(st?.size?.height) === 56;
+      });
+      expect(hasHeavyMedallion).toBe(false);
     }
 
     // Verify light vs dark surface color on 16dp outlined Cards

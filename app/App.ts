@@ -4,6 +4,7 @@ import { ActionBanner } from './layouts/ActionBanner';
 import { ToastLayer } from './layouts/ToastLayer';
 import { SessionBanner } from './layouts/SessionBanner';
 import { NavigationBar } from './layouts/NavigationBar';
+import { SearchTransitionOverlay } from './layouts/SearchTransitionOverlay';
 import { MiniPlayer } from './layouts/MiniPlayer';
 import { UpdateModal, type UpdateModalState } from './layouts/UpdateModal';
 import { TsOverlayHost } from './layouts/TsOverlayHost';
@@ -27,6 +28,7 @@ import { resolvePalette } from './theme/tokens';
 import { createAppInteractions } from './native/interactions';
 import { getDrawerScrollId } from './native/scroll';
 import { markObservedLayoutsDirty, syncObservedLayouts } from './native/layoutMeasure';
+import { bumpMediaImageStatusRevision, hostMediaImage } from './native/mediaImage';
 import { nativeLayers } from './native/attachments';
 import { takePort } from './native/tasks';
 import { emitUiIntent } from './native/uiIntents';
@@ -35,6 +37,7 @@ import { discoveryEvent } from './pages/Search/requests';
 import { feedPlan } from './features/videoFeed/query';
 import { startupEvent } from './features/playback/startup';
 import type { ActionBannerProjection } from './contracts/player';
+import type { ReturningSearchProjection } from './stores/chrome';
 import {
   engine,
   hexColor4f,
@@ -56,9 +59,14 @@ import {
   mountLimApp,
   signal,
   untrack,
+  type Accessor,
   type Scope,
 } from '@lim/signals-runtime';
 import { createShell, type Shell, type ShellState } from './layouts/Shell';
+
+type ShellStateWithReturningSearch = ShellState & {
+  readonly returningSearch?: ReturningSearchProjection | null | undefined;
+};
 
 const t = taffy();
 const px = t.Dimension.length;
@@ -101,7 +109,12 @@ function resolveDark(state: ShellState): boolean {
   return mode === 'dark' || (mode === 'system' && state.systemDark);
 }
 
-function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: boolean) {
+function mount(
+  viewport: number,
+  root: NodeHandle,
+  initial: ShellStateWithReturningSearch,
+  touch: boolean,
+) {
   const ui = createShell(initial, touch);
   const interactions = createAppInteractions();
   const uninstallInteractions = interactions.installGlobal();
@@ -125,6 +138,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       unread: initial.chrome.unread,
       pageScrollable: initial.chrome.pageScrollable,
       mini: initial.chrome.mini,
+      returningSearch: initial.returningSearch ?? null,
       nowMs: 0,
     });
   }
@@ -132,12 +146,34 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
   const actionBannerState = signal<ActionBannerProjection | null>(initial.actionBanner ?? null);
   let lastRetryConfirmSeq = 0;
   let lastPendingInputSeq = 0;
+  let lastMediaImageStatusRev: number | null = null;
+
+  function syncMediaImageStatusRevision(): void {
+    const media = hostMediaImage() as
+      | (NonNullable<ReturnType<typeof hostMediaImage>> & {
+          readonly statusRevision?: (() => number) | undefined;
+        })
+      | null;
+    if (media === null) return;
+    if (typeof media.statusRevision === 'function') {
+      const nextRev = media.statusRevision();
+      if (nextRev !== lastMediaImageStatusRev) {
+        lastMediaImageStatusRev = nextRev;
+        bumpMediaImageStatusRevision();
+      }
+      return;
+    }
+    if (typeof media.status === 'function') {
+      bumpMediaImageStatusRevision();
+    }
+  }
 
   let banner!: ReturnType<typeof SessionBanner>;
   let activityBar!: ReturnType<typeof ActivityBar>;
   let toastLayer!: ReturnType<typeof ToastLayer>;
   let actionBanner!: ReturnType<typeof ActionBanner>;
   let navigationBar!: ReturnType<typeof NavigationBar>;
+  let searchTransitionOverlay!: ReturnType<typeof SearchTransitionOverlay>;
   let miniPlayer!: ReturnType<typeof MiniPlayer>;
   let updateModal!: ReturnType<typeof UpdateModal>;
   let tsOverlay!: ReturnType<typeof TsOverlayHost>;
@@ -205,6 +241,11 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       store: chromeStore,
       interactions: interactions.registry,
     });
+    searchTransitionOverlay = SearchTransitionOverlay(scope, {
+      store: chromeStore,
+      navSearchHideSlot: navigationBar.searchShiftSlot,
+      interactions: interactions.registry,
+    });
     miniPlayer = MiniPlayer(scope, {
       store: chromeStore,
       interactions: interactions.registry,
@@ -241,25 +282,39 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       reduced: ui.reduced,
       interactions: interactions.registry,
     });
-    const drawerNode = PlayerDrawerHost(scope, {
+    const drawerProps: Parameters<typeof PlayerDrawerHost>[1] & {
+      readonly safeArea?: Accessor<readonly [number, number, number, number]> | undefined;
+    } = {
       drawer: selectors.stores.drawer,
       downloads: selectors.stores.downloads,
       overlay: selectors.stores.overlay,
       viewportWidth: ui.width,
       viewportHeight: ui.height,
+      safeArea: chromeStore.safeInsets,
       dark: ui.dark,
       reduced: ui.reduced,
       interactions: interactions.registry,
       zIndex: 86,
-    });
+    };
+    const drawerNode = PlayerDrawerHost(scope, drawerProps);
     drawerMounted = true;
     const readNavState = () => ({
       ...navigationBar.inspect(),
       navActive: navigationBar.active(),
       miniActive: miniPlayer.active(),
     });
+    const readSearchOverlayState = () => {
+      const returning = searchTransitionOverlay.active();
+      const onSearch = untrack(ui.view) === 'search';
+      return {
+        open: onSearch || returning,
+        active: returning,
+        closing: returning,
+      };
+    };
     const readShellMotionState = () => {
       const drawerProj = drawerMounted ? untrack(selectors.stores.drawer.projection) : null;
+      const searchOverlay = readSearchOverlayState();
       return {
         navInspect: navigationBar.inspect(),
         navActive: navigationBar.active(),
@@ -273,6 +328,9 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
         drawerOpen: drawerProj?.open === true,
         drawerSplit: drawerProj?.open === true && drawerProj.split === true,
         drawerScrollId: getDrawerScrollId(),
+        searchOpen: searchOverlay.open,
+        searchActive: searchOverlay.active,
+        searchClosing: searchOverlay.closing,
       };
     };
     interactions.setMenuKeyHandler((key) => tsOverlay.handleKey(key));
@@ -321,6 +379,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
     });
     interactions.setNavInspectReader(readNavState);
     interactions.setShellMotionReader(readShellMotionState);
+    interactions.setSearchOverlayReader(readSearchOverlayState);
     interactions.setPageScrollableHandler((scrollable) => {
       chromeStore.setPageScrollable(scrollable);
     });
@@ -409,6 +468,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       pageLayer(false),
       LimNode({ style: slotStyle, visual: fixed({ hit: pass }), attach: layers.attach('chrome') }),
       navigationBar.node,
+      searchTransitionOverlay.node,
       banner.node,
       activityBar.node,
       LimNode({
@@ -434,7 +494,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
   let measuredFrame: ReturnType<typeof ui.frame> | undefined;
   let rect: LayoutRect;
 
-  function update(state: ShellState, now: number) {
+  function update(state: ShellStateWithReturningSearch, now: number) {
     selectors.syncUiStores();
 
     if (state.chrome) {
@@ -456,6 +516,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
         unread: state.chrome.unread,
         pageScrollable: state.chrome.pageScrollable,
         mini: state.chrome.mini,
+        returningSearch: state.returningSearch ?? null,
         nowMs: now,
       });
     }
@@ -532,6 +593,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       state.reduced,
     );
     banner.present(state, selectors.expiration(), now);
+    syncMediaImageStatusRevision();
     ui.update(state, now);
     flushAll();
     syncPageTransitionSlots();
@@ -600,6 +662,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
     update,
     present(input: Parameters<ReturnType<typeof MainLayout>['present']>[0]) {
       selectors.syncUiStores();
+      syncMediaImageStatusRevision();
       const result = page.present(input);
       syncObservedLayouts(viewport, true);
       return result;

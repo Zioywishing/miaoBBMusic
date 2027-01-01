@@ -35,9 +35,9 @@ export interface FollowingFeedTabOption {
 }
 
 export const FOLLOWING_FEED_TABS: readonly FollowingFeedTabOption[] = Object.freeze([
-  { id: 'video', label: '视频投稿' },
-  { id: 'all', label: '综合动态' },
-  { id: 'draw', label: '图文专栏' },
+  { id: 'video', label: '视频' },
+  { id: 'all', label: '全部动态' },
+  { id: 'draw', label: '图文' },
 ]);
 
 export type FollowingContentMode =

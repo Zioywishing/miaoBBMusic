@@ -1,10 +1,8 @@
 import {
-  For,
   LimNode,
   Show,
   computed,
   fixed,
-  untrack,
   type Accessor,
   type LimChild,
   type Scope,
@@ -14,9 +12,7 @@ import type { InteractionRegistry } from '@lim/signals-widgets';
 import {
   Button,
   Card,
-  Chip,
   Column,
-  Divider,
   Icon,
   IconActionButton,
   PillButton,
@@ -30,7 +26,7 @@ import {
   type TabItem,
   type TextInputInstance,
 } from '../../components';
-import type { HistoryStore, HistoryTabId } from '../../stores/history';
+import type { HistoryBusinessId, HistoryStore, HistoryTabId } from '../../stores/history';
 import { HIT_TARGET_MIN, RADIUS, TYPOGRAPHY, color4f, type ThemePalette } from '../../theme/tokens';
 import {
   HISTORY_CLOUD_STACK_BREAKPOINT,
@@ -82,15 +78,14 @@ export function HistoryTopTabsBar(scope: Scope, props: HistoryTopTabsProps): Lim
       activeId: props.store.activeTab,
       onSelect: (id) => props.store.switchTab(id),
       variant: 'underline',
+      layout: 'compact',
+      fontSize: 15,
       height: HISTORY_TABS_HEIGHT,
       width: props.contentWidth,
-      itemWidth: () =>
-        props.isMobile() ? props.contentWidth() / Math.max(1, props.topTabItems().length) : 108,
       palette: props.palette,
       interactions: props.interactions,
       reduced: props.reduced,
     }),
-    Divider(scope, { palette: props.palette }),
   );
 }
 
@@ -156,7 +151,7 @@ export function HistoryLocalToolbar(_scope: Scope, props: HistoryLocalToolbarPro
       fontSize: fixed(TYPOGRAPHY.caption),
       fontWeight: fixed(500),
       iconSize: fixed(15),
-      minHitHeight: untrack(controlHeight),
+      minHitHeight: HIT_TARGET_MIN,
       color: () => props.palette().muted,
       disabled: () => !props.store.canClearLocal() || props.store.pending(),
       palette: props.palette,
@@ -164,14 +159,28 @@ export function HistoryLocalToolbar(_scope: Scope, props: HistoryLocalToolbarPro
       reduced: props.reduced,
       pressInScroll: true,
       onClick: () => props.store.clearLocal(),
-      style: computed<TaffyStyle>(() => ({
-        minSize: { height: t.Dimension.length(controlHeight()) },
-        padding: {
-          left: t.LengthPercentage.length(10),
-          right: t.LengthPercentage.length(10),
-        },
-        gap: { width: t.LengthPercentage.length(6) },
-      })),
+      style: computed<TaffyStyle>(() => {
+        const padY = Math.max(0, (HIT_TARGET_MIN - controlHeight()) * 0.5);
+        return {
+          minSize: {
+            width: t.Dimension.length(HIT_TARGET_MIN),
+            height: t.Dimension.length(HIT_TARGET_MIN),
+          },
+          ...(padY > 0
+            ? {
+                margin: {
+                  top: t.LengthPercentageAuto.length(-padY),
+                  bottom: t.LengthPercentageAuto.length(-padY),
+                },
+              }
+            : {}),
+          padding: {
+            left: t.LengthPercentage.length(10),
+            right: t.LengthPercentage.length(10),
+          },
+          gap: { width: t.LengthPercentage.length(6) },
+        };
+      }),
     });
 
   return Show({
@@ -289,32 +298,33 @@ export function HistoryCloudToolbar(scope: Scope, props: HistoryCloudToolbarProp
       onController: props.onSearchInputController,
     });
 
+  const businessTabItems = computed<readonly TabItem<HistoryBusinessId>[]>(() =>
+    props.store.businessFilters().map((entry) => ({
+      id: entry.id,
+      label: entry.label,
+    })),
+  );
+
   const buildBusinessChips = (chipsScope: Scope): LimChild =>
-    Row(
-      chipsScope,
-      {
-        align: 'center',
-        gap: 8,
-        wrap: true,
-        shrink: 1,
-        visual: fixed({ hit: HitMode.PassThroughSelf }),
-      },
-      For({
-        each: props.store.businessFilters,
-        key: (entry) => entry.id,
-        children: (chipScope, entry) =>
-          Chip(chipScope, {
-            label: () => entry().label,
-            selected: () => entry().active,
-            onClick: () => props.store.selectBusiness(entry().id),
-            palette: props.palette,
-            interactions: props.interactions,
-            reduced: props.reduced,
-            pressInScroll: true,
-            minHitHeight: HIT_TARGET_MIN,
-          }),
+    Tabs(chipsScope, {
+      items: businessTabItems,
+      activeId: props.store.activeBusiness,
+      onSelect: (id) => props.store.selectBusiness(id),
+      variant: 'capsule',
+      layout: 'compact',
+      height: HIT_TARGET_MIN,
+      gap: 6,
+      fontSize: 13,
+      palette: props.palette,
+      interactions: props.interactions,
+      reduced: props.reduced,
+      style: fixed({
+        margin: {
+          top: t.LengthPercentageAuto.length(-4),
+          bottom: t.LengthPercentageAuto.length(-4),
+        },
       }),
-    );
+    });
 
   const buildCloudMenuButton = (btnScope: Scope): LimChild =>
     IconActionButton(btnScope, {
@@ -400,6 +410,8 @@ export function HistoryCloudToolbar(scope: Scope, props: HistoryCloudToolbarProp
             label: props.store.resumeLabel,
             variant: fixed('outlined'),
             height: fixed(32),
+            hitHeight: fixed(HIT_TARGET_MIN),
+            minWidth: fixed(HIT_TARGET_MIN),
             paddingX: fixed(14),
             fontSize: fixed(TYPOGRAPHY.micro),
             fontWeight: fixed(500),
@@ -408,6 +420,12 @@ export function HistoryCloudToolbar(scope: Scope, props: HistoryCloudToolbarProp
             interactions: props.interactions,
             reduced: props.reduced,
             pressInScroll: true,
+            style: fixed({
+              margin: {
+                top: t.LengthPercentageAuto.length(-6),
+                bottom: t.LengthPercentageAuto.length(-6),
+              },
+            }),
             onClick: () => props.store.resumeCloudHistory(),
           }),
         ),
@@ -458,7 +476,7 @@ export function HistoryCloudToolbar(scope: Scope, props: HistoryCloudToolbarProp
         label: fixed('清除搜索'),
         fontSize: fixed(TYPOGRAPHY.micro),
         fontWeight: fixed(500),
-        minHitHeight: 32,
+        minHitHeight: HIT_TARGET_MIN,
         color: () => props.palette().ink,
         palette: props.palette,
         interactions: props.interactions,
@@ -466,6 +484,14 @@ export function HistoryCloudToolbar(scope: Scope, props: HistoryCloudToolbarProp
         pressInScroll: true,
         onClick: () => props.store.clearSearch(),
         style: fixed({
+          minSize: {
+            width: t.Dimension.length(HIT_TARGET_MIN),
+            height: t.Dimension.length(HIT_TARGET_MIN),
+          },
+          margin: {
+            top: t.LengthPercentageAuto.length(-6),
+            bottom: t.LengthPercentageAuto.length(-6),
+          },
           padding: {
             left: t.LengthPercentage.length(8),
             right: t.LengthPercentage.length(4),

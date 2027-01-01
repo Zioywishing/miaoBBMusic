@@ -26,7 +26,7 @@ import {
   type VisualSpec,
 } from '@lim/ui-core';
 import { A11yRole, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
-import { Avatar, Column, Icon, Row, ScrollView, Skeleton, Text } from '../../components';
+import { Avatar, Column, Row, ScrollView, Skeleton, Text } from '../../components';
 import type { PortalCreatorProjection } from '../../contracts/following';
 import type { ScrollControllerHandle } from '../../native/scroll';
 import { HIT_TARGET_MIN, color4f, type ThemePalette } from '../../theme/tokens';
@@ -88,7 +88,7 @@ function AllCreatorsItem(scope: Scope, props: AllCreatorsItemProps): LimChild {
     pressInScroll: true,
     a11y: () => ({
       role: A11yRole.Button,
-      label: '全部关注',
+      label: '全部',
       selected: props.active(),
     }),
   });
@@ -124,26 +124,52 @@ function AllCreatorsItem(scope: Scope, props: AllCreatorsItemProps): LimChild {
     const p = props.palette();
     const side = props.avatarSize();
     const radius = side * 0.5;
-    const isActive = props.active();
+    const cx = side * 0.5;
+    const cy = side * 0.5;
     const shape: NodeShape = { kind: 'SelfRRect', radius };
+    const inkColor = color4f(p.ink);
     const underlay: DrawOp[] = [
       {
         op: 'shape',
-        paint: { color: color4f(isActive ? p.cta : p.soft), antiAlias: true },
+        paint: { color: color4f(p.soft), antiAlias: true },
+      },
+      {
+        op: 'shape',
+        geometry: {
+          kind: 'RRect',
+          rect: { x: cx - 10, y: cy - 10, width: 8, height: 8 },
+          radius: 2,
+        },
+        paint: { color: inkColor, antiAlias: true },
+      },
+      {
+        op: 'shape',
+        geometry: {
+          kind: 'RRect',
+          rect: { x: cx + 2, y: cy - 10, width: 8, height: 8 },
+          radius: 2,
+        },
+        paint: { color: inkColor, antiAlias: true },
+      },
+      {
+        op: 'shape',
+        geometry: {
+          kind: 'RRect',
+          rect: { x: cx - 10, y: cy + 2, width: 8, height: 8 },
+          radius: 2,
+        },
+        paint: { color: inkColor, antiAlias: true },
+      },
+      {
+        op: 'shape',
+        geometry: {
+          kind: 'RRect',
+          rect: { x: cx + 2, y: cy + 2, width: 8, height: 8 },
+          radius: 2,
+        },
+        paint: { color: inkColor, antiAlias: true },
       },
     ];
-    if (!isActive) {
-      underlay.push({
-        op: 'shape',
-        geometry: { kind: 'SelfRRect', radius, inset: 0.5 },
-        paint: {
-          style: 'Stroke',
-          strokeWidth: 1,
-          color: color4f(p.line),
-          antiAlias: true,
-        },
-      });
-    }
     return {
       shape,
       hit: HitMode.IgnoreSubtree,
@@ -160,23 +186,16 @@ function AllCreatorsItem(scope: Scope, props: AllCreatorsItemProps): LimChild {
       }),
       attach: interactive.attach,
     },
-    LimNode(
-      {
-        style: circleStyle,
-        visual: circleVisual,
-      },
-      Icon(scope, {
-        name: fixed('layout-grid'),
-        size: fixed(20),
-        color: () => color4f(props.active() ? props.palette().onCta : props.palette().ink),
-      }),
-    ),
+    LimNode({
+      style: circleStyle,
+      visual: circleVisual,
+    }),
     Text(scope, {
-      text: fixed('全部关注'),
+      text: fixed('全部'),
       fontSize: fixed(12),
-      fontWeight: () => (props.active() ? 600 : 400),
+      fontWeight: fixed(400),
       lineHeight: fixed(16),
-      color: () => color4f(props.active() ? props.palette().ink : props.palette().muted),
+      color: () => color4f(props.palette().secondary),
       align: fixed('center'),
       maxLines: fixed(1),
       ellipsis: fixed(true),
@@ -234,7 +253,7 @@ function CreatorStripItem(scope: Scope, props: CreatorItemProps): LimChild {
     },
   }));
 
-  const ringFrameSize = computed(() => props.avatarSize() + 4);
+  const ringFrameSize = computed(() => props.avatarSize() + 6);
 
   const ringWrapperStyle = computed<TaffyStyle>(() => {
     const outer = ringFrameSize();
@@ -258,25 +277,18 @@ function CreatorStripItem(scope: Scope, props: CreatorItemProps): LimChild {
     const cur = props.creator();
     const isActive = props.active();
     const overlay: DrawOp[] = [];
-    if (isActive) {
+    if (cur.isLive || isActive) {
       overlay.push({
         op: 'shape',
-        geometry: { kind: 'SelfRRect', radius, inset: 1 },
-        paint: {
-          style: 'Stroke',
-          strokeWidth: 2,
-          color: color4f(p.accent),
-          antiAlias: true,
+        geometry: {
+          kind: 'RRect',
+          rect: { x: 0.75, y: 0.75, width: outer - 1.5, height: outer - 1.5 },
+          radius: outer * 0.5 - 0.75,
         },
-      });
-    } else if (cur.isLive) {
-      overlay.push({
-        op: 'shape',
-        geometry: { kind: 'SelfRRect', radius, inset: 1 },
         paint: {
           style: 'Stroke',
-          strokeWidth: 2,
-          color: color4f(liveIndicatorHex(p)),
+          strokeWidth: 1.5,
+          color: color4f(p.accent),
           antiAlias: true,
         },
       });
@@ -300,15 +312,21 @@ function CreatorStripItem(scope: Scope, props: CreatorItemProps): LimChild {
     LimNode(
       {
         style: ringWrapperStyle,
-        visual: ringVisual,
+        visual: fixed({ hit: HitMode.IgnoreSubtree }),
       },
-      Avatar(scope, {
-        size: props.avatarSize,
-        assetKey: () => props.creator().avatarAsset,
-        name: () => props.creator().name,
-        variant: fixed('creator'),
-        palette: props.palette,
-      }),
+      LimNode(
+        {
+          style: ringWrapperStyle,
+          visual: ringVisual,
+        },
+        Avatar(scope, {
+          size: props.avatarSize,
+          assetKey: () => props.creator().avatarAsset,
+          name: () => props.creator().name,
+          variant: fixed('creator'),
+          palette: props.palette,
+        }),
+      ),
       Show({
         when: () => props.creator().isLive,
         children: () =>
@@ -316,24 +334,40 @@ function CreatorStripItem(scope: Scope, props: CreatorItemProps): LimChild {
             style: fixed<TaffyStyle>({
               position: t.Position.Absolute,
               inset: {
-                right: t.LengthPercentageAuto.length(0),
-                bottom: t.LengthPercentageAuto.length(0),
+                right: t.LengthPercentageAuto.length(3),
+                bottom: t.LengthPercentageAuto.length(3),
               },
               size: {
-                width: t.Dimension.length(12),
-                height: t.Dimension.length(12),
+                width: t.Dimension.length(10),
+                height: t.Dimension.length(10),
               },
             }),
             visual: () => {
               const p = props.palette();
               return {
-                shape: { kind: 'SelfRRect', radius: 6 },
+                shape: {
+                  kind: 'RRect',
+                  rect: { x: 0, y: 0, width: 10, height: 10 },
+                  radius: 5,
+                },
                 hit: HitMode.IgnoreSubtree,
                 underlay: [
-                  { op: 'shape', paint: { color: color4f(p.bg), antiAlias: true } },
                   {
                     op: 'shape',
-                    geometry: { kind: 'SelfRRect', radius: 4, inset: 2 },
+                    geometry: {
+                      kind: 'RRect',
+                      rect: { x: 0, y: 0, width: 10, height: 10 },
+                      radius: 5,
+                    },
+                    paint: { color: color4f(p.bg), antiAlias: true },
+                  },
+                  {
+                    op: 'shape',
+                    geometry: {
+                      kind: 'RRect',
+                      rect: { x: 2, y: 2, width: 6, height: 6 },
+                      radius: 3,
+                    },
                     paint: { color: color4f(liveIndicatorHex(p)), antiAlias: true },
                   },
                 ],
@@ -348,24 +382,40 @@ function CreatorStripItem(scope: Scope, props: CreatorItemProps): LimChild {
             style: fixed<TaffyStyle>({
               position: t.Position.Absolute,
               inset: {
-                right: t.LengthPercentageAuto.length(1),
-                top: t.LengthPercentageAuto.length(1),
+                right: t.LengthPercentageAuto.length(3),
+                top: t.LengthPercentageAuto.length(3),
               },
               size: {
-                width: t.Dimension.length(10),
-                height: t.Dimension.length(10),
+                width: t.Dimension.length(8),
+                height: t.Dimension.length(8),
               },
             }),
             visual: () => {
               const p = props.palette();
               return {
-                shape: { kind: 'SelfRRect', radius: 5 },
+                shape: {
+                  kind: 'RRect',
+                  rect: { x: 0, y: 0, width: 8, height: 8 },
+                  radius: 4,
+                },
                 hit: HitMode.IgnoreSubtree,
                 underlay: [
-                  { op: 'shape', paint: { color: color4f(p.bg), antiAlias: true } },
                   {
                     op: 'shape',
-                    geometry: { kind: 'SelfRRect', radius: 3, inset: 2 },
+                    geometry: {
+                      kind: 'RRect',
+                      rect: { x: 0, y: 0, width: 8, height: 8 },
+                      radius: 4,
+                    },
+                    paint: { color: color4f(p.bg), antiAlias: true },
+                  },
+                  {
+                    op: 'shape',
+                    geometry: {
+                      kind: 'RRect',
+                      rect: { x: 2, y: 2, width: 4, height: 4 },
+                      radius: 2,
+                    },
                     paint: { color: color4f(p.accent), antiAlias: true },
                   },
                 ],

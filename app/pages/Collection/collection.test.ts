@@ -23,7 +23,7 @@ import type { LoadFailure } from '../../contracts/loadFailure';
 import type { PageFrame } from '../../contracts/page';
 import { resetFeedCardMenuSession } from '../../features/videoCard/feedMenu';
 import { observedLayoutCount } from '../../native/layoutMeasure';
-import type { LimMediaImageGlobal } from '../../native/mediaImage';
+import type { LimMediaImageGlobal, MediaImageBindOptions } from '../../native/mediaImage';
 import type { LimMotionGlobal } from '../../native/motion';
 import {
   clearPrimaryScrolls,
@@ -36,7 +36,7 @@ import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
 import { createCollectionStore } from '../../stores/collection';
 import { createTsOverlayStore } from '../../stores/overlay';
 import { HIT_TARGET_MIN } from '../../theme/tokens';
-import { mountCollectionPage, type CollectionPageAddress } from './view';
+import { mountCollectionPage, resolveCollectionFrame, type CollectionPageAddress } from './view';
 
 interface TestGlobals {
   __lim_core?: LimCoreGlobal | undefined;
@@ -139,6 +139,7 @@ interface Harness {
   readonly activeSlots: Set<SlotHandle>;
   readonly activeScrolls: Set<number>;
   readonly activeMediaBindings: Set<number>;
+  readonly mediaBindOpts: Map<number, MediaImageBindOptions | undefined>;
   findA11yNodes(predicate: (spec: LimA11yNodeSpec) => boolean): NodeHandle[];
   cleanup(): void;
 }
@@ -167,6 +168,7 @@ function setupHarness(width = 1024, height = 768): Harness {
   const a11yNodes = new Map<NodeHandle, LimA11yNodeSpec>();
   const activeScrolls = new Set<number>();
   const activeMediaBindings = new Set<number>();
+  const mediaBindOpts = new Map<number, MediaImageBindOptions | undefined>();
   const scrollOffsets = new Map<number, readonly [number, number]>();
 
   let nextScrollId = 1;
@@ -248,14 +250,22 @@ function setupHarness(width = 1024, height = 768): Harness {
   };
 
   g.__lim_media_image = {
-    bind() {
+    bind(_node, _assetKey, _role, _imageSlot, _alphaSlot, opts) {
       const id = nextMediaId++;
       activeMediaBindings.add(id);
+      mediaBindOpts.set(id, opts);
       const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
       return { id, picture };
     },
-    update: (id) => activeMediaBindings.has(id),
-    unbind: (id) => activeMediaBindings.delete(id),
+    update(id, _assetKey, _role, opts) {
+      if (!activeMediaBindings.has(id)) return false;
+      mediaBindOpts.set(id, opts);
+      return true;
+    },
+    unbind(id) {
+      mediaBindOpts.delete(id);
+      return activeMediaBindings.delete(id);
+    },
   };
 
   const interactions = new InteractionRegistry();
@@ -292,6 +302,7 @@ function setupHarness(width = 1024, height = 768): Harness {
     activeSlots,
     activeScrolls,
     activeMediaBindings,
+    mediaBindOpts,
     findA11yNodes,
     cleanup,
   };
@@ -471,12 +482,41 @@ describe('CollectionView & mountCollectionPage UI, interactions, states & zero l
     expect(h.interactions.dispatchClick(ep2Btn)).toBeTrue();
     expect(intents).toEqual([{ kind: 'collectionAction', op: 'openVideo', index: 1 }]);
 
-    // Click episode overflow button (>= 44 dp) opens feed card menu
+    // Space tabs context FilterPills rendered with 合集 selected
+    const spaceTabs = h.findA11yNodes((s) => s.role === A11yRole.Tab);
+    expect(spaceTabs.map((n) => h.a11yNodes.get(n)?.label)).toEqual([
+      '投稿',
+      '合集',
+      '收藏',
+      '动态',
+      '投币',
+      '点赞',
+    ]);
+    const collectionsTab = spaceTabs.find((n) => h.a11yNodes.get(n)?.label === '合集')!;
+    expect(h.a11yNodes.get(collectionsTab)?.selected).toBeTrue();
+
+    // C2-06: Episode cover Images pass coverDecor with hairline borderColor ONLY (duration lives in text column, NOT badge on cover)
+    const coverBinds = Array.from(h.mediaBindOpts.values()).filter(
+      (opts) => opts?.mediaKey?.startsWith('BV1COL') === true,
+    );
+    expect(coverBinds).toHaveLength(3);
+    expect(coverBinds[0]?.coverDecor?.rightText).toBeUndefined();
+    expect(coverBinds[0]?.coverDecor?.badgeInset).toBeUndefined();
+    expect(coverBinds[0]?.coverDecor?.badgeRadius).toBeUndefined();
+    expect(coverBinds[0]?.coverDecor?.badgeFontSize).toBeUndefined();
+    expect(coverBinds[0]?.coverDecor?.borderColor).toBeDefined();
+
+    // Hovering an episode row reveals the >= 44 dp overflow button and clicking opens the feed card menu
     intents.length = 0;
+    const epRow = h.findA11yNodes(
+      (s) => s.role === A11yRole.Button && (s.label?.includes('第 1 集') ?? false),
+    )[0]!;
+    h.interactions.dispatchHover(epRow);
+    flushAll();
     const moreBtns = h.findA11yNodes(
       (s) => s.role === A11yRole.Button && s.label === '剧集更多操作',
     );
-    expect(moreBtns).toHaveLength(3);
+    expect(moreBtns).toHaveLength(1);
     expect(dimLength(h.mock.getNodeStyle(moreBtns[0]!)?.minSize?.width)).toBeGreaterThanOrEqual(
       HIT_TARGET_MIN,
     );
@@ -503,7 +543,7 @@ describe('CollectionView & mountCollectionPage UI, interactions, states & zero l
     assertZeroLeaks(h);
   });
 
-  test('w4fix_b10: collection view restores host initialScrollY on VirtualList', () => {
+  test('w4fix_b10: collection view restores top-level host initialScrollY and scrollResetToken on VirtualList', () => {
     const h = setupHarness(1024, 768);
     activeHarness = h;
     const intents: UiIntent[] = [];
@@ -515,10 +555,11 @@ describe('CollectionView & mountCollectionPage UI, interactions, states & zero l
     const store = createCollectionStore({ emitIntent: emit, overlay, queueVisible: () => false });
 
     const episodes = Array.from({ length: 24 }, (_, i) => makeEpisode(i));
-    const proj: CollectionProjection = {
+    const proj = {
       ...makeProjection({ episodes }),
-      frame: { ...makeFrame(1024, 768), initialScrollY: 220 } as PageFrame,
-    };
+      initialScrollY: 220,
+      scrollResetToken: 1,
+    } as CollectionProjection;
     const addr = signal<CollectionPageAddress>({
       route: 'collection',
       w: 1024,
@@ -527,6 +568,8 @@ describe('CollectionView & mountCollectionPage UI, interactions, states & zero l
       top: 24,
       bottom: 0,
       mini: 0,
+      safeInsets: { top: 28, right: 12, bottom: 18, left: 12 },
+      coarse: false,
       dpr: 2,
       params: null,
       settings: null,
@@ -543,20 +586,28 @@ describe('CollectionView & mountCollectionPage UI, interactions, states & zero l
         pending: false,
         authenticated: true,
         userId: '10001',
-        frame: proj.frame,
         collectionData: proj,
       },
     });
 
+    // resolveCollectionFrame consumes unified safeInsets when snapshot.frame is absent
+    const resolvedFrame = resolveCollectionFrame(addr());
+    expect(resolvedFrame.y).toBe(28);
+    expect(resolvedFrame.bottom).toBe(18);
+    expect(resolvedFrame.x).toBe(36); // edgeMargin(1024)=24 + safeInsets.left=12
+
+    let mounted: ReturnType<typeof mountCollectionPage> | null = null;
     activeApp = mountLimApp(
-      (scope) =>
-        mountCollectionPage(scope, {
+      (scope) => {
+        mounted = mountCollectionPage(scope, {
           address: addr,
           dark: () => false,
           reduced: () => true,
           interactions: h.interactions,
           stores: { collection: store },
-        }).node,
+        });
+        return mounted.node;
+      },
       { viewport: 1, root: h.root },
     );
     flushAll();
@@ -564,6 +615,22 @@ describe('CollectionView & mountCollectionPage UI, interactions, states & zero l
     const scrollId = getPrimaryScrollId();
     expect(scrollId).not.toBeNull();
     expect(g.__lim_scroll?.offset(scrollId!)[1]).toBe(220);
+
+    // Bumping top-level scrollResetToken scrolls back to 0
+    const resetAddr: CollectionPageAddress = {
+      ...addr(),
+      snapshot: {
+        ...addr().snapshot!,
+        collectionData: {
+          ...proj,
+          scrollResetToken: 2,
+        } as CollectionProjection,
+      },
+    };
+    addr(resetAddr);
+    mounted!.sync(resetAddr);
+    flushAll();
+    expect(g.__lim_scroll?.offset(scrollId!)[1]).toBe(0);
 
     activeApp.unmount();
     activeApp = null;

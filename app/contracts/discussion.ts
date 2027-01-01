@@ -34,7 +34,11 @@ export interface CommentItemProjection {
   readonly replyCount: number;
   readonly repliesPreview: readonly CommentReplyPreview[];
   readonly canDelete: boolean;
+  readonly isUp?: boolean | undefined;
+  readonly memberLevel?: number | undefined;
 }
+
+export type DiscussionCommentItem = CommentItemProjection;
 
 export interface FocusedCommentProjection {
   readonly key: string;

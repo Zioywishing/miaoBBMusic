@@ -13,11 +13,11 @@ import { HitMode, taffy, type VisualSpec } from '@lim/ui-core';
 import { A11yRole, useInteractive } from '@lim/signals-widgets';
 import {
   Avatar,
-  Button,
   Card,
   Column,
   Divider,
   Icon,
+  PillButton,
   Row,
   Skeleton,
   Text,
@@ -140,7 +140,6 @@ function SettingsHubRow(
 }
 
 export function SettingsHubSection(scope: Scope, ctx: SettingsSectionRenderCtx): LimChild {
-  const t = taffy();
   const sectionGap = computed(() => (ctx.width() >= WIDE_BREAKPOINT ? 32 : 24));
   const isCompact = computed(() => isCompactWidth(ctx.width()));
 
@@ -291,29 +290,20 @@ export function SettingsHubSection(scope: Scope, ctx: SettingsSectionRenderCtx):
               }),
             ),
           ),
-          Button(signedScope, {
-            variant: 'secondary',
+          PillButton(signedScope, {
+            variant: fixed('soft'),
             label: fixed('退出'),
             fontSize: fixed(TYPOGRAPHY.caption),
             fontWeight: fixed(500),
-            minHitHeight: 40,
+            height: () => (isCompact() ? 40 : 36),
+            hitHeight: fixed(40),
+            minWidth: fixed(64),
+            paddingX: fixed(14),
             disabled: ctx.store.pending,
             palette: ctx.palette,
             interactions: ctx.interactions,
             reduced: ctx.reduced,
             pressInScroll: true,
-            style: () => ({
-              minSize: {
-                width: t.Dimension.length(64),
-                height: t.Dimension.length(isCompact() ? 40 : 36),
-              },
-              padding: {
-                left: t.LengthPercentage.length(14),
-                right: t.LengthPercentage.length(14),
-                top: t.LengthPercentage.length(6),
-                bottom: t.LengthPercentage.length(6),
-              },
-            }),
             onClick: () => ctx.store.logout(),
           }),
         );

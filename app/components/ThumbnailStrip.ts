@@ -48,6 +48,47 @@ function clampAspect(width: number, height: number): number {
   return 1;
 }
 
+export interface CommentThumbnailLayout {
+  readonly rows: number;
+  readonly height: number;
+  readonly widths: readonly number[];
+}
+
+/**
+ * Pure row-wrapping layout solver for comment thumbnail strips matching
+ * `0.4.0 @ 6d8dfca:src/social_ui.rs::comment_pictures` (84 dp height, 2:3..16:9
+ * aspect clamp, 8 dp gap, zero redundant width deduction).
+ */
+export function layoutCommentThumbnails(
+  items: readonly Pick<ThumbnailItem, 'width' | 'height'>[],
+  maxWidth: number,
+): CommentThumbnailLayout {
+  const availW = Math.max(84, maxWidth);
+  if (items.length === 0) {
+    return { rows: 0, height: 0, widths: [] };
+  }
+  const widths: number[] = [];
+  let rows = 0;
+  let rowX = 0;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!;
+    const ratio = clampAspect(item.width, item.height);
+    const w = Math.max(44, Math.min(availW, Math.round(COMMENT_H * ratio)));
+    widths.push(w);
+    if (rows === 0) {
+      rows = 1;
+      rowX = w;
+    } else if (rowX + GAP + w > availW) {
+      rows += 1;
+      rowX = w;
+    } else {
+      rowX += GAP + w;
+    }
+  }
+  const height = rows > 0 ? rows * COMMENT_H + (rows - 1) * GAP : 0;
+  return { rows, height, widths };
+}
+
 interface SizedThumb {
   readonly key: string;
   readonly index: number;
@@ -67,18 +108,15 @@ export function ThumbnailStrip(scope: Scope, props: ThumbnailStripProps): LimChi
       return { cols: 1, items: [] as readonly SizedThumb[], wrap: true, containerW: availW };
     }
     if (props.mode === 'comment') {
-      const sized: SizedThumb[] = raw.map((item, index) => {
-        const ratio = clampAspect(item.width, item.height);
-        const w = Math.max(44, Math.min(availW, Math.round(COMMENT_H * ratio)));
-        return {
-          key: `${index}:${item.assetKey}`,
-          index,
-          assetKey: item.assetKey,
-          width: w,
-          height: COMMENT_H,
-          caption: item.caption ?? '',
-        };
-      });
+      const solved = layoutCommentThumbnails(raw, availW);
+      const sized: SizedThumb[] = raw.map((item, index) => ({
+        key: `${index}:${item.assetKey}`,
+        index,
+        assetKey: item.assetKey,
+        width: solved.widths[index] ?? COMMENT_H,
+        height: COMMENT_H,
+        caption: item.caption ?? '',
+      }));
       return { cols: 0, items: sized, wrap: true, containerW: availW };
     }
 
@@ -201,18 +239,22 @@ export function ThumbnailStrip(scope: Scope, props: ThumbnailStripProps): LimChi
               return {
                 hit: HitMode.Auto,
                 shape: { kind: 'SelfRRect', radius: RADIUS },
-                overlay: [
-                  {
-                    op: 'shape',
-                    geometry: { kind: 'SelfRRect', radius: RADIUS, inset: 0.5 },
-                    paint: {
-                      color: color4f(p.line, 0.35),
-                      style: 'stroke',
-                      strokeWidth: 1,
-                      antiAlias: true,
-                    },
-                  },
-                ],
+                ...(props.mode !== 'comment'
+                  ? {
+                      overlay: [
+                        {
+                          op: 'shape',
+                          geometry: { kind: 'SelfRRect', radius: RADIUS, inset: 0.5 },
+                          paint: {
+                            color: color4f(p.line, 0.35),
+                            style: 'stroke',
+                            strokeWidth: 1,
+                            antiAlias: true,
+                          },
+                        },
+                      ],
+                    }
+                  : {}),
               };
             },
             attach: interactive.attach,

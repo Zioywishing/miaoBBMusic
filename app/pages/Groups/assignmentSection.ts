@@ -20,11 +20,11 @@ import {
 import { HitMode, taffy, type TaffyStyle } from '@lim/ui-core';
 import { A11yRole, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
 import {
-  Button,
   Card,
   Column,
   Divider,
   EmptyState,
+  PillButton,
   Row,
   Skeleton,
   Switch,
@@ -40,6 +40,7 @@ const SKELETON_ROWS: readonly number[] = Object.freeze([0, 1, 2, 3]);
 export interface GroupsAssignmentSectionProps {
   readonly store: GroupsStore;
   readonly contentWidth: Accessor<number>;
+  readonly coarse?: Accessor<boolean> | undefined;
   readonly palette: Accessor<ThemePalette>;
   readonly reduced: Accessor<boolean>;
   readonly interactions: InteractionRegistry;
@@ -59,7 +60,7 @@ function buildAssignmentSkeleton(
       {
         palette,
         width: contentWidth,
-        radius: fixed(RADIUS.card),
+        radius: fixed(RADIUS.cover),
         outlined: fixed(true),
         style: fixed({ flexShrink: 0 }),
       },
@@ -123,6 +124,7 @@ function AssignmentTagRow(
   props: {
     readonly tag: Accessor<FollowGroupItem>;
     readonly showDivider: Accessor<boolean>;
+    readonly coarse: Accessor<boolean>;
     readonly store: GroupsStore;
     readonly palette: Accessor<ThemePalette>;
     readonly reduced: Accessor<boolean>;
@@ -162,9 +164,9 @@ function AssignmentTagRow(
         width: '100%',
         align: 'center',
         gap: 12,
-        padding: { left: 18, right: 12, top: 8, bottom: 8 },
+        padding: { left: 18, right: 12, top: 6, bottom: 6 },
         shrink: 0,
-        style: fixed({ minSize: { height: t.Dimension.length(56) } }),
+        style: () => ({ minSize: { height: t.Dimension.length(props.coarse() ? 56 : 52) } }),
         visual: fixed({ hit: HitMode.PassThroughSelf }),
       },
       LimNode(
@@ -224,6 +226,8 @@ export function GroupsAssignmentSection(
   scope: Scope,
   props: GroupsAssignmentSectionProps,
 ): LimChild {
+  const coarse = computed(() => props.coarse?.() === true);
+  const actionHeight = computed(() => (coarse() ? HIT_TARGET_MIN : 38));
   const headingText = computed<string>(() => {
     const name = props.store.targetName().trim();
     return name.length > 0 ? `设置分组 · ${name}` : '设置分组';
@@ -269,7 +273,7 @@ export function GroupsAssignmentSection(
               {
                 palette: props.palette,
                 width: props.contentWidth,
-                radius: fixed(RADIUS.card),
+                radius: fixed(RADIUS.cover),
                 outlined: fixed(true),
                 style: fixed({ flexShrink: 0 }),
               },
@@ -309,7 +313,7 @@ export function GroupsAssignmentSection(
                 {
                   palette: props.palette,
                   width: props.contentWidth,
-                  radius: fixed(RADIUS.card),
+                  radius: fixed(RADIUS.cover),
                   outlined: fixed(true),
                   style: fixed({ flexShrink: 0 }),
                 },
@@ -320,6 +324,7 @@ export function GroupsAssignmentSection(
                     AssignmentTagRow(rowScope, {
                       tag,
                       showDivider: () => index() > 0,
+                      coarse,
                       store: props.store,
                       palette: props.palette,
                       reduced: props.reduced,
@@ -337,11 +342,14 @@ export function GroupsAssignmentSection(
                   shrink: 0,
                   visual: fixed({ hit: HitMode.PassThroughSelf }),
                 },
-                Button(matchScope, {
-                  variant: 'secondary',
+                PillButton(matchScope, {
+                  variant: fixed('soft'),
                   label: fixed('新建分组'),
-                  icon: fixed('plus'),
-                  minHitHeight: HIT_TARGET_MIN,
+                  height: actionHeight,
+                  hitHeight: fixed(HIT_TARGET_MIN),
+                  minWidth: fixed(92),
+                  paddingX: fixed(16),
+                  fontSize: fixed(13),
                   disabled: props.store.pending,
                   pressInScroll: true,
                   palette: props.palette,
@@ -352,10 +360,14 @@ export function GroupsAssignmentSection(
                 Show({
                   when: props.store.dirty,
                   fallback: (doneScope) =>
-                    Button(doneScope, {
-                      variant: 'secondary',
+                    PillButton(doneScope, {
+                      variant: fixed('soft'),
                       label: fixed('完成'),
-                      minHitHeight: HIT_TARGET_MIN,
+                      height: actionHeight,
+                      hitHeight: fixed(HIT_TARGET_MIN),
+                      minWidth: fixed(84),
+                      paddingX: fixed(16),
+                      fontSize: fixed(13),
                       pressInScroll: true,
                       palette: props.palette,
                       interactions: props.interactions,
@@ -371,10 +383,14 @@ export function GroupsAssignmentSection(
                         shrink: 0,
                         visual: fixed({ hit: HitMode.PassThroughSelf }),
                       },
-                      Button(dirtyScope, {
-                        variant: 'primary',
+                      PillButton(dirtyScope, {
+                        variant: fixed('filled'),
                         label: fixed('保存'),
-                        minHitHeight: HIT_TARGET_MIN,
+                        height: actionHeight,
+                        hitHeight: fixed(HIT_TARGET_MIN),
+                        minWidth: fixed(88),
+                        paddingX: fixed(16),
+                        fontSize: fixed(13),
                         disabled: props.store.pending,
                         pressInScroll: true,
                         palette: props.palette,
@@ -382,10 +398,14 @@ export function GroupsAssignmentSection(
                         reduced: props.reduced,
                         onClick: () => props.store.submitAssignTags(),
                       }),
-                      Button(dirtyScope, {
-                        variant: 'secondary',
+                      PillButton(dirtyScope, {
+                        variant: fixed('soft'),
                         label: fixed('取消'),
-                        minHitHeight: HIT_TARGET_MIN,
+                        height: actionHeight,
+                        hitHeight: fixed(HIT_TARGET_MIN),
+                        minWidth: fixed(80),
+                        paddingX: fixed(16),
+                        fontSize: fixed(13),
                         disabled: props.store.pending,
                         pressInScroll: true,
                         palette: props.palette,

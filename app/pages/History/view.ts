@@ -284,16 +284,16 @@ export function HistoryView(scope: Scope, props: HistoryViewProps): LimChild {
       emptyScope,
       {
         palette,
-        radius: fixed(RADIUS.card),
+        radius: fixed(16),
         style: computed<TaffyStyle>(() => ({
           flexShrink: 0,
           size: { width: t.Dimension.percent(1) },
-          minSize: { height: t.Dimension.length(Math.max(220, props.viewportHeight() * 0.42)) },
           justifyContent: t.JustifyContent.Center,
         })),
       },
       EmptyState(emptyScope, {
-        icon: fixed('history'),
+        compact: true,
+        minHeight: () => Math.max(220, Math.round(props.viewportHeight() * 0.45)),
         title: props.store.emptyText,
         secondaryActionLabel: () => props.store.resetLabel() ?? undefined,
         onSecondaryAction: () => props.store.clearSearch(),

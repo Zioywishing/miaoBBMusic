@@ -901,8 +901,8 @@ describe('VideoCard formatters and component', () => {
     expect(formatPublishDate(undefined, 2026)).toBe('');
 
     const h320 = computeVideoCardHeight(320);
-    expect(h320).toBe(180 + 72);
-    expect(computeVideoCardHeight(0)).toBe(72);
+    expect(h320).toBe(180 + 50);
+    expect(computeVideoCardHeight(0)).toBe(50);
   });
 
   test('renders 16:9 cover with Position.Relative + Position.Absolute badges, date/author row, tactile scale, reducedMotion, context menu triggers, and zero leaks', () => {
@@ -1025,7 +1025,7 @@ describe('VideoCard formatters and component', () => {
     // Caption column: [titleText, authorRow]
     const [titleNode, authorRowNode] = mock.core.engine.children(captionCol!);
     expect(textCapture.specsByNode.get(titleNode!)?.maxLines).toBe(2);
-    expect(textCapture.specsByNode.get(titleNode!)?.fontSize).toBe(14);
+    expect(textCapture.specsByNode.get(titleNode!)?.fontSize).toBe(13.44);
 
     // Same-year publish date -> MM-DD
     let authorRowChildren = mock.core.engine.children(authorRowNode!);

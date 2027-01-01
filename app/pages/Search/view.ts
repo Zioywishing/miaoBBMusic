@@ -12,23 +12,23 @@ import {
   Show,
   computed,
   createSlot,
+  effect,
   fixed,
-  shallowArrayEqual,
+  signal,
   untrack,
-  watch,
   type Accessor,
   type LimChild,
-  type LimSlotRef,
   type Scope,
 } from '@lim/signals-runtime';
 import { HitMode, SlotKind, skia, taffy, type VisualSpec } from '@lim/ui-core';
 import type { InteractionRegistry } from '@lim/signals-widgets';
 import {
   Column,
-  EmptyState,
   Grid,
+  PillButton,
   RetryState,
   ScrollView,
+  Text,
   VideoCard,
   VirtualGrid,
   VirtualList,
@@ -39,6 +39,7 @@ import {
   type VirtualGridController,
   type VirtualListController,
 } from '../../components';
+import type { GlassSurfaceDynamicInfo } from '../../components/GlassSurface';
 import {
   normalizeLoadFailure,
   type LoadFailure,
@@ -47,7 +48,13 @@ import {
 import type { PageFrame } from '../../contracts/page';
 import type { SearchProjection } from '../../contracts/search';
 import type { PageInput } from '../../contracts/sections';
-import { createElasticController, createSpringController } from '../../native/motion';
+import { resolveWindowGlassMode, resolveWindowSafeInsets } from '../../contracts/window';
+import {
+  clampGlassDpr,
+  computeGlassSpaceMatrix,
+  type GlassBackdropSlots,
+} from '../../native/glass';
+import { bindSearchGlassFlight, type SearchGlassFlightSpec } from '../../native/glassMotion';
 import type { DomainStores } from '../../stores/domains';
 import {
   DEFAULT_SEARCH_PROJECTION,
@@ -59,7 +66,6 @@ import {
   type SearchStore,
   type SearchUserItemView,
 } from '../../stores/search';
-import { SPRING_PRESETS } from '../../theme/motion';
 import {
   NARROW_BREAKPOINT,
   color4f,
@@ -101,6 +107,7 @@ import {
   SEARCH_PLACEHOLDER,
   SEARCH_SUGGESTIONS_MAX_HEIGHT,
   SEARCH_SUGGESTIONS_MIN_HEIGHT,
+  SearchBarChromeLayer,
   SearchBarSection,
 } from './searchBar';
 import { SEARCH_END_TEXT, SearchResultsFooter, SearchSkeletonGrid } from './skeletons';
@@ -122,19 +129,10 @@ export {
   SEARCH_TABS_HEIGHT,
 };
 
-export const SEARCH_ENTRANCE_SHIFT_DP = 8;
-
 export type SearchPageAddress = PageInput & {
   readonly viewportHeight: number;
   readonly failed: boolean;
   readonly generation: string;
-  readonly chrome?:
-    | {
-        readonly glassMode?: string | null | undefined;
-        readonly gpu?: boolean | undefined;
-      }
-    | null
-    | undefined;
 };
 
 export interface SearchPageContext {
@@ -174,11 +172,6 @@ interface RowSlice<T> {
   readonly items: readonly T[];
 }
 
-interface EntranceSlots {
-  readonly opacitySlot: LimSlotRef<SlotKind.Scalar>;
-  readonly matrixSlot: LimSlotRef<SlotKind.Matrix>;
-}
-
 type ResultsViewMode =
   | 'retry'
   | 'empty'
@@ -199,87 +192,6 @@ function toRowSlices<T>(
     key: `${prefix}:row:${rowIndex}`,
     items: rowItems,
   }));
-}
-
-function resolveGlassModeFromAddress(address: SearchPageAddress): GlassSurfaceMode {
-  switch (address.chrome?.glassMode) {
-    case 'liquid':
-      return 'liquid';
-    case 'liquidPerformance':
-      return 'performance';
-    case 'blur':
-      return 'blur';
-    case 'tint':
-      return 'tint';
-    default:
-      return address.chrome?.gpu === false ? 'blur' : 'liquid';
-  }
-}
-
-function createPageEntranceSlots(
-  scope: Scope,
-  idle: Accessor<boolean>,
-  reduced: Accessor<boolean>,
-): EntranceSlots {
-  const initialReduced = untrack(reduced);
-  const startAlpha = initialReduced ? 1 : 0;
-  const startShift = initialReduced ? 0 : SEARCH_ENTRANCE_SHIFT_DP;
-
-  const opacitySlot = createSlot(scope, SlotKind.Scalar, startAlpha);
-  const matrixSlot = createSlot(
-    scope,
-    SlotKind.Matrix,
-    startShift === 0 ? skia().Matrix.identity() : skia().Matrix.translate(0, startShift),
-  );
-  const { stiffness, damping, mass } = SPRING_PRESETS.standard;
-  const opacityCtrl = createSpringController(scope, opacitySlot.handle, {
-    stiffness,
-    damping,
-    mass,
-    initial: startAlpha,
-  });
-  const shiftCtrl = createElasticController(scope, matrixSlot.handle, {
-    pivotX: 0,
-    pivotY: 0,
-    stiffnessX: stiffness,
-    dampingX: damping,
-    stiffnessY: stiffness,
-    dampingY: damping,
-    stiffnessPos: stiffness,
-    dampingPos: damping,
-    mass,
-  });
-
-  if (initialReduced) {
-    opacityCtrl.snap(1);
-    shiftCtrl.snap(1, 1, 0, 0);
-  } else {
-    opacityCtrl.snap(0);
-    shiftCtrl.snap(1, 1, 0, SEARCH_ENTRANCE_SHIFT_DP);
-    opacityCtrl.setTarget(1);
-    shiftCtrl.setTarget(1, 1, 0, 0);
-  }
-
-  watch(
-    scope,
-    () => [idle(), reduced()] as const,
-    ([isIdle, isReduced], prev) => {
-      if (isReduced) {
-        opacityCtrl.snap(1);
-        shiftCtrl.snap(1, 1, 0, 0);
-        return;
-      }
-      if (prev?.[0] !== undefined && prev[0] !== isIdle) {
-        opacityCtrl.snap(0);
-        shiftCtrl.snap(1, 1, 0, isIdle ? -SEARCH_ENTRANCE_SHIFT_DP : SEARCH_ENTRANCE_SHIFT_DP);
-        opacityCtrl.setTarget(1);
-        shiftCtrl.setTarget(1, 1, 0, 0);
-      }
-    },
-    { equals: shallowArrayEqual },
-  );
-
-  return { opacitySlot, matrixSlot };
 }
 
 export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
@@ -329,7 +241,98 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
       : frameY;
   });
 
-  const entranceSlots = createPageEntranceSlots(scope, props.store.idle, props.reduced);
+  // Deterministic resting pill geometry matching `src/projections/search.rs::search_bar_rect`.
+  const fieldX = computed<number>(() => leftPad() + (contentWidth() - barWidth()) * 0.5);
+  const barHeight = computed<number>(() =>
+    props.store.idle() ? SEARCH_BAR_IDLE_HEIGHT : SEARCH_BAR_RESULTS_HEIGHT,
+  );
+  const pillWidth = computed<number>(() => {
+    const bw = barWidth();
+    return props.store.idle()
+      ? Math.max(80, bw - SEARCH_BAR_IDLE_HEIGHT - SEARCH_BAR_IDLE_GAP)
+      : Math.max(80, bw - SEARCH_BAR_BACK_WIDTH);
+  });
+  const barX = computed<number>(() =>
+    props.store.idle() ? fieldX() : fieldX() + SEARCH_BAR_BACK_WIDTH,
+  );
+  const barY = idleTopPadding;
+  const destRect = computed<readonly [number, number, number, number]>(() => [
+    barX(),
+    barY(),
+    pillWidth(),
+    barHeight(),
+  ]);
+
+  // Scope-managed active search glass flight slots driven directly by Rust (`__lim_glass_motion`).
+  const initDest = untrack(destRect);
+  const searchShift = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const searchIconShift = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const searchTextShift = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const searchBodyShift = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const searchBodyAlpha = createSlot(scope, SlotKind.Scalar, 1);
+  const searchChromeShift = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const searchChromeAlpha = createSlot(scope, SlotKind.Scalar, 1);
+  const pillTranslation = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const pillShapeRect = createSlot(scope, SlotKind.Vec4, [0, 0, initDest[2], initDest[3]]);
+
+  const pillGlassSlotsSig = signal<GlassBackdropSlots | null>(null);
+  const pillSpaceScaleSig = signal<number>(1);
+  const pillEffectiveModeSig = signal<GlassSurfaceDynamicInfo['effectiveMode']>(untrack(glassMode));
+
+  const flightSpec = computed<SearchGlassFlightSpec>(() => ({
+    role: 'active',
+    destRect: destRect(),
+    dpr: clampGlassDpr(dpr()),
+    spaceScale: pillSpaceScaleSig(),
+    light: !props.dark(),
+    performance: pillEffectiveModeSig() === 'performance' || glassMode() === 'performance',
+  }));
+
+  const flightHandle = bindSearchGlassFlight(
+    scope,
+    {
+      searchShift: searchShift.handle,
+      searchIconShift: searchIconShift.handle,
+      searchTextShift: searchTextShift.handle,
+      searchBodyShift: searchBodyShift.handle,
+      searchBodyAlpha: searchBodyAlpha.handle,
+      searchChromeShift: searchChromeShift.handle,
+      searchChromeAlpha: searchChromeAlpha.handle,
+      pillTranslation: pillTranslation.handle,
+      pillShapeRect: pillShapeRect.handle,
+      glassSlots: untrack(pillGlassSlotsSig),
+    },
+    untrack(flightSpec),
+  );
+
+  const handlePillSlotsChange = (
+    slots: GlassBackdropSlots | null,
+    info: GlassSurfaceDynamicInfo,
+  ): void => {
+    if (scope.disposed || scope.closing) {
+      flightHandle.update(untrack(flightSpec), null);
+      return;
+    }
+    pillGlassSlotsSig(slots);
+    pillSpaceScaleSig(info.spaceScale);
+    pillEffectiveModeSig(info.effectiveMode);
+  };
+
+  effect(scope, () => {
+    const spec = flightSpec();
+    const glassSlots = pillGlassSlotsSig();
+    if (flightHandle.id !== null) {
+      flightHandle.update(spec, glassSlots);
+    } else {
+      // Pure-JS fallback when `__lim_glass_motion` is absent (e.g. unit tests).
+      const s = spec.spaceScale;
+      const [dx, dy, dw, dh] = spec.destRect;
+      pillShapeRect.set([0, 0, dw * s, dh * s]);
+      const mat = computeGlassSpaceMatrix(dx, dy, s);
+      pillTranslation.set(mat ?? skia().Matrix.identity());
+    }
+  });
+
   const filterDisclosure = createDisclosureMotion(scope, {
     open: props.store.filtersOpen,
     reduced: props.reduced,
@@ -460,7 +463,7 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
       });
 
     const renderResultsList = (modeScope: Scope, mode: ResultsViewMode): LimChild => {
-      if (mode === 'retry' || mode === 'empty') {
+      if (mode === 'retry') {
         return Column(
           modeScope,
           {
@@ -471,27 +474,73 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
             padding: resultsPadding,
             visual: fixed({ hit: HitMode.PassThroughSelf }),
           },
-          mode === 'retry'
-            ? RetryState(modeScope, {
-                failure: initialFailure,
-                onRetry: () => triggerRetry('initial'),
-                busy: props.store.loading,
-                width: contentWidth,
-                palette,
-                interactions: props.interactions,
-                reduced: props.reduced,
-                pressInScroll: false,
-              })
-            : EmptyState(modeScope, {
-                icon: fixed('search'),
-                title: props.store.emptyText,
-                actionLabel: () =>
-                  props.store.hasActiveFilters() ? props.store.resetEmptyLabel() : undefined,
-                onAction: () => props.store.resetFilters(),
-                palette,
-                interactions: props.interactions,
-                reduced: props.reduced,
-              }),
+          RetryState(modeScope, {
+            failure: initialFailure,
+            onRetry: () => triggerRetry('initial'),
+            busy: props.store.loading,
+            width: contentWidth,
+            palette,
+            interactions: props.interactions,
+            reduced: props.reduced,
+            pressInScroll: false,
+          }),
+        );
+      }
+
+      if (mode === 'empty') {
+        const emptyBtnHeight = computed(() =>
+          props.store.coarse() || props.width() <= NARROW_BREAKPOINT ? 44 : 36,
+        );
+        return Column(
+          modeScope,
+          {
+            width: props.width,
+            height: resultsViewportHeight,
+            align: 'center',
+            justify: 'start',
+            padding: resultsPadding,
+            visual: fixed({ hit: HitMode.PassThroughSelf }),
+          },
+          Column(
+            modeScope,
+            {
+              width: contentWidth,
+              height: 224,
+              align: 'center',
+              justify: 'center',
+              gap: 16,
+              shrink: 0,
+              visual: fixed({ hit: HitMode.PassThroughSelf }),
+            },
+            Text(modeScope, {
+              text: props.store.emptyText,
+              fontSize: fixed(13.76),
+              fontWeight: fixed(400),
+              lineHeight: fixed(13.76 * 1.5),
+              color: () => color4f(palette().muted),
+              align: fixed('center'),
+              maxWidth: () => Math.max(1, contentWidth() - 32),
+              maxLines: fixed(2),
+            }),
+            Show({
+              when: props.store.hasActiveFilters,
+              children: (btnScope) =>
+                PillButton(btnScope, {
+                  label: props.store.resetEmptyLabel,
+                  variant: fixed('soft'),
+                  height: emptyBtnHeight,
+                  hitHeight: fixed(44),
+                  paddingX: fixed(17),
+                  fontSize: fixed(14),
+                  fontWeight: fixed(500),
+                  palette,
+                  interactions: props.interactions,
+                  reduced: props.reduced,
+                  pressInScroll: false,
+                  onClick: () => props.store.resetFilters(),
+                }),
+            }),
+          ),
         );
       }
 
@@ -724,6 +773,18 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
         palette,
         interactions: props.interactions,
         reduced: props.reduced,
+        flightSlots: {
+          searchShift: searchShift.handle,
+          searchIconShift: searchIconShift.handle,
+          searchTextShift: searchTextShift.handle,
+          searchChromeShift: searchChromeShift.handle,
+          searchChromeAlpha: searchChromeAlpha.handle,
+          pillTranslation: pillTranslation.handle,
+          pillShapeRect: pillShapeRect.handle,
+        },
+        pillOrigin: () => [barX(), barY()] as const,
+        onPillSlotsChange: handlePillSlotsChange,
+        renderChromeExternally: true,
         onTextInputController: props.onTextInputController,
       }),
     ),
@@ -736,8 +797,8 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
         minHeight: 0,
         visual: fixed({
           hit: HitMode.PassThroughSelf,
-          transform: entranceSlots.matrixSlot.handle,
-          layer: { opacity: entranceSlots.opacitySlot.handle },
+          transform: searchBodyShift.handle,
+          layer: { opacity: searchBodyAlpha.handle },
         }),
       },
       Show({
@@ -762,6 +823,22 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
           }),
       }),
     ),
+    SearchBarChromeLayer(scope, {
+      store: props.store,
+      width: props.width,
+      height: effectiveViewportHeight,
+      fieldX,
+      barY,
+      pillWidth,
+      dark: props.dark,
+      dpr,
+      glassMode,
+      palette,
+      interactions: props.interactions,
+      reduced: props.reduced,
+      searchChromeShift: searchChromeShift.handle,
+      searchChromeAlpha: searchChromeAlpha.handle,
+    }),
   );
 }
 
@@ -786,18 +863,20 @@ function toSearchStoreInput(address: SearchPageAddress): SearchProjection {
 
 function readSearchFrame(address: SearchPageAddress): PageFrame {
   if (address.snapshot?.frame !== undefined) return readPageFrame(address);
+  const safe = resolveWindowSafeInsets(address);
   const margin = edgeMargin(address.w);
   const rail = address.w > NARROW_BREAKPOINT ? 60 + margin : 0;
-  const left = margin + rail + sanitizeNonNegative(address.safeLeft);
-  const right = margin + sanitizeNonNegative(address.safeRight);
+  const left = margin + rail + safe.left;
+  const right = margin + safe.right;
   const width = Math.max(1, sanitizeNonNegative(address.w) - left - right);
-  const y = sanitizeNonNegative(address.top) + margin;
+  const top = Math.max(sanitizeNonNegative(address.top), safe.top);
+  const y = top + margin;
   return {
     x: left,
     y,
     width,
     height: Math.max(1, sanitizeNonNegative(address.h) - y),
-    top: sanitizeNonNegative(address.top),
+    top,
     bottom: sanitizeNonNegative(address.bottom) + sanitizeNonNegative(address.mini),
   };
 }
@@ -815,7 +894,7 @@ export function mountSearchPage(scope: Scope, ctx: SearchPageContext): MountedSe
     height: () => ctx.address().h,
     viewportHeight: () => ctx.address().viewportHeight,
     dpr: () => ctx.address().dpr,
-    glassMode: () => resolveGlassModeFromAddress(ctx.address()),
+    glassMode: () => resolveWindowGlassMode(ctx.address().chrome),
     frame: () => readSearchFrame(ctx.address()),
     dark: ctx.dark,
     reduced: ctx.reduced,

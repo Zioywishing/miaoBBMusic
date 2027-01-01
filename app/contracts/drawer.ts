@@ -3,6 +3,7 @@
  * Replaces legacy `src/drawer.rs`, `src/drawer_extensions.rs`, and `src/tracks/panel.rs`.
  */
 
+import type { StageRectTuple } from './player';
 import type { PluginDetailProjection, PluginsCatalogProjection } from './plugins';
 import type {
   TrackChoiceItem,
@@ -98,8 +99,8 @@ export interface PlayerDrawerProjection {
   readonly dockedRight: boolean;
   readonly split: boolean;
   readonly livePopup: boolean;
-  readonly stageRect: readonly [x: number, y: number, width: number, height: number];
-  readonly anchorRect: readonly [x: number, y: number, width: number, height: number] | null;
+  readonly stageRect: StageRectTuple;
+  readonly anchorRect?: StageRectTuple | null | undefined;
   readonly pending: boolean;
   readonly authenticated: boolean;
   readonly coarse: boolean;

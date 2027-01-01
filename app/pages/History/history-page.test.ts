@@ -1165,13 +1165,17 @@ describe('HistoryView mounted UI and interactions', () => {
     activeApps.push(app);
     flushAll();
 
-    // Verify business chips: 全部 / 视频 / 番剧 / 直播.
+    // Verify business filter chips: 全部 / 视频 / 番剧 / 直播 with >= 44x44dp real hit area (C1-07).
+    const tabLists = h.findA11yNodes((s) => s.role === A11yRole.TabList);
+    const businessTabList = tabLists[tabLists.length - 1]!;
+    expect(dimLength(h.mock.getNodeStyle(businessTabList)?.size?.height)).toBe(44);
     for (const label of ['全部', '视频', '番剧', '直播']) {
-      const chip = h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === label)[0];
-      expect(chip).toBeDefined();
+      const pill = h.findA11yNodes((s) => s.role === A11yRole.Tab && s.label === label)[0];
+      expect(pill).toBeDefined();
+      expect(dimLength(h.mock.getNodeStyle(pill!)?.minSize?.width)).toBeGreaterThanOrEqual(44);
     }
-    const allChip = h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '全部')[0]!;
-    const pgcChip = h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '番剧')[0]!;
+    const allChip = h.findA11yNodes((s) => s.role === A11yRole.Tab && s.label === '全部')[0]!;
+    const pgcChip = h.findA11yNodes((s) => s.role === A11yRole.Tab && s.label === '番剧')[0]!;
     expect(h.a11yNodes.get(allChip)?.selected).toBe(true);
     expect(h.a11yNodes.get(pgcChip)?.selected).toBe(false);
     h.interactions.dispatchClick(pgcChip);
@@ -1216,19 +1220,25 @@ describe('HistoryView mounted UI and interactions', () => {
     expect(texts).toContain('已暂停记录 B 站云端观看历史');
     expect(texts).toContain('关键词“动画”的云端历史结果');
 
-    // Click 恢复记录 -> resumeCloudHistory.
+    // Click 恢复记录 -> resumeCloudHistory (with >= 44x44 hit target, C1-07).
     intents.length = 0;
     const resumeBtn = h.findA11yNodes(
       (s) => s.role === A11yRole.Button && s.label === '恢复记录',
     )[0]!;
+    const resumeStyle = h.mock.getNodeStyle(resumeBtn);
+    expect(dimLength(resumeStyle?.minSize?.height)).toBeGreaterThanOrEqual(44);
+    expect(dimLength(resumeStyle?.minSize?.width)).toBeGreaterThanOrEqual(44);
     h.interactions.dispatchClick(resumeBtn);
     expect(intents).toEqual([{ kind: 'historyAction', op: 'resumeCloudHistory' }]);
 
-    // Click 清除搜索 in search banner -> clearSearch.
+    // Click 清除搜索 in search banner -> clearSearch (with >= 44x44 hit target, C1-07).
     intents.length = 0;
     const clearSearchBtn = h.findA11yNodes(
       (s) => s.role === A11yRole.Button && s.label === '清除搜索',
     )[0]!;
+    const clearSearchStyle = h.mock.getNodeStyle(clearSearchBtn);
+    expect(dimLength(clearSearchStyle?.minSize?.height)).toBeGreaterThanOrEqual(44);
+    expect(dimLength(clearSearchStyle?.minSize?.width)).toBeGreaterThanOrEqual(44);
     h.interactions.dispatchClick(clearSearchBtn);
     expect(intents).toEqual([{ kind: 'historyAction', op: 'clearSearch' }]);
 
@@ -1659,7 +1669,7 @@ describe('HistoryView mounted UI and interactions', () => {
     });
     expect(phoneCoverSkels).toHaveLength(8);
 
-    // Empty state with resetLabel renders EmptyState and reset button emits clearSearch.
+    // Empty state with resetLabel renders lightweight EmptyState (no heavy circular icon) and reset button emits clearSearch.
     store.sync(
       makeProjection({
         cloud: true,
@@ -1671,8 +1681,16 @@ describe('HistoryView mounted UI and interactions', () => {
     flushAll();
 
     expect(h.collectTexts(h.root)).toContain('未找到与“不存在的视频”匹配的云端历史记录。');
+    const hasHeavyMedallion = h.walkSubtree(h.root).some((n) => {
+      const st = h.mock.getNodeStyle(n);
+      return dimLength(st?.size?.width) === 56 && dimLength(st?.size?.height) === 56;
+    });
+    expect(hasHeavyMedallion).toBe(false);
     const resetBtns = h.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '清除搜索');
     expect(resetBtns.length).toBeGreaterThanOrEqual(1);
+    for (const btn of resetBtns) {
+      expect(dimLength(h.mock.getNodeStyle(btn)?.minSize?.height)).toBeGreaterThanOrEqual(44);
+    }
     h.interactions.dispatchClick(resetBtns[resetBtns.length - 1]!);
     expect(intents).toEqual([{ kind: 'historyAction', op: 'clearSearch' }]);
 
@@ -1730,7 +1748,7 @@ describe('HistoryView mounted UI and interactions', () => {
       1,
     );
     expect(estimateHistoryVirtualRowHeight(sampleRow[0]!, 358, 390)).toBe(34);
-    expect(estimateHistoryVirtualRowHeight(sampleRow[1]!, 358, 390)).toBe(104);
+    expect(estimateHistoryVirtualRowHeight(sampleRow[1]!, 358, 390)).toBe(90);
     expect(estimateHistoryVirtualRowHeight(sampleRow[1]!, 976, 1280)).toBeGreaterThan(220);
 
     app.unmount();

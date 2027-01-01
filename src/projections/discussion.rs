@@ -262,6 +262,15 @@ fn project_comment_item(
         .filter_map(project_reply_preview)
         .collect();
 
+    let member_level = {
+        let direct = num(&item["memberLevel"]);
+        if direct > 0 {
+            direct
+        } else {
+            num(&item["member"]["level_info"]["current_level"])
+        }
+    };
+
     Some(json!({
         "rpid": rpid,
         "memberMid": decimal_id(&item["memberMid"]),
@@ -271,6 +280,8 @@ fn project_comment_item(
         } else {
             media_images.register_asset(avatar)
         },
+        "memberLevel": member_level,
+        "isUp": item["isUp"] == true,
         "message": item["message"].as_str().unwrap_or_default(),
         "emotes": project_emotes(&item["emotes"], media_images),
         "mentions": project_mentions(&item["mentions"]),

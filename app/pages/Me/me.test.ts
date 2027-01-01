@@ -17,7 +17,7 @@ import {
   type LimHostIoGlobal,
 } from '@lim/signals-widgets';
 import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
-import type { LimMediaImageGlobal } from '../../native/mediaImage';
+import type { LimMediaImageGlobal, MediaCoverDecorSpec } from '../../native/mediaImage';
 import type { LimMotionGlobal } from '../../native/motion';
 import {
   clearPrimaryScrolls,
@@ -128,6 +128,18 @@ interface TestHarness {
   readonly scrollConfigs: Map<number, ScrollCreateConfig | undefined>;
   readonly activeElastics: Set<number>;
   readonly activeMediaBindings: Set<number>;
+  readonly mediaBindingRecords: Map<
+    number,
+    {
+      readonly assetKey: string;
+      readonly role: string;
+      readonly mediaKey?: string | undefined;
+      readonly mediaTitle?: string | undefined;
+      readonly mediaInstanceKey?: string | undefined;
+      readonly hasCoverDecor: boolean;
+      readonly coverDecor?: MediaCoverDecorSpec | null | undefined;
+    }
+  >;
   readonly activeCapabilities: Map<NodeHandle, number>;
   readonly elasticTargets: Array<{
     readonly id: number;
@@ -151,6 +163,18 @@ function setupHarness(width = 390, height = 844): TestHarness {
   const scrollConfigs = new Map<number, ScrollCreateConfig | undefined>();
   const activeElastics = new Set<number>();
   const activeMediaBindings = new Set<number>();
+  const mediaBindingRecords = new Map<
+    number,
+    {
+      readonly assetKey: string;
+      readonly role: string;
+      readonly mediaKey?: string | undefined;
+      readonly mediaTitle?: string | undefined;
+      readonly mediaInstanceKey?: string | undefined;
+      readonly hasCoverDecor: boolean;
+      readonly coverDecor?: MediaCoverDecorSpec | null | undefined;
+    }
+  >();
   const elasticTargets: Array<{
     readonly id: number;
     readonly sx: number;
@@ -271,16 +295,36 @@ function setupHarness(width = 390, height = 844): TestHarness {
   };
 
   g.__lim_media_image = {
-    bind(_node, _assetKey, _role, _imageSlot, _alphaSlot, _opts) {
+    bind(_node, assetKey, role, _imageSlot, _alphaSlot, opts) {
       const id = nextMediaId++;
       activeMediaBindings.add(id);
+      mediaBindingRecords.set(id, {
+        assetKey,
+        role,
+        mediaKey: opts?.mediaKey,
+        mediaTitle: opts?.mediaTitle,
+        mediaInstanceKey: opts?.mediaInstanceKey,
+        hasCoverDecor: opts?.coverDecor !== undefined && opts?.coverDecor !== null,
+        coverDecor: opts?.coverDecor,
+      });
       const picture = mock.core.skia.recordPicture([]) as unknown as ReactivePictureHandle;
       return { id, picture };
     },
-    update(id) {
-      return activeMediaBindings.has(id);
+    update(id, assetKey, role, opts) {
+      if (!activeMediaBindings.has(id)) return false;
+      mediaBindingRecords.set(id, {
+        assetKey,
+        role,
+        mediaKey: opts?.mediaKey,
+        mediaTitle: opts?.mediaTitle,
+        mediaInstanceKey: opts?.mediaInstanceKey,
+        hasCoverDecor: opts?.coverDecor !== undefined && opts?.coverDecor !== null,
+        coverDecor: opts?.coverDecor,
+      });
+      return true;
     },
     unbind(id) {
+      mediaBindingRecords.delete(id);
       return activeMediaBindings.delete(id);
     },
   };
@@ -325,6 +369,7 @@ function setupHarness(width = 390, height = 844): TestHarness {
     scrollConfigs,
     activeElastics,
     activeMediaBindings,
+    mediaBindingRecords,
     activeCapabilities,
     elasticTargets,
     findA11yNodes,
@@ -820,6 +865,49 @@ describe('MeView pure TS Signals rendering, layout, interaction & lifecycle', ()
     expect(harness.activeScrolls.size).toBe(2); // outer vertical + recent horizontal
     expect(harness.activeElastics.size).toBe(3); // 3 recent CoverCards
     expect(harness.activeMediaBindings.size).toBe(4); // 1 profile avatar + 3 recent covers
+    const recentBindings = Array.from(harness.mediaBindingRecords.values()).filter(
+      (rec) => rec.role === 'cover',
+    );
+    expect(recentBindings).toHaveLength(3);
+    expect(recentBindings[0]).toMatchObject({
+      mediaKey: 'BV1FIXTURE001',
+      mediaTitle: '测试视频一 · 带分P进度',
+      mediaInstanceKey: 'me:recent:0',
+      hasCoverDecor: true,
+      coverDecor: {
+        progress: 0.25,
+        progressColor: color4f('#ffffff'),
+        progressTrackColor: color4f('#ffffff', 0.34),
+      },
+    });
+    expect(recentBindings[1]).toMatchObject({
+      mediaKey: undefined,
+      mediaTitle: '测试直播间二',
+      mediaInstanceKey: 'me:recent:1',
+      hasCoverDecor: true,
+    });
+    expect(recentBindings[1]?.coverDecor?.progressTrackColor).toBeUndefined();
+
+    // C2-06: Verify static progress bar node inside first recent CoverCard also uses unified
+    // translucent white track color4f('#ffffff', 0.34) matching 6d8dfca:src/me.rs.
+    const firstRecentCard = harness.findA11yNodes(
+      (spec) => spec.role === A11yRole.Button && spec.label === '测试视频一 · 带分P进度',
+    )[0]!;
+    const firstRecentCoverBox = harness.mock.core.engine.children(firstRecentCard)[0]!;
+    const progressBarNode = harness.mock.core.engine.children(firstRecentCoverBox).find((child) => {
+      const vis = harness.mock.getNodeVisual(child);
+      return (vis?.content?.length ?? 0) === 2;
+    });
+    expect(progressBarNode).toBeDefined();
+    const progressOps = harness.mock.getNodeVisual(progressBarNode!)?.content;
+    expect(progressOps?.[0]).toMatchObject({
+      op: 'shape',
+      paint: { color: color4f('#ffffff', 0.34) },
+    });
+    expect(progressOps?.[1]).toMatchObject({
+      op: 'shape',
+      paint: { color: color4f('#ffffff') },
+    });
 
     const clickByLabel = (label: string): NodeHandle => {
       const nodes = harness.findA11yNodes(

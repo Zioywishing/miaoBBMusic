@@ -25,7 +25,6 @@ import {
   Column,
   CoverOverlayBadge,
   Icon,
-  IconActionButton,
   Image,
   RichText,
   Row,
@@ -38,7 +37,10 @@ import type {
   DynamicAttachmentProjection,
   DynamicOrigProjection,
   DynamicPostProjection,
+  EmoteItemProjection,
 } from '../../contracts/community';
+import { observeNodeLayout } from '../../native/layoutMeasure';
+import type { MediaCoverDecorSpec } from '../../native/mediaImage';
 import type { AnchorBoxTuple } from '../../native/uiIntents';
 import { HIT_TARGET_MIN, RADIUS, SPACING, color4f, type ThemePalette } from '../../theme/tokens';
 import {
@@ -58,13 +60,16 @@ export interface DynamicPostCardCallbacks {
   readonly onOpenAttachment: (dynamicId: string, attachmentIndex: number, orig?: boolean) => void;
   readonly onOpenComments: (dynamicId: string) => void;
   readonly onToggleLike: (dynamicId: string, liked: boolean) => void;
-  readonly onOpenMenu: (post: DynamicPostProjection, anchor?: AnchorBoxTuple) => void;
+  readonly onOpenMenu?:
+    | ((post: DynamicPostProjection, anchor?: AnchorBoxTuple) => void)
+    | undefined;
 }
 
 export interface DynamicPostCardProps {
   readonly post: Accessor<DynamicPostProjection>;
   readonly narrow: Accessor<boolean>;
   readonly coarse: Accessor<boolean>;
+  readonly cardWidth?: Accessor<number> | undefined;
   readonly palette: Accessor<ThemePalette>;
   readonly reduced: Accessor<boolean>;
   readonly interactions: InteractionRegistry;
@@ -75,6 +80,7 @@ export interface DynamicAttachmentCardProps {
   readonly attachment: Accessor<DynamicAttachmentProjection>;
   readonly narrow: Accessor<boolean>;
   readonly nested?: boolean | undefined;
+  readonly availableWidth?: Accessor<number> | undefined;
   readonly palette: Accessor<ThemePalette>;
   readonly interactions: InteractionRegistry;
   readonly onSelect: () => void;
@@ -83,6 +89,7 @@ export interface DynamicAttachmentCardProps {
 export interface DynamicOrigCardProps {
   readonly orig: Accessor<DynamicOrigProjection>;
   readonly narrow: Accessor<boolean>;
+  readonly availableWidth?: Accessor<number> | undefined;
   readonly palette: Accessor<ThemePalette>;
   readonly interactions: InteractionRegistry;
   readonly onOpenOrig?: (() => void) | undefined;
@@ -107,7 +114,7 @@ export function estimateDynamicPostCardHeight(
   post: DynamicPostProjection,
   narrow: boolean,
 ): number {
-  let height = 128;
+  let height = narrow ? 116 : 122;
   if (post.title.trim().length > 0) height += 28;
   const textLen = post.text.trim().length;
   if (textLen > 0) {
@@ -118,11 +125,16 @@ export function estimateDynamicPostCardHeight(
     const rows = post.images.length === 1 ? 1 : Math.ceil(Math.min(post.images.length, 9) / 3);
     height += rows * (narrow ? 112 : 148) + 12;
   }
-  if (post.attachments.length > 0) {
-    height += post.attachments.length * (narrow ? 176 : 210);
+  for (let i = 0; i < post.attachments.length; i++) {
+    const att = post.attachments[i]!;
+    if (att.kind === 'video') {
+      height += narrow ? 256 : 156;
+    } else {
+      height += narrow ? 92 : 118;
+    }
   }
   if (post.orig !== null) {
-    height += 136;
+    height += post.orig.deleted ? 64 : 144;
   }
   return height;
 }
@@ -148,17 +160,27 @@ function attachmentTitle(att: DynamicAttachmentProjection): string {
   );
 }
 
+function filterImageEmotes(emotes: readonly EmoteItemProjection[]): readonly EmoteItemProjection[] {
+  return emotes.filter((e) => e.isText !== true && e.assetKey.trim().length > 0);
+}
+
 function attachmentMeta(att: DynamicAttachmentProjection): string {
   switch (att.kind) {
     case 'video': {
       const parts: string[] = [];
-      if (att.authorName.trim().length > 0) parts.push(att.authorName.trim());
+      if (att.durationMs > 0) {
+        parts.push(formatDurationMs(att.durationMs));
+      }
       const plays = formatPlayCount(att.playCount, {
         withUnit: true,
         trimZero: true,
         emptyOnZero: true,
       });
       if (plays.length > 0) parts.push(plays);
+      const danmaku = att.danmakuCount ?? 0;
+      if (Number.isFinite(danmaku) && danmaku > 0) {
+        parts.push(`${formatCount(danmaku, { trimZero: true })}弹幕`);
+      }
       return parts.join(' · ');
     }
     case 'live': {
@@ -181,6 +203,7 @@ function attachmentMeta(att: DynamicAttachmentProjection): string {
 export function DynamicAttachmentCard(scope: Scope, props: DynamicAttachmentCardProps): LimChild {
   const t = taffy();
   const nested = props.nested === true;
+  const measuredCardWidth = signal<number | null>(null);
 
   const interactive = useInteractive(scope, props.interactions, {
     onClick: () => props.onSelect(),
@@ -193,34 +216,70 @@ export function DynamicAttachmentCard(scope: Scope, props: DynamicAttachmentCard
     }),
   });
 
+  const isStacked = computed(() => props.attachment().kind === 'video' && props.narrow());
+
   const coverMetrics = computed(() => {
     const att = props.attachment();
     const isNarrow = props.narrow();
-    const width =
-      att.kind === 'video'
-        ? isNarrow
-          ? nested
-            ? 120
-            : 136
-          : nested
-            ? 168
-            : 204
-        : isNarrow
-          ? nested
-            ? 96
-            : 112
-          : nested
-            ? 136
-            : 156;
+    const stacked = isStacked();
+    const pad = att.kind === 'video' ? 11 : isNarrow ? (nested ? 8 : 9) : 11;
+    const gap = stacked ? 9 : att.kind === 'video' ? 14 : isNarrow ? (nested ? 9 : 10) : 14;
+    let width: number;
+    if (stacked) {
+      const explicitAvail = props.availableWidth?.();
+      const measured = measuredCardWidth();
+      const cardW =
+        explicitAvail !== undefined && Number.isFinite(explicitAvail) && explicitAvail > 0
+          ? explicitAvail
+          : measured !== null && Number.isFinite(measured) && measured >= 180
+            ? measured
+            : nested
+              ? 298
+              : 326;
+      width = Math.max(120, Math.round(cardW - pad * 2));
+    } else if (att.kind === 'video') {
+      width = nested ? 176 : 216;
+    } else {
+      width = isNarrow ? (nested ? 96 : 108) : nested ? 136 : 160;
+    }
     const height = Math.round(width * VIDEO_RATIO);
-    return { width, height, radius: att.kind === 'video' ? 10 : 8 };
+    return {
+      width,
+      height,
+      pad,
+      gap,
+      radius: att.kind === 'video' ? 10 : 6,
+      cardRadius: att.kind === 'video' ? RADIUS.thumb : 10,
+    };
+  });
+
+  const mediaKey = computed(() => {
+    const att = props.attachment();
+    return att.kind === 'video' ? att.videoId.trim() : '';
+  });
+
+  const mediaTitle = computed(() => {
+    const att = props.attachment();
+    return att.kind === 'video' ? attachmentTitle(att) : '';
+  });
+
+  const coverBorderColor = computed(() =>
+    props.palette().dark ? color4f('#ffffff', 20 / 255) : color4f('#0f172a', 20 / 255),
+  );
+
+  const coverDecor = computed<MediaCoverDecorSpec | null>(() => {
+    const att = props.attachment();
+    if (att.kind !== 'video') return null;
+    return {
+      borderColor: coverBorderColor(),
+    };
   });
 
   const cardVisual = (): VisualSpec => {
     const p = props.palette();
     const bg = nested ? p.surface : p.soft;
     const hovered = interactive.hovered();
-    const radius = RADIUS.thumb;
+    const radius = coverMetrics().cardRadius;
     const underlay: DrawOp[] = [
       {
         op: 'shape',
@@ -245,27 +304,41 @@ export function DynamicAttachmentCard(scope: Scope, props: DynamicAttachmentCard
     };
   };
 
+  const attachLayout =
+    props.availableWidth === undefined
+      ? (handle: Parameters<typeof observeNodeLayout>[0]) =>
+          observeNodeLayout(handle, (box) => {
+            if (box.width > 0 && Math.abs((measuredCardWidth() ?? 0) - box.width) > 0.5) {
+              measuredCardWidth(box.width);
+            }
+          })
+      : undefined;
+
   return LimNode(
     {
-      style: () => ({
-        display: t.Display.Flex,
-        flexDirection: t.FlexDirection.Row,
-        alignItems: t.AlignItems.Center,
-        gap: {
-          width: t.LengthPercentage.length(props.narrow() ? 10 : 12),
-          height: t.LengthPercentage.length(8),
-        },
-        padding: {
-          top: t.LengthPercentage.length(10),
-          bottom: t.LengthPercentage.length(10),
-          left: t.LengthPercentage.length(10),
-          right: t.LengthPercentage.length(12),
-        },
-        size: { width: t.Dimension.percent(1), height: t.Dimension.auto() },
-        minSize: { width: t.Dimension.length(0), height: t.Dimension.length(HIT_TARGET_MIN) },
-      }),
+      style: () => {
+        const m = coverMetrics();
+        const stacked = isStacked();
+        return {
+          display: t.Display.Flex,
+          flexDirection: stacked ? t.FlexDirection.Column : t.FlexDirection.Row,
+          alignItems: stacked ? t.AlignItems.Stretch : t.AlignItems.Center,
+          gap: {
+            width: t.LengthPercentage.length(stacked ? 0 : m.gap),
+            height: t.LengthPercentage.length(stacked ? m.gap : 0),
+          },
+          padding: {
+            top: t.LengthPercentage.length(m.pad),
+            bottom: t.LengthPercentage.length(m.pad),
+            left: t.LengthPercentage.length(m.pad),
+            right: t.LengthPercentage.length(m.pad),
+          },
+          size: { width: t.Dimension.percent(1), height: t.Dimension.auto() },
+          minSize: { width: t.Dimension.length(0), height: t.Dimension.length(HIT_TARGET_MIN) },
+        };
+      },
       visual: cardVisual,
-      attach: interactive.attach,
+      attach: attachLayout !== undefined ? [interactive.attach, attachLayout] : interactive.attach,
     },
     LimNode(
       {
@@ -302,7 +375,7 @@ export function DynamicAttachmentCard(scope: Scope, props: DynamicAttachmentCard
                 paint: {
                   style: 'Stroke',
                   strokeWidth: 1,
-                  color: color4f(p.line, 0.35),
+                  color: coverBorderColor(),
                   antiAlias: true,
                 },
               },
@@ -312,8 +385,8 @@ export function DynamicAttachmentCard(scope: Scope, props: DynamicAttachmentCard
       },
       Show({
         when: () => {
-          const key = props.attachment().coverAsset.trim();
-          return key.length > 0 ? key : false;
+          const att = props.attachment();
+          return att.kind === 'video' || att.coverAsset.trim().length > 0;
         },
         fallback: (fallbackScope) =>
           Icon(fallbackScope, {
@@ -324,31 +397,18 @@ export function DynamicAttachmentCard(scope: Scope, props: DynamicAttachmentCard
             size: fixed(22),
             color: () => color4f(props.palette().tertiary),
           }),
-        children: (imgScope, assetKey) =>
+        children: (imgScope) =>
           Image(imgScope, {
-            assetKey,
+            assetKey: () => props.attachment().coverAsset.trim(),
             role: fixed('cover'),
             width: () => coverMetrics().width,
             height: () => coverMetrics().height,
             radius: () => coverMetrics().radius,
             fit: fixed('cover'),
-            backdrop: () => color4f(props.palette().soft),
-          }),
-      }),
-      Show({
-        when: () => {
-          const att = props.attachment();
-          if (att.kind === 'video' && att.durationMs > 0) {
-            return formatDurationMs(att.durationMs);
-          }
-          return null;
-        },
-        children: (durScope, label) =>
-          CoverOverlayBadge(durScope, {
-            text: label,
-            tone: fixed('dark'),
-            fontSize: fixed(11),
-            position: { right: 5, bottom: 5 },
+            backdrop: () => color4f(props.palette().surfaceElevated),
+            mediaKey,
+            mediaTitle,
+            coverDecor,
           }),
       }),
       Show({
@@ -396,6 +456,8 @@ export function DynamicAttachmentCard(scope: Scope, props: DynamicAttachmentCard
         minWidth: 0,
         gap: 6,
         justify: 'center',
+        style: () =>
+          isStacked() ? { flexGrow: 0, size: { width: t.Dimension.percent(1) } } : undefined,
         visual: fixed({ hit: HitMode.IgnoreSubtree }),
       },
       Text(scope, {
@@ -627,7 +689,7 @@ export function DynamicOrigCard(scope: Scope, props: DynamicOrigCardProps): LimC
             children: (txtScope) =>
               RichText(txtScope, {
                 text: () => props.orig().text,
-                emotes: () => props.orig().emotes,
+                emotes: () => filterImageEmotes(props.orig().emotes),
                 mentions: () => props.orig().mentions,
                 fontSize: fixed(13.8),
                 lineHeight: fixed(13.8 * 1.6),
@@ -661,6 +723,11 @@ export function DynamicOrigCard(scope: Scope, props: DynamicOrigCardProps): LimC
                     attachment: () => entry().att,
                     narrow: props.narrow,
                     nested: true,
+                    ...(props.availableWidth !== undefined
+                      ? {
+                          availableWidth: () => Math.max(120, props.availableWidth!() - 28),
+                        }
+                      : {}),
                     palette: props.palette,
                     interactions: props.interactions,
                     onSelect: () => props.onOpenAttachment(entry().index),
@@ -905,6 +972,13 @@ export function DynamicPostCard(scope: Scope, props: DynamicPostCardProps): LimC
   );
 
   const indentLeft = computed(() => (props.narrow() ? 0 : 48));
+  const contentInnerWidth =
+    props.cardWidth !== undefined
+      ? computed(() => {
+          const padX = props.narrow() ? SPACING.lg : SPACING.xl;
+          return Math.max(120, props.cardWidth!() - padX * 2 - indentLeft());
+        })
+      : undefined;
 
   const handleMainRichLink = (target: RichLinkTarget): void => {
     const id = untrack(props.post).id;
@@ -966,41 +1040,42 @@ export function DynamicPostCard(scope: Scope, props: DynamicPostCardProps): LimC
       },
       attach: cardInteractive.attach,
     },
-    // Author row
-    LimNode(
+    // Author row (0.4.0 single horizontal row: Avatar + Author · Time)
+    Row(
+      scope,
       {
-        style: fixed({
-          display: t.Display.Flex,
-          flexDirection: t.FlexDirection.Row,
-          alignItems: t.AlignItems.Center,
-          alignSelf: t.AlignItems.FlexStart,
-          gap: { width: t.LengthPercentage.length(10), height: t.LengthPercentage.length(0) },
-          minSize: {
-            width: t.Dimension.length(HIT_TARGET_MIN),
-            height: t.Dimension.length(HIT_TARGET_MIN),
-          },
-        }),
-        visual: () => ({
-          hit: HitMode.Auto,
-          ...(authorInteractive.pressed() ? { layer: { opacity: 0.78 } } : {}),
-        }),
-        attach: authorInteractive.attach,
+        width: '100%',
+        minWidth: 0,
+        align: 'center',
+        gap: 7,
+        visual: fixed({ hit: HitMode.PassThroughSelf }),
       },
-      Avatar(scope, {
-        size: () => (props.narrow() ? 34 : 38),
-        variant: fixed('creator'),
-        assetKey: () => props.post().authorAvatarAsset,
-        name: () => props.post().authorName,
-        palette: props.palette,
-      }),
-      Column(
-        scope,
+      LimNode(
         {
-          gap: 2,
-          shrink: 1,
-          minWidth: 0,
-          visual: fixed({ hit: HitMode.IgnoreSubtree }),
+          style: fixed({
+            display: t.Display.Flex,
+            flexDirection: t.FlexDirection.Row,
+            alignItems: t.AlignItems.Center,
+            flexShrink: 1,
+            gap: { width: t.LengthPercentage.length(11), height: t.LengthPercentage.length(0) },
+            minSize: {
+              width: t.Dimension.length(HIT_TARGET_MIN),
+              height: t.Dimension.length(HIT_TARGET_MIN),
+            },
+          }),
+          visual: () => ({
+            hit: HitMode.Auto,
+            ...(authorInteractive.pressed() ? { layer: { opacity: 0.78 } } : {}),
+          }),
+          attach: authorInteractive.attach,
         },
+        Avatar(scope, {
+          size: () => (props.narrow() ? 34 : 38),
+          variant: fixed('creator'),
+          assetKey: () => props.post().authorAvatarAsset,
+          name: () => props.post().authorName,
+          palette: props.palette,
+        }),
         Text(scope, {
           text: () => props.post().authorName || '未知 UP 主',
           fontSize: fixed(14.4),
@@ -1008,22 +1083,24 @@ export function DynamicPostCard(scope: Scope, props: DynamicPostCardProps): LimC
           color: () => color4f(props.palette().ink),
           maxLines: fixed(1),
           ellipsis: fixed(true),
-        }),
-        Show({
-          when: () => {
-            const label = timeLabel();
-            return label.length > 0 ? label : null;
-          },
-          children: (timeScope, label) =>
-            Text(timeScope, {
-              text: label,
-              fontSize: fixed(12),
-              color: () => color4f(props.palette().muted),
-              maxLines: fixed(1),
-              ellipsis: fixed(true),
-            }),
+          style: fixed({ flexShrink: 1, minSize: { width: t.Dimension.length(0) } }),
         }),
       ),
+      Show({
+        when: () => {
+          const label = timeLabel();
+          return label.length > 0 ? label : null;
+        },
+        children: (timeScope, label) =>
+          Text(timeScope, {
+            text: () => `· ${label()}`,
+            fontSize: fixed(12.2),
+            fontWeight: fixed(400),
+            color: () => color4f(props.palette().muted),
+            maxLines: fixed(1),
+            style: fixed({ flexShrink: 0 }),
+          }),
+      }),
     ),
     // Content stack
     Column(
@@ -1064,7 +1141,7 @@ export function DynamicPostCard(scope: Scope, props: DynamicPostCardProps): LimC
             },
             RichText(richScope, {
               text: () => props.post().text,
-              emotes: () => props.post().emotes,
+              emotes: () => filterImageEmotes(props.post().emotes),
               mentions: () => props.post().mentions,
               fontSize: fixed(14.4),
               lineHeight: fixed(14.4 * 1.62),
@@ -1183,6 +1260,7 @@ export function DynamicPostCard(scope: Scope, props: DynamicPostCardProps): LimC
                 attachment: () => entry().att,
                 narrow: props.narrow,
                 nested: false,
+                ...(contentInnerWidth !== undefined ? { availableWidth: contentInnerWidth } : {}),
                 palette: props.palette,
                 interactions: props.interactions,
                 onSelect: () =>
@@ -1196,6 +1274,7 @@ export function DynamicPostCard(scope: Scope, props: DynamicPostCardProps): LimC
           DynamicOrigCard(origScope, {
             orig: origAcc,
             narrow: props.narrow,
+            ...(contentInnerWidth !== undefined ? { availableWidth: contentInnerWidth } : {}),
             palette: props.palette,
             interactions: props.interactions,
             onOpenAuthor: (mid) => props.callbacks.onOpenAuthor(mid),
@@ -1208,79 +1287,57 @@ export function DynamicPostCard(scope: Scope, props: DynamicPostCardProps): LimC
           }),
       }),
     ),
-    // Bottom action bar (like, comments, forward count, more menu; all >= 44dp hit targets)
+    // Bottom 3-item action bar (like, comments, forward count; all >= 44dp hit targets)
     Row(
       scope,
       {
         width: '100%',
         align: 'center',
-        justify: 'between',
+        gap: 6,
         padding: () => ({ left: indentLeft() }),
         visual: fixed({ hit: HitMode.PassThroughSelf }),
       },
-      Row(
-        scope,
-        {
-          align: 'center',
-          gap: 6,
-          visual: fixed({ hit: HitMode.PassThroughSelf }),
+      ActionStatButton(scope, {
+        icon: fixed('thumb-up'),
+        label: () => {
+          const count = props.post().likeCount;
+          return count > 0 ? formatCount(count, { trimZero: true }) : '赞';
         },
-        ActionStatButton(scope, {
-          icon: fixed('thumb-up'),
-          label: () => {
-            const count = props.post().likeCount;
-            return count > 0 ? formatCount(count, { trimZero: true }) : '赞';
-          },
-          active: () => props.post().liked,
-          interactive: () => props.post().canLike,
-          palette: props.palette,
-          interactions: props.interactions,
-          a11yLabel: () => (props.post().liked ? '取消点赞' : '点赞'),
-          onClick: () => {
-            const p = untrack(props.post);
-            props.callbacks.onToggleLike(p.id, !p.liked);
-          },
-        }),
-        ActionStatButton(scope, {
-          icon: fixed('comment'),
-          label: () => {
-            const count = props.post().commentCount;
-            return count > 0 ? formatCount(count, { trimZero: true }) : '评论';
-          },
-          interactive: () => props.post().canOpenComments,
-          palette: props.palette,
-          interactions: props.interactions,
-          a11yLabel: fixed('查看评论'),
-          onClick: () => {
-            const p = untrack(props.post);
-            props.callbacks.onOpenComments(p.id);
-          },
-        }),
-        ActionStatButton(scope, {
-          icon: fixed('repeat'),
-          label: () => {
-            const count = props.post().forwardCount;
-            return count > 0 ? formatCount(count, { trimZero: true }) : '0';
-          },
-          interactive: fixed(false),
-          palette: props.palette,
-          interactions: props.interactions,
-          a11yLabel: () => `转发 ${props.post().forwardCount}`,
-        }),
-      ),
-      IconActionButton(scope, {
-        icon: fixed('more'),
-        size: fixed(HIT_TARGET_MIN),
-        visualSize: fixed(34),
-        tone: fixed('ghost'),
-        label: fixed('更多操作'),
+        active: () => props.post().liked,
+        interactive: () => props.post().canLike,
         palette: props.palette,
-        reduced: props.reduced,
         interactions: props.interactions,
-        pressInScroll: true,
-        onTrigger: (anchor) => {
-          props.callbacks.onOpenMenu(untrack(props.post), anchor);
+        a11yLabel: () => (props.post().liked ? '取消点赞' : '点赞'),
+        onClick: () => {
+          const p = untrack(props.post);
+          props.callbacks.onToggleLike(p.id, !p.liked);
         },
+      }),
+      ActionStatButton(scope, {
+        icon: fixed('comment'),
+        label: () => {
+          const count = props.post().commentCount;
+          return count > 0 ? formatCount(count, { trimZero: true }) : '评论';
+        },
+        interactive: () => props.post().canOpenComments,
+        palette: props.palette,
+        interactions: props.interactions,
+        a11yLabel: fixed('查看评论'),
+        onClick: () => {
+          const p = untrack(props.post);
+          props.callbacks.onOpenComments(p.id);
+        },
+      }),
+      ActionStatButton(scope, {
+        icon: fixed('repeat'),
+        label: () => {
+          const count = props.post().forwardCount;
+          return count > 0 ? formatCount(count, { trimZero: true }) : '0';
+        },
+        interactive: fixed(false),
+        palette: props.palette,
+        interactions: props.interactions,
+        a11yLabel: () => `转发 ${props.post().forwardCount}`,
       }),
     ),
   );

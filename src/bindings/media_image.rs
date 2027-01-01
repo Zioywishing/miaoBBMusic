@@ -27,7 +27,7 @@ use lim_ui_core::{
 use crate::{
     image_view::{ImageFade, ImageRole, ImageStage, ImageTier},
     images::Images,
-    scene::crop,
+    scene::{CoverDecor, CoverDecorSpec, crop},
 };
 
 const MAX_ASSETS: usize = 4096;
@@ -52,6 +52,8 @@ struct MediaImageBinding {
     asset_key: String,
     media_key: String,
     media_title: String,
+    media_instance_key: String,
+    cover_decor: Option<CoverDecorSpec>,
     radius: f32,
     role: ImageRole,
     fit_contain: bool,
@@ -102,12 +104,15 @@ struct BindOptions {
     radius: f32,
     media_key: String,
     media_title: String,
+    media_instance_key: String,
+    cover_decor: Option<CoverDecorSpec>,
 }
 
 /// Owner-thread store of opaque media asset keys and Scope-managed reactive
 /// image slot bindings.
 #[derive(Default)]
 pub(crate) struct MediaImageStore {
+    fonts: RefCell<Option<sk::textlayout::FontCollection>>,
     url_to_key: HashMap<String, String>,
     key_to_url: HashMap<String, String>,
     asset_order: VecDeque<(String, u64)>,
@@ -118,12 +123,29 @@ pub(crate) struct MediaImageStore {
     next_asset_id: u64,
     bindings: HashMap<u32, MediaImageBinding>,
     next_binding_id: u32,
+    ready_assets: HashSet<String>,
+    failed_assets: HashSet<String>,
+    watched_status_keys: HashSet<String>,
+    status_revision: u64,
+    status_invalidation: bool,
+    last_failure_stamp: u64,
 }
 
 impl MediaImageStore {
     #[must_use]
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    fn font_collection(&self) -> sk::textlayout::FontCollection {
+        if let Some(fonts) = self.fonts.borrow().as_ref() {
+            return fonts.clone();
+        }
+        let mut fonts = sk::textlayout::FontCollection::new();
+        fonts.set_default_font_manager(sk::FontMgr::new(), None);
+        crate::script::install_linux_sans_serif_alias_on(&mut fonts);
+        *self.fonts.borrow_mut() = Some(fonts.clone());
+        fonts
     }
 
     /// Begins a named projection lease scope (e.g. `"page"`, `"chrome"`, `"drawer"`).
@@ -262,6 +284,101 @@ impl MediaImageStore {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn clear_bindings(&mut self) {
         self.bindings.clear();
+        self.watched_status_keys.clear();
+    }
+
+    #[must_use]
+    pub(crate) fn status_revision(&self) -> u64 {
+        self.status_revision
+    }
+
+    #[must_use]
+    pub(crate) fn take_status_invalidation(&mut self) -> bool {
+        std::mem::take(&mut self.status_invalidation)
+    }
+
+    pub(crate) fn mark_ready(&mut self, asset_key: &str) {
+        let key = asset_key.trim();
+        if key.is_empty() {
+            return;
+        }
+        let was_watched = self.watched_status_keys.remove(key);
+        let removed_failed = self.failed_assets.remove(key);
+        let inserted_ready = self.ready_assets.insert(key.to_owned());
+        if inserted_ready || removed_failed {
+            self.status_revision = self.status_revision.saturating_add(1);
+            if was_watched {
+                self.status_invalidation = true;
+            }
+        }
+    }
+
+    pub(crate) fn mark_failed(&mut self, asset_key: &str) {
+        let key = asset_key.trim();
+        if key.is_empty() {
+            return;
+        }
+        let was_watched = self.watched_status_keys.remove(key);
+        let removed_ready = self.ready_assets.remove(key);
+        let inserted_failed = self.failed_assets.insert(key.to_owned());
+        if inserted_failed || removed_ready {
+            self.status_revision = self.status_revision.saturating_add(1);
+            if was_watched {
+                self.status_invalidation = true;
+            }
+        }
+    }
+
+    pub(crate) fn asset_status(&mut self, asset_key: &str) -> &'static str {
+        let key = asset_key.trim();
+        if key.is_empty() {
+            return "failed";
+        }
+        if self.ready_assets.contains(key) {
+            return "ready";
+        }
+        if self.failed_assets.contains(key) {
+            return "failed";
+        }
+        if !self.key_to_url.contains_key(key) {
+            return "failed";
+        }
+        self.watched_status_keys.insert(key.to_owned());
+        "pending"
+    }
+
+    fn sync_watched_statuses(&mut self, images: &mut Images) -> bool {
+        if self.watched_status_keys.is_empty() {
+            return false;
+        }
+        let keys: Vec<String> = self.watched_status_keys.iter().cloned().collect();
+        let mut changed = false;
+        for key in keys {
+            if self.ready_assets.contains(&key) {
+                self.watched_status_keys.remove(&key);
+                continue;
+            }
+            if self.failed_assets.contains(&key) {
+                self.watched_status_keys.remove(&key);
+                continue;
+            }
+            let Some(url) = self.key_to_url.get(&key).cloned() else {
+                self.mark_failed(&key);
+                changed = true;
+                continue;
+            };
+            if images
+                .request_for_role(&url, ImageRole::Emote, ImageTier::Small)
+                .is_some()
+            {
+                self.mark_ready(&key);
+                changed = true;
+            } else if is_image_failed(images, &url) {
+                self.mark_failed(&key);
+                changed = true;
+            }
+        }
+        changed
     }
 
     #[cfg(test)]
@@ -276,6 +393,9 @@ impl MediaImageStore {
         stage: ImageStage,
     ) {
         let asset_key = self.register_asset(url);
+        if stage.has_visual() {
+            self.mark_ready(&asset_key);
+        }
         let id = self.next_binding_id;
         self.next_binding_id = self.next_binding_id.wrapping_add(1).max(1);
         self.bindings.insert(
@@ -285,6 +405,8 @@ impl MediaImageStore {
                 asset_key,
                 media_key: String::new(),
                 media_title: String::new(),
+                media_instance_key: String::new(),
+                cover_decor: None,
                 radius: 0.0,
                 role,
                 fit_contain: false,
@@ -347,8 +469,15 @@ impl MediaImageStore {
         reduced: bool,
     ) -> Result<bool> {
         let _scope = lim_ui_core::profile::scope("MediaImages");
+        let failure_stamp = images.failure_stamp();
+        if failure_stamp < self.last_failure_stamp {
+            self.failed_assets.clear();
+        }
+        self.last_failure_stamp = failure_stamp;
+        let watched_changed = self.sync_watched_statuses(images);
+
         if w <= 0.0 || h <= 0.0 || !w.is_finite() || !h.is_finite() {
-            return Ok(false);
+            return Ok(watched_changed);
         }
         if self.bindings.values().all(|b| {
             b.asset_key.is_empty()
@@ -356,7 +485,7 @@ impl MediaImageStore {
                     && b.effective_loaded_tier()
                         .is_some_and(|loaded| loaded >= max_tier_for_role(b.role)))
         }) {
-            return Ok(false);
+            return Ok(watched_changed);
         }
 
         // Synchronize Taffy layouts and spatial matrices before reading node sizes.
@@ -383,7 +512,7 @@ impl MediaImageStore {
             candidates.push((id, binding.node, bw, bh));
         }
         if candidates.is_empty() {
-            return Ok(false);
+            return Ok(watched_changed);
         }
         candidates.sort_unstable_by_key(|&(id, _, _, _)| id);
 
@@ -408,6 +537,7 @@ impl MediaImageStore {
 
         let mut ready = Vec::new();
         let mut awaiting_ids = Vec::new();
+        let mut failed_keys: Vec<String> = Vec::new();
         let mut evaluated: Vec<(u32, f32, f32)> = Vec::new();
         for (id, bw, bh) in onscreen.into_iter().chain(preload) {
             evaluated.push((id, bw, bh));
@@ -417,6 +547,9 @@ impl MediaImageStore {
             let Some(url) = self.resolve_asset(&binding.asset_key) else {
                 if !binding.stage.has_visual() {
                     awaiting_ids.push(id);
+                    if !binding.asset_key.is_empty() {
+                        failed_keys.push(binding.asset_key.clone());
+                    }
                 }
                 continue;
             };
@@ -443,6 +576,9 @@ impl MediaImageStore {
                 }
             } else if !binding.stage.has_visual() {
                 awaiting_ids.push(id);
+                if !binding.role.policy().is_qr && is_image_failed(images, url) {
+                    failed_keys.push(binding.asset_key.clone());
+                }
             }
         }
 
@@ -459,7 +595,12 @@ impl MediaImageStore {
             }
         }
 
-        let changed = !ready.is_empty();
+        for key in failed_keys {
+            self.mark_failed(&key);
+        }
+
+        let changed = watched_changed || !ready.is_empty();
+        let mut newly_ready_keys: Vec<String> = Vec::new();
         for (id, required_tier, upgrading_full, resolved) in ready {
             let Some(binding) = self.bindings.get_mut(&id) else {
                 continue;
@@ -478,6 +619,7 @@ impl MediaImageStore {
                 if resolved.tier >= required_tier {
                     binding.awaiting = false;
                 }
+                newly_ready_keys.push(binding.asset_key.clone());
             } else {
                 binding.stage = resolved.stage;
                 if resolved.stage.is_full() {
@@ -485,6 +627,7 @@ impl MediaImageStore {
                     if resolved.tier >= required_tier {
                         binding.awaiting = false;
                     }
+                    newly_ready_keys.push(binding.asset_key.clone());
                 }
                 binding.fade.reveal(
                     engine,
@@ -495,6 +638,9 @@ impl MediaImageStore {
                     reduced,
                 )?;
             }
+        }
+        for key in newly_ready_keys {
+            self.mark_ready(&key);
         }
         Ok(changed)
     }
@@ -555,12 +701,42 @@ impl MediaImageStore {
         viewport: Rect,
         preferred_node: Option<NodeId>,
     ) -> Option<crate::scene::MediaHit> {
-        self.visible_media_clipped(engine, viewport_id, key, viewport, preferred_node)
-            .map(|(hit, _)| hit)
+        self.visible_media_with_instance_preference(
+            engine,
+            viewport_id,
+            key,
+            viewport,
+            preferred_node,
+            None,
+        )
+    }
+
+    /// Resolves the best clipped-visible TS cover binding matching `key`,
+    /// preferring an exact `preferred_instance` key when returning to lists
+    /// with duplicate video IDs, then `preferred_node`, then visible area ratio.
+    pub(crate) fn visible_media_with_instance_preference(
+        &self,
+        engine: &mut UiEngine,
+        viewport_id: ViewportId,
+        key: &str,
+        viewport: Rect,
+        preferred_node: Option<NodeId>,
+        preferred_instance: Option<&str>,
+    ) -> Option<crate::scene::MediaHit> {
+        self.visible_media_clipped_with_instance(
+            engine,
+            viewport_id,
+            key,
+            viewport,
+            preferred_node,
+            preferred_instance,
+        )
+        .map(|(hit, _)| hit)
     }
 
     /// Same as [`Self::visible_media_with_preference`], also returning the
     /// candidate's viewport- and ancestor-clipped visible rectangle.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn visible_media_clipped(
         &self,
         engine: &mut UiEngine,
@@ -568,6 +744,27 @@ impl MediaImageStore {
         key: &str,
         viewport: Rect,
         preferred_node: Option<NodeId>,
+    ) -> Option<(crate::scene::MediaHit, Rect)> {
+        self.visible_media_clipped_with_instance(
+            engine,
+            viewport_id,
+            key,
+            viewport,
+            preferred_node,
+            None,
+        )
+    }
+
+    /// Same as [`Self::visible_media_with_instance_preference`], also returning
+    /// the candidate's viewport- and ancestor-clipped visible rectangle.
+    pub(crate) fn visible_media_clipped_with_instance(
+        &self,
+        engine: &mut UiEngine,
+        viewport_id: ViewportId,
+        key: &str,
+        viewport: Rect,
+        preferred_node: Option<NodeId>,
+        preferred_instance: Option<&str>,
     ) -> Option<(crate::scene::MediaHit, Rect)> {
         if key.is_empty()
             || self.bindings.is_empty()
@@ -699,7 +896,8 @@ impl MediaImageStore {
                 }
             }
 
-            let mut best: Option<(bool, bool, f32, u32, Rect, Rect, f32)> = None;
+            let mut best: Option<(bool, bool, bool, f32, u32, Rect, Rect, f32)> = None;
+            let pref_inst = preferred_instance.map(str::trim).filter(|s| !s.is_empty());
             for cand in candidates {
                 let mut clipped = cand.rect;
                 if !clipped.intersect(viewport) {
@@ -725,6 +923,11 @@ impl MediaImageStore {
                 let full_area = (cand.rect.width() * cand.rect.height()).max(f32::EPSILON);
                 let visible_ratio =
                     ((clipped.width() * clipped.height()) / full_area).clamp(0.0, 1.0);
+                let instance_pref = pref_inst.is_some_and(|inst| {
+                    self.bindings
+                        .get(&cand.id)
+                        .is_some_and(|b| b.media_instance_key == inst)
+                });
                 let exact_pref = preferred_node.is_some_and(|pref| cand.node == pref);
                 let subtree_pref = exact_pref
                     || preferred_node.is_some_and(|pref| {
@@ -736,26 +939,31 @@ impl MediaImageStore {
 
                 let better = match best {
                     None => true,
-                    Some((best_sub, best_exact, best_ratio, best_id, _, _, _)) => {
-                        match subtree_pref.cmp(&best_sub) {
+                    Some((best_inst, best_sub, best_exact, best_ratio, best_id, _, _, _)) => {
+                        match instance_pref.cmp(&best_inst) {
                             std::cmp::Ordering::Greater => true,
                             std::cmp::Ordering::Less => false,
-                            std::cmp::Ordering::Equal => match exact_pref.cmp(&best_exact) {
+                            std::cmp::Ordering::Equal => match subtree_pref.cmp(&best_sub) {
                                 std::cmp::Ordering::Greater => true,
                                 std::cmp::Ordering::Less => false,
-                                std::cmp::Ordering::Equal => {
-                                    match visible_ratio.total_cmp(&best_ratio) {
-                                        std::cmp::Ordering::Greater => true,
-                                        std::cmp::Ordering::Less => false,
-                                        std::cmp::Ordering::Equal => cand.id < best_id,
+                                std::cmp::Ordering::Equal => match exact_pref.cmp(&best_exact) {
+                                    std::cmp::Ordering::Greater => true,
+                                    std::cmp::Ordering::Less => false,
+                                    std::cmp::Ordering::Equal => {
+                                        match visible_ratio.total_cmp(&best_ratio) {
+                                            std::cmp::Ordering::Greater => true,
+                                            std::cmp::Ordering::Less => false,
+                                            std::cmp::Ordering::Equal => cand.id < best_id,
+                                        }
                                     }
-                                }
+                                },
                             },
                         }
                     }
                 };
                 if better {
                     best = Some((
+                        instance_pref,
                         subtree_pref,
                         exact_pref,
                         visible_ratio,
@@ -766,7 +974,7 @@ impl MediaImageStore {
                     ));
                 }
             }
-            best.map(|(_, _, _, id, rect, clipped, scale)| (id, rect, clipped, scale))
+            best.map(|(_, _, _, _, id, rect, clipped, scale)| (id, rect, clipped, scale))
         };
 
         let (id, rect, clipped, scale) = matched?;
@@ -776,6 +984,12 @@ impl MediaImageStore {
             .resolve_asset(&binding.asset_key)
             .unwrap_or_default()
             .to_owned();
+        let decor = binding.cover_decor.as_ref().map(|spec| {
+            let fonts = self.font_collection();
+            Rc::new(CoverDecor::from_spec(&fonts, spec))
+        });
+        let instance_key = (!binding.media_instance_key.is_empty())
+            .then(|| binding.media_instance_key.clone());
         let card = crate::model::Card {
             title: binding.media_title.clone(),
             meta: String::new(),
@@ -788,7 +1002,7 @@ impl MediaImageStore {
         };
         Some((
             crate::scene::MediaHit {
-                decor: None,
+                decor,
                 anchor: crate::scene::CoverAnchor {
                     rect,
                     radius: binding.radius,
@@ -796,6 +1010,7 @@ impl MediaImageStore {
                 scale,
                 image,
                 card,
+                instance_key,
             },
             clipped,
         ))
@@ -1053,8 +1268,21 @@ impl MediaImageStore {
                 self.url_to_key.remove(&url);
             }
             self.asset_touch.remove(&candidate);
+            self.ready_assets.remove(&candidate);
+            self.failed_assets.remove(&candidate);
+            self.watched_status_keys.remove(&candidate);
         }
     }
+}
+
+fn is_image_failed(images: &Images, url: &str) -> bool {
+    #[cfg(test)]
+    {
+        if images.failed(url) {
+            return true;
+        }
+    }
+    !images.pending() || images.original_failed(url)
 }
 
 fn build_reactive_picture(
@@ -1206,6 +1434,196 @@ fn parse_role(val: &Value<'_>) -> Result<ImageRole, String> {
     }
 }
 
+fn parse_hex_color(raw: &str) -> Option<sk::Color> {
+    let hex = raw.trim().strip_prefix('#')?;
+    match hex.len() {
+        6 => {
+            let v = u32::from_str_radix(hex, 16).ok()?;
+            Some(sk::Color::from_rgb(
+                ((v >> 16) & 0xff) as u8,
+                ((v >> 8) & 0xff) as u8,
+                (v & 0xff) as u8,
+            ))
+        }
+        8 => {
+            let v = u32::from_str_radix(hex, 16).ok()?;
+            Some(sk::Color::from_argb(
+                (v & 0xff) as u8,
+                ((v >> 24) & 0xff) as u8,
+                ((v >> 16) & 0xff) as u8,
+                ((v >> 8) & 0xff) as u8,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn parse_js_color(val: &Value<'_>) -> Option<sk::Color> {
+    if val.is_undefined() || val.is_null() {
+        return None;
+    }
+    if let Some(s) = val.as_string().and_then(|s| s.to_string().ok()) {
+        return parse_hex_color(&s);
+    }
+    if let Some(arr) = val.as_array()
+        && arr.len() == 4
+    {
+        let r: f64 = arr.get(0).ok()?;
+        let g: f64 = arr.get(1).ok()?;
+        let b: f64 = arr.get(2).ok()?;
+        let a: f64 = arr.get(3).ok()?;
+        if [r, g, b, a].iter().all(|v| v.is_finite()) {
+            return Some(sk::Color::from_argb(
+                (a.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+            ));
+        }
+    }
+    if let Some(obj) = val.as_object() {
+        let r: f64 = obj.get("r").ok()?;
+        let g: f64 = obj.get("g").ok()?;
+        let b: f64 = obj.get("b").ok()?;
+        let a: f64 = obj.get("a").unwrap_or(1.0);
+        if [r, g, b, a].iter().all(|v| v.is_finite()) {
+            return Some(sk::Color::from_argb(
+                (a.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+            ));
+        }
+    }
+    if let Some(n) = val
+        .as_int()
+        .map(|i| i as u32)
+        .or_else(|| val.as_float().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u32))
+    {
+        return Some(sk::Color::new(n));
+    }
+    None
+}
+
+fn parse_opt_decor_text(obj: &Object<'_>, keys: &[&str]) -> Option<String> {
+    for &key in keys {
+        if let Ok(val) = obj.get::<_, Value<'_>>(key)
+            && let Some(s) = val.as_string().and_then(|s| s.to_string().ok())
+        {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.chars().take(64).collect());
+            }
+        }
+    }
+    None
+}
+
+fn parse_opt_decor_f32(obj: &Object<'_>, keys: &[&str]) -> Option<f32> {
+    for &key in keys {
+        if let Ok(val) = obj.get::<_, Value<'_>>(key)
+            && let Some(n) = val.as_float().or_else(|| val.as_int().map(f64::from))
+            && n.is_finite()
+        {
+            return Some(n as f32);
+        }
+    }
+    None
+}
+
+fn parse_cover_decor(val: &Value<'_>) -> Result<Option<CoverDecorSpec>, String> {
+    if val.is_undefined() || val.is_null() {
+        return Ok(None);
+    }
+    if val.is_array() || val.is_function() {
+        return Err(format!(
+            "TypeMismatch: expected object for 'opts.coverDecor', got {:?}",
+            val.type_of()
+        ));
+    }
+    let Some(obj) = val.as_object() else {
+        return Err(format!(
+            "TypeMismatch: expected object for 'opts.coverDecor', got {:?}",
+            val.type_of()
+        ));
+    };
+    let mut spec = CoverDecorSpec::default();
+    spec.left_text = parse_opt_decor_text(&obj, &["leftText", "playCountText", "left"]);
+    if let Ok(v) = obj.get::<_, Value<'_>>("leftIcon") {
+        if let Some(b) = v.as_bool() {
+            spec.left_icon = b;
+        } else if let Some(icon_name) = v.as_string().and_then(|s| s.to_string().ok()) {
+            spec.left_icon = icon_name.trim() == "play";
+        }
+    }
+    spec.right_text = parse_opt_decor_text(&obj, &["rightText", "durationText", "right"]);
+    spec.top_left_text = parse_opt_decor_text(&obj, &["topLeftText", "badgeText", "topLeft"]);
+    if let Some(v) = parse_opt_decor_f32(&obj, &["badgeInset"]) {
+        spec.badge_inset = v.clamp(0.0, 32.0);
+    }
+    if let Some(v) = parse_opt_decor_f32(&obj, &["badgeRadius"]) {
+        spec.badge_radius = v.clamp(0.0, 32.0);
+    }
+    if let Some(v) = parse_opt_decor_f32(&obj, &["badgeFontSize"]) {
+        spec.badge_font_size = v.clamp(8.0, 24.0);
+    }
+    if let Ok(v) = obj.get::<_, Value<'_>>("badgeShade")
+        && let Some(c) = parse_js_color(&v)
+    {
+        spec.badge_shade = c;
+    }
+    if let Some(p) = parse_opt_decor_f32(&obj, &["progress"])
+        && p > 0.0
+    {
+        spec.progress = Some(p.clamp(0.0, 1.0));
+    }
+    for key in ["progressColor", "accentColor"] {
+        if let Ok(v) = obj.get::<_, Value<'_>>(key)
+            && let Some(c) = parse_js_color(&v)
+        {
+            spec.progress_color = c;
+            break;
+        }
+    }
+    for key in ["progressTrackColor", "progressTrack"] {
+        if let Ok(v) = obj.get::<_, Value<'_>>(key)
+            && let Some(c) = parse_js_color(&v)
+        {
+            spec.progress_track = Some(c);
+            break;
+        }
+    }
+    if let Some(v) = parse_opt_decor_f32(&obj, &["progressHeight"]) {
+        spec.progress_height = v.clamp(1.0, 16.0);
+    }
+    if let Some(v) = parse_opt_decor_f32(&obj, &["progressInsetX"]) {
+        spec.progress_inset_x = v.clamp(0.0, 32.0);
+    }
+    if let Some(v) = parse_opt_decor_f32(&obj, &["progressBottom"]) {
+        spec.progress_bottom = v.clamp(0.0, 32.0);
+    }
+    if let Some(v) = parse_opt_decor_f32(&obj, &["progressRadius"]) {
+        spec.progress_radius = v.clamp(0.0, 16.0);
+    }
+    for key in ["borderColor", "border"] {
+        if let Ok(v) = obj.get::<_, Value<'_>>(key)
+            && let Some(c) = parse_js_color(&v)
+        {
+            spec.border = c;
+            break;
+        }
+    }
+    for key in ["tintColor", "tint", "watchedTint"] {
+        if let Ok(v) = obj.get::<_, Value<'_>>(key)
+            && let Some(c) = parse_js_color(&v)
+        {
+            spec.tint = Some(c);
+            break;
+        }
+    }
+    Ok(Some(spec))
+}
+
 fn parse_bind_options(
     opts_val: Option<&Value<'_>>,
     default_contain: bool,
@@ -1215,6 +1633,8 @@ fn parse_bind_options(
         radius: 0.0,
         media_key: String::new(),
         media_title: String::new(),
+        media_instance_key: String::new(),
+        cover_decor: None,
     };
     let Some(val) = opts_val else {
         return Ok(out);
@@ -1302,6 +1722,25 @@ fn parse_bind_options(
         let text = s.to_string().map_err(|e| format!("JsError: {e}"))?;
         out.media_title = text.chars().take(256).collect();
     }
+    let mi_val: Value<'_> = obj
+        .get("mediaInstanceKey")
+        .map_err(|e| format!("JsError: {e}"))?;
+    if !mi_val.is_undefined() && !mi_val.is_null() {
+        let Some(s) = mi_val.as_string() else {
+            return Err(format!(
+                "TypeMismatch: expected string for 'opts.mediaInstanceKey', got {:?}",
+                mi_val.type_of()
+            ));
+        };
+        let text = s.to_string().map_err(|e| format!("JsError: {e}"))?;
+        let trimmed = text.trim();
+        if trimmed.len() > 128 {
+            return Err("InvalidSpec: opts.mediaInstanceKey exceeds 128 bytes".into());
+        }
+        out.media_instance_key = trimmed.to_owned();
+    }
+    let cd_val: Value<'_> = obj.get("coverDecor").map_err(|e| format!("JsError: {e}"))?;
+    out.cover_decor = parse_cover_decor(&cd_val)?;
     Ok(out)
 }
 
@@ -1396,6 +1835,8 @@ pub(crate) fn install<'js>(
                             asset_key,
                             media_key: opts.media_key,
                             media_title: opts.media_title,
+                            media_instance_key: opts.media_instance_key,
+                            cover_decor: opts.cover_decor,
                             radius: opts.radius,
                             role,
                             fit_contain,
@@ -1448,6 +1889,8 @@ pub(crate) fn install<'js>(
 
                     binding.media_key = opts.media_key;
                     binding.media_title = opts.media_title;
+                    binding.media_instance_key = opts.media_instance_key;
+                    binding.cover_decor = opts.cover_decor;
                     binding.radius = opts.radius;
 
                     let asset_changed = binding.asset_key != asset_key;
@@ -1516,7 +1959,7 @@ pub(crate) fn install<'js>(
 
     // unbind(id) -> boolean
     {
-        let st = store;
+        let st = Rc::clone(&store);
         ns.set(
             "unbind",
             Function::new(
@@ -1529,6 +1972,43 @@ pub(crate) fn install<'js>(
                     Ok(guard.bindings.remove(&id).is_some())
                 },
             )?,
+        )?;
+    }
+
+    // status(assetKey) -> "pending" | "ready" | "failed"
+    {
+        let st = Rc::clone(&store);
+        ns.set(
+            "status",
+            Function::new(
+                ctx.clone(),
+                move |asset_key_val: Opt<Value<'js>>| -> rquickjs::Result<&'static str> {
+                    let Some(key) = asset_key_val
+                        .0
+                        .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
+                    else {
+                        return Ok("failed");
+                    };
+                    let Ok(mut guard) = st.try_borrow_mut() else {
+                        return Ok("pending");
+                    };
+                    Ok(guard.asset_status(&key))
+                },
+            )?,
+        )?;
+    }
+
+    // statusRevision() -> number
+    {
+        let st = store;
+        ns.set(
+            "statusRevision",
+            Function::new(ctx.clone(), move || -> rquickjs::Result<f64> {
+                let Ok(guard) = st.try_borrow() else {
+                    return Ok(0.0);
+                };
+                Ok(guard.status_revision() as f64)
+            })?,
         )?;
     }
 
@@ -1596,6 +2076,8 @@ mod tests {
                 asset_key: k1.clone(),
                 media_key: String::new(),
                 media_title: String::new(),
+                media_instance_key: String::new(),
+                cover_decor: None,
                 radius: 16.0,
                 role: ImageRole::Cover,
                 fit_contain: false,

@@ -171,6 +171,21 @@ struct SubtitleSignature {
     cue: String,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct StageFlightSyncSlots {
+    flight_clip_rect: Option<Slot<[f32; 4]>>,
+    flight_clip_radius: Option<Slot<f32>>,
+    top_scrim_matrix: Option<Slot<sk::Matrix>>,
+    bottom_scrim_matrix: Option<Slot<sk::Matrix>>,
+    top_start_shift: Option<Slot<sk::Matrix>>,
+    top_end_shift: Option<Slot<sk::Matrix>>,
+    bottom_start_shift: Option<Slot<sk::Matrix>>,
+    bottom_end_shift: Option<Slot<sk::Matrix>>,
+    left_center_shift: Option<Slot<sk::Matrix>>,
+    spinner_shift: Option<Slot<sk::Matrix>>,
+    title_clip_rect: Option<Slot<[f32; 4]>>,
+}
+
 struct StageBinding {
     clip_node: NodeId,
     video_node: NodeId,
@@ -185,6 +200,12 @@ struct StageBinding {
     danmaku_matrix_slot: Slot<sk::Matrix>,
     subtitle_matrix_slot: Slot<sk::Matrix>,
     bars_alpha_slot: Slot<f32>,
+    flight_slots: StageFlightSyncSlots,
+    top_scrim_height: f32,
+    bottom_scrim_height: f32,
+    top_right_tools_width: f32,
+    top_left_reserve_width: f32,
+    last_title_clip_rect: [f32; 4],
     color_matrix_state: Rc<RefCell<Option<[f32; 20]>>>,
     brightness_state: Rc<RefCell<f32>>,
     color_rev: f32,
@@ -207,6 +228,7 @@ struct StageBinding {
     last_subtitle_matrix: sk::Matrix,
     last_rect: [f32; 4],
     last_radius: f32,
+    last_flight_active: bool,
 }
 
 fn clock_seconds(total_secs: u64) -> String {
@@ -218,7 +240,7 @@ fn clock_seconds(total_secs: u64) -> String {
             total_secs % 60
         )
     } else {
-        format!("{:02}:{:02}", total_secs / 60, total_secs % 60)
+        format!("{}:{:02}", total_secs / 60, total_secs % 60)
     }
 }
 
@@ -322,6 +344,8 @@ struct TimelineBinding {
     played_matrix_slot: Slot<sk::Matrix>,
     buffered_matrix_slot: Slot<sk::Matrix>,
     thumb_matrix_slot: Slot<sk::Matrix>,
+    track_matrix_slot: Option<Slot<sk::Matrix>>,
+    last_track_matrix: sk::Matrix,
     time_draw: Rc<TimeLabelDraw>,
     track_width: f32,
     thumb_size: f32,
@@ -369,6 +393,7 @@ pub(crate) struct StageSurfaceStore {
     next_id: u32,
     picture_records: usize,
     scrub_override_ms: Option<u64>,
+    last_flight_rect: Option<[f32; 4]>,
     cached_danmaku: Option<(DanmakuSignature, [f32; 2], Option<sk::Picture>)>,
     cached_subtitle: Option<(SubtitleSignature, f32, f32, Option<sk::Picture>)>,
 }
@@ -412,6 +437,7 @@ impl StageSurfaceStore {
         self.stages.clear();
         self.timelines.clear();
         self.scrub_override_ms = None;
+        self.last_flight_rect = None;
         self.clear_media_caches();
     }
 
@@ -422,6 +448,12 @@ impl StageSurfaceStore {
 
     pub(crate) fn set_scrub_override(&mut self, ms: Option<u64>) {
         self.scrub_override_ms = ms;
+    }
+
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) fn last_flight_rect(&self) -> Option<[f32; 4]> {
+        self.last_flight_rect
     }
 
     /// Returns the most recently mounted live stage gesture `NodeId`, if any.
@@ -435,7 +467,8 @@ impl StageSurfaceStore {
     }
 
     /// Returns the most recently mounted resting stage rectangle `[x, y, w, h]`
-    /// mapped into viewport coordinates via `SpatialSnapshot`.
+    /// mapped into viewport coordinates via `SpatialSnapshot`. Returns `None` if
+    /// spatial mapping fails (never returns local resting coordinates as window coords).
     #[must_use]
     pub(crate) fn active_stage_rect(
         &self,
@@ -448,12 +481,14 @@ impl StageSurfaceStore {
             .max_by_key(|(id, _)| **id)
             .filter(|(_, b)| engine.contains_node(b.clip_node) && b.resting_rect[2] > 0.0)?;
         let [rx, ry, rw, rh] = b.resting_rect;
-        if let Ok(snap) = engine.spatial_snapshot(viewport)
-            && let Ok(mapped) = snap.map_rect(Some(b.clip_node), None, Rect::from_xywh(rx, ry, rw, rh))
-        {
-            return Some([mapped.left, mapped.top, mapped.width(), mapped.height()]);
+        let snap = engine.spatial_snapshot(viewport).ok()?;
+        let mapped = snap
+            .map_rect(Some(b.clip_node), None, Rect::from_xywh(rx, ry, rw, rh))
+            .ok()?;
+        if !mapped.is_finite() || mapped.width() <= 0.0 || mapped.height() <= 0.0 {
+            return None;
         }
-        Some(b.resting_rect)
+        Some([mapped.left, mapped.top, mapped.width(), mapped.height()])
     }
 
     /// Synchronizes video/poster image slot, fullscreen rect/radius clip, color matrix,
@@ -464,12 +499,14 @@ impl StageSurfaceStore {
         viewport: lim_ui_core::ViewportId,
         input: StageSyncInput<'_>,
     ) -> Result<bool> {
+        self.last_flight_rect = input.flight_rect;
         if self.stages.is_empty() {
             return Ok(false);
         }
         let mut dirty = false;
         let aspect_override = StageAspect::parse(input.aspect);
         let subtitle_cue = input.tracks.subtitle(input.position_ms);
+        let mut active_flight_widths: Option<(f32, f32)> = None;
 
         for binding in self.stages.values_mut() {
             if !engine.contains_node(binding.clip_node)
@@ -477,6 +514,7 @@ impl StageSurfaceStore {
             {
                 continue;
             }
+            let flight_active = input.flight_rect.is_some();
             let rect = if let Some([fx, fy, fw, fh]) = input.flight_rect {
                 let origin = engine
                     .spatial_snapshot(viewport)
@@ -493,15 +531,123 @@ impl StageSurfaceStore {
                 continue;
             }
 
-            if binding.last_rect != rect {
+            let rect_changed = binding.last_rect != rect;
+            let radius_changed = (binding.last_radius - radius).abs() > 1e-4;
+            let flight_state_changed = binding.last_flight_active != flight_active;
+            if rect_changed {
                 binding.last_rect = rect;
                 engine.set_slot(binding.stage_rect_slot, rect)?;
                 dirty = true;
             }
-            if (binding.last_radius - radius).abs() > 1e-4 {
+            if radius_changed {
                 binding.last_radius = radius;
                 engine.set_slot(binding.stage_radius_slot, radius)?;
                 dirty = true;
+            }
+            if flight_active {
+                let rw = binding.resting_rect[2].max(1.0);
+                active_flight_widths = Some((sw, rw));
+            }
+            if rect_changed || radius_changed || flight_state_changed {
+                binding.last_flight_active = flight_active;
+                let fs = binding.flight_slots;
+                if let Some(slot) = fs.flight_clip_rect {
+                    engine.set_slot(slot, rect)?;
+                    dirty = true;
+                }
+                if let Some(slot) = fs.flight_clip_radius {
+                    engine.set_slot(slot, radius)?;
+                    dirty = true;
+                }
+                if flight_active {
+                    let [rx, ry, rw, rh] = binding.resting_rect;
+                    let sx_w = if rw > 0.0 { (sw / rw).max(0.0001) } else { 1.0 };
+                    let dx_start = sx - rx;
+                    let dx_end = (sx + sw) - (rx + rw);
+                    let dy_top = sy - ry;
+                    let dy_bottom = (sy + sh) - (ry + rh);
+                    let dy_center = (sy + sh * 0.5) - (ry + rh * 0.5);
+                    if let Some(slot) = fs.top_scrim_matrix {
+                        let sy_top = if binding.top_scrim_height > 0.0 && sh < binding.top_scrim_height {
+                            (sh / binding.top_scrim_height).clamp(0.0001, 1.0)
+                        } else {
+                            1.0
+                        };
+                        let mut m = sk::Matrix::new_identity();
+                        m.set_scale_translate((sx_w, sy_top), (dx_start, dy_top));
+                        engine.set_slot(slot, m)?;
+                        dirty = true;
+                    }
+                    if let Some(slot) = fs.bottom_scrim_matrix {
+                        let sy_bot = if binding.bottom_scrim_height > 0.0 && sh < binding.bottom_scrim_height {
+                            (sh / binding.bottom_scrim_height).clamp(0.0001, 1.0)
+                        } else {
+                            1.0
+                        };
+                        let mut m = sk::Matrix::new_identity();
+                        m.set_scale_translate((sx_w, sy_bot), (dx_start, dy_bottom));
+                        engine.set_slot(slot, m)?;
+                        dirty = true;
+                    }
+                    let rest_spinner_cx = rx + rw * 0.5;
+                    let rest_spinner_cy = ry + (rh * 0.10).clamp(12.0, 40.0);
+                    let flight_spinner_cx = sx + sw * 0.5;
+                    let flight_spinner_cy = sy + (sh * 0.10).clamp(12.0, 40.0);
+                    for (slot, shift) in [
+                        (fs.top_start_shift, (dx_start, dy_top)),
+                        (fs.top_end_shift, (dx_end, dy_top)),
+                        (fs.bottom_start_shift, (dx_start, dy_bottom)),
+                        (fs.bottom_end_shift, (dx_end, dy_bottom)),
+                        (fs.left_center_shift, (dx_start, dy_center)),
+                        (
+                            fs.spinner_shift,
+                            (
+                                flight_spinner_cx - rest_spinner_cx,
+                                flight_spinner_cy - rest_spinner_cy,
+                            ),
+                        ),
+                    ] {
+                        if let Some(slot) = slot {
+                            engine.set_slot(slot, sk::Matrix::translate(shift))?;
+                            dirty = true;
+                        }
+                    }
+                } else {
+                    let id = sk::Matrix::new_identity();
+                    for slot in [
+                        fs.top_scrim_matrix,
+                        fs.bottom_scrim_matrix,
+                        fs.top_start_shift,
+                        fs.top_end_shift,
+                        fs.bottom_start_shift,
+                        fs.bottom_end_shift,
+                        fs.left_center_shift,
+                        fs.spinner_shift,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        engine.set_slot(slot, id)?;
+                        dirty = true;
+                    }
+                }
+            }
+            if let Some(slot) = binding.flight_slots.title_clip_rect {
+                let active_w = if flight_active {
+                    sw
+                } else {
+                    binding.resting_rect[2]
+                };
+                let avail = (active_w
+                    - binding.top_left_reserve_width
+                    - binding.top_right_tools_width)
+                    .max(0.0);
+                let next_clip = [0.0, 0.0, avail, 64.0];
+                if binding.last_title_clip_rect != next_clip {
+                    binding.last_title_clip_rect = next_clip;
+                    engine.set_slot(slot, next_clip)?;
+                    dirty = true;
+                }
             }
 
             let effective_active = input.stage_active && binding.active;
@@ -828,6 +974,26 @@ impl StageSurfaceStore {
                 }
             }
         }
+        for tb in self.timelines.values_mut() {
+            let target_track_mat = if let Some((flight_w, rest_w)) = active_flight_widths {
+                let inset = (rest_w - tb.track_width).max(0.0);
+                let sx = if tb.track_width > 1.0 && flight_w > inset + 1.0 {
+                    ((flight_w - inset) / tb.track_width).max(0.0001)
+                } else {
+                    (flight_w / rest_w).max(0.0001)
+                };
+                sk::Matrix::scale((sx, 1.0))
+            } else {
+                sk::Matrix::new_identity()
+            };
+            if let Some(slot) = tb.track_matrix_slot
+                && tb.last_track_matrix != target_track_mat
+            {
+                tb.last_track_matrix = target_track_mat;
+                engine.set_slot(slot, target_track_mat)?;
+                dirty = true;
+            }
+        }
         Ok(dirty)
     }
 
@@ -972,6 +1138,10 @@ struct ParsedStageSpec {
     mirror: bool,
     active: bool,
     audio_only: bool,
+    top_scrim_height: f32,
+    bottom_scrim_height: f32,
+    top_right_tools_width: f32,
+    top_left_reserve_width: f32,
 }
 
 fn parse_stage_spec(val: &JsValue<'_>) -> std::result::Result<ParsedStageSpec, String> {
@@ -1005,6 +1175,30 @@ fn parse_stage_spec(val: &JsValue<'_>) -> std::result::Result<ParsedStageSpec, S
         .ok()
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let top_scrim_height = obj
+        .get::<_, JsValue<'_>>("topScrimHeight")
+        .ok()
+        .and_then(|v| parse_f32(&v, "topScrimHeight").ok())
+        .unwrap_or(0.0)
+        .max(0.0);
+    let bottom_scrim_height = obj
+        .get::<_, JsValue<'_>>("bottomScrimHeight")
+        .ok()
+        .and_then(|v| parse_f32(&v, "bottomScrimHeight").ok())
+        .unwrap_or(0.0)
+        .max(0.0);
+    let top_right_tools_width = obj
+        .get::<_, JsValue<'_>>("topRightToolsWidth")
+        .ok()
+        .and_then(|v| parse_f32(&v, "topRightToolsWidth").ok())
+        .unwrap_or(0.0)
+        .max(0.0);
+    let top_left_reserve_width = obj
+        .get::<_, JsValue<'_>>("topLeftReserveWidth")
+        .ok()
+        .and_then(|v| parse_f32(&v, "topLeftReserveWidth").ok())
+        .unwrap_or(0.0)
+        .max(0.0);
     Ok(ParsedStageSpec {
         rect,
         radius,
@@ -1012,7 +1206,50 @@ fn parse_stage_spec(val: &JsValue<'_>) -> std::result::Result<ParsedStageSpec, S
         mirror,
         active,
         audio_only,
+        top_scrim_height,
+        bottom_scrim_height,
+        top_right_tools_width,
+        top_left_reserve_width,
     })
+}
+
+fn opt_slot_vec4<'js>(
+    ctx: &Ctx<'js>,
+    eng: &EngineHandle,
+    obj: &Object<'js>,
+    field: &str,
+) -> rquickjs::Result<Option<Slot<[f32; 4]>>> {
+    let val: JsValue<'_> = obj.get(field)?;
+    if val.is_undefined() || val.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(to_js_binding(ctx, eng.extract_slot_vec4(&val))?))
+}
+
+fn opt_slot_scalar<'js>(
+    ctx: &Ctx<'js>,
+    eng: &EngineHandle,
+    obj: &Object<'js>,
+    field: &str,
+) -> rquickjs::Result<Option<Slot<f32>>> {
+    let val: JsValue<'_> = obj.get(field)?;
+    if val.is_undefined() || val.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(to_js_binding(ctx, eng.extract_slot_scalar(&val))?))
+}
+
+fn opt_slot_matrix<'js>(
+    ctx: &Ctx<'js>,
+    eng: &EngineHandle,
+    obj: &Object<'js>,
+    field: &str,
+) -> rquickjs::Result<Option<Slot<sk::Matrix>>> {
+    let val: JsValue<'_> = obj.get(field)?;
+    if val.is_undefined() || val.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(to_js_binding(ctx, eng.extract_slot_matrix(&val))?))
 }
 
 struct ParsedTimelineSpec {
@@ -1290,8 +1527,48 @@ pub(crate) fn install<'js>(
                         &ctx,
                         eng.extract_slot_scalar(&sobj.get::<_, JsValue<'_>>("barsAlphaSlot")?),
                     )?;
+                    let flight_slots = StageFlightSyncSlots {
+                        flight_clip_rect: opt_slot_vec4(&ctx, &eng, &sobj, "flightClipRectSlot")?,
+                        flight_clip_radius: opt_slot_scalar(
+                            &ctx,
+                            &eng,
+                            &sobj,
+                            "flightClipRadiusSlot",
+                        )?,
+                        top_scrim_matrix: opt_slot_matrix(&ctx, &eng, &sobj, "topScrimMatrixSlot")?,
+                        bottom_scrim_matrix: opt_slot_matrix(
+                            &ctx,
+                            &eng,
+                            &sobj,
+                            "bottomScrimMatrixSlot",
+                        )?,
+                        top_start_shift: opt_slot_matrix(&ctx, &eng, &sobj, "topStartShiftSlot")?,
+                        top_end_shift: opt_slot_matrix(&ctx, &eng, &sobj, "topEndShiftSlot")?,
+                        bottom_start_shift: opt_slot_matrix(
+                            &ctx,
+                            &eng,
+                            &sobj,
+                            "bottomStartShiftSlot",
+                        )?,
+                        bottom_end_shift: opt_slot_matrix(&ctx, &eng, &sobj, "bottomEndShiftSlot")?,
+                        left_center_shift: opt_slot_matrix(
+                            &ctx,
+                            &eng,
+                            &sobj,
+                            "leftCenterShiftSlot",
+                        )?,
+                        spinner_shift: opt_slot_matrix(&ctx, &eng, &sobj, "spinnerShiftSlot")?,
+                        title_clip_rect: opt_slot_vec4(&ctx, &eng, &sobj, "titleClipRectSlot")?,
+                    };
 
                     let spec = parse_stage_spec(&spec_val).map_err(|e| throw_js(&ctx, e))?;
+                    let init_title_clip = [
+                        0.0,
+                        0.0,
+                        (spec.rect[2] - spec.top_left_reserve_width - spec.top_right_tools_width)
+                            .max(0.0),
+                        64.0,
+                    ];
                     let color_matrix_state = Rc::new(RefCell::new(None));
                     let brightness_state = Rc::new(RefCell::new(1.0f32));
                     let danmaku_draw = CachedPictureDraw::default();
@@ -1303,6 +1580,18 @@ pub(crate) fn install<'js>(
                             let _ = engine.set_slot(stage_rect_slot, spec.rect);
                             let _ = engine.set_slot(stage_radius_slot, spec.radius);
                             let _ = engine.set_slot(video_matrix_slot, sk::Matrix::scale((0.0, 0.0)));
+                            if let Some(slot) = flight_slots.flight_clip_rect {
+                                let _ = engine.set_slot(slot, spec.rect);
+                            }
+                            if let Some(slot) = flight_slots.flight_clip_radius {
+                                let _ = engine.set_slot(slot, spec.radius);
+                            }
+                            if let Some(slot) = flight_slots.spinner_shift {
+                                let _ = engine.set_slot(slot, sk::Matrix::new_identity());
+                            }
+                            if let Some(slot) = flight_slots.title_clip_rect {
+                                let _ = engine.set_slot(slot, init_title_clip);
+                            }
                             configure_stage_nodes(
                                 engine,
                                 clip_node,
@@ -1343,6 +1632,12 @@ pub(crate) fn install<'js>(
                             danmaku_matrix_slot,
                             subtitle_matrix_slot,
                             bars_alpha_slot,
+                            flight_slots,
+                            top_scrim_height: spec.top_scrim_height,
+                            bottom_scrim_height: spec.bottom_scrim_height,
+                            top_right_tools_width: spec.top_right_tools_width,
+                            top_left_reserve_width: spec.top_left_reserve_width,
+                            last_title_clip_rect: init_title_clip,
                             color_matrix_state,
                             brightness_state,
                             color_rev: 0.0,
@@ -1365,6 +1660,7 @@ pub(crate) fn install<'js>(
                             last_subtitle_matrix: sk::Matrix::new_identity(),
                             last_rect: spec.rect,
                             last_radius: spec.radius,
+                            last_flight_active: false,
                         },
                     );
                     let res = Object::new(ctx.clone())?;
@@ -1393,6 +1689,10 @@ pub(crate) fn install<'js>(
                         binding.mirror = spec.mirror;
                         binding.active = spec.active;
                         binding.audio_only = spec.audio_only;
+                        binding.top_scrim_height = spec.top_scrim_height;
+                        binding.bottom_scrim_height = spec.bottom_scrim_height;
+                        binding.top_right_tools_width = spec.top_right_tools_width;
+                        binding.top_left_reserve_width = spec.top_left_reserve_width;
                     }
                     Ok(())
                 },
@@ -1463,6 +1763,8 @@ pub(crate) fn install<'js>(
                         &ctx,
                         eng.extract_slot_matrix(&sobj.get::<_, JsValue<'_>>("thumbMatrixSlot")?),
                     )?;
+                    let track_matrix_slot =
+                        opt_slot_matrix(&ctx, &eng, &sobj, "trackMatrixSlot")?;
 
                     let spec = parse_timeline_spec(&spec_val).map_err(|e| throw_js(&ctx, e))?;
                     let fonts = st.borrow_mut().font_collection();
@@ -1510,6 +1812,8 @@ pub(crate) fn install<'js>(
                             played_matrix_slot,
                             buffered_matrix_slot,
                             thumb_matrix_slot,
+                            track_matrix_slot,
+                            last_track_matrix: sk::Matrix::new_identity(),
                             time_draw,
                             track_width: spec.track_width,
                             thumb_size: spec.thumb_size,
