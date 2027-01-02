@@ -1,14 +1,12 @@
 import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
 import {
   GLASS_FALLBACK_AUTO_DISMISS_MS,
-  consumeGlassFallbackNotice,
-  dismissGlassFallbackNotice,
-  getGlassFallbackNotice,
-  registerGlassFallbackNoticeListener,
-  reportGlassFallback,
+  GLASS_FALLBACK_BLUR_NOTICE,
+  GLASS_FALLBACK_TINT_NOTICE,
+  resolveGlassFallbackKind,
   type GlassFallbackNoticeListener,
   type GlassSurfaceMode,
-} from '../../components/GlassSurface';
+} from '../../domain/glass';
 export { GLASS_FALLBACK_AUTO_DISMISS_MS };
 import {
   GLASS_BLUR_SOFTWARE_AREA_MAX_PX,
@@ -16,7 +14,7 @@ import {
   resolveWindowGlassMode,
   type WindowChromeConfig,
 } from '../../contracts/window';
-import { destinations, isPrimary } from '../../layouts/Chrome';
+import { destinations, isPrimary } from '../../domain/chrome';
 import type { Dest } from '../../router/routes';
 import { NARROW_BREAKPOINT, edgeMargin } from '../../theme/tokens';
 
@@ -400,8 +398,11 @@ export function createChromeStore(
     0,
     options?.glassFallbackAutoDismissMs ?? GLASS_FALLBACK_AUTO_DISMISS_MS,
   );
+  const noticeSig = signal<string | null>(null);
+  const listeners = new Set<GlassFallbackNoticeListener>();
+  let warned = false;
   let fallbackShownAtMs: number | null = null;
-  let fallbackShownNotice: string | null = null;
+
   const widthSig = signal(390);
   const heightSig = signal(844);
   const dprSig = signal(1);
@@ -510,26 +511,10 @@ export function createChromeStore(
     return resolveGlassModeForArea(d.track.width, d.track.height);
   });
 
-  const glassFallbackNotice = computed<string | null>(() => {
-    const raw = getGlassFallbackNotice();
-    if (raw === null) {
-      fallbackShownAtMs = null;
-      fallbackShownNotice = null;
-      return null;
-    }
-    const now = nowMsSig();
-    if (untrack(syncedSig)) {
-      if (fallbackShownNotice !== raw || fallbackShownAtMs === null) {
-        fallbackShownNotice = raw;
-        fallbackShownAtMs = now;
-      } else if (now < fallbackShownAtMs) {
-        fallbackShownAtMs = now;
-      } else if (now - fallbackShownAtMs >= autoDismissMs) {
-        return null;
-      }
-    }
-    return raw;
-  });
+  function dismissGlassFallbackNotice(): void {
+    fallbackShownAtMs = null;
+    noticeSig(null);
+  }
 
   const navLight = computed<boolean>(() => {
     if (darkSig()) return false;
@@ -720,23 +705,10 @@ export function createChromeStore(
       if (untrack(unreadSig) !== nextUnread) unreadSig(nextUnread);
       if (untrack(pageScrollableSig) !== nextScrollable) pageScrollableSig(nextScrollable);
       if (!sameMini(untrack(miniSig), nextMini)) miniSig(nextMini);
-      const rawFallback = untrack(getGlassFallbackNotice);
-      if (rawFallback === null) {
-        fallbackShownAtMs = null;
-        fallbackShownNotice = null;
-      } else {
-        const wasSynced = untrack(syncedSig);
-        if (fallbackShownNotice !== rawFallback || fallbackShownAtMs === null) {
-          fallbackShownNotice = rawFallback;
-          fallbackShownAtMs = wasSynced ? untrack(nowMsSig) : nextNowMs;
-        } else if (nextNowMs < fallbackShownAtMs) {
+      if (untrack(noticeSig) !== null) {
+        if (fallbackShownAtMs === null || nextNowMs < fallbackShownAtMs)
           fallbackShownAtMs = nextNowMs;
-        }
-        if (nextNowMs - fallbackShownAtMs >= autoDismissMs) {
-          dismissGlassFallbackNotice();
-          fallbackShownAtMs = null;
-          fallbackShownNotice = null;
-        }
+        if (nextNowMs - fallbackShownAtMs >= autoDismissMs) dismissGlassFallbackNotice();
       }
       if (untrack(nowMsSig) !== nextNowMs) nowMsSig(nextNowMs);
 
@@ -818,7 +790,7 @@ export function createChromeStore(
     dock,
     chromeConfig,
     glassMode,
-    glassFallbackNotice,
+    glassFallbackNotice: () => noticeSig(),
     navLight,
     separateSearch,
     navEnabled,
@@ -830,25 +802,27 @@ export function createChromeStore(
     sync,
     resolveGlassModeForArea,
     reportGlassFallback(requested, effective) {
-      const notice = reportGlassFallback(requested, effective);
-      if (notice !== null) {
-        fallbackShownNotice = notice;
-        fallbackShownAtMs = untrack(syncedSig) ? untrack(nowMsSig) : null;
-      }
+      const kind = resolveGlassFallbackKind(requested, effective);
+      if (kind === null || warned) return null;
+      warned = true;
+      const notice =
+        kind === 'liquid-to-blur' ? GLASS_FALLBACK_BLUR_NOTICE : GLASS_FALLBACK_TINT_NOTICE;
+      fallbackShownAtMs = untrack(syncedSig) ? untrack(nowMsSig) : null;
+      noticeSig(notice);
+      for (const listener of listeners) listener(notice, kind);
       return notice;
     },
-    dismissGlassFallbackNotice() {
-      fallbackShownAtMs = null;
-      fallbackShownNotice = null;
-      dismissGlassFallbackNotice();
-    },
+    dismissGlassFallbackNotice,
     consumeGlassFallbackNotice() {
-      fallbackShownAtMs = null;
-      fallbackShownNotice = null;
-      return consumeGlassFallbackNotice();
+      const current = untrack(noticeSig);
+      dismissGlassFallbackNotice();
+      return current;
     },
     onGlassFallbackNotice(listener) {
-      return registerGlassFallbackNoticeListener(listener);
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
     },
     setPageScrollable,
     cancelAllGestures,

@@ -14,7 +14,6 @@ import { FavoriteDrafts } from './features/favorites/selection';
 import { createLibrary } from './features/library';
 import { PageScopes } from './router/scopes';
 import { createMediaTray } from './features/playback/trayOwner';
-import { resetFeedCardMenuSession } from './features/videoCard/feedMenu';
 import { createChromeStore } from './stores/chrome';
 import { createTsOverlayStore } from './stores/overlay';
 import { createMeStore } from './stores/me';
@@ -296,7 +295,6 @@ export function createOwners(api: Capabilities) {
   const resetUiStores = () => {
     lastTrackedSuggestGen = null;
     lastTrackedSuggestVis = false;
-    resetFeedCardMenuSession();
     overlay.reset();
     chrome.cancelAllGestures();
     downloadsDomain.page.reset();

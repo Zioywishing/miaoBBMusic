@@ -1,4 +1,5 @@
 use skia_safe as sk;
+use slotmap::SecondaryMap;
 
 use crate::node::{ClipScope, DrawOp, NodeShape, OpStage, VisualSpec, resolve_self_rrect};
 use crate::slots::{Prop, Reactive, Slot};
@@ -117,7 +118,7 @@ pub(crate) struct RenderPlan {
 /// Compiles a validated `SpatialPlan` into a flat `RenderPlan` bytecode stream.
 pub(crate) fn compile_render_plan(
     spatial: SpatialPlan,
-    visuals: &crate::engine::VisualTable,
+    visuals: &SecondaryMap<NodeId, VisualSpec>,
     options: CompilerOptions,
 ) -> RenderPlan {
     let n = spatial.chain.len();
@@ -167,7 +168,7 @@ fn emit_chain_node(
     chain_idx: ChainIndex,
     current_scope: LayerIndex,
     direct_children: &[Vec<ChainIndex>],
-    visuals: &crate::engine::VisualTable,
+    visuals: &SecondaryMap<NodeId, VisualSpec>,
     options: CompilerOptions,
     next_layer_id: &mut LayerIndex,
     paint_order_counter: &mut u32,

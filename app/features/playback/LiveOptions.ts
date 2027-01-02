@@ -1,10 +1,7 @@
 import type { PopoverPlacement } from '../../components/Popover';
 import type { StageRectTuple } from '../../contracts/player';
 
-export function isLiveOptions(live: boolean, section: string) {
-  return live && (section === 'quality' || section === 'line');
-}
-
+export { isLiveOptions } from '../../domain/drawerLayout';
 export function formatLiveLineLabel(lines: readonly string[], index: number): string {
   const raw = lines[index]?.trim() ?? '';
   return !raw || raw === '线路' ? `线路 ${index + 1}` : raw;

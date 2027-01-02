@@ -18,6 +18,7 @@ import {
   type TaffyStyle,
   type VisualSpec,
 } from '@lim/ui-core';
+import { modalBackdropA11y } from '../components/ModalSheet';
 import { useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
 import type { GlassSurfaceMode } from '../components';
 import { ImageViewerPanel } from '../features/community/ImageViewerPanel';
@@ -86,6 +87,7 @@ export function RouteSheets(scope: Scope, props: RouteSheetsProps) {
     key: (row) => row.key,
     children: (rowScope, row) => {
       const scrimInteractive = useInteractive(rowScope, props.interactions, {
+        a11y: () => modalBackdropA11y(!row().interactive),
         onClick: () => {
           if (!untrack(() => row().interactive)) return;
           emitUiIntent({ kind: 'back' });

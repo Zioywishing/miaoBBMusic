@@ -93,7 +93,6 @@ import type {
   DerivedStickyBindingHandle,
   ScrollControllerHandle,
 } from '../../native/scroll';
-import { emitUiIntent } from '../../native/uiIntents';
 import type { DiscussionStore } from '../../stores/discussion';
 import type { DomainStores } from '../../stores/domains';
 import type { TsOverlayStore } from '../../stores/overlay';
@@ -584,19 +583,13 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
     radius: () => layout().stageRadius,
     mediaKey: () => props.watchStore.projection()?.detail?.videoId ?? '',
     onBack: () => props.watchStore.back(),
-    onOpenDrawer: (section, anchor) =>
-      emitUiIntent({
-        kind: 'watchAction',
-        op: 'openDrawer',
-        section,
-        ...(anchor !== undefined ? { anchor } : {}),
-      }),
-    onRetry: () => emitUiIntent({ kind: 'playerAction', op: 'retry' }),
+    onOpenDrawer: props.watchStore.openDrawer,
+    onRetry: () => props.watchStore.playerAction({ kind: 'playerAction', op: 'retry' }),
     onAuthorClick: () => {
       const mid = untrack(proj)?.detail?.authorMid ?? '';
       if (mid.length > 0) props.watchStore.openAuthor(mid);
     },
-    onAction: (intent) => emitUiIntent(intent),
+    onAction: props.watchStore.playerAction,
   });
 
   const renderBlockingError = (errScope: Scope, errAcc: Accessor<WatchErrorState>): LimChild =>
@@ -1506,6 +1499,7 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
           visual: (): VisualSpec => ({
             hit: HitMode.PassThroughSelf,
             clip: ClipScope.None,
+            layer: props.playerControlsStore.surfaceCovered() ? { opacity: 0 } : null,
             ...(!enteringFullscreenFlight()
               ? {
                   underlay: [
@@ -1534,7 +1528,7 @@ function syncAllWatchStores(
   stores.watch.sync(proj, normalizeLoadFailure(address.loadFailure));
   stores.playerControls.sync(proj.stage);
   stores.discussion.sync(proj.discussion);
-  syncFeedCardMenuFacts(address.snapshot?.tileMenuFacts);
+  syncFeedCardMenuFacts(stores.overlay, address.snapshot?.tileMenuFacts);
 }
 
 export function mountVideoDetailPage(

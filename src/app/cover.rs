@@ -29,7 +29,7 @@ fn alloc_surface(
             None,
         )
     } else {
-        sk::surfaces::raster(info, None, Some(&props))
+        sk::surfaces::raster(info, None, None)
     }
 }
 
@@ -79,7 +79,6 @@ pub(super) struct CompositeFrame {
 /// Deferred offscreen capture queued during `on_frame` and executed in `on_gpu_import`.
 pub(super) struct PendingComposite {
     pub pic: sk::Picture,
-    pub anchor: CoverAnchor,
     pub dpr: f32,
     pub bg: sk::Color,
     pub snapshot: Option<sk::Image>,
@@ -144,25 +143,40 @@ impl NativeDraw for CompositeDraw {
     }
 }
 
+fn page_info(size: [u32; 2]) -> Option<sk::ImageInfo> {
+    let [w, h] = size.map(|v| i32::try_from(v).unwrap_or(0));
+    if w <= 0 || h <= 0 || i64::from(w) * i64::from(h) > MAX_PIXELS {
+        return None;
+    }
+    // Match the presentation surface, including text coverage on the CPU path.
+    Some(sk::ImageInfo::new(
+        (w, h),
+        sk::ColorType::RGBA8888,
+        sk::AlphaType::Premul,
+        None,
+    ))
+}
+
+pub(super) fn raster_page(size: [u32; 2]) -> Option<sk::Surface> {
+    alloc_surface(&mut None, &page_info(size)?)
+}
+
 pub(super) fn build_and_capture(
     pending: PendingComposite,
     mut direct_context: Option<&mut sk::gpu::DirectContext>,
     scene: &mut Scene,
     engine: &mut UiEngine,
 ) -> Result<bool> {
-    let w = i32::try_from(pending.physical_size[0]).unwrap_or(0);
-    let h = i32::try_from(pending.physical_size[1]).unwrap_or(0);
-    if w <= 0 || h <= 0 || i64::from(w) * i64::from(h) > MAX_PIXELS {
+    let Some(info) = page_info(pending.physical_size) else {
         return Ok(false);
-    }
-    let info = sk::ImageInfo::new_n32_premul((w, h), None);
+    };
     let Some(mut target) = alloc_surface(&mut direct_context, &info) else {
         return Ok(false);
     };
     let gpu = direct_context.is_some();
     let old = if let Some(img) = pending
         .snapshot
-        .filter(|i| gpu && i.dimensions() == info.dimensions())
+        .filter(|i| (gpu || !i.is_texture_backed()) && i.dimensions() == info.dimensions())
     {
         img
     } else {
@@ -173,7 +187,6 @@ pub(super) fn build_and_capture(
         c.clear(pending.bg);
         c.scale((pending.dpr, pending.dpr));
         c.draw_picture(&pending.pic, None, None);
-        pending.anchor.erase(c, pending.bg, pending.dpr);
         previous.image_snapshot()
     };
 

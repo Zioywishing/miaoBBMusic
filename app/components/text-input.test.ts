@@ -1458,13 +1458,22 @@ describe('TextInput host focus/IME bridge', () => {
     expect(host.focusCalls[1]!.options.inkArgb).toBe(hexToArgbInt(DARK_PALETTE.ink));
     expect(host.focusCalls[1]!.options.mutedArgb).toBe(hexToArgbInt(DARK_PALETTE.tertiary));
 
+    const anchor = host.focusCalls[0]!.options.caretSlot!;
+    expect(mock.core.engine.getSlot(anchor)[3]).toBeCloseTo(15 * 1.15);
+    fontSize1(20.5);
+    flushAll();
+    expect(host.focusCalls).toHaveLength(3);
+    expect(host.focusCalls[2]!.options.caretSlot).toBe(anchor);
+    expect(host.focusCalls[2]!.options.fontSize).toBe(20.5);
+    expect(mock.core.engine.getSlot(anchor)[3]).toBeCloseTo(20.5 * 1.15);
+
     // Blurring calls blur(id) once; palette changes while blurred do not re-call focus.
     focused1(false);
     flushAll();
     expect(host.blurCalls).toEqual([1]);
     paletteSig(LIGHT_PALETTE);
     flushAll();
-    expect(host.focusCalls).toHaveLength(2);
+    expect(host.focusCalls).toHaveLength(3);
 
     // Unmounting disposes Scope -> unconditionally calls detach(id) BEFORE destroy(id).
     app1.unmount();
@@ -2382,6 +2391,11 @@ describe('TextInput host focus/IME bridge', () => {
     });
     expect(host2.blurCalls).toEqual([]);
 
+    const otherOverlay = createTsOverlayStore(() => ({ ok: true }));
+    expect(insertActiveCommentComposerEmote(otherOverlay, '[滑稽]')).toBe(false);
+    expect(eraseActiveCommentComposerEmote(otherOverlay)).toBe(false);
+    expect(discussion.getDraft('video:BV1SEND')).toBe('你好 [doge]');
+
     // Transition to postStatus='sending': host editor MUST stay focused and receive sending=true + richEmotes=true!
     const detachBeforeSend = host2.detachCalls.length;
     discussion.sync(baseProj('sending'));
@@ -2396,8 +2410,8 @@ describe('TextInput host focus/IME bridge', () => {
     });
 
     // Emote insert & erase callbacks are blocked while sending.
-    insertActiveCommentComposerEmote('[滑稽]');
-    eraseActiveCommentComposerEmote();
+    expect(insertActiveCommentComposerEmote(overlay, '[滑稽]')).toBe(true);
+    expect(eraseActiveCommentComposerEmote(overlay)).toBe(true);
     flushAll();
     expect(discussion.getDraft('video:BV1SEND')).toBe('你好 [doge]');
 
@@ -2413,6 +2427,7 @@ describe('TextInput host focus/IME bridge', () => {
 
     composerApp.unmount();
     flushDeferredDisposals();
+    expect(eraseActiveCommentComposerEmote(overlay)).toBe(false);
     assertZeroLeaks(mock);
   });
 });

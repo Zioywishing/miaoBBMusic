@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { initializeTransitionInputs } from '../../native/transition';
+import { initializeTransitionInputs, transitionInputs } from '../../native/transition';
 import {
   ClipScope,
   SlotKind,
@@ -264,7 +264,7 @@ function readPercentage(h: ReturnType<typeof setupHarness>) {
   const pct = [...h.textsByNode].find(
     ([node, label]) => label === '%' && eng.containsNode(node),
   )![0];
-  const clip = eng.children(eng.parent(pct)!)[0]!;
+  const clip = eng.parent(eng.parent(pct)!)!;
   const labels = eng.children(clip).flatMap((column) => {
     const visual = h.mock.getNodeVisual(column)!;
     if (!eng.getSlot(visual.layer!.opacity as SlotHandle<'scalar'>)) return [];
@@ -272,6 +272,7 @@ function readPercentage(h: ReturnType<typeof setupHarness>) {
     const glyph = eng.children(column)[-y / 20]!;
     return h.textsByNode.get(glyph) ?? '';
   });
+  expect(labels.pop()).toBe('%');
   return Number(labels.join(''));
 }
 afterEach(() => {
@@ -2117,4 +2118,436 @@ test('one-shot controls deadline survives media ticks and cancels across lifecyc
   c.reset();
   expect(timers.size).toBe(0);
   cleanup();
+});
+
+function mountMotionStage(fullscreen: boolean, covered = false) {
+  const h = setupHarness();
+  const controls = createPlayerControlsStore();
+  controls.setSurfaceCovered(covered);
+  const stage = signal(
+    baseStage({ fullscreen, paused: true, controlsVisible: true, videoReady: false }),
+  );
+  let sync!: ReturnType<typeof initializeTransitionInputs>;
+  const app = mountLimApp(
+    (scope) => {
+      sync = initializeTransitionInputs(scope);
+      return PlayerStageView(scope, {
+        stage,
+        controls,
+        width: () => (stage().fullscreen ? 960 : 390),
+        height: () => (stage().fullscreen ? 540 : 240),
+        palette: () => DARK_PALETTE,
+        reduced: () => false,
+        interactions: h.interactions.registry,
+      });
+    },
+    { viewport: 0, root: h.root },
+  );
+  flushAll();
+  const eng = h.mock.core.engine;
+  const alpha = (node: NodeHandle | undefined) => {
+    if (!node || !eng.containsNode(node)) return 0;
+    let value = 1;
+    for (let n: NodeHandle | null | undefined = node; n != null; n = eng.parent(n)) {
+      const opacity = h.mock.getNodeVisual(n)?.layer?.opacity;
+      if (opacity !== undefined)
+        value *= typeof opacity === 'number' ? opacity : eng.getSlot(opacity);
+    }
+    return value;
+  };
+  return {
+    ...h,
+    alpha,
+    sync,
+    stage,
+    eng,
+    controls,
+    slots: [...h.stageBinds.values()][0]!.slots,
+    dispose() {
+      app.unmount();
+      flushDeferredDisposals();
+      h.assertZeroLeaks();
+    },
+  };
+}
+
+for (const entering of [true, false])
+  test('fullscreen companion controls keep source at frame zero, entering=' + entering, () => {
+    const h = mountMotionStage(!entering);
+    try {
+      const read = () => [
+        h.alpha(h.findByLabel('锁定屏幕')),
+        Math.max(
+          0,
+          ...[...h.textsByNode].filter(([, v]) => v === h.stage().title).map(([n]) => h.alpha(n)),
+        ),
+      ];
+      const source = read();
+      expect(source).toEqual(entering ? [0, 0] : [1, 1]);
+      batch(() => {
+        h.sync({
+          reduced: false,
+          transition: { kind: entering ? 'fullscreen-in' : 'fullscreen-out', elapsedMs: 0 },
+        });
+        h.stage({ ...h.stage(), fullscreen: entering });
+      });
+      const sample = (p: number) => {
+        const fraction = entering ? p : 1 - p;
+        h.eng.setSlot(transitionInputs().fullscreenRect, [
+          0,
+          0,
+          390 + 570 * fraction,
+          240 + 300 * fraction,
+        ]);
+        h.eng.setSlot(transitionInputs().fullscreenState, [p, 0, 1, Number(entering)]);
+        flushAll();
+        flushMockMappings();
+        return read();
+      };
+      const anchors = (p: number) => {
+        const full = entering ? p : 1 - p;
+        const width = 390 + 570 * full,
+          height = 240 + 300 * full;
+        const targetWidth = entering ? 960 : 390,
+          targetHeight = entering ? 540 : 240;
+        const header = entering ? 12 : 4,
+          footer = entering ? 18 : 8;
+        const matrix = (slot: SlotHandle<'matrix'>) => h.eng.getSlot(slot);
+        expect(header + matrix(h.slots.topStartShiftSlot!)[2]).toBeCloseTo(4 + 8 * full);
+        expect(targetWidth - header + matrix(h.slots.topEndShiftSlot!)[2]).toBeCloseTo(
+          width - 4 - 8 * full,
+        );
+        expect(footer + matrix(h.slots.bottomStartShiftSlot!)[2]).toBeCloseTo(8 + 10 * full);
+        expect(targetWidth - footer + matrix(h.slots.bottomEndShiftSlot!)[2]).toBeCloseTo(
+          width - 8 - 10 * full,
+        );
+        expect(
+          targetHeight - (entering ? 10 : 5.6) + matrix(h.slots.bottomEndShiftSlot!)[5],
+        ).toBeCloseTo(height - 5.6 - 4.4 * full);
+        expect(
+          targetWidth - 2 * footer + h.eng.getSlot(h.slots.contentWidthDeltaSlot!),
+        ).toBeCloseTo(width - 2 * (8 + 10 * full));
+      };
+      expect(sample(0)).toEqual(source);
+      anchors(0);
+      for (const a of sample(0.01)) expect(entering ? a : 1 - a).toBeGreaterThan(0);
+      for (const a of sample(0.01)) expect(entering ? a : 1 - a).toBeLessThan(0.02);
+      anchors(0.01);
+      expect(sample(0.5)).toEqual([0.5, 0.5]);
+      anchors(0.5);
+      expect(sample(1)).toEqual(entering ? [1, 1] : [0, 0]);
+      anchors(1);
+    } finally {
+      h.dispose();
+    }
+  });
+
+test('cover landing holds bars and pause badge at zero until the next native step', () => {
+  const h = mountMotionStage(false, true);
+  try {
+    const bars = () => {
+      const opacity = h.eng.getSlot(h.slots.barsAlphaSlot);
+      expect(h.alpha(h.findByLabel('播放'))).toBeCloseTo(opacity);
+      return opacity;
+    };
+    const badge = () => {
+      const hit = h.findByLabel('继续播放');
+      return hit ? h.alpha(h.eng.children(h.eng.parent(hit)!)[0]) : 0;
+    };
+    stepMockTweens(0.32);
+    expect([bars(), badge()]).toEqual([0, 0]);
+    stepMockTweens(0.009);
+    expect(h.controls.pauseBadgeSeq()).toBe(0);
+    h.controls.setSurfaceCovered(false);
+    expect(h.controls.pauseBadgeSeq()).toBe(1);
+    flushAll();
+    flushMockMappings();
+    expect([bars(), badge()]).toEqual([0, 0]);
+    stepMockTweens(0.08);
+    flushMockMappings();
+    expect(bars()).toBeCloseTo(0.5);
+    expect(badge()).toBeCloseTo(0.75);
+    stepMockTweens(0.08);
+    flushMockMappings();
+    expect(bars()).toBe(1);
+    stepMockTweens(0.16);
+    flushMockMappings();
+    expect(badge()).toBe(1);
+  } finally {
+    h.dispose();
+  }
+});
+
+test('brightness follows the host sample over media only, without a paint revision', () => {
+  const h = mountMotionStage(false);
+  try {
+    const clip = [...h.stageBinds.values()][0]!.nodes.clipNode;
+    const layers = h.eng.children(clip);
+    const dim = layers[layers.length - 1]!;
+    const visual = h.mock.getNodeVisual(dim)!;
+    expect(visual.hit).toBe(HitMode.IgnoreSubtree);
+    expect(visual.shape).toMatchObject({ kind: 'SlotRRect', rect: h.slots.stageRectSlot });
+    const revision = h.eng.getSlot(h.slots.colorRevSlot);
+    for (const [brightness, byte] of [
+      [1, 0],
+      [0.5, 99],
+      [0, 199],
+      [-1, 199],
+      [2, 0],
+    ] as const) {
+      h.eng.setSlot(h.slots.originSlot, [0, 0, 30000, brightness]);
+      flushMockMappings();
+      expect(h.alpha(dim)).toBeCloseTo(byte / 255, 6);
+      expect(h.eng.getSlot(h.slots.colorRevSlot)).toBe(revision);
+      expect(h.eng.getSlot(h.slots.barsAlphaSlot)).toBe(1);
+    }
+  } finally {
+    h.dispose();
+  }
+});
+
+test('fullscreen retarget preserves pause glyph raster basis and unscaled shadow blur', () => {
+  const h = mountMotionStage(false);
+  try {
+    const hit = h.findByLabel('继续播放')!;
+    const layers = h.eng.children(h.eng.parent(hit)!);
+    const glyph = layers.find((n) => h.eng.children(n).length === 2)!;
+    const shadow = layers.find((n) => h.eng.children(n).length === 1)!;
+    const transformScale = (n: NodeHandle) => {
+      const transform = h.mock.getNodeVisual(n)?.transform;
+      return transform ? h.eng.getSlot(transform as SlotHandle<'matrix'>)[0] : 1;
+    };
+    const sample = () => ({
+      blurScale: transformScale(shadow) * transformScale(h.eng.children(shadow)[0]!),
+      glyphScale: transformScale(glyph),
+      barWidth: h.mock.getNodeStyle(h.eng.children(glyph)[0]!)?.size?.width,
+    });
+    stepMockTweens(0.32);
+    flushMockMappings();
+    const before = sample();
+    expect(before.blurScale).toBe(1);
+    expect(before.barWidth).toEqual(h.mock.core.taffy.Dimension.length(60 * 0.09));
+    batch(() => {
+      h.sync({ reduced: false, transition: { kind: 'fullscreen-in', elapsedMs: 0 } });
+      h.stage({ ...h.stage(), fullscreen: true });
+    });
+    h.eng.setSlot(transitionInputs().fullscreenRect, [0, 0, 390, 240]);
+    h.eng.setSlot(transitionInputs().fullscreenState, [0, 0, 1, 1]);
+    flushAll();
+    flushMockMappings();
+    expect(sample()).toEqual(before);
+    h.eng.setSlot(transitionInputs().elapsed, [160, 0]);
+    flushMockMappings();
+    expect(sample().blurScale).toBe(1);
+    expect(sample().glyphScale).toBeGreaterThan(before.glyphScale);
+  } finally {
+    h.dispose();
+  }
+});
+
+for (const videoReady of [false, true])
+  test('fullscreen exit preserves rim coordinates at t0, videoReady=' + videoReady, () => {
+    const h = mountMotionStage(true);
+    try {
+      h.stage({ ...h.stage(), videoReady });
+      flushAll();
+      const hit = h.findByLabel('继续播放')!;
+      const grid = h.eng.parent(hit)!;
+      const layer = h.eng.children(grid)[0]!;
+      const plate = videoReady ? h.eng.children(layer)[0]! : layer;
+      const visual = h.mock.getNodeVisual(plate)!;
+      const shape = visual.shape;
+      if (shape?.kind !== 'SlotRRect') throw new Error('expected dynamic plate');
+      const sample = () => [
+        h.eng.getSlot(shape.rect),
+        h.eng.getSlot(visual.transform as SlotHandle<'matrix'>),
+      ];
+      const layout = h.eng.layout.bind(h.eng);
+      h.eng.layout = (n) =>
+        n === grid
+          ? {
+              x: (h.stage().fullscreen ? 960 : 390) / 2 - 52,
+              y: (h.stage().fullscreen ? 540 : 240) / 2 - 52,
+              width: 104,
+              height: 104,
+            }
+          : layout(n);
+      stepMockTweens(0.32);
+      syncObservedLayouts(0, true);
+      flushMockMappings();
+      const before = sample();
+      expect(before).toEqual([
+        [8, 8, 88, 88],
+        [1, 0, 428, 0, 1, 218, 0, 0, 1],
+      ]);
+      batch(() => {
+        h.sync({ reduced: false, transition: { kind: 'fullscreen-out', elapsedMs: 0 } });
+        h.stage({ ...h.stage(), fullscreen: false });
+      });
+      h.eng.setSlot(transitionInputs().fullscreenRect, [0, 0, 960, 540]);
+      h.eng.setSlot(transitionInputs().fullscreenState, [0, 0, 1, 0]);
+      flushAll();
+      syncObservedLayouts(0, true);
+      flushMockMappings();
+      expect(sample()).toEqual(before);
+    } finally {
+      h.dispose();
+    }
+  });
+
+test('inline controls paint before fullscreen controls even when reversing at the same rectangle', () => {
+  const h = mountMotionStage(false);
+  try {
+    function sample(entering: boolean) {
+      batch(() => {
+        h.sync({
+          reduced: false,
+          transition: { kind: entering ? 'fullscreen-in' : 'fullscreen-out', elapsedMs: 0 },
+        });
+        h.stage({ ...h.stage(), fullscreen: entering });
+      });
+      h.eng.setSlot(transitionInputs().fullscreenRect, [0, 0, 817.5, 465]);
+      h.eng.setSlot(transitionInputs().fullscreenState, [
+        entering ? 0.75 : 0.25,
+        0,
+        1,
+        Number(entering),
+      ]);
+      flushAll();
+      flushMockMappings();
+      const walk = (node: NodeHandle): NodeHandle[] => [
+        node,
+        ...h.eng.children(node).flatMap(walk),
+      ];
+      const scrims = walk(h.root).filter((n) => {
+        const op = h.mock.getNodeVisual(n)?.underlay?.[0];
+        return (
+          op?.op === 'shape' &&
+          typeof op.paint === 'object' &&
+          'gradient' in op.paint &&
+          op.paint.gradient?.kind === 'linear'
+        );
+      });
+      return scrims.map((n) => h.alpha(n));
+    }
+    const before = sample(true);
+    const after = sample(false);
+    expect(before).toEqual([0.25, 0.25, 0.75, 0.75]);
+    expect(after).toEqual(before);
+  } finally {
+    h.dispose();
+  }
+});
+
+test('fullscreen exit retains its 72dp glass envelope when the stage projection arrives before the flight', () => {
+  const h = setupHarness();
+  const stage = signal(baseStage({ fullscreen: true, paused: true, videoReady: true }));
+  const controls = createPlayerControlsStore();
+  let sync!: ReturnType<typeof initializeTransitionInputs>;
+  const app = mountLimApp(
+    (scope) => {
+      sync = initializeTransitionInputs(scope);
+      return PlayerStageView(scope, {
+        stage,
+        controls,
+        width: () => 390,
+        height: () => (stage().fullscreen ? 844 : 219.375),
+        palette: () => DARK_PALETTE,
+        reduced: () => false,
+        interactions: h.interactions.registry,
+        glassMode: () => 'blur',
+      });
+    },
+    { viewport: 0, root: h.root },
+  );
+  try {
+    flushAll();
+    stepMockTweens(0.32);
+    flushMockMappings();
+    const eng = h.mock.core.engine;
+    const grid = eng.parent(h.findByLabel('继续播放')!)!;
+    const plate = eng.children(eng.children(grid)[0]!)[0]!;
+    const visual = h.mock.getNodeVisual(plate)!;
+    const shape = visual.shape;
+    if (shape?.kind !== 'SlotRRect') throw new Error('expected dynamic plate');
+    const sample = () => [
+      h.mock.getNodeStyle(grid)?.size,
+      eng.getSlot(shape.rect),
+      eng.getSlot(visual.transform as SlotHandle<'matrix'>),
+    ];
+    const before = sample();
+    expect(before[1]).toEqual([7, 7, 72, 72]);
+    stage({ ...stage(), fullscreen: false });
+    flushAll();
+    sync({ reduced: false, transition: { kind: 'fullscreen-out', elapsedMs: 0 } });
+    eng.setSlot(transitionInputs().fullscreenRect, [0, 0, 390, 844]);
+    eng.setSlot(transitionInputs().fullscreenState, [0, 0, 1, 0]);
+    flushAll();
+    flushMockMappings();
+    expect(sample()).toEqual(before);
+  } finally {
+    app.unmount();
+    flushDeferredDisposals();
+    h.assertZeroLeaks();
+  }
+});
+
+test('one opaque timeline above both scrims survives fullscreen reversal and tracks the padded width', () => {
+  const h = mountMotionStage(false);
+  try {
+    h.stage({ ...h.stage(), coarse: true });
+    flushAll();
+    const slider = h.findByLabel('播放进度')!;
+    const children = h.eng.children(slider);
+    const thumb = children[children.length - 1]!;
+    const shape = h.mock.getNodeVisual(slider)?.shape;
+    if (shape?.kind !== 'SlotRRect') throw new Error('expected timeline hit rect');
+    const layout = h.eng.layout.bind(h.eng);
+    const container = h.eng.parent(slider)!;
+    h.eng.layout = (n) =>
+      n === container
+        ? { x: 0, y: 0, width: h.stage().fullscreen ? 924 : 374, height: 44 }
+        : layout(n);
+    const sample = (entering: boolean, full: number) => {
+      batch(() => {
+        h.sync({
+          reduced: false,
+          transition: { kind: entering ? 'fullscreen-in' : 'fullscreen-out', elapsedMs: 0 },
+        });
+        h.stage({ ...h.stage(), fullscreen: entering });
+      });
+      flushAll();
+      syncObservedLayouts(0, true);
+      h.eng.setSlot(transitionInputs().fullscreenRect, [0, 0, 390 + 570 * full, 240 + 300 * full]);
+      h.eng.setSlot(transitionInputs().fullscreenState, [
+        entering ? full : 1 - full,
+        0,
+        1,
+        Number(entering),
+      ]);
+      flushMockMappings();
+      expect([h.timelineBinds.size, h.alpha(thumb)]).toEqual([1, 1]);
+      expect(h.findByLabel('播放进度')).toBe(slider);
+      expect(h.getTimelineUpdates()).toBe(1);
+      expect(h.mock.getNodeVisual(thumb)?.content).toMatchObject([
+        { op: 'shape', paint: { color: [1, 1, 1, 1] } },
+      ]);
+      expect(h.eng.getSlot(shape.rect)[2]).toBeCloseTo(374 + 550 * full);
+      const walk = (n: NodeHandle): NodeHandle[] => [n, ...h.eng.children(n).flatMap(walk)];
+      const nodes = walk(h.root);
+      const gradients = nodes.filter((n) => {
+        const op = h.mock.getNodeVisual(n)?.underlay?.[0];
+        return op?.op === 'shape' && typeof op.paint === 'object' && 'gradient' in op.paint;
+      });
+      expect(gradients).toHaveLength(4);
+      for (const gradient of gradients)
+        expect(nodes.indexOf(thumb)).toBeGreaterThan(nodes.indexOf(gradient));
+    };
+    sample(true, 0.5);
+    sample(false, 0.5);
+    sample(true, 0.9);
+    sample(false, 0.1);
+  } finally {
+    h.dispose();
+  }
 });

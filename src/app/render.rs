@@ -87,18 +87,38 @@ struct Viewport {
     narrow: bool,
     top: f32,
     padding: f32,
-    liquid: bool,
+    sample_scale: f32,
+    flat_backdrop: bool,
+    extension_panel_width: f32,
+    focus_bounds: [f32; 2],
+    preload_distance: f32,
+    ime: f32,
     light_canvas: u32,
     dark_canvas: u32,
     filter: super::cover::Filter,
 }
 
+/// Discrete inputs to the mounted stage. Position and decoded frame identity
+/// are deliberately excluded because they travel through native slots.
+#[derive(PartialEq)]
+struct StageProjectionKey {
+    attached: bool,
+    visible: bool,
+    paused: bool,
+    loading: bool,
+    video_ready: bool,
+    audio_only: bool,
+    epoch: u64,
+}
+
 /// A lease on source textures and the last values published by the retained graph.
 pub(super) struct Animation {
-    pub(super) terminal: Option<u64>,
+    pub(super) presented_at: Option<u64>,
     start_image: Option<sk::Image>,
     cover_image: Option<sk::Image>,
     live_texture: bool,
+    decoded_video: bool,
+    stage_key: StageProjectionKey,
     pub(super) cover_image_is_fallback: bool,
     pub(super) cover_url: Option<String>,
     composite: Option<super::cover::CompositeDraw>,
@@ -110,9 +130,7 @@ impl Animation {
         &mut self,
         engine: &mut UiEngine,
         scene: &mut Scene,
-        live_frame: Option<&sk::Image>,
     ) -> Option<media::CoverResume> {
-        engine.retain_frame(scene.viewport).ok()?;
         let slots = scene.script.cover_overlay_slots()?;
         let m = &self.motion;
         let values = json!({"rect":m.rect?,"image":m.image?,"clip":m.clip,"radius":m.radius,"alpha":m.alpha,
@@ -120,11 +138,7 @@ impl Animation {
  "incomingAlpha":m.incoming_alpha,"outgoingAlpha":m.outgoing_alpha,"incomingFrameAlpha":m.incoming_frame_alpha,
  "outgoingFrameAlpha":m.outgoing_frame_alpha,"liveHandedOff":self.live_texture,
  "startAlpha":*engine.get_slot(slots.start_alpha).ok()?,"coverAlpha":*engine.get_slot(slots.cover_alpha).ok()?});
-        let start_image = if self.live_texture {
-            live_frame.cloned().or_else(|| self.start_image.clone())
-        } else {
-            self.start_image.clone()
-        };
+        let start_image = self.start_image.clone();
         let cover_image = self.cover_image.clone();
         scene.script.clear_transition_mask(engine).ok()?;
 
@@ -134,20 +148,12 @@ impl Animation {
             cover_image,
         })
     }
-    fn sync_images(
-        &self,
-        engine: &mut UiEngine,
-        scene: &Scene,
-        live: Option<&sk::Image>,
-    ) -> Result<()> {
+    fn sync_images(&self, engine: &mut UiEngine, scene: &Scene) -> Result<()> {
         let Some(slots) = scene.script.cover_overlay_slots() else {
             return Ok(());
         };
         let (start, cover) = if self.live_texture {
-            (
-                self.cover_image.as_ref(),
-                live.or(self.start_image.as_ref()),
-            )
+            (self.cover_image.as_ref(), self.start_image.as_ref())
         } else {
             (self.start_image.as_ref(), self.cover_image.as_ref())
         };
@@ -181,12 +187,21 @@ impl App {
             c.draw_image(page.image_snapshot(), (0., 0.), None);
             Ok(())
         } else {
-            self.scene.capture_page_offscreen(
+            let slot = self.scene.backdrop_capture_hide;
+            let before = engine.get_slot(slot).copied().ok();
+            if self.opening_search {
+                let _ = engine.set_slot(slot, crate::scene::hidden_shift());
+            }
+            let result = self.scene.capture_page_offscreen(
                 engine,
                 c,
                 self.retained
                     .map_or_else(|| self.scene.script.canvas, |(bg, _, _)| bg),
-            )
+            );
+            if let Some(matrix) = before {
+                let _ = engine.set_slot(slot, matrix);
+            }
+            result
         };
         c.restore();
         if result.is_ok() {
@@ -343,64 +358,40 @@ impl App {
     ) -> Result<()> {
         let _scope = lim_ui_core::profile::scope("PrepareScene");
         self.prepare_layers(engine)?;
-        // Publish the destination tree on the terminal sample. Its source textures
-        // remain leased until the host commits this presentation (including retries).
+        // The endpoint belongs to the mounted graph. Release resources only
+        // after this sample has been presented successfully.
         if self.media.transition.is_some()
-            && self
-                .animation
-                .as_ref()
-                .is_some_and(|a| a.terminal.is_none())
+            && let Some(animation) = &mut self.animation
             && let Some(slots) = self.scene.script.presentation
             && *engine.get_slot(slots.page)? == 1.
         {
-            let mut lease = self.animation.take().unwrap();
-            lease.terminal = Some(engine.committed_frames(self.scene.viewport)?);
-            if lease.motion.image.is_some() {
-                let trans = self.media.transition.take();
-                let old = self.previous.take();
-                let outgoing = self.outgoing.take();
-                self.rebuild = true;
-                self.pending_composite = None;
-                self.scene
-                    .script
-                    .set_cover_overlay_payload(engine, None, None)?;
-                let result = self.prepare_layers(engine).and_then(|()| {
-                    if self.rebuild {
-                        self.prepare_layers(engine)
-                    } else {
-                        Ok(())
-                    }
-                });
-                self.media.transition = trans;
-                self.previous = old;
-                self.outgoing = outgoing;
-                self.animation = Some(lease);
-                return result;
-            }
-            self.animation = Some(lease);
-        }
-        Ok(())
-    }
-    // Preserve the displayed source before advancing independent clocks (for
-    // instance, a fading control). Direct draws may arrive without a frame tick.
-    pub(super) fn retain_fullscreen_source(&self, engine: &mut UiEngine) -> Result<()> {
-        if let Some(Transition::Full { start, .. }) = &self.media.transition
-            && self.animation.is_none()
-            && crate::motion::elapsed(start).is_zero()
-            && self.retained.is_some()
-        {
-            engine.retain_frame(self.scene.viewport)?;
+            animation
+                .presented_at
+                .get_or_insert(engine.committed_frames(self.scene.viewport)?);
         }
         Ok(())
     }
 
+    fn stage_key(&self, attached: bool) -> StageProjectionKey {
+        let status = &self.player.status;
+        StageProjectionKey {
+            attached,
+            visible: self.media.visible,
+            paused: status.paused,
+            loading: status.loading,
+            video_ready: status.video_ready,
+            audio_only: status.audio_only,
+            epoch: self.media.controller_epoch,
+        }
+    }
+
     fn prepare_layers(&mut self, engine: &mut UiEngine) -> Result<()> {
-        self.retain_fullscreen_source(engine)?;
         if self.pending_ts_overlay_dismiss {
             self.dismiss_ts_overlay(engine, true);
         }
         let keep_cover = matches!((&self.media.transition, &self.animation),
-            (Some(Transition::Cover { start, .. }), Some(a)) if a.start == *start && a.motion.image.is_some())
+            (Some(Transition::Cover { start, .. }), Some(a)) if a.start == *start
+                    && a.motion.image.is_some() && a.stage_key == self.stage_key(self.in_stage()))
             && self.pointer.is_none()
             && !self.has_active_modal()
             && !self.reduced
@@ -408,6 +399,8 @@ impl App {
         if keep_cover && self.in_stage() {
             self.media.rect = self.media.stage;
         }
+        // Queue or subtitle invalidations can wait for the end of a flight.
+        // A changed stage attachment must still publish its new layout.
         if (!self.rebuild || keep_cover)
             && let Some((bg, dark, top)) = self.retained
         {
@@ -421,6 +414,11 @@ impl App {
                 return self.sync_slots(engine, bg, dark, top);
             }
         }
+        if let Some((slot, opacity)) = self.scene.hidden_target.take()
+            && engine.get_slot(slot).is_ok()
+        {
+            engine.set_slot(slot, opacity)?;
+        }
         let (w, h) = (self.w, self.h);
         let physical_size = self.physical_size();
         let full = self.fullscreen() || self.pip;
@@ -430,24 +428,10 @@ impl App {
             settings["themeMode"] = json!("dark");
         }
         let [st, sr, sb, sl] = self.safe;
-        let search_ime_height = if self.has_active_modal() {
-            0.
-        } else if self.platform.uses_native_editor()
-            && self.screen.route.name == "search"
-            && s(&self.screen.route.params["query"]).is_empty()
-            && self.wants_text()
-            && self.search_resources
-            && self.keyboard.last > 0.
-        {
-            self.keyboard.height.max(self.keyboard.last)
-        } else {
-            self.keyboard.height
-        };
         merge(
             &mut settings,
             json!({
                 "imeHeight": self.keyboard.height,
-                "searchImeHeight": search_ime_height,
                 "lastImeHeight": self.keyboard.last,
                 "immersive": full,
                 "coarsePointer": self.coarse,
@@ -490,9 +474,13 @@ impl App {
  "route":route.name,"room":!route.params["roomId"].is_null(),"safe":self.safe,"width":w,"height":h,"dpr":self.dpr,
  "gpu":self.renderer_is_gpu,"glass":settings["glassMode"],"immersive":settings["immersive"]==true,"fullscreen":full,
  "session":playing,"dormant":!playing&&!self.media.dormant_dismissed&&self.playback_policy.mini&&self.queue.dormant_item().is_some(),
+ "ime":self.keyboard.height,"lastIme":self.keyboard.last,"nativeEditing": self.platform.uses_native_editor() && self.wants_text(),
+ "modal":self.has_active_modal(),"results":!s(&route.params["query"]).is_empty(),"inFlight":self.search_resources,
  "mini":!in_stage&&self.playback_policy.mini
  }))?;
         self.scene.script.narrow = frame.narrow;
+        self.scene.script.focus_bounds = frame.focus_bounds;
+        self.scene.script.preload_distance = frame.preload_distance;
         let dormant = if !playing
             && !self.media.dormant_dismissed
             && frame.resume
@@ -580,21 +568,20 @@ impl App {
                 self.extensions
                     .catalog_projection(playing && !self.player.status.ended)
             });
-            let extension_detail_json =
-                if section == "extension" && !selected_ext_id.is_empty() {
-                    let mut panel_host = self.scene.script.extension_panel_host().borrow_mut();
-                    let panel_w = (w - 32.).clamp(280., 360.);
-                    Some(self.extensions.detail_projection(
-                        &selected_ext_id,
-                        panel_w,
-                        self.dpr,
-                        dark_resolved,
-                        playing && !self.player.status.paused && !self.player.status.ended,
-                        &mut panel_host,
-                    ))
-                } else {
-                    None
-                };
+            let extension_detail_json = if section == "extension" && !selected_ext_id.is_empty() {
+                let mut panel_host = self.scene.script.extension_panel_host().borrow_mut();
+                let panel_w = frame.extension_panel_width;
+                Some(self.extensions.detail_projection(
+                    &selected_ext_id,
+                    panel_w,
+                    self.dpr,
+                    dark_resolved,
+                    playing && !self.player.status.paused && !self.player.status.ended,
+                    &mut panel_host,
+                ))
+            } else {
+                None
+            };
             let sleep_remaining_minutes = self.sleep_remaining_minutes();
             let sleep_mode = self
                 .media
@@ -878,6 +865,8 @@ impl App {
                 "id": route.params["id"]
             },
             "settings": {"themeMode": settings["themeMode"], "followSystem": settings["followSystem"]},
+            "surfaceCovered":matches!(self.media.transition,Some(Transition::Cover{source:CoverSource::Card{..},..})),
+            "searchCommitted": !self.search_resources && self.search_presented.is_some(),
             "systemDark": self.system_dark, "fullscreen": full, "reduced": self.reduced,
             "loading": self.loading || self.appending || (self.mutation.is_some() && self.optimistic.is_none()),
             "coarse": self.coarse, "toast": self.toast.as_ref().map(|t| &t.0)
@@ -903,6 +892,7 @@ impl App {
         } else {
             state["transition"] = json!({"kind": "none", "elapsedMs": 0})
         }
+        state["measuringDestination"] = json!(transition.is_some());
         let pre_rebuild_offsets = if self.rebuild {
             Some(
                 self.offsets
@@ -960,7 +950,7 @@ impl App {
             let ui_pending = self.mutation.is_some() && self.optimistic.is_none();
             let ui_appending = self.appending;
             let mut page = std::borrow::Cow::Borrowed(current.page.as_ref());
-            let ime = settings["searchImeHeight"].as_f64().unwrap_or_default() as f32;
+            let ime = frame.ime;
             let initial_scroll_y = offsets.get("page").map_or(0.0, |o| o[1]);
             let tile_menu_facts = self
                 .tile_menu_facts
@@ -1448,7 +1438,7 @@ impl App {
                 "generation": self.generation.to_string(),
                 "failed": self.error.is_some() && self.retry.is_some(),
                 "loadFailure": &load_failure,
-                "viewportHeight": if route.name == "search" && ime > 0. { (h - ime.max(sb)).max(1.) } else { h },
+                "viewportHeight": h,
                 "h": h,
                 "route": route.name,
                 "params": {
@@ -1512,6 +1502,7 @@ impl App {
                         Rect::from_wh(w, h),
                         VisualSpec {
                             hit: HitMode::IgnoreSubtree,
+                            transform: Prop::Slot(scene.backdrop_capture_hide),
                             layer: Some(SaveLayerSpec {
                                 opacity: Prop::Slot(
                                     scene.script.presentation.expect("mounted shell").background,
@@ -1529,13 +1520,13 @@ impl App {
                     if ready {
                         search_bg_draw.set(Some(background.clone()));
                     } else {
-                        let scale = if frame.liquid { self.dpr } else { 0.2 };
+                        let scale = frame.sample_scale;
                         *pending_search_soften = Some(PendingSearchSoften {
                             source: background.clone(),
                             w,
                             h,
                             bg,
-                            flat: settings["glassMode"] == "tint",
+                            flat: frame.flat_backdrop,
                             scale,
                         });
                     }
@@ -1613,7 +1604,7 @@ impl App {
             let mut cover_card_size: Option<[f32; 2]> = None;
             let mut cover_overlay_keys: Option<Vec<String>> = None;
             let mut cover_overlay_fallback: Option<[f32; 3]> = None;
-            let mut pending_composite: Option<(sk::Picture, CoverAnchor, Option<sk::Image>)> = None;
+            let mut pending_composite: Option<(sk::Picture, Option<sk::Image>)> = None;
             let mut fallback = false;
             let mut live_source = None;
             let mut live_texture = false;
@@ -1711,6 +1702,11 @@ impl App {
                                     self.media.clicked_media_instance.as_deref(),
                                 )
                                 .map(|hit| {
+                                    if let Some(slot) = hit.visibility
+                                        && let Ok(&opacity) = engine.get_slot(slot)
+                                    {
+                                        self.scene.hidden_target = Some((slot, opacity));
+                                    }
                                     let real_target_cover = hit.image.clone().or_else(|| {
                                         (!hit.card.cover.is_empty())
                                             .then(|| self.images.request(&hit.card.cover, false))
@@ -1823,7 +1819,7 @@ impl App {
                             && let Some(pic) = self.outgoing.as_ref()
                         {
                             composite_handle = Some(super::cover::CompositeDraw::default());
-                            pending_composite = Some((pic.clone(), *from, snapshot));
+                            pending_composite = Some((pic.clone(), snapshot));
                             state["compositeCover"] = true.into();
                         }
                         if fallback {
@@ -1849,26 +1845,37 @@ impl App {
                             let dimensions = |image: &sk::Image| [image.width(), image.height()];
                             let cover_dim_img = cover_target_image.as_ref().unwrap_or(img);
                             json!({
-                                                           "kind": if reverse { "cover-out" } else { "cover-in" },
-                                                           "key": key,
-                                                           "fromLive": from_live,
-                                                           "toLive": live_target,
-                                                           "elapsedMs": crate::motion::elapsed(start).as_secs_f64() * 1000.,
-                                                           "from": xywh(from.rect),
-                                                           "fromScale": scale,
-                                                           "fromRadius": from.radius,
-                                                           "to": xywh(to_anchor.rect),
-                                                           "toRadius": to_anchor.radius,
-                                                           "resume": resume.as_ref().map(|r|&r.values),
-                            "startImageSize":cover_start_image.as_ref().map(dimensions),
-                            "coverImageSize":cover_target_image.as_ref().map(dimensions),
-                            "cardSize":cover_card_size,
-                            "stageAspect":s(&self.tray_view["aspectRatio"]),"stageMirror":self.tray_view["mirrorHorizontal"]==true,
-                                                           "image": [cover_dim_img.width(), cover_dim_img.height()]
-                                                       })
+                                "kind": if reverse { "cover-out" } else { "cover-in" },
+                                "key": key,
+                                "fromLive": from_live,
+                                "toLive": live_target,
+                                "elapsedMs": crate::motion::elapsed(start).as_secs_f64() * 1000.,
+                                "from": xywh(from.rect),
+                                "fromScale": scale,
+                                "fromRadius": from.radius,
+                                "to": xywh(to_anchor.rect),
+                                "toRadius": to_anchor.radius,
+                                "resume": resume.as_ref().map(|r| &r.values),
+                                "rasterDpr": self.dpr,
+                                "startImageSize": cover_start_image.as_ref().map(dimensions),
+                                "coverImageSize": cover_target_image.as_ref().map(dimensions),
+                                "cardSize": cover_card_size,
+                                "stageAspect": s(&self.tray_view["aspectRatio"]),
+                                "stageMirror": self.tray_view["mirrorHorizontal"] == true,
+                                "image": [cover_dim_img.width(), cover_dim_img.height()]
+                            })
                         }
                     }
                 };
+                // Resolve cache hits requested by the new tree before the same
+                // update consumes their revision and fixes the incoming layout.
+                // A deferred rebuild would otherwise move inline glyphs at handoff.
+                {
+                    let mut images = self.scene.script.media_images().borrow_mut();
+                    images.sync_watched_statuses(&mut self.images);
+                    let _ = images.take_status_invalidation();
+                }
+                state["measuringDestination"] = false.into();
                 state["transition"] = event;
                 motion = self
                     .scene
@@ -1885,12 +1892,11 @@ impl App {
                 pending_composite = None;
             }
             let flat = composite_handle.is_some();
-            if let (Some(handle), Some((pic, anchor, snapshot))) =
+            if let (Some(handle), Some((pic, snapshot))) =
                 (composite_handle.as_ref(), pending_composite)
             {
                 self.pending_composite = Some(super::cover::PendingComposite {
                     pic,
-                    anchor,
                     dpr: self.dpr,
                     bg,
                     snapshot,
@@ -1904,17 +1910,29 @@ impl App {
                 && let Some(keys) = &cover_overlay_keys
             {
                 let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
-                let _ = self.scene.script.set_cover_overlay_payload(
+                self.scene.script.set_cover_overlay_payload(
                     engine,
                     Some(&key_refs),
                     cover_overlay_fallback,
-                );
+                )?;
             } else if motion.kind != "cover-in" {
-                let _ = self.scene.script.set_cover_overlay_payload(engine, None, None);
+                let _ = self
+                    .scene
+                    .script
+                    .set_cover_overlay_payload(engine, None, None);
+            }
+            if motion.kind == "cover-out"
+                && let Some((slot, _)) = self.scene.hidden_target
+            {
+                engine.set_slot(slot, 0.)?;
             }
             self.animation = clock.map(|start| Animation {
-                terminal: None,
+                presented_at: None,
                 live_texture,
+                stage_key: self.stage_key(in_stage),
+                decoded_video: live_texture
+                    && self.player.status.video_ready
+                    && !self.player.status.audio_only,
                 start_image: cover_start_image,
                 cover_image: cover_target_image,
                 cover_image_is_fallback,
@@ -2043,8 +2061,6 @@ impl App {
                 buffered_ms,
                 stage_active,
                 video_ready: status.video_ready,
-                live: status.live,
-                paused: status.paused,
                 audio_only: status.audio_only,
                 position_ms: pos,
                 frame: self.media.frame.as_ref(),
@@ -2056,6 +2072,45 @@ impl App {
                 flight_rect: flight.map(|f| f.rect),
             },
         )?;
+        // A poster and the first decoder frame may have equal dimensions. Publish
+        // a new source descriptor only when the sampling geometry can change.
+        if let Some(a) = self.animation.as_mut()
+            && a.motion.kind == "cover-in"
+            && let Some(img) = (stage_active && status.video_ready && !status.audio_only)
+                .then(|| self.media.frame.clone())
+                .flatten()
+                .or_else(|| store.active_texture(engine))
+        {
+            drop(store);
+            let decoded = status.video_ready
+                && !status.audio_only
+                && self
+                    .media
+                    .frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.unique_id() == img.unique_id());
+            if !a.live_texture
+                || a.decoded_video != decoded
+                || a.start_image
+                    .as_ref()
+                    .is_none_or(|old| old.dimensions() != img.dimensions())
+            {
+                self.scene.script.start_texture(
+                    engine,
+                    &img,
+                    if decoded {
+                        s(&self.tray_view["aspectRatio"])
+                    } else {
+                        "fit"
+                    },
+                    decoded && self.tray_view["mirrorHorizontal"] == true,
+                    !decoded,
+                )?;
+                a.live_texture = true;
+                a.decoded_video = decoded;
+            }
+            a.start_image = Some(img);
+        }
         Ok(())
     }
 
@@ -2068,19 +2123,15 @@ impl App {
     ) -> Result<()> {
         let _scope = lim_ui_core::profile::scope("SyncSlots");
         let (w, h) = (self.w, self.h);
-        if let Some(a) = self.animation.as_mut()
-            && a.motion.kind == "cover-in"
-            && self.player.status.video_ready
-            && !self.player.status.paused
-            && let Some(img) = self.media.frame.as_ref()
-            && (!a.live_texture
-                || a.start_image
-                    .as_ref()
-                    .is_none_or(|old| old.dimensions() != img.dimensions()))
-        {
-            self.scene.script.start_texture(engine, img)?;
-            a.start_image = Some(img.clone());
-            a.live_texture = true;
+        // Bind the selected texture before reading the transition mapping and
+        // scanning the image nodes it may attach. Both belong to this commit.
+        let attach_surface = self.pending_external_video.is_none()
+            && self
+                .animation
+                .as_ref()
+                .is_some_and(|a| a.motion.kind == "cover-in");
+        if attach_surface {
+            self.sync_stage_surface(engine)?;
         }
         if let Some(slots) = self.scene.script.presentation {
             let elapsed = |t: &Instant| crate::motion::elapsed(t).as_secs_f64() as f32 * 1000.;
@@ -2098,15 +2149,13 @@ impl App {
                 .motion_store()
                 .borrow_mut()
                 .sync_mappings(engine)?;
-            if let Some(a) = &mut self.animation
-                && a.terminal.is_none()
-            {
+            if let Some(a) = &mut self.animation {
                 self.scene.script.sample(engine, &mut a.motion)?;
             }
             let [x, y, rw, rh] = *engine.get_slot(slots.search_dest)?;
             self.scene.search_rect = (rw > 0. && rh > 0.).then(|| Rect::from_xywh(x, y, rw, rh));
             let visual = *engine.get_slot(slots.search_visual)?;
-            if self.search_resources && visual[2] == 0. {
+            if self.search_resources && *engine.get_slot(slots.search_clock)? == 1. {
                 self.search_presented
                     .get_or_insert(engine.committed_frames(self.scene.viewport)?);
             } else {
@@ -2199,7 +2248,7 @@ impl App {
         if self.media.transition.is_none() {
             self.composite_failed = false;
         }
-        if self.pending_external_video.is_none() {
+        if self.pending_external_video.is_none() && !attach_surface {
             self.sync_stage_surface(engine)?;
         }
         if self.scene.script.mini_visible()
@@ -2246,7 +2295,6 @@ impl App {
             .stage_surface()
             .borrow_mut()
             .capture_positions(engine);
-        let live_frame = self.media.frame.as_ref();
         if let Some(a) = self.animation.as_mut() {
             if (a.cover_image.is_none() || a.cover_image_is_fallback)
                 && let Some(url) = a.cover_url.as_deref()
@@ -2255,7 +2303,7 @@ impl App {
                 a.cover_image = Some(img);
                 a.cover_image_is_fallback = false;
             }
-            a.sync_images(engine, &self.scene, live_frame)?;
+            a.sync_images(engine, &self.scene)?;
         } else if let Some(slots) = self.scene.script.cover_overlay_slots() {
             for slot in [slots.start_image, slots.cover_image] {
                 if engine.get_slot(slot)?.is_some() {
@@ -2317,7 +2365,7 @@ impl App {
                 .borrow_mut()
                 .capture_positions(engine);
             if let Some(a) = &self.animation {
-                a.sync_images(engine, &self.scene, self.media.frame.as_ref())?;
+                a.sync_images(engine, &self.scene)?;
             }
         }
         #[cfg(target_os = "android")]
@@ -2381,11 +2429,6 @@ impl App {
         if let Some(ctx) = gpu.direct_context_mut() {
             self.step_gpu_warmup(engine, ctx);
         }
-        let at_start = self
-            .animation
-            .as_ref()
-            .is_some_and(|a| crate::motion::elapsed(&a.start).is_zero());
-        engine.select_retained_frame(self.scene.viewport, at_start && !self.reduced)?;
         Ok(())
     }
 
@@ -2395,19 +2438,19 @@ impl App {
             return;
         };
         let Some(frame) = &self.media.frame else {
-            self.notify("当前没有可截取的视频画面");
+            self.notify_event("noVideoFrame", "");
             return;
         };
         let (w, h) = (frame.width(), frame.height());
         if w <= 0 || h <= 0 {
-            self.notify("当前没有可截取的视频画面");
+            self.notify_event("noVideoFrame", "");
             return;
         }
         let info = sk::ImageInfo::new((w, h), sk::ColorType::RGBA8888, sk::AlphaType::Premul, None);
         let row_bytes = info.min_row_bytes();
         let total = info.compute_byte_size(row_bytes);
         if total == 0 || total > 128 * 1024 * 1024 {
-            self.notify("截图所需内存不足");
+            self.notify_event("screenshotMemory", "");
             return;
         }
         let mut pixels = vec![0u8; total];
@@ -2419,12 +2462,12 @@ impl App {
             (0, 0),
             sk::image::CachingHint::Disallow,
         ) {
-            self.notify("无法读取视频画面，请重试");
+            self.notify_event("screenshotRead", "");
             return;
         }
         let tx = self.tx.clone();
         self.runtime.spawn_blocking(move || {
-            let outcome = (|| -> crate::model::Result<()> {
+            let outcome = (|| -> Result<(), &'static str> {
                 let info = sk::ImageInfo::new(
                     (w, h),
                     sk::ColorType::RGBA8888,
@@ -2433,16 +2476,15 @@ impl App {
                 );
                 let img =
                     sk::images::raster_from_data(&info, sk::Data::new_copy(&pixels), row_bytes)
-                        .ok_or_else(|| "无法读取视频画面，请重试".to_owned())?;
+                        .ok_or("screenshotRead")?;
                 let png = img
                     .encode(None, sk::EncodedImageFormat::PNG, 100)
-                    .ok_or_else(|| "截图编码失败，请重试".to_owned())?;
+                    .ok_or("screenshotEncode")?;
                 let tmp = path.with_extension("png.tmp");
-                std::fs::write(&tmp, png.as_bytes())
-                    .map_err(|_| "无法保存截图，请检查剩余空间后重试".to_owned())?;
+                std::fs::write(&tmp, png.as_bytes()).map_err(|_| "screenshotSave")?;
                 if std::fs::rename(&tmp, &path).is_err() {
                     let _ = std::fs::remove_file(&tmp);
-                    return Err("无法保存截图，请检查剩余空间后重试".into());
+                    return Err("screenshotSave");
                 }
                 Ok(())
             })();

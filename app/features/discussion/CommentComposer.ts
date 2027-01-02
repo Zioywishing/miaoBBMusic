@@ -61,20 +61,15 @@ export interface OpenCommentComposerOptions {
   readonly interactions: InteractionRegistry;
 }
 
-interface ActiveComposerCallbacks {
-  readonly insertEmote: (text: string) => void;
-  readonly eraseBackward: () => void;
-}
-
-let activeComposerCallbacks: ActiveComposerCallbacks | null = null;
-
-export function insertActiveCommentComposerEmote(text: string): boolean {
+export function insertActiveCommentComposerEmote(overlay: TsOverlayStore, text: string): boolean {
+  const activeComposerCallbacks = overlay.composerCallbacks;
   if (activeComposerCallbacks === null || text.length === 0) return false;
   activeComposerCallbacks.insertEmote(text);
   return true;
 }
 
-export function eraseActiveCommentComposerEmote(): boolean {
+export function eraseActiveCommentComposerEmote(overlay: TsOverlayStore): boolean {
+  const activeComposerCallbacks = overlay.composerCallbacks;
   if (activeComposerCallbacks === null) return false;
   activeComposerCallbacks.eraseBackward();
   return true;
@@ -480,11 +475,11 @@ export function openCommentComposer(opts: OpenCommentComposerOptions): number {
         opts.store.recordRecentEmote(emoteText);
       };
 
-      const callbacks: ActiveComposerCallbacks = { insertEmote, eraseBackward };
-      activeComposerCallbacks = callbacks;
+      const callbacks = { insertEmote, eraseBackward };
+      opts.overlay.composerCallbacks = callbacks;
       scope.onCleanup(() => {
-        if (activeComposerCallbacks === callbacks) {
-          activeComposerCallbacks = null;
+        if (opts.overlay.composerCallbacks === callbacks) {
+          opts.overlay.composerCallbacks = null;
         }
       });
 

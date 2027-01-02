@@ -422,6 +422,7 @@ function DrawerPanelBody(
           when: () => projection().section === 'subtitles',
           children: (s) =>
             SubtitlesSection(s, {
+              actions: drawer,
               tracks: () => projection().tracks,
               currentPositionMs: () => projection().positionMs,
               palette,

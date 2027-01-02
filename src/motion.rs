@@ -1,5 +1,4 @@
-//! One presentation time for the entire retained frame, unified motion tokens,
-//! and reusable retargetable transitions. Business timers use wall-clock
+//! One presentation time for the entire retained frame. Business timers use wall-clock
 //! Instants and cannot change the time sampled by a sibling widget.
 use std::{
     cell::Cell,
@@ -25,26 +24,6 @@ pub(crate) fn now() -> Instant {
 }
 pub(crate) fn elapsed(start: &Instant) -> Duration {
     now().saturating_duration_since(*start)
-}
-
-// Anchor short UI transitions at their first rendered frame. A slow GPU
-// upload or a keyboard relayout must not consume an entire animation.
-#[derive(Default, Clone, Copy)]
-pub(crate) struct FrameClock {
-    last: Option<std::time::Instant>,
-    progress: f32,
-}
-impl FrameClock {
-    pub(crate) fn advance(&mut self, now: std::time::Instant, seconds: f32) -> f32 {
-        if let Some(last) = self.last.replace(now) {
-            let delta = now.saturating_duration_since(last).as_secs_f32().min(0.032);
-            self.progress = (self.progress + delta / seconds.max(f32::EPSILON)).min(1.);
-        }
-        self.progress
-    }
-    pub(crate) fn finished(&self) -> bool {
-        self.progress >= 1.
-    }
 }
 
 /// The geometry changed by an IME belongs to the window, not to an individual

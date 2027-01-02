@@ -1,6 +1,6 @@
+import { formatParameter } from '../../domain/presentation';
 import {
   For,
-  LimNode,
   Show,
   computed,
   fixed,
@@ -8,19 +8,9 @@ import {
   type LimChild,
   type Scope,
 } from '@lim/signals-runtime';
-import {
-  HitMode,
-  taffy,
-  type TaffyStyle,
-  type TaffyStyleFull,
-  type VisualSpec,
-} from '@lim/ui-core';
-import {
-  A11yRole,
-  DragPhase,
-  useInteractive,
-  type InteractionRegistry,
-} from '@lim/signals-widgets';
+import { HitMode, taffy, type TaffyStyle } from '@lim/ui-core';
+import { type InteractionRegistry } from '@lim/signals-widgets';
+import { Slider } from '../../components/Slider';
 import { Button, Chip, Column, PillButton, Row, Skeleton, Switch, Text } from '../../components';
 import type { PluginParamProjection } from '../../contracts/plugins';
 import { clampUnit } from '../../stores/plugins';
@@ -29,12 +19,6 @@ import { ExtensionPanelSurface } from '../../features/plugins/ExtensionPanelSurf
 import { panelSkeletonCard, type PluginItemSectionProps } from './headerAndStatus';
 
 const ROUTING_SKELETON_CHIPS = [0, 1, 2] as const;
-const SLIDER_INSET = 10;
-const SLIDER_TRACK_HEIGHT = 4;
-const SLIDER_THUMB_SIZE = 16;
-const SLIDER_THUMB_RADIUS = SLIDER_THUMB_SIZE * 0.5;
-const SLIDER_HIT_HEIGHT = HIT_TARGET_MIN;
-
 function routingSkeletonBlock(
   scope: Scope,
   contentWidth: Accessor<number>,
@@ -87,168 +71,12 @@ interface ParamSliderRowProps {
 
 function ParamSliderRow(scope: Scope, props: ParamSliderRowProps): LimChild {
   const t = taffy();
-  const railWidth = computed(() => Math.max(1, props.contentWidth() - SLIDER_INSET * 2));
-  const unitValue = computed(() => clampUnit(props.param().value));
-
-  const emitFromLocalX = (localX: number | undefined): void => {
-    if (!props.ready() || localX === undefined || !Number.isFinite(localX)) return;
-    const w = railWidth();
-    if (w <= 0) return;
-    props.onChange(clampUnit(localX / w));
-  };
-
-  const interactive = useInteractive(scope, props.interactions, {
-    onClick: (_handle, pointer) => {
-      emitFromLocalX(pointer?.localPos?.[0]);
-    },
-    onDragEvent: (ev) => {
-      if (ev.phase === DragPhase.Cancel) return;
-      emitFromLocalX(ev.pointer.localPos?.[0]);
-    },
-    dragAxis: 'horizontal',
-    trackPress: true,
-    trackHover: false,
-    a11y: () => {
-      const p = props.param();
-      const hasStep = p.step > 0 && p.max > p.min;
-      return {
-        role: A11yRole.Slider,
-        label: p.label,
-        value: p.displayText,
-        numericValue: clampUnit(p.value),
-        minNumericValue: 0,
-        maxNumericValue: 1,
-        ...(hasStep ? { numericValueStep: p.step / (p.max - p.min) } : {}),
-        disabled: !props.ready(),
-      };
-    },
-  });
-
-  const sliderOuterStyle = computed<TaffyStyleFull>(() => {
-    const st = t.Style.default();
-    st.display = t.Display.Flex;
-    st.position = t.Position.Relative;
-    st.flexShrink = 0;
-    st.size.width = t.Dimension.length(railWidth());
-    st.size.height = t.Dimension.length(SLIDER_HIT_HEIGHT);
-    st.margin.left = t.LengthPercentageAuto.length(SLIDER_INSET);
-    st.margin.right = t.LengthPercentageAuto.length(SLIDER_INSET);
-    return st;
-  });
-
-  const sliderOuterVisual = (): VisualSpec => {
-    const disabled = !props.ready();
-    return {
-      hit: HitMode.Auto,
-      ...(disabled ? { layer: { opacity: 0.45 } } : {}),
-    };
-  };
-
-  const trackTop = (SLIDER_HIT_HEIGHT - SLIDER_TRACK_HEIGHT) * 0.5;
-  const trackBgStyle = computed<TaffyStyleFull>(() => {
-    const st = t.Style.default();
-    st.position = t.Position.Absolute;
-    st.inset.left = t.LengthPercentageAuto.length(0);
-    st.inset.top = t.LengthPercentageAuto.length(trackTop);
-    st.size.width = t.Dimension.length(railWidth());
-    st.size.height = t.Dimension.length(SLIDER_TRACK_HEIGHT);
-    return st;
-  });
-
-  const trackBgVisual = (): VisualSpec => ({
-    shape: { kind: 'SelfRRect', radius: SLIDER_TRACK_HEIGHT * 0.5 },
-    hit: HitMode.IgnoreSubtree,
-    content: [
-      {
-        op: 'shape',
-        paint: { color: color4f(props.palette().soft), antiAlias: true },
-      },
-    ],
-  });
-
-  const fillWidth = computed(() => {
-    const v = unitValue();
-    if (v <= 0) return 0;
-    return Math.min(railWidth(), Math.max(SLIDER_TRACK_HEIGHT, railWidth() * v));
-  });
-
-  const trackFillStyle = computed<TaffyStyleFull>(() => {
-    const st = t.Style.default();
-    st.position = t.Position.Absolute;
-    st.inset.left = t.LengthPercentageAuto.length(0);
-    st.inset.top = t.LengthPercentageAuto.length(trackTop);
-    st.size.width = t.Dimension.length(fillWidth());
-    st.size.height = t.Dimension.length(SLIDER_TRACK_HEIGHT);
-    return st;
-  });
-
-  const trackFillVisual = (): VisualSpec => {
-    if (fillWidth() <= 0) {
-      return { hit: HitMode.IgnoreSubtree };
-    }
-    return {
-      shape: { kind: 'SelfRRect', radius: SLIDER_TRACK_HEIGHT * 0.5 },
-      hit: HitMode.IgnoreSubtree,
-      content: [
-        {
-          op: 'shape',
-          paint: { color: color4f(props.palette().cta), antiAlias: true },
-        },
-      ],
-    };
-  };
-
-  const thumbTop = (SLIDER_HIT_HEIGHT - SLIDER_THUMB_SIZE) * 0.5;
-  const thumbLeft = computed(() => {
-    const w = railWidth();
-    const maxCenter = Math.max(SLIDER_THUMB_RADIUS, w - SLIDER_THUMB_RADIUS);
-    const cx = Math.max(SLIDER_THUMB_RADIUS, Math.min(maxCenter, w * unitValue()));
-    return cx - SLIDER_THUMB_RADIUS;
-  });
-
-  const thumbStyle = computed<TaffyStyleFull>(() => {
-    const st = t.Style.default();
-    st.position = t.Position.Absolute;
-    st.inset.left = t.LengthPercentageAuto.length(thumbLeft());
-    st.inset.top = t.LengthPercentageAuto.length(thumbTop);
-    st.size.width = t.Dimension.length(SLIDER_THUMB_SIZE);
-    st.size.height = t.Dimension.length(SLIDER_THUMB_SIZE);
-    return st;
-  });
-
-  const thumbVisual = (): VisualSpec => {
-    const p = props.palette();
-    return {
-      shape: { kind: 'SelfRRect', radius: SLIDER_THUMB_RADIUS },
-      hit: HitMode.IgnoreSubtree,
-      underlay: [
-        {
-          op: 'shape',
-          paint: { color: color4f('#ffffff'), antiAlias: true },
-        },
-        {
-          op: 'shape',
-          geometry: {
-            kind: 'SelfRRect',
-            radius: SLIDER_THUMB_RADIUS,
-            inset: 0.5,
-          },
-          paint: {
-            style: 'Stroke',
-            strokeWidth: 1,
-            color: color4f(p.strong),
-            antiAlias: true,
-          },
-        },
-      ],
-    };
-  };
-
   return Column(
     scope,
     {
       width: props.contentWidth,
       gap: 4,
+      align: 'center',
       shrink: 0,
       visual: fixed({ hit: HitMode.PassThroughSelf }),
     },
@@ -271,7 +99,7 @@ function ParamSliderRow(scope: Scope, props: ParamSliderRowProps): LimChild {
         style: fixed({ flexShrink: 1, minSize: { width: t.Dimension.length(0) } }),
       }),
       Text(scope, {
-        text: () => props.param().displayText,
+        text: () => formatParameter(props.param()),
         fontSize: fixed(13),
         fontWeight: fixed(500),
         color: () => color4f(props.palette().secondary, props.ready() ? 1 : 0.45),
@@ -279,16 +107,25 @@ function ParamSliderRow(scope: Scope, props: ParamSliderRowProps): LimChild {
         style: fixed({ flexShrink: 0 }),
       }),
     ),
-    LimNode(
-      {
-        style: sliderOuterStyle,
-        visual: sliderOuterVisual,
-        attach: interactive.attach,
+    Slider(scope, {
+      width: () => Math.max(16, props.contentWidth() - 20),
+      value: () => clampUnit(props.param().value),
+      step: () => {
+        const { min, max, step } = props.param();
+        return max > min && step > 0 ? step / (max - min) : 0;
       },
-      LimNode({ style: trackBgStyle, visual: trackBgVisual }),
-      LimNode({ style: trackFillStyle, visual: trackFillVisual }),
-      LimNode({ style: thumbStyle, visual: thumbVisual }),
-    ),
+      disabled: () => !props.ready(),
+      palette: props.palette,
+      interactions: props.interactions,
+      a11yLabel: () => props.param().label,
+      a11yValue: () => formatParameter(props.param()),
+      trackColor: () => color4f(props.palette().soft),
+      fillColor: () => color4f(props.palette().cta),
+      thumbColor: fixed(color4f('#ffffff')),
+      onChange: props.onChange,
+      // Live values have already reached the plugin. Cancel only clears local tracking.
+      revertOnCancel: false,
+    }),
   );
 }
 

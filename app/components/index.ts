@@ -50,10 +50,6 @@ export {
   GlassSurface,
   GLASS_FALLBACK_BLUR_NOTICE,
   GLASS_FALLBACK_TINT_NOTICE,
-  reportGlassFallback,
-  getGlassFallbackNotice,
-  dismissGlassFallbackNotice,
-  registerGlassFallbackNoticeListener,
 } from './GlassSurface';
 export type { GlassSurfaceMode, GlassSurfaceProps } from './GlassSurface';
 

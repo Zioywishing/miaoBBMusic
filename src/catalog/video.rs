@@ -153,7 +153,6 @@ impl Detail {
         let parts = items(&data["parts"]);
         let part = parts.get(selected).ok_or("这个视频暂无可播放的分 P")?;
         let part_id = s(&part["id"]);
-        let duration_ms = num(&part["durationMs"]);
         let mut out = page(if pgc.is_object() {
             "剧集详情"
         } else {
@@ -185,33 +184,6 @@ impl Detail {
             title: s(&data["title"]).to_owned(),
             cover: s(&data["coverResourceId"]).to_owned(),
             start_ms: ms,
-        };
-        let part_name = if parts.len() > 1 {
-            format!("P{}  {}", selected + 1, s(&part["title"]))
-        } else {
-            String::new()
-        };
-        let views = format!("{} 播放", count(&data["playCount"]));
-        let danmaku = if data["danmakuCount"].is_number() {
-            format!("{} 弹幕", count(&data["danmakuCount"]))
-        } else {
-            String::new()
-        };
-        let resume_time =
-            if start_ms > 0 && (yes(&settings["showResumePrompt"]) || !p["startMs"].is_null()) {
-                format!("从 {} 继续", clock(start_ms))
-            } else {
-                String::new()
-            };
-        hero.meta = join(&[&views, &danmaku, &part_name, &resume_time]);
-        hero.badge = if yes(&data["offline"]) {
-            "离线缓存".into()
-        } else if yes(&pgc["isPreview"]) {
-            "试看".into()
-        } else if duration_ms > 0 {
-            clock(duration_ms)
-        } else {
-            hero.badge
         };
         hero.action = play(start_ms);
         out.poster = Some(hero);

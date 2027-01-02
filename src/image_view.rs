@@ -3,14 +3,11 @@
 
 #![forbid(unsafe_code)]
 
-use crate::motion::FrameClock;
+use lim_motion_rquickjs::{TweenController, TweenPayload};
 use lim_ui_core::{Slot, UiEngine};
 use miaobb_native_core::infrastructure::image_variants::ImageSourcePolicy;
 pub(crate) use miaobb_native_core::infrastructure::image_variants::ImageTier;
 use std::time::Instant;
-
-/// Standard UI reveal duration matching `docs/ui-guidelines.md` (160 ms).
-pub const FADE_IN_SECONDS: f32 = 0.16;
 
 /// Monotonic progressive loading clarity stage for a mounted image slot.
 ///
@@ -182,129 +179,127 @@ impl ImageRole {
     }
 }
 
-/// Per-slot 160 ms fade-in clock adhering to reduced-motion and cache-hit zero-flash rules.
+#[derive(Clone, Copy)]
+pub(crate) struct RevealSpec {
+    pub duration_secs: f32,
+    pub curve: lim_motion::TweenCurve,
+}
+
+/// The binding owns the two slot controllers. Moving the preview controller
+/// preserves its origin and current sample across a texture replacement.
 #[derive(Default)]
-pub struct ImageFade {
-    clock: Option<FrameClock>,
-    underlay_clock: Option<FrameClock>,
+pub(crate) struct ImageFade {
+    spec: Option<RevealSpec>,
+    foreground: Option<TweenController>,
+    preview: Option<TweenController>,
     pub(crate) underlay: Option<Slot<Option<skia_safe::Image>>>,
-    pub underlay_fade: Option<Slot<f32>>,
+    pub(crate) underlay_fade: Option<Slot<f32>>,
 }
 
 impl ImageFade {
-    /// Starts a 160 ms fade when an image first arrives asynchronously, or snaps
-    /// immediately to `1.0` when satisfied from cache, reduced motion, or disabled policy.
-    ///
-    /// When upgrading to a higher-clarity image while the previous preview is still mid-fade
-    /// (`self.clock` active and unfinished) and `underlay_fade` is bound, transfers the
-    /// preview's live fade clock to `underlay_clock` instead of snapping the underlay to `1.0`,
-    /// preserving exact composite luminance at `t = 0 ms`.
+    pub(crate) fn new(spec: Option<RevealSpec>) -> Self {
+        Self {
+            spec,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self::new(Some(RevealSpec {
+            duration_secs: 160. / 1000.,
+            curve: lim_motion::TweenCurve::cubic_bezier(1. / 3., 2. / 3., 2. / 3., 1.).unwrap(),
+        }))
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.foreground = None;
+        self.preview = None;
+    }
+
+    fn finish(&mut self, engine: &mut UiEngine, alpha: Slot<f32>) -> anyhow::Result<()> {
+        engine.set_slot(alpha, 1.0)?;
+        if let Some(slot) = self.underlay {
+            engine.set_slot(slot, None)?;
+        }
+        if let Some(slot) = self.underlay_fade {
+            engine.set_slot(slot, 1.0)?;
+        }
+        self.cancel();
+        Ok(())
+    }
+
     pub fn reveal(
         &mut self,
         engine: &mut UiEngine,
-        alpha_slot: Slot<f32>,
-        from_empty: bool,
+        alpha: Slot<f32>,
+        restart: bool,
         cached: bool,
         allow_fade: bool,
         reduced_motion: bool,
     ) -> anyhow::Result<bool> {
-        if !from_empty {
-            // Upgrading ThumbHash/Lqip -> Full: keep the ongoing fade (or stay at 1.0)
-            // without flashing back to 0.
+        if !restart && allow_fade && !reduced_motion {
             return Ok(false);
         }
-        if cached || !allow_fade || reduced_motion {
-            self.clock = None;
-            self.underlay_clock = None;
-            engine.set_slot(alpha_slot, 1.0)?;
-            if let Some(slot) = self.underlay {
-                engine.set_slot(slot, None)?;
-            }
-            if let Some(u_fade) = self.underlay_fade {
-                engine.set_slot(u_fade, 1.0)?;
-            }
+        let Some(spec) = self
+            .spec
+            .filter(|s| s.duration_secs > 0. && !cached && allow_fade && !reduced_motion)
+        else {
+            self.finish(engine, alpha)?;
             return Ok(false);
-        }
-        if let Some(u_fade) = self.underlay_fade {
-            if let Some(prev_clock) = self.clock.take().filter(|c| !c.finished()) {
-                let prev_alpha = engine
-                    .get_slot(alpha_slot)
-                    .ok()
-                    .copied()
-                    .unwrap_or(0.0)
-                    .clamp(0.0, 1.0);
-                if prev_alpha > 1e-4 {
-                    self.underlay_clock = Some(prev_clock);
-                    engine.set_slot(u_fade, prev_alpha)?;
-                } else {
-                    self.underlay_clock = None;
-                    if let Some(slot) = self.underlay {
-                        engine.set_slot(slot, None)?;
-                    }
-                    engine.set_slot(u_fade, 1.0)?;
-                }
+        };
+
+        if let Some(target) = self.underlay_fade {
+            self.preview = self.foreground.take();
+            if let Some(run) = &mut self.preview {
+                let TweenPayload::Scalar { slot, current, .. } = &mut run.payload else {
+                    unreachable!("only scalar opacity controllers are created")
+                };
+                *slot = target;
+                engine.set_slot(target, *current)?;
             } else {
-                self.underlay_clock = None;
-                engine.set_slot(u_fade, 1.0)?;
+                engine.set_slot(target, 1.0)?;
             }
-        } else {
-            self.underlay_clock = None;
         }
-        self.clock = Some(FrameClock::default());
-        engine.set_slot(alpha_slot, 0.0)?;
+        self.foreground = Some(TweenController::start_scalar(
+            engine,
+            alpha,
+            0.,
+            1.,
+            spec.duration_secs,
+            spec.curve,
+        )?);
         Ok(true)
     }
 
     #[must_use]
     pub fn active(&self) -> bool {
-        self.clock.as_ref().is_some_and(|c| !c.finished())
-            || self.underlay_clock.as_ref().is_some_and(|c| !c.finished())
+        self.foreground.is_some()
     }
 
-    /// Advances the fade clock(s) using the current frame presentation instant.
     pub fn tick(
         &mut self,
         engine: &mut UiEngine,
-        alpha_slot: Slot<f32>,
+        alpha: Slot<f32>,
         now: Instant,
         reduced_motion: bool,
     ) -> anyhow::Result<bool> {
-        if self.clock.is_none() && self.underlay_clock.is_none() {
+        let Some(run) = &mut self.foreground else {
             return Ok(false);
-        }
-        if let Some(u_clock) = self.underlay_clock.as_mut() {
-            let u_t = if reduced_motion {
-                1.0
-            } else {
-                u_clock.advance(now, FADE_IN_SECONDS)
-            };
-            let u_eased = u_t * (2.0 - u_t);
-            if let Some(u_fade) = self.underlay_fade {
-                engine.set_slot(u_fade, u_eased)?;
-            }
-            if reduced_motion || u_clock.finished() {
-                self.underlay_clock = None;
-            }
-        }
-        if let Some(clock) = self.clock.as_mut() {
-            let t = if reduced_motion {
-                1.0
-            } else {
-                clock.advance(now, FADE_IN_SECONDS)
-            };
-            let eased = t * (2.0 - t);
-            engine.set_slot(alpha_slot, eased)?;
-            if reduced_motion || clock.finished() {
-                if let Some(slot) = self.underlay {
-                    engine.set_slot(slot, None)?;
+        };
+        if !reduced_motion {
+            if let Some(preview) = &mut self.preview {
+                preview.step_at(engine, now)?;
+                if !preview.is_active() {
+                    self.preview = None;
                 }
-                if let Some(u_fade) = self.underlay_fade {
-                    engine.set_slot(u_fade, 1.0)?;
-                }
-                self.clock = None;
-                self.underlay_clock = None;
+            }
+            run.step_at(engine, now)?;
+            if run.is_active() {
+                return Ok(true);
             }
         }
+        self.finish(engine, alpha)?;
         Ok(true)
     }
 }
@@ -367,7 +362,7 @@ mod tests {
     fn fade_in_respects_cache_hits_reduced_motion_and_progressive_upgrades() -> anyhow::Result<()> {
         let mut engine = UiEngine::new();
         let alpha = engine.create_slot(1.0_f32);
-        let mut fade = ImageFade::default();
+        let mut fade = ImageFade::for_test();
 
         // Synchronous cache hit snaps to 1.0 with zero animation.
         assert!(!fade.reveal(&mut engine, alpha, true, true, true, false)?);
@@ -382,7 +377,7 @@ mod tests {
         let t0 = Instant::now();
         assert!(fade.tick(&mut engine, alpha, t0, false)?);
         assert_eq!(*engine.get_slot(alpha)?, 0.0);
-        // Step through frames cleanly (FrameClock clamps per-frame dt to 32 ms).
+        // Step through samples from the shared presentation clock.
         let mut t = t0;
         for _ in 0..3 {
             t += Duration::from_millis(25);
@@ -421,7 +416,7 @@ mod tests {
         let mut fade = ImageFade {
             underlay: Some(underlay),
             underlay_fade: Some(underlay_fade),
-            ..ImageFade::default()
+            ..ImageFade::for_test()
         };
 
         // 1. Async preview arrives and fades for 40 ms (progress = 0.25, eased = 0.4375).
@@ -465,6 +460,20 @@ mod tests {
             t += Duration::from_millis(20);
             fade.tick(&mut engine, alpha, t, false)?;
         }
+        assert!(!fade.active());
+        assert_eq!(*engine.get_slot(alpha)?, 1.0);
+        assert!(engine.get_slot(underlay)?.is_none());
+        assert_eq!(*engine.get_slot(underlay_fade)?, 1.0);
+
+        // Reduced motion during a second handoff settles both slots immediately.
+        assert!(fade.reveal(&mut engine, alpha, true, false, true, false)?);
+        fade.tick(&mut engine, alpha, t, false)?;
+        t += Duration::from_millis(40);
+        fade.tick(&mut engine, alpha, t, false)?;
+        let preview = lim_image::image_from_rgba8888(1, 1, true, &[255, 0, 0, 255]).unwrap();
+        engine.set_slot(underlay, Some(preview))?;
+        assert!(fade.reveal(&mut engine, alpha, true, false, true, false)?);
+        assert!(fade.tick(&mut engine, alpha, t, true)?);
         assert!(!fade.active());
         assert_eq!(*engine.get_slot(alpha)?, 1.0);
         assert!(engine.get_slot(underlay)?.is_none());

@@ -10,24 +10,17 @@ pub(super) struct Message {
     pub lifetime: u64,
 }
 
+#[derive(Deserialize)]
+pub(super) struct EventMessage {
+    pub ticket: u64,
+    pub lifetime: u64,
+    pub text: String,
+}
+
 /// Projects `updater_modal` into a TS `UpdateModalState` JSON payload.
 pub(super) fn update_modal_payload(dialog: &update::UpdateDialog) -> Option<Value> {
     let view = dialog.view.as_ref()?;
     let (downloaded, total) = dialog.progress;
-    let denom = total.max(downloaded).max(1);
-    let frac = (downloaded as f32 / denom as f32).clamp(0., 1.);
-    let pct = (frac * 100.0).round() as u32;
-    let progress_label = matches!(
-        view.status.as_ref().map(|s| s.kind),
-        Some(update::StatusKind::Meter)
-    )
-    .then(|| {
-        format!(
-            "{} / {} ({pct}%)",
-            crate::updater::format_bytes(downloaded),
-            crate::updater::format_bytes(denom)
-        )
-    });
     let status = view.status.as_ref().map(|st| {
         let kind = match st.kind {
             update::StatusKind::Meter => "meter",
@@ -49,9 +42,8 @@ pub(super) fn update_modal_payload(dialog: &update::UpdateDialog) -> Option<Valu
         "blockDismiss": view.block_dismiss,
         "status": status,
         "hint": dialog.hint,
-        "progressLabel": progress_label,
-        "progressFraction": frac,
-        "hasDownloadedBytes": downloaded > 0,
+        "downloadedBytes": downloaded,
+        "totalBytes": total,
         "primary": view.primary,
         "secondary": view.secondary,
         "browser": view.browser,
@@ -92,6 +84,11 @@ pub(super) fn pending_input_payload(pending: Option<&(u64, String, String, Actio
 }
 
 impl App {
+    pub(super) fn event_text(&self, code: &str, detail: &str) -> String {
+        self.overlay(json!({"op":"eventText","event":{"code":code,"detail":detail}}))
+            .unwrap_or_else(|| detail.to_owned())
+    }
+
     pub(super) fn has_active_modal(&self) -> bool {
         self.updater_modal.is_some() || self.scene.script.ts_overlay_open()
     }

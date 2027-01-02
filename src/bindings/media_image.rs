@@ -58,6 +58,7 @@ struct MediaImageBinding {
     fit_contain: bool,
     slot: Slot<Option<sk::Image>>,
     alpha: Slot<f32>,
+    visibility: Option<Slot<f32>>,
     fade: ImageFade,
     tier: ImageTier,
     loaded_tier: Option<ImageTier>,
@@ -333,7 +334,7 @@ impl MediaImageStore {
         "pending"
     }
 
-    fn sync_watched_statuses(&mut self, images: &mut Images) -> bool {
+    pub(crate) fn sync_watched_statuses(&mut self, images: &mut Images) -> bool {
         if self.watched_status_keys.is_empty() {
             return false;
         }
@@ -397,6 +398,7 @@ impl MediaImageStore {
                 fit_contain: false,
                 slot,
                 alpha,
+                visibility: None,
                 fade: ImageFade::default(),
                 tier,
                 loaded_tier: Some(tier),
@@ -431,7 +433,7 @@ impl MediaImageStore {
                 continue;
             }
             if !engine.contains_node(binding.node) {
-                binding.fade = ImageFade::default();
+                binding.fade.cancel();
                 continue;
             }
             dirty |= binding.fade.tick(engine, binding.alpha, now, reduced)?;
@@ -991,6 +993,7 @@ impl MediaImageStore {
                 image,
                 card,
                 instance_key,
+                visibility: binding.visibility,
                 asset_key: binding.asset_key.clone(),
             },
             clipped,
@@ -1268,80 +1271,62 @@ fn is_image_failed(images: &Images, url: &str) -> bool {
 
 fn build_reactive_picture(
     image_slot: Slot<Option<sk::Image>>,
-    alpha_slot: Slot<f32>,
     render_params: Rc<Cell<RenderParams>>,
 ) -> Reactive<sk::Picture> {
-    Reactive::dynamic(
-        [Dependency::SelfSize, image_slot.into(), alpha_slot.into()],
-        move |ctx| {
-            let size = ctx.self_size();
-            let img_opt = ctx.read(image_slot)?;
-            let raw_alpha = *ctx.read(alpha_slot)?;
-            let alpha = if raw_alpha.is_finite() {
-                raw_alpha.clamp(0.0, 1.0)
+    Reactive::dynamic([Dependency::SelfSize, image_slot.into()], move |ctx| {
+        let size = ctx.self_size();
+        let img_opt = ctx.read(image_slot)?;
+        let valid_size = size.width.is_finite()
+            && size.height.is_finite()
+            && size.width > 0.0
+            && size.height > 0.0;
+        let bounds = if valid_size {
+            Rect::from_wh(size.width, size.height)
+        } else {
+            let bw = if size.width.is_finite() {
+                size.width.max(1.0)
             } else {
-                0.0
+                1.0
             };
-
-            let valid_size = size.width.is_finite()
-                && size.height.is_finite()
-                && size.width > 0.0
-                && size.height > 0.0;
-            let bounds = if valid_size {
-                Rect::from_wh(size.width, size.height)
+            let bh = if size.height.is_finite() {
+                size.height.max(1.0)
             } else {
-                let bw = if size.width.is_finite() {
-                    size.width.max(1.0)
-                } else {
-                    1.0
-                };
-                let bh = if size.height.is_finite() {
-                    size.height.max(1.0)
-                } else {
-                    1.0
-                };
-                Rect::from_wh(bw, bh)
+                1.0
             };
+            Rect::from_wh(bw, bh)
+        };
 
-            #[cfg(test)]
-            crate::bindings::RECORDINGS.set(crate::bindings::RECORDINGS.get() + 1);
-            let mut recorder = sk::PictureRecorder::new();
-            let canvas = recorder.begin_recording(bounds, false);
-            if valid_size
-                && alpha > 0.001
-                && let Some(img) = img_opt.as_ref()
-                && img.width() > 0
-                && img.height() > 0
-            {
-                let params = render_params.get();
-                let dst = crop(size.width, size.height, img, params.fit_contain);
-                let filter = if params.nearest_sampling {
-                    sk::FilterMode::Nearest
-                } else {
-                    sk::FilterMode::Linear
-                };
-                let mut paint = sk::Paint::default();
-                paint.set_alpha_f(alpha);
-                if !params.fit_contain {
-                    canvas.save();
-                    canvas.clip_rect(bounds, sk::ClipOp::Intersect, false);
-                }
-                canvas.draw_image_rect_with_sampling_options(
-                    img,
-                    None,
-                    dst,
-                    sk::SamplingOptions::new(filter, sk::MipmapMode::None),
-                    &paint,
-                );
-                if !params.fit_contain {
-                    canvas.restore();
-                }
-            }
-            recorder
-                .finish_recording_as_picture(None)
-                .ok_or(ResolveError::InvalidSkiaObject("media_image"))
-        },
-    )
+        #[cfg(test)]
+        crate::bindings::RECORDINGS.set(crate::bindings::RECORDINGS.get() + 1);
+        let mut recorder = sk::PictureRecorder::new();
+        let canvas = recorder.begin_recording(bounds, false);
+        if valid_size
+            && let Some(img) = img_opt.as_ref()
+            && img.width() > 0
+            && img.height() > 0
+        {
+            let params = render_params.get();
+            let dst = crop(size.width, size.height, img, params.fit_contain);
+            let filter = if params.nearest_sampling {
+                sk::FilterMode::Nearest
+            } else {
+                sk::FilterMode::Linear
+            };
+            let paint = sk::Paint::default();
+            // Image or its container supplies the antialiased crop. Rounding
+            // a second clip to physical pixels here loses fractional rows.
+            canvas.draw_image_rect_with_sampling_options(
+                img,
+                None,
+                dst,
+                sk::SamplingOptions::new(filter, sk::MipmapMode::None),
+                &paint,
+            );
+        }
+        recorder
+            .finish_recording_as_picture(None)
+            .ok_or(ResolveError::InvalidSkiaObject("media_image"))
+    })
 }
 
 fn throw_js<'js>(ctx: &Ctx<'js>, msg: impl AsRef<str>) -> rquickjs::Error {
@@ -1415,6 +1400,38 @@ fn parse_role(val: &Value<'_>) -> Result<ImageRole, String> {
             "InvalidSpec: unsupported media image role '{other}'"
         )),
     }
+}
+
+pub(super) fn parse_reveal(
+    options: Option<&Object<'_>>,
+) -> Result<Option<crate::image_view::RevealSpec>, String> {
+    let Some(options) = options else {
+        return Ok(None);
+    };
+    let value: Value<'_> = options.get("reveal").map_err(|e| format!("JsError: {e}"))?;
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    let spec = value
+        .as_object()
+        .ok_or("InvalidSpec: expected reveal object")?;
+    let ms: f64 = spec
+        .get("durationMs")
+        .map_err(|e| format!("InvalidSpec: {e}"))?;
+    let duration_secs = (ms / 1000.) as f32;
+    if !duration_secs.is_finite() || ms < 0. {
+        return Err("InvalidSpec: invalid reveal duration".into());
+    }
+    let curve: Vec<f32> = spec.get("curve").map_err(|e| format!("InvalidSpec: {e}"))?;
+    let &[x1, y1, x2, y2] = curve.as_slice() else {
+        return Err("InvalidSpec: expected four reveal control coordinates".into());
+    };
+    let curve = lim_motion::TweenCurve::cubic_bezier(x1, y1, x2, y2)
+        .map_err(|e| format!("InvalidSpec: {e}"))?;
+    Ok(Some(crate::image_view::RevealSpec {
+        duration_secs,
+        curve,
+    }))
 }
 
 fn parse_bind_options(
@@ -1573,6 +1590,19 @@ pub(crate) fn install<'js>(
                     let alpha_slot = to_js_binding(&ctx, eng.extract_slot_scalar(alpha_slot_val))?;
                     let opts = parse_bind_options(opts_val, role.policy().contain)
                         .map_err(|m| throw_js(&ctx, m))?;
+                    let options = opts_val.and_then(|v| v.as_object());
+                    let reveal = parse_reveal(options).map_err(|m| throw_js(&ctx, m))?;
+                    let visibility = match options {
+                        Some(obj) => {
+                            let value: Value<'_> = obj.get("visibilitySlot")?;
+                            if value.is_undefined() {
+                                None
+                            } else {
+                                Some(to_js_binding(&ctx, eng.extract_slot_scalar(&value))?)
+                            }
+                        }
+                        None => None,
+                    };
                     let fit_contain = opts.fit_contain;
 
                     to_js_binding(
@@ -1597,22 +1627,33 @@ pub(crate) fn install<'js>(
                     }));
                     let params_for_factory = Rc::clone(&render_params);
                     let pic_handle = eng.register_reactive_picture(&ctx, move || {
-                        build_reactive_picture(
-                            image_slot,
-                            alpha_slot,
-                            Rc::clone(&params_for_factory),
-                        )
+                        build_reactive_picture(image_slot, Rc::clone(&params_for_factory))
                     })?;
+                    let paint_handle = match eng.register_reactive_paint(&ctx, move || {
+                        Reactive::dynamic([alpha_slot.into()], move |ctx| {
+                            let mut paint = sk::Paint::default();
+                            paint.set_alpha_f(ctx.read(alpha_slot)?.clamp(0.0, 1.0));
+                            Ok(paint)
+                        })
+                    }) {
+                        Ok(handle) => handle,
+                        Err(err) => {
+                            let _ = eng.unregister_reactive_picture(&pic_handle);
+                            return Err(err);
+                        }
+                    };
 
                     let build_out = (|| -> rquickjs::Result<Object<'js>> {
                         let out = Object::new(ctx.clone())?;
                         out.set("id", id)?;
                         out.set("picture", pic_handle.clone())?;
+                        out.set("paint", paint_handle.clone())?;
                         Ok(out)
                     })();
                     let out = match build_out {
                         Ok(obj) => obj,
                         Err(err) => {
+                            let _ = eng.unregister_reactive_paint(&paint_handle);
                             let _ = eng.unregister_reactive_picture(&pic_handle);
                             return Err(err);
                         }
@@ -1631,7 +1672,8 @@ pub(crate) fn install<'js>(
                             fit_contain,
                             slot: image_slot,
                             alpha: alpha_slot,
-                            fade: ImageFade::default(),
+                            visibility,
+                            fade: ImageFade::new(reveal),
                             tier: ImageTier::Lqip,
                             loaded_tier: None,
                             last_eval_size: (0.0, 0.0),
@@ -1697,6 +1739,7 @@ pub(crate) fn install<'js>(
                             &ctx,
                             eng.with_engine(|e| {
                                 let _ = e.set_slot(slot, None)?;
+                                e.set_slot(binding.alpha, 1.0)?;
                                 Ok(())
                             }),
                         )?;
@@ -1710,7 +1753,7 @@ pub(crate) fn install<'js>(
                         binding.last_eval_size = (0.0, 0.0);
                         binding.last_eval_dpr = 0.0;
                         binding.awaiting = false;
-                        binding.fade = ImageFade::default();
+                        binding.fade.cancel();
                     } else if role_changed || params_changed {
                         let slot = binding.slot;
                         if params_changed {
@@ -1870,6 +1913,7 @@ mod tests {
                 fit_contain: false,
                 slot,
                 alpha,
+                visibility: None,
                 fade: ImageFade::default(),
                 tier: ImageTier::Lqip,
                 loaded_tier: None,
@@ -1923,11 +1967,16 @@ mod tests {
                 e.appendChild(root, node);
                 const imgSlot = e.createSlot('image', null);
                 const alphaSlot = e.createSlot('scalar', 1.0);
-                const bound = __lim_media_image.bind(node, {k1:?}, 'cover', imgSlot, alphaSlot, {{ fit: 'cover' }});
-                e.setVisual(node, {{
-                    content: [{{ op: 'picture', handle: bound.picture, bounds: {{ kind: 'Auto' }} }}],
+                const visibilitySlot = e.createSlot('scalar', 1.0);
+                const bound = __lim_media_image.bind(node, {k1:?}, 'cover', imgSlot, alphaSlot, {{
+                    fit: 'cover', visibilitySlot,
+                    reveal: {{durationMs: 200, curve: [0, 0, 1, 1]}},
                 }});
-                globalThis.__testState = {{ node, imgSlot, alphaSlot, bound }};
+                e.setVisual(node, {{
+                    layer: {{ opacity: visibilitySlot }},
+                    content: [{{ op: 'picture', handle: bound.picture, paint: bound.paint, bounds: {{ kind: 'Auto' }} }}],
+                }});
+                globalThis.__testState = {{ node, imgSlot, alphaSlot, visibilitySlot, bound }};
                 return bound.id > 0;
             }})()"#
         );
@@ -1985,6 +2034,45 @@ mod tests {
             sk::Color::from_argb(255, 255, 0, 0)
         );
 
+        // The picture stays cached while the alpha paint and capture layer change.
+        let recordings = crate::bindings::RECORDINGS.get();
+        let start = Instant::now();
+        let visibility = handle.with_engine(|engine| {
+            let mut guard = store.borrow_mut();
+            let binding = guard.bindings.values_mut().next().unwrap();
+            Ok(binding
+                .fade
+                .reveal(engine, binding.alpha, true, false, true, false)
+                .map(|_| binding.visibility.unwrap()))
+        })??;
+        for (ms, visible, expected) in [(0, 1., 0), (100, 1., 128), (100, 0., 0), (100, 1., 128)] {
+            handle.with_engine(|engine| {
+                engine.set_slot(visibility, visible)?;
+                Ok(store
+                    .borrow_mut()
+                    .animate(engine, start + Duration::from_millis(ms), false))
+            })??;
+            handle.with_prepare_frame(|engine| {
+                let frame = engine.prepare_frame(ViewportId(0))?;
+                frame.replay_frame(
+                    surface.canvas(),
+                    ReplayRequest {
+                        repaint: RepaintRegion::Full,
+                        background: Background::Clear(sk::Color4f::new(0., 0., 0., 0.)),
+                    },
+                )?;
+                frame.commit_frame();
+                Ok(())
+            })?;
+            let pixel = surface
+                .image_snapshot()
+                .peek_pixels()
+                .unwrap()
+                .get_color((40, 40));
+            assert!((i32::from(pixel.a()) - expected).abs() <= 1);
+            assert_eq!(crate::bindings::RECORDINGS.get(), recordings);
+        }
+
         // Update assetKey + role + fit -> clears slot & resets progressive stage.
         {
             let mut guard = store.borrow_mut();
@@ -2001,6 +2089,7 @@ mod tests {
             }})()"#
         );
         assert!(vm.eval::<bool>(&update_js)?);
+        assert!(!store.borrow().animating());
         {
             let guard = store.borrow();
             let b = guard.bindings.values().next().unwrap();
@@ -2048,9 +2137,11 @@ mod tests {
             const second = __lim_media_image.unbind(st.bound.id);
             const missingUpdate = __lim_media_image.update(st.bound.id, '', 'cover');
             e.removeNode(st.node);
+            sk.destroyReactive(st.bound.paint);
             sk.destroyPicture(st.bound.picture);
             e.destroySlot(st.imgSlot);
             e.destroySlot(st.alphaSlot);
+            e.destroySlot(st.visibilitySlot);
             return first && !second && !missingUpdate;
         })()"#;
         assert!(vm.eval::<bool>(cleanup_js)?);
@@ -2059,6 +2150,7 @@ mod tests {
         assert_eq!(after_stats.slots, 0);
         assert_eq!(after_stats.js_slots, 0);
         assert_eq!(after_stats.reactive_pictures, 0);
+        assert_eq!(after_stats.reactive_paints, 0);
         Ok(())
     }
 
@@ -2102,9 +2194,11 @@ mod tests {
                     e.appendChild(root, node);
                     const imgSlot = e.createSlot('image', null);
                     const alphaSlot = e.createSlot('scalar', 1.0);
-                    const bound = __lim_media_image.bind(node, key, role, imgSlot, alphaSlot);
+                    const bound = __lim_media_image.bind(node, key, role, imgSlot, alphaSlot, {{
+                        reveal: {{durationMs: 160, curve: [1/3, 2/3, 2/3, 1]}},
+                    }});
                     e.setVisual(node, {{
-                        content: [{{ op: 'picture', handle: bound.picture, bounds: {{ kind: 'Auto' }} }}],
+                        content: [{{ op: 'picture', handle: bound.picture, paint: bound.paint, bounds: {{ kind: 'Auto' }} }}],
                     }});
                     return {{ node, imgSlot, alphaSlot, bound }};
                 }}
@@ -2170,7 +2264,7 @@ mod tests {
                 const alphaSlot = e.createSlot('scalar', 1.0);
                 const bound = __lim_media_image.bind(node, {k_cached:?}, 'avatar', imgSlot, alphaSlot);
                 e.setVisual(node, {{
-                    content: [{{ op: 'picture', handle: bound.picture, bounds: {{ kind: 'Auto' }} }}],
+                    content: [{{ op: 'picture', handle: bound.picture, paint: bound.paint, bounds: {{ kind: 'Auto' }} }}],
                 }});
                 globalThis.__cachedItem = {{ node, imgSlot, alphaSlot, bound }};
                 return true;
@@ -2280,6 +2374,7 @@ mod tests {
                     width: 240,
                     height: 135,
                     radius: 16,
+                    visibilitySlot: e.createSlot('scalar', 1),
                     mediaKey: 'BV1ANCHOR0001',
                     mediaTitle: 'Shared Cover Anchor',
                 }});
@@ -2303,6 +2398,7 @@ mod tests {
         })?;
         let hit = hit.expect("mounted mediaKey must resolve visible_media hit");
         assert_eq!(hit.anchor.radius, 16.0);
+        assert!(hit.visibility.is_some());
         assert!((hit.anchor.rect.left - 24.0).abs() < 0.5);
         assert!((hit.anchor.rect.top - 48.0).abs() < 0.5);
         assert!((hit.anchor.rect.width() - 240.0).abs() < 0.5);
@@ -2417,7 +2513,7 @@ mod tests {
                 const alphaSlot = e.createSlot('scalar', 1.0);
                 const bound = __lim_media_image.bind(node, {key:?}, 'cover', imgSlot, alphaSlot);
                 e.setVisual(node, {{
-                    content: [{{ op: 'picture', handle: bound.picture, bounds: {{ kind: 'Auto' }} }}],
+                    content: [{{ op: 'picture', handle: bound.picture, paint: bound.paint, bounds: {{ kind: 'Auto' }} }}],
                 }});
                 globalThis.__tierNode = {{ node, imgSlot, alphaSlot, bound }};
                 return bound.id;

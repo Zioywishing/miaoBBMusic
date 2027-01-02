@@ -1,4 +1,4 @@
-import { createSearchFlight } from '../../features/search/searchFlight';
+import { createSearchFlight } from '../../domain/searchFlight';
 import type { SlotHandle } from '@lim/ui-core';
 import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
 import {
@@ -33,7 +33,7 @@ import {
   type AnchorBoxTuple,
   type UiIntentEmitter,
 } from '../../native/uiIntents';
-import { openFeedCardMenu } from '../../features/videoCard/feedMenu';
+import { openFeedCardMenu } from '../../domain/feedMenu';
 import { DURATION } from '../../theme/motion';
 import type { TsOverlayStore } from '../overlay';
 import {

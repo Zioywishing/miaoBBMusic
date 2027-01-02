@@ -846,6 +846,51 @@ describe('computeFeedGridMetrics & placeholders', () => {
 // ---------------------------------------------------------------------------
 
 describe('Home FeedGridView & mountHomePage', () => {
+  test('same-video menus isolate authentication, late facts and reset across owners', () => {
+    const createMenu = () => {
+      const overlay = createTsOverlayStore(() => {});
+      const store = createHomeStore(
+        { overlay, emitIntent: () => {} },
+        makeHomeProjection({ cards: [makeCard(0)] }),
+      );
+      const open = () => store.openTileMenu(0, [0, 0, 44, 44]);
+      const keys = () => {
+        const menu = overlay.active();
+        if (menu?.kind !== 'menu') throw new Error('expected active feed menu');
+        return menu.items.map((item) => item.key);
+      };
+      return { overlay, open, keys };
+    };
+    const first = createMenu();
+    const second = createMenu();
+    setFeedMenuAuthenticated(first.overlay, true);
+    first.open();
+    second.open();
+    expect(first.keys()).toContain('add');
+    expect(second.keys()).toContain('loginHint');
+    const facts = {
+      videoId: makeCard(0).mediaKey,
+      aid: 9001,
+      inWatchLater: true,
+      isAuthorBlocked: false,
+    };
+    syncFeedCardMenuFacts(first.overlay, facts);
+    expect(first.keys()).toContain('remove');
+    expect(second.keys()).toContain('loginHint');
+    first.overlay.reset();
+    first.open();
+    expect(first.keys()).toContain('loginHint');
+    setFeedMenuAuthenticated(first.overlay, true);
+    first.open();
+    expect(first.keys()).toContain('add');
+    setFeedMenuAuthenticated(second.overlay, true);
+    syncFeedCardMenuFacts(second.overlay, facts);
+    expect(second.keys()).toContain('remove');
+    expect(first.keys()).toContain('add');
+    first.overlay.reset();
+    second.overlay.reset();
+  });
+
   test('renders category strip toggle, 160ms tab transitions, card/author/menu intents, issues, skeleton & empty states', () => {
     const harness = setupHarness(1138, 711);
     activeHarness = harness;
@@ -970,8 +1015,8 @@ describe('Home FeedGridView & mountHomePage', () => {
     });
 
     // A4: async host facts live-update the open TS menu in-place, and selecting block opens confirm.
-    setFeedMenuAuthenticated(true);
-    syncFeedCardMenuFacts({
+    setFeedMenuAuthenticated(overlay, true);
+    syncFeedCardMenuFacts(overlay, {
       videoId: 'BV1TEST00000',
       aid: 9001,
       inWatchLater: true,
@@ -1017,7 +1062,7 @@ describe('Home FeedGridView & mountHomePage', () => {
       { kind: 'feedAction', op: 'queryCardFacts', videoId: 'BV1TEST00000' },
     ]);
     overlay.dismiss(true);
-    resetFeedCardMenuSession();
+    resetFeedCardMenuSession(overlay);
     harness.interactions.dispatchHover([]);
     flushAll();
 
@@ -2034,7 +2079,7 @@ describe('Wave 3.1-A: VideoCard context menu isolation, primary scroll, and Feed
       { kind: 'feedAction', op: 'queryCardFacts', videoId: 'BV1TEST00000' },
     ]);
     overlay.dismiss(true);
-    resetFeedCardMenuSession();
+    resetFeedCardMenuSession(overlay);
 
     activeApp.unmount();
     activeApp = null;

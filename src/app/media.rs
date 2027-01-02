@@ -509,7 +509,7 @@ impl App {
                 match self.queue.end_edge(self.player.status.live) {
                     Ok(true) => {
                         self.media.stop_at = None;
-                        self.notify("定时播放已结束")
+                        self.notify_event("timerEnded", "")
                     }
                     Ok(false) => {}
                     Err(error) => self.notify(error),
@@ -542,7 +542,7 @@ impl App {
                     if pos != status.position_ms && !current.live {
                         visual |= surface.needs_window(pos);
                     }
-                    let moving = surface.moving(pos, current.live) && !current.paused;
+                    let moving = surface.moving(pos) && !current.paused;
                     if moving || self.media.moving_comments {
                         self.dirty = true
                     }
@@ -597,7 +597,7 @@ impl App {
             }) && self
                 .animation
                 .as_ref()
-                .and_then(|a| a.terminal)
+                .and_then(|a| a.presented_at)
                 .is_some_and(|n| {
                     engine
                         .committed_frames(self.scene.viewport)
@@ -615,18 +615,10 @@ impl App {
                     self.media.clicked_media_instance = None;
                 }
                 self.media.transition = None;
-                let mounted = self
-                    .animation
-                    .as_ref()
-                    .is_some_and(|a| a.motion.image.is_some());
                 self.animation = None;
                 self.previous = None;
                 self.outgoing = None;
-                if mounted {
-                    self.dirty = true;
-                } else {
-                    self.invalidate();
-                }
+                self.invalidate();
             } else {
                 self.dirty = true
             }
@@ -649,7 +641,7 @@ impl App {
                     if pause {
                         self.player.toggle()
                     }
-                    self.notify("定时播放已结束")
+                    self.notify_event("timerEnded", "")
                 }
                 Err(error) => self.notify(error),
             }
@@ -678,7 +670,7 @@ impl App {
             match self.social::<bool>(input) {
                 Some(true) => {}
                 Some(false) => {
-                    self.notify("直播选项已失效，请重新选择");
+                    self.notify_event("liveOptionExpired", "");
                     return;
                 }
                 None => return,
@@ -764,11 +756,11 @@ impl App {
                 #[cfg(target_os = "android")]
                 {
                     if self.player.status.audio_only {
-                        result = Err("纯音频模式暂不支持截帧".into());
+                        result = Err(self.event_text("audioScreenshot", ""));
                     } else if !self.player.status.video_ready || self.media.frame.is_none() {
-                        result = Err("当前没有可截取的视频画面".into());
+                        result = Err(self.event_text("noVideoFrame", ""));
                     } else if self.document.is_some() || self.media.pending_screenshot.is_some() {
-                        result = Err("请先完成当前文件操作".into());
+                        result = Err(self.event_text("fileOperationBusy", ""));
                     } else {
                         result = std::fs::create_dir_all(&folder).map_err(|e| e.to_string());
                         if result.is_ok() {
@@ -788,7 +780,7 @@ impl App {
                         if self.platform.uses_native_document_picker() {
                             self.save_document(path);
                         } else {
-                            self.notify(format!("截图已保存至 {}", path.display()));
+                            self.notify_event("screenshotSaved", &path.display().to_string());
                         }
                     }
                 }
@@ -888,17 +880,17 @@ impl App {
                 }
                 self.queue.enqueue(items, play);
                 if !play {
-                    self.notify("已加入播放队列")
+                    self.notify_event("queued", "")
                 }
             }
             _ if key.starts_with("queue.") => {
                 result = self.queue.handle(key, v, ms);
                 if key == "queue.insertNext" && result.is_ok() {
-                    self.notify("已设为下一个播放")
+                    self.notify_event("queuedNext", "")
                 }
             }
             _ if key.starts_with("tracks.") => result = self.tracks.handle(key, v),
-            _ => result = Err(format!("无法执行操作 {key}")),
+            _ => result = Err(self.event_text("unavailableAction", key)),
         }
         if let Err(e) = result {
             self.notify(e)

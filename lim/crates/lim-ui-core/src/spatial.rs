@@ -650,7 +650,7 @@ fn node_has_unbounded_dynamic_self(visual: &VisualSpec) -> bool {
 }
 
 /// Builds the complete `SpatialPlan` for `viewport` under Scheme A (native Taffy OOF + Portal).
-/// Validates structural access, visual-tree acyclicity, and combined visual+anchor DAG!
+/// Validates structural visibility, visual-tree acyclicity, and combined visual+anchor DAG!
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_spatial_plan(
     root: NodeId,
@@ -659,7 +659,7 @@ pub(crate) fn build_spatial_plan(
     styles: &SecondaryMap<NodeId, Box<taffy::Style>>,
     layouts: &SecondaryMap<NodeId, taffy::Layout>,
     hoisted: &SparseSecondaryMap<NodeId, Vec<NodeId>>,
-    visuals: &crate::engine::VisualTable,
+    visuals: &SecondaryMap<NodeId, VisualSpec>,
     node_bindings: &SecondaryMap<NodeId, NodeBindings>,
     slots: &SlotStore,
 ) -> Result<SpatialPlan, EngineError> {
@@ -831,7 +831,7 @@ pub(crate) fn build_spatial_plan(
         list.sort_by_key(|&n| (visuals[n].z_index, preorder[&n]));
     }
 
-    // 5. Emit `SpatialPlan::chain` in visual DFS pre-order and verify acyclicity & all links.
+    // 5. Emit `SpatialPlan::chain` in visual DFS pre-order and verify acyclicity & full reachability.
     let mut plan = SpatialPlan {
         chain: Vec::with_capacity(visible_nodes.len()),
         node_to_chain: HashMap::with_capacity(visible_nodes.len()),
@@ -851,7 +851,7 @@ pub(crate) fn build_spatial_plan(
         dpr: f32,
         styles: &SecondaryMap<NodeId, Box<taffy::Style>>,
         layouts: &SecondaryMap<NodeId, taffy::Layout>,
-        visuals: &crate::engine::VisualTable,
+        visuals: &SecondaryMap<NodeId, VisualSpec>,
         node_bindings: &SecondaryMap<NodeId, NodeBindings>,
         slots: &SlotStore,
         layout_world_origin: &HashMap<NodeId, sk::Point>,
@@ -1160,7 +1160,7 @@ pub(crate) fn evaluate_spatial_state(
     plan: &SpatialPlan,
     viewport_rect: sk::Rect,
     dpr: f32,
-    visuals: &crate::engine::VisualTable,
+    visuals: &SecondaryMap<NodeId, VisualSpec>,
     node_bindings: &SecondaryMap<NodeId, NodeBindings>,
     slots: &SlotStore,
     bounds: &mut SecondaryMap<NodeId, ComputedBounds>,
@@ -1404,7 +1404,7 @@ pub(crate) fn evaluate_spatial_state(
 fn test_chain_hit(
     plan: &SpatialPlan,
     state: &SpatialState,
-    visuals: &crate::engine::VisualTable,
+    visuals: &SecondaryMap<NodeId, VisualSpec>,
     node_bindings: &SecondaryMap<NodeId, NodeBindings>,
     slots: &SlotStore,
     chain_idx: ChainIndex,
@@ -1457,7 +1457,7 @@ pub struct SpatialSnapshot<'a> {
     pub(crate) viewport_rect: sk::Rect,
     pub(crate) plan: &'a SpatialPlan,
     pub(crate) state: &'a SpatialState,
-    pub(crate) visuals: &'a crate::engine::VisualTable,
+    pub(crate) visuals: &'a SecondaryMap<NodeId, VisualSpec>,
     pub(crate) node_bindings: &'a SecondaryMap<NodeId, NodeBindings>,
     pub(crate) slots: &'a SlotStore,
 }

@@ -147,6 +147,28 @@ pub(super) struct Pointer {
     mutated_brightness: bool,
 }
 
+fn focus_scroll_delta(rect: Rect, viewport: Rect, [top, bottom]: [f32; 2]) -> f32 {
+    let top = top.max(viewport.top);
+    let bottom = bottom.min(viewport.bottom);
+    if bottom <= top || (rect.top <= top && rect.bottom >= bottom) {
+        return 0.;
+    }
+    if rect.height() > bottom - top {
+        return if rect.top > top {
+            rect.top - top
+        } else {
+            rect.bottom - bottom
+        };
+    }
+    if rect.top < top {
+        rect.top - top
+    } else if rect.bottom > bottom {
+        rect.bottom - bottom
+    } else {
+        0.
+    }
+}
+
 impl App {
     pub(super) fn reset_input(&mut self, engine: &mut UiEngine) {
         self.search_focus_pending = false;
@@ -1005,29 +1027,14 @@ impl App {
             .map(|p| [p.x, p.y])
     }
 
-    fn is_modal_backdrop(&self, engine: &UiEngine, node: NodeId) -> bool {
-        let Ok(layout) = engine.layout(node) else {
-            return false;
-        };
-        let full_vp = layout.location.x.abs() < 1.
-            && layout.location.y.abs() < 1.
-            && (layout.size.width - self.w).abs() < 2.
-            && (layout.size.height - self.h).abs() < 2.;
-        full_vp
-            && self
-                .scene
-                .script
-                .interaction_registry()
-                .borrow()
-                .node_capabilities(node)
-                .contains(NodeInteractionCapabilities::CLICK)
+    fn is_modal_backdrop(spec: Option<&lim_a11y::SemanticNode>) -> bool {
+        spec.is_some_and(|spec| {
+            spec.role == lim_a11y::accesskit::Role::Button
+                && spec.role_description.as_deref() == Some("模态遮罩")
+        })
     }
 
-    fn ts_scroll_candidates(
-        &self,
-        engine: &UiEngine,
-        hits: &[NodeId],
-    ) -> (Option<u32>, Option<u32>) {
+    fn ts_scroll_candidates(&self, hits: &[NodeId]) -> (Option<u32>, Option<u32>) {
         let ts_modal_open = self.scene.script.ts_overlay_open();
         let scoped_hits = if ts_modal_open {
             let Some(root) = self.scene.script.ts_overlay_modal_root() else {
@@ -1044,7 +1051,9 @@ impl App {
         if !allow_ts {
             return (None, None);
         }
-        let modal_open = self.has_active_modal();
+        let a11y = self
+            .has_active_modal()
+            .then(|| self.scene.script.a11y_store().borrow());
         let store = self.scene.script.scroll_store().borrow();
         if store.is_empty() {
             return (None, None);
@@ -1052,7 +1061,7 @@ impl App {
         let mut vert = None;
         let mut horiz = None;
         for &nid in scoped_hits {
-            if modal_open && self.is_modal_backdrop(engine, nid) {
+            if Self::is_modal_backdrop(a11y.as_ref().and_then(|a| a.tree().get_node(nid))) {
                 break;
             }
             if let Some(sid) = store.find_by_node(nid)
@@ -1258,7 +1267,7 @@ impl App {
             if !self.is_subtree_visible_for_focus(engine, a11y, node) {
                 continue;
             }
-            if self.is_modal_backdrop(engine, node) {
+            if Self::is_modal_backdrop(a11y.tree().get_node(node)) {
                 return true;
             }
             if let Ok(children) = engine.children(node) {
@@ -1321,11 +1330,30 @@ impl App {
     }
 
     fn reveal_node_into_view(&mut self, engine: &mut UiEngine, id: NodeId) {
-        if let Some(rect) = self.scene.bounds(engine, id) {
-            let y = rect.center_y();
-            if y < 62. || y > self.h - 60. {
-                self.wheel(engine, y - self.h / 2.);
-            }
+        let path = self.ts_visual_path_for_node(engine, id);
+        let (Some(sid), _) = self.ts_scroll_candidates(&path) else {
+            return;
+        };
+        let Some(rect) = self.scene.bounds(engine, id) else {
+            return;
+        };
+        // A nested list or dialog owns its viewport independently of the page behind it.
+        let viewport = if self.primary_ts_scroll_id(engine) == Some(sid) {
+            self.page_viewport()
+        } else {
+            let store = self.scene.script.scroll_store().borrow();
+            let Some(bounds) = store
+                .get(sid)
+                .and_then(|binding| binding.node)
+                .and_then(|node| self.scene.bounds(engine, node))
+            else {
+                return;
+            };
+            bounds
+        };
+        let dy = focus_scroll_delta(rect, viewport, self.scene.script.focus_bounds);
+        if dy != 0. {
+            self.apply_scroll_deltas(engine, [sid], 0., dy);
         }
     }
 
@@ -1375,7 +1403,7 @@ impl App {
                     && (clickable || sem_focusable)
                     && let Ok(layout) = engine.layout(node)
                 {
-                    let is_backdrop = modal_root.is_some() && self.is_modal_backdrop(engine, node);
+                    let is_backdrop = modal_root.is_some() && Self::is_modal_backdrop(sem);
                     candidates.push((node, is_backdrop, [layout.size.width, layout.size.height]));
                 }
                 if let Ok(children) = engine.children(node) {
@@ -1869,10 +1897,13 @@ impl App {
             };
             let allow_ts =
                 ts_modal_open || self.updater_modal.is_some() || self.screen.route.name != "image";
-            let modal_open = self.has_active_modal();
+            let a11y = self
+                .has_active_modal()
+                .then(|| self.scene.script.a11y_store().borrow());
             if allow_ts {
                 for &node in scoped_hits {
-                    if modal_open && self.is_modal_backdrop(engine, node) {
+                    if Self::is_modal_backdrop(a11y.as_ref().and_then(|a| a.tree().get_node(node)))
+                    {
                         break;
                     }
                     if let Some(sid) = store.find_by_node(node)
@@ -1883,6 +1914,16 @@ impl App {
                 }
             }
         }
+        self.apply_scroll_deltas(engine, targets, dx, dy);
+    }
+
+    fn apply_scroll_deltas(
+        &mut self,
+        engine: &mut UiEngine,
+        targets: impl IntoIterator<Item = u32>,
+        dx: f32,
+        dy: f32,
+    ) {
         let mut rem_x = dx;
         let mut rem_y = dy;
         for sid in targets {
@@ -2253,7 +2294,7 @@ impl App {
         } else {
             None
         };
-        let (ts_vertical, ts_horizontal) = self.ts_scroll_candidates(engine, &visual_path);
+        let (ts_vertical, ts_horizontal) = self.ts_scroll_candidates(&visual_path);
         let [g_top, g_right, g_bottom, g_left] = self.gesture_insets;
         let edge = if self.coarse {
             EdgeZone {
@@ -3230,5 +3271,41 @@ impl App {
             self.program_event(json!({"type":"due","page":self.generation,"text":text,
                 "focused":self.wants_text() && !self.has_active_modal() && !self.is_composing()}));
         }
+    }
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+
+    #[test]
+    fn backdrop_requires_explicit_semantics_even_when_dismissal_is_blocked() {
+        use lim_a11y::{SemanticNode, accesskit::Role};
+
+        let mut button = SemanticNode::new(Role::Button);
+        assert!(!App::is_modal_backdrop(None));
+        assert!(!App::is_modal_backdrop(Some(&button)));
+        button.role_description = Some("模态遮罩".into());
+        button.disabled = true;
+        assert!(App::is_modal_backdrop(Some(&button)));
+        button.role = Role::Dialog;
+        assert!(!App::is_modal_backdrop(Some(&button)));
+    }
+
+    #[test]
+    fn focus_reveals_partial_edges_inside_both_scroll_and_content_bounds() {
+        let viewport = Rect::new(0., 80., 360., 640.);
+        let delta = |top, bottom, bounds| {
+            focus_scroll_delta(Rect::new(0., top, 100., bottom), viewport, bounds)
+        };
+        assert_eq!(delta(90., 130., [100., 600.]), -10.);
+        assert_eq!(delta(570., 610., [100., 600.]), 10.);
+        assert_eq!(delta(70., 110., [0., 800.]), -10.);
+        assert_eq!(delta(610., 650., [0., 800.]), 10.);
+        assert_eq!(delta(80., 640., [0., 800.]), 0.);
+        assert_eq!(delta(50., 720., [0., 800.]), 0.);
+        assert_eq!(delta(90., 720., [0., 800.]), 10.);
+        assert_eq!(delta(10., 630., [0., 800.]), -10.);
+        assert_eq!(delta(90., 130., [650., 800.]), 0.);
     }
 }

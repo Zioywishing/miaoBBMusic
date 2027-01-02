@@ -7,6 +7,7 @@
  */
 
 import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
+import { createSubtitleActions, type SubtitleActions } from '../drawer';
 import type { DrawerSectionId } from '../../contracts/drawer';
 import {
   normalizeLoadFailure,
@@ -22,13 +23,18 @@ import type {
   WatchRelatedItem,
   WatchTabId,
 } from '../../contracts/watch';
-import { watchEvent } from '../../features/playback/watch';
+import { watchEvent } from '../../domain/watch';
 import {
   openFeedCardMenu,
   resetFeedCardMenuSession,
   setFeedMenuAuthenticated,
-} from '../../features/videoCard/feedMenu';
-import { emitUiIntent, type AnchorBoxTuple, type UiIntent } from '../../native/uiIntents';
+} from '../../domain/feedMenu';
+import {
+  emitUiIntent,
+  type PlayerActionIntent,
+  type AnchorBoxTuple,
+  type UiIntent,
+} from '../../native/uiIntents';
 import type { TsOverlayStore } from '../overlay';
 
 export const INLINE_DOWNLOAD_QUALITIES = Object.freeze([
@@ -137,7 +143,9 @@ export interface WatchStore {
   dismissResume(): void;
   dismissFocus(): void;
   retryFocus(): void;
-  openDrawer(section: DrawerSectionId): void;
+  readonly subtitleActions: SubtitleActions;
+  playerAction(intent: PlayerActionIntent): void;
+  openDrawer(section: DrawerSectionId, anchor?: AnchorBoxTuple | null): void;
 }
 
 function isDecimalId(raw: string): boolean {
@@ -571,7 +579,7 @@ export function createWatchStore(deps: WatchStoreDeps = {}): WatchStore {
         resolved !== null && Number.isFinite(resolved.scrollResetToken)
           ? resolved.scrollResetToken
           : 0;
-      setFeedMenuAuthenticated(resolved?.authenticated === true);
+      setFeedMenuAuthenticated(deps.overlay, resolved?.authenticated === true);
 
       batch(() => {
         if (nextKey.length > 0 && nextKey !== lastVideoKey) {
@@ -612,8 +620,8 @@ export function createWatchStore(deps: WatchStoreDeps = {}): WatchStore {
       lastVideoKey = '';
       pendingInitialScrollY = null;
       lastScrollResetToken = null;
-      resetFeedCardMenuSession();
-      setFeedMenuAuthenticated(false);
+      resetFeedCardMenuSession(deps.overlay);
+      setFeedMenuAuthenticated(deps.overlay, false);
       batch(() => {
         projectionSig(null);
         loadFailureSig(null);
@@ -845,6 +853,14 @@ export function createWatchStore(deps: WatchStoreDeps = {}): WatchStore {
     },
     dismissFocus: () => emit({ kind: 'watchAction', op: 'dismissFocus' }),
     retryFocus: () => emit({ kind: 'watchAction', op: 'retryFocus' }),
-    openDrawer: (section) => emit({ kind: 'watchAction', op: 'openDrawer', section }),
+    subtitleActions: createSubtitleActions(emit),
+    playerAction: emit,
+    openDrawer: (section, anchor) =>
+      emit({
+        kind: 'watchAction',
+        op: 'openDrawer',
+        section,
+        ...(anchor !== undefined ? { anchor } : {}),
+      }),
   };
 }

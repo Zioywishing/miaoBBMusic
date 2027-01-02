@@ -15,13 +15,68 @@ export function closeOverlay(e: {
 }
 
 type Kind = 'input' | 'confirm' | 'menu' | 'drawer' | 'update';
+const notices = {
+  watchAndBlockUnavailable: '稍后再看和屏蔽状态暂不可用',
+  watchUnavailable: '稍后再看状态暂不可用',
+  blockUnavailable: '屏蔽状态暂不可用',
+  followingFailed: '关注列表加载失败，点按关注可重试',
+  pageExpired: '页面已失效',
+  invalidRefresh: '刷新序号无效',
+  saveBusy: '上一项操作正在保存，请稍候再试',
+  timerEnded: '定时播放已结束',
+  liveOptionExpired: '直播选项已失效，请重新选择',
+  queued: '已加入播放队列',
+  queuedNext: '已设为下一个播放',
+  noVideoFrame: '当前没有可截取的视频画面',
+  screenshotEncode: '截图编码失败，请重试',
+  screenshotSave: '无法保存截图，请检查剩余空间后重试',
+  screenshotMemory: '截图所需内存不足',
+  screenshotRead: '无法读取视频画面，请重试',
+  audioScreenshot: '纯音频模式暂不支持截帧',
+  fileOperationBusy: '请先完成当前文件操作',
+  undo: '撤回',
+} as const;
+
+type NoticeEvent =
+  | { code: keyof typeof notices | 'saveUncertain'; detail?: string }
+  | {
+      code:
+        | 'operationRestored'
+        | 'screenshotSaved'
+        | 'blockedAuthor'
+        | 'retryPrompt'
+        | 'unavailableAction';
+      detail: string;
+    };
+
+function eventText(event: NoticeEvent): string {
+  const { code, detail } = event;
+  switch (code) {
+    case 'saveUncertain':
+      return detail ? `保存结果待确认，${detail}` : '保存结果待确认';
+    case 'operationRestored':
+      return `操作失败，已恢复：${detail}`;
+    case 'screenshotSaved':
+      return `截图已保存至 ${detail}`;
+    case 'blockedAuthor':
+      return `已屏蔽 UP 主「${detail}」`;
+    case 'retryPrompt':
+      return `${detail}。重试？`;
+    case 'unavailableAction':
+      return `无法执行操作 ${detail}`;
+    default:
+      return notices[code];
+  }
+}
+
 type Request =
   | { op: 'menu' }
   | { op: 'show'; kind: Kind; capture: boolean; section?: string }
   | { op: 'take' | 'forgetParent' | 'dispose' }
   | { op: 'close'; animate: boolean; reduced: boolean; playing: boolean }
   | { op: 'offer'; lifetime: number }
-  | { op: 'notify' }
+  | { op: 'eventText'; event: NoticeEvent }
+  | { op: 'notify'; event?: NoticeEvent }
   | { op: 'expire' | 'activate' | 'dismiss'; ticket: number; elapsed?: boolean };
 
 // Text, platform resources and action payloads stay attached to ticketed native
@@ -63,11 +118,16 @@ export function createOverlays(drawer?: (section: string | undefined) => void) {
         modal(null);
         return decision;
       }
+      case 'eventText':
+        return eventText(e.event);
       case 'offer':
       case 'notify': {
         const ticket = ++next;
         message = { ticket, kind: e.op === 'offer' ? 'action' : 'toast' };
-        return { ticket, lifetime: e.op === 'offer' ? e.lifetime : 3000 };
+        const lifetime = e.op === 'offer' ? e.lifetime : 3000;
+        return e.op === 'notify' && e.event
+          ? { ticket, lifetime, text: eventText(e.event) }
+          : { ticket, lifetime };
       }
       case 'dismiss':
       case 'expire':

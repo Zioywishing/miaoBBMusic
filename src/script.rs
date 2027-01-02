@@ -180,6 +180,11 @@ pub(crate) struct PresentationSlots {
     pub composite: Slot<[f32; 2]>,
     pub search_dest: Vec4Slot,
     pub search_visual: Vec4Slot,
+    pub search_clock: Slot<f32>,
+    #[cfg(test)]
+    pub search_overlay_hide: Slot<Matrix>,
+    pub search_body_shift: Slot<Matrix>,
+    pub search_body_alpha: Slot<f32>,
     #[cfg(test)]
     pub search_rect: Vec4Slot,
     #[cfg(test)]
@@ -337,6 +342,8 @@ pub struct Script {
     pub(crate) deadlines: Deadlines,
     pub(crate) presentation: Option<PresentationSlots>,
     pub(crate) narrow: bool,
+    pub(crate) focus_bounds: [f32; 2],
+    pub(crate) preload_distance: f32,
     pub(crate) canvas: skia_safe::Color,
     pub(crate) focused: Option<NodeId>,
     extension_panel_host:
@@ -584,6 +591,8 @@ impl Script {
             deadlines,
             presentation: None,
             narrow: false,
+            focus_bounds: [0.; 2],
+            preload_distance: 0.,
             canvas: skia_safe::Color::TRANSPARENT,
             focused: None,
             extension_panel_host,
@@ -1069,14 +1078,37 @@ impl Script {
         }
         Ok(())
     }
+    pub(crate) fn begin_viewport_change(&self, engine: &mut UiEngine) -> Result<()> {
+        self.call(engine, |_, app| {
+            app.get::<_, Function>("beginViewportChange")?.call(())
+        })
+    }
+    pub(crate) fn detach_stage(&self, engine: &mut UiEngine) -> Result<()> {
+        self.call(engine, |_, app| {
+            app.get::<_, Function>("detachStage")?.call(())
+        })
+    }
+    pub(crate) fn capture_editor(&self, engine: &mut UiEngine) -> Result<()> {
+        self.call(engine, |_, app| {
+            app.get::<_, Function>("captureEditor")?.call(())
+        })
+    }
     pub(crate) fn start_texture(
         &self,
         engine: &mut UiEngine,
         img: &skia_safe::Image,
+        aspect: &str,
+        mirror: bool,
+        poster: bool,
     ) -> Result<()> {
         self.call(engine, |_, app| {
-            app.get::<_, Function>("startTexture")?
-                .call((img.width(), img.height()))
+            app.get::<_, Function>("startTexture")?.call((
+                img.width(),
+                img.height(),
+                aspect,
+                mirror,
+                poster,
+            ))
         })
     }
     pub(crate) fn sync_focus(
@@ -1765,6 +1797,11 @@ impl Script {
                 search_chrome_shift: slot!(q, "chromeShift", extract_slot_matrix),
                 search_dest: slot!(q, "dest", extract_slot_vec4),
                 search_visual: slot!(q, "visual", extract_slot_vec4),
+                search_clock: slot!(q, "clock", extract_slot_scalar),
+                #[cfg(test)]
+                search_overlay_hide: slot!(q, "overlayHide", extract_slot_matrix),
+                search_body_shift: slot!(q, "bodyShift", extract_slot_matrix),
+                search_body_alpha: slot!(q, "bodyAlpha", extract_slot_scalar),
                 #[cfg(test)]
                 search_alpha: slot!(q, "alpha", extract_slot_vec4),
                 background: slot!(q, "background", extract_slot_scalar),

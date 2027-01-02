@@ -92,7 +92,7 @@ impl UiSender {
 struct Notice {
     ticket: u64,
     text: String,
-    label: &'static str,
+    label: String,
     action: Action,
     expires: Instant,
 }
@@ -1413,7 +1413,7 @@ impl App {
     fn offer(
         &mut self,
         text: impl Into<String>,
-        label: &'static str,
+        label: impl Into<String>,
         action: Action,
         lifetime: u64,
     ) {
@@ -1426,10 +1426,24 @@ impl App {
         self.notice = Some(Notice {
             ticket,
             text: text.into(),
-            label,
+            label: label.into(),
             action,
             expires: crate::motion::now() + Duration::from_millis(lifetime),
         });
+        self.invalidate()
+    }
+    fn notify_event(&mut self, code: &str, detail: &str) {
+        self.dismiss_notice();
+        let Some(overlays::EventMessage {
+            ticket,
+            lifetime,
+            text,
+        }) = self.overlay(json!({"op":"notify","event":{"code":code,"detail":detail}}))
+        else {
+            return;
+        };
+        self.toast_ticket = ticket;
+        self.toast = Some((text, crate::motion::now() + Duration::from_millis(lifetime)));
         self.invalidate()
     }
     fn notify(&mut self, text: impl Into<String>) {
@@ -1776,9 +1790,6 @@ impl App {
     /// Per-frame visual transition and scroll physics tick invoked in `HostApp::on_frame`.
     pub(crate) fn tick_frame(&mut self, engine: &mut UiEngine, sample: Instant) -> bool {
         let sample = sample.max(self.last_tick);
-        if let Err(error) = self.retain_fullscreen_source(engine) {
-            self.scene.error = Some(error);
-        }
         if self.media.transition.is_none()
             && let Some(a) = &self.animation
             && let Some(slots) = self.scene.script.presentation
@@ -1789,6 +1800,14 @@ impl App {
             }
         }
         self.tick_async(engine, sample);
+        // Notify the mounted graph once, before its first tick in the new
+        // viewport. In-flight controls can retarget from their displayed slots.
+        if self.animation.is_none()
+            && matches!(self.media.transition, Some(media::Transition::Full { .. }))
+            && let Err(error) = self.scene.script.begin_viewport_change(engine)
+        {
+            self.scene.error = Some(error);
+        }
         self.advance_presentation(engine, sample)
     }
     /// Sample native animations and dispatch discrete completions, independently of IO polling.
@@ -1949,7 +1968,10 @@ impl App {
                 .scroll_store()
                 .borrow()
                 .get(sid)
-                .is_some_and(|b| b.state.max_offset()[1] - b.state.offset()[1] < 420.)
+                .is_some_and(|b| {
+                    b.state.max_offset()[1] - b.state.offset()[1]
+                        < self.scene.script.preload_distance
+                })
         });
         if near_end {
             self.fills += 1;

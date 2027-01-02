@@ -61,7 +61,6 @@ import { HIT_TARGET_MIN, RADIUS, color4f, type ThemePalette } from '../../theme/
 import { formatDurationMs } from '../../utils/format';
 import { formatLiveLineLabel } from './LiveOptions';
 import { observePlayerRect } from './stageSafeArea';
-import { PlayerTimeline } from './PlayerTimeline';
 import { quality as formatQualityLabel } from './quality';
 
 export interface PlayerControlsFlightSlots {
@@ -72,10 +71,13 @@ export interface PlayerControlsFlightSlots {
   readonly bottomStartShiftSlot: SlotHandle<SlotKind.Matrix>;
   readonly bottomEndShiftSlot: SlotHandle<SlotKind.Matrix>;
   readonly leftCenterShiftSlot: SlotHandle<SlotKind.Matrix>;
+  readonly headerWidthCorrection?: SlotHandle<SlotKind.Scalar>;
   readonly contentWidthDeltaSlot?: SlotHandle<SlotKind.Scalar> | undefined;
 }
 
 export interface PlayerControlsProps {
+  readonly slide?: ReturnType<typeof createControlSlide>;
+  readonly outgoing?: boolean;
   readonly stage: Accessor<PlayerStageProjection>;
   readonly controls: PlayerControlsStore;
   readonly palette: Accessor<ThemePalette>;
@@ -91,7 +93,7 @@ export interface PlayerControlsProps {
   readonly onScrimHeightsChange?:
     | ((top: number, bottom: number, baseBottom: number) => void)
     | undefined;
-  readonly dpr?: Accessor<number> | undefined;
+  readonly scrubSlot: SlotHandle<'scalar'>;
   readonly barsAlphaSlot: SlotHandle<SlotKind.Scalar>;
   readonly interactive: Accessor<boolean>;
   readonly onBack: () => void;
@@ -415,6 +417,72 @@ function StageChipBtn(
   );
 }
 
+export function controlSpacing(width: number, windowWidth: number, pip: boolean) {
+  const header = pip ? 8 : width <= 520 ? 4 : 12;
+  if (pip) return { header, padX: 8.8, gap: 3.2, baseBottom: 7.2 };
+  if (windowWidth <= 380) return { header, padX: 8, gap: 1.6, baseBottom: 3.2 };
+  if (width <= 520) return { header, padX: 8, gap: 1.6, baseBottom: 5.6 };
+  if (width <= 860) return { header, padX: 12, gap: 1.6, baseBottom: 8 };
+  return { header, padX: 18, gap: 3.2, baseBottom: 10 };
+}
+
+// Both endpoint layouts sample the same slide. Mounting an outgoing layout
+// must never initialize its offset from the new interaction state.
+export function createControlSlide(
+  scope: Scope,
+  interactive: Accessor<boolean>,
+  reduced: Accessor<boolean>,
+) {
+  // Subtle vertical controls show/hide slide (`top: -8dp <-> 0`, `bottom: +8dp <-> 0`, `160ms` `ease`)
+  const REST_MATRIX: Vec4 = [1, 1, 0, 0];
+  const TOP_HIDDEN_MATRIX: Vec4 = [1, 1, 0, -8];
+  const BOTTOM_HIDDEN_MATRIX: Vec4 = [1, 1, 0, 8];
+  const SLIDE_DURATION_SECS = DURATION.standard / 1000;
+  const initInteractive = untrack(interactive);
+  const topSlideSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const bottomSlideSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const topSlideTween = createMatrixTweenController(scope, topSlideSlot.handle, {
+    pivot: [0, 0],
+    initial: initInteractive ? REST_MATRIX : TOP_HIDDEN_MATRIX,
+    curve: 'ease',
+    durationSecs: SLIDE_DURATION_SECS,
+  });
+  const bottomSlideTween = createMatrixTweenController(scope, bottomSlideSlot.handle, {
+    pivot: [0, 0],
+    initial: initInteractive ? REST_MATRIX : BOTTOM_HIDDEN_MATRIX,
+    curve: 'ease',
+    durationSecs: SLIDE_DURATION_SECS,
+  });
+
+  watch(
+    scope,
+    () => [interactive(), reduced()] as const,
+    ([visible, isReduced]) => {
+      const topTarget = visible ? REST_MATRIX : TOP_HIDDEN_MATRIX;
+      const bottomTarget = visible ? REST_MATRIX : BOTTOM_HIDDEN_MATRIX;
+      if (isReduced) {
+        topSlideTween.snap(topTarget, [0, 0]);
+        bottomSlideTween.snap(bottomTarget, [0, 0]);
+      } else {
+        topSlideTween.start(topTarget, {
+          durationSecs: SLIDE_DURATION_SECS,
+          curve: 'ease',
+          pivot: [0, 0],
+          reducedMotion: false,
+        });
+        bottomSlideTween.start(bottomTarget, {
+          durationSecs: SLIDE_DURATION_SECS,
+          curve: 'ease',
+          pivot: [0, 0],
+          reducedMotion: false,
+        });
+      }
+    },
+    { equals: shallowArrayEqual },
+  );
+
+  return { topSlideSlot, bottomSlideSlot };
+}
 export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChild {
   const t = taffy();
   const measureBar = (bar: 'header' | 'footer') => (node: NodeHandle) => {
@@ -435,7 +503,7 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
       initialStage.bufferedMs,
       -1,
     ]).handle;
-  const scrub = createSlot(scope, SlotKind.Scalar, -1).handle;
+  const scrub = props.scrubSlot;
   const labelWidth = signal(0);
   const extrasWidth = signal(0);
   const titleWidth = signal(0);
@@ -445,7 +513,9 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
   bindMotionMapping(scope, (m) => {
     const delta = props.flightSlots?.contentWidthDeltaSlot;
     const widthDelta = delta ? m.read(delta) : 0;
-    m.write(titleClip.handle, 0, 0, m.max(0, m.add(titleWidth(), widthDelta)), titleHeight());
+    const correction = props.flightSlots?.headerWidthCorrection;
+    const titleDelta = correction ? m.add(widthDelta, m.read(correction)) : widthDelta;
+    m.write(titleClip.handle, 0, 0, m.max(0, m.add(titleWidth(), titleDelta)), titleHeight());
     m.write(timeClip.handle, 4, 0, m.max(0, m.add(labelWidth(), widthDelta)), 20);
   });
   let stopTime: (() => void) | undefined;
@@ -492,10 +562,8 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
   });
 
   // Exact `6d8dfca:src/components.rs:79-100` header metrics
-  const headerPadX = computed(() => {
-    if (props.stage().pip) return 8;
-    return stageW() <= 520 ? 4 : 12;
-  });
+  const vodMetrics = computed(() => controlSpacing(stageW(), winW(), props.stage().pip));
+  const headerPadX = computed(() => vodMetrics().header);
   const headerAreaWidth = computed(() => {
     const measured = measuredHeaderRowWidth();
     if (measured !== null && measured > 0) return measured;
@@ -532,26 +600,6 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
     () => hasHeaderExtras() && extrasWidth() + 96 > headerAreaWidth(),
   );
 
-  // Exact `6d8dfca:src/controls.rs:734-775` VodLayout metrics
-  const vodMetrics = computed(() => {
-    const st = props.stage();
-    const vw = winW();
-    const sw = stageW();
-    if (st.pip) {
-      return { padX: 8.8, gap: 3.2, baseBottom: 7.2 };
-    }
-    if (vw <= 380) {
-      return { padX: 8, gap: 1.6, baseBottom: 3.2 };
-    }
-    if (sw <= 520) {
-      return { padX: 8, gap: 1.6, baseBottom: 5.6 };
-    }
-    if (sw <= 860) {
-      return { padX: 12, gap: 1.6, baseBottom: 8 };
-    }
-    return { padX: 18, gap: 3.2, baseBottom: 10 };
-  });
-
   const topScrimHeight = computed(() => {
     const st = props.stage();
     if (st.pip) return 64;
@@ -575,59 +623,8 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
     { immediate: true, equals: shallowArrayEqual },
   );
 
-  // Subtle vertical controls show/hide slide (`top: -8dp <-> 0`, `bottom: +8dp <-> 0`, `160ms` `ease`)
-  const REST_MATRIX: Vec4 = [1, 1, 0, 0];
-  const TOP_HIDDEN_MATRIX: Vec4 = [1, 1, 0, -8];
-  const BOTTOM_HIDDEN_MATRIX: Vec4 = [1, 1, 0, 8];
-  const SLIDE_DURATION_SECS = DURATION.standard / 1000;
-  const initInteractive = untrack(props.interactive);
-  const topSlideSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
-  const bottomSlideSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
-  const topSlideTween = createMatrixTweenController(scope, topSlideSlot.handle, {
-    pivot: [0, 0],
-    initial: initInteractive ? REST_MATRIX : TOP_HIDDEN_MATRIX,
-    curve: 'ease',
-    durationSecs: SLIDE_DURATION_SECS,
-  });
-  const bottomSlideTween = createMatrixTweenController(scope, bottomSlideSlot.handle, {
-    pivot: [0, 0],
-    initial: initInteractive ? REST_MATRIX : BOTTOM_HIDDEN_MATRIX,
-    curve: 'ease',
-    durationSecs: SLIDE_DURATION_SECS,
-  });
-
-  watch(
-    scope,
-    () => [props.interactive(), props.reduced()] as const,
-    ([visible, isReduced]) => {
-      const topTarget = visible ? REST_MATRIX : TOP_HIDDEN_MATRIX;
-      const bottomTarget = visible ? REST_MATRIX : BOTTOM_HIDDEN_MATRIX;
-      if (isReduced || props.controls.committingSurface) {
-        topSlideTween.snap(topTarget, [0, 0]);
-        bottomSlideTween.snap(bottomTarget, [0, 0]);
-      } else {
-        topSlideTween.start(topTarget, {
-          durationSecs: SLIDE_DURATION_SECS,
-          curve: 'ease',
-          pivot: [0, 0],
-          reducedMotion: false,
-        });
-        bottomSlideTween.start(bottomTarget, {
-          durationSecs: SLIDE_DURATION_SECS,
-          curve: 'ease',
-          pivot: [0, 0],
-          reducedMotion: false,
-        });
-      }
-    },
-    { equals: shallowArrayEqual },
-  );
-
-  const fallbackTrackWidth = computed(() => {
-    const safe = localSafe();
-    const m = vodMetrics();
-    return Math.max(1, stageW() - safe.left - safe.right - m.padX * 2);
-  });
+  const { topSlideSlot, bottomSlideSlot } =
+    props.slide ?? createControlSlide(scope, props.interactive, props.reduced);
 
   const act = (intent: PlayerActionIntent) => () => props.onAction(intent);
   const btn = (
@@ -751,7 +748,8 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
       })),
       visual: (): VisualSpec => ({
         clip: ClipScope.None,
-        hit: props.interactive() ? HitMode.PassThroughSelf : HitMode.IgnoreSubtree,
+        hit:
+          !props.outgoing && props.interactive() ? HitMode.PassThroughSelf : HitMode.IgnoreSubtree,
         layer: { opacity: props.barsAlphaSlot },
       }),
     },
@@ -1048,6 +1046,7 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
                 const safe = localSafe();
                 const m = vodMetrics();
                 return {
+                  top: props.stage().live ? 0 : HIT_TARGET_MIN,
                   left: safe.left + m.padX,
                   right: safe.right + m.padX,
                   bottom: Math.max(m.baseBottom, safe.bottom),
@@ -1062,31 +1061,7 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
             // VOD bar (strictly NO prev/next in inline/fullscreen; only Next in desktop PiP when canNext)
             Show({
               when: () => !props.stage().live,
-              children: (vs) => [
-                LimNode(
-                  {
-                    style: fixed<TaffyStyle>({
-                      flexShrink: 0,
-                      size: { width: t.Dimension.percent(1), height: t.Dimension.auto() },
-                    }),
-                    visual: fixed(shiftVisual(props.flightSlots?.bottomStartShiftSlot)),
-                  },
-                  PlayerTimeline(vs, {
-                    stage: props.stage,
-                    controls: props.controls,
-                    width: '100%',
-                    fallbackWidth: fallbackTrackWidth,
-                    interactions: props.interactions,
-                    reduced: props.reduced,
-                    playbackSlot: playback,
-                    scrubSlot: scrub,
-                    widthDeltaSlot: props.flightSlots?.contentWidthDeltaSlot,
-                    dpr: props.dpr,
-                    dark: () => props.palette().dark,
-                    stageWidth: stageW,
-                    onAction: props.onAction,
-                  }),
-                ),
+              children: (vs) =>
                 Row(
                   vs,
                   {
@@ -1244,7 +1219,6 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
                     }),
                   ),
                 ),
-              ],
             }),
             // Live bar
             Show({
@@ -1374,7 +1348,7 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
                           (a) => props.onOpenDrawer('line', a),
                           {
                             a11yLabel: fixed('切换直播线路'),
-                            liveKey: 'line',
+                            ...(props.outgoing ? {} : { liveKey: 'line' }),
                             compact: narrowLive,
                             maxTextWidth: chipMaxTextW,
                           },
@@ -1397,7 +1371,7 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
                           (a) => props.onOpenDrawer('quality', a),
                           {
                             a11yLabel: fixed('切换直播画质'),
-                            liveKey: 'quality',
+                            ...(props.outgoing ? {} : { liveKey: 'quality' }),
                             compact: narrowLive,
                             maxTextWidth: chipMaxTextW,
                           },

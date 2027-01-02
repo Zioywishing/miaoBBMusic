@@ -205,35 +205,6 @@ impl Fallback for str {
     }
 }
 
-fn count(value: &Value) -> String {
-    let n = num(value);
-    let (base, unit) = match n {
-        100_000_000.. => (100_000_000, "亿"),
-        10_000.. => (10_000, "万"),
-        _ => return n.to_string(),
-    };
-    let text = format!("{:.1}", n as f64 / base as f64);
-    format!("{}{unit}", text.trim_end_matches(".0"))
-}
-
-fn clock(ms: u64) -> String {
-    let secs = ms / 1000;
-    if secs >= 3600 {
-        format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
-    } else {
-        format!("{:02}:{:02}", secs / 60, secs % 60)
-    }
-}
-
-fn join(parts: &[&str]) -> String {
-    parts
-        .iter()
-        .copied()
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join("  ·  ")
-}
-
 fn go(name: &'static str, params: Value) -> Action {
     Action::Go(Route::new(name, params))
 }
@@ -299,26 +270,21 @@ fn clip_card(item: &Value) -> Card {
         .if_empty(s(&item["id"]))
         .if_empty(s(&item["videoId"]));
     let mut target = json!({"videoId":id,"authorId":item["authorId"],"tile":item});
+    // Legacy tiles may encode milliseconds as decimal strings. Normalize the
+    // projected copy so feed consumers never need a formatted duration badge.
+    if item["durationMs"].is_string() {
+        target["tile"]["durationMs"] = json!(num(&item["durationMs"]));
+    }
     if !s(&item["partId"]).is_empty() {
         target["partId"] = item["partId"].clone();
     }
-    let duration = num(&item["durationMs"]);
-    let views = if item["playCount"].is_number() {
-        format!("{} 播放", count(&item["playCount"]))
-    } else {
-        String::new()
-    };
     Card {
         title: s(&item["title"]).if_empty(id).to_owned(),
-        meta: join(&[s(&item["creator"]), &views, s(&item["editorialNote"])]),
+        meta: s(&item["creator"]).to_owned(),
         cover: s(&item["coverResourceId"])
             .if_empty(s(&item["coverUrl"]))
             .to_owned(),
-        badge: if duration > 0 {
-            clock(duration)
-        } else {
-            String::new()
-        },
+        badge: String::new(),
         action: if id.is_empty() {
             Action::None
         } else {

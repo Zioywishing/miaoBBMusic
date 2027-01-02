@@ -20,6 +20,7 @@ export interface ChromeShellPayload {
 }
 
 export interface ShellState extends PageInput {
+  measuringDestination?: boolean;
   toast?: string;
   sheets?: SheetResource[];
   sheetElapsedMs?: number;
@@ -272,13 +273,14 @@ export function createShell(initial: ShellState, _touch: boolean) {
     // The first resize pass measures the destination. Keep the outgoing
     // presentation and its actual clock until the second pass supplies 'to'.
     if (
-      resized &&
+      (resized || next.measuringDestination) &&
       !changed &&
       !next.reduced &&
       next.transition?.kind === 'none' &&
       before.transition &&
       before.transition.kind === animation().kind &&
-      (before.transition.kind === 'fullscreen-out' || before.transition.kind.startsWith('cover-'))
+      (before.transition.kind.startsWith('fullscreen-') ||
+        before.transition.kind.startsWith('cover-'))
     ) {
       const held = {
         ...next,

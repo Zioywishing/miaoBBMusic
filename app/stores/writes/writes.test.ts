@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { createWrites, type WriteInput } from './index';
-import { updateEvent } from '../../features/update';
+import { updateEvent } from '../../domain/update';
 
 const view = {
   current: true,

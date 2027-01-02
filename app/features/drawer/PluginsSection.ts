@@ -1,3 +1,4 @@
+import { formatParameter } from '../../domain/presentation';
 /**
  * Audio plugins, scenes, catalog, and extension detail view (`PluginsSection`).
  * Covers `plugins` and `extension` drawer sections; mounts `ExtensionPanelSurface`
@@ -431,7 +432,7 @@ function ExtensionDetailBody(
                               maxLines: fixed(1),
                             }),
                             Text(ss, {
-                              text: () => param().displayText,
+                              text: () => formatParameter(param()),
                               fontSize: fixed(TYPOGRAPHY.micro),
                               color: () => color4f(palette().muted),
                               maxLines: fixed(1),

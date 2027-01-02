@@ -32,7 +32,6 @@ import {
   type TextInputInstance,
   type VirtualListController,
 } from '../../components';
-import type { DrawerSectionId } from '../../contracts/drawer';
 import type { LiveRoomDetailProjection } from '../../contracts/live';
 import type { LoadFailure } from '../../contracts/loadFailure';
 import type { PlayerStageProjection } from '../../contracts/player';
@@ -49,7 +48,6 @@ import {
   stageGridRow,
   type StageRect,
 } from '../../features/playback/stageSafeArea';
-import { emitUiIntent, type PlayerActionIntent } from '../../native/uiIntents';
 import type { LiveStore } from '../../stores/live';
 import type { TsOverlayStore } from '../../stores/overlay';
 import type { PlayerControlsStore } from '../../stores/player/controls';
@@ -340,40 +338,10 @@ export function LiveRoomView(scope: Scope, props: LiveRoomViewProps): LimChild {
     };
   });
 
-  const handleOpenDrawer = (
-    section: DrawerSectionId,
-    anchor?: readonly [number, number, number, number] | null,
-  ): void => {
-    emitUiIntent({
-      kind: 'playerAction',
-      op: 'openDrawer',
-      section,
-      ...(anchor !== undefined ? { anchor } : {}),
-    });
-  };
   const handleAuthorClick = (): void => {
     const uid = untrack(room)?.uid.trim() ?? '';
     if (uid.length > 0 && uid !== '0') props.store.openAuthor(uid);
   };
-  const handleStageAction = (intent: PlayerActionIntent): void => {
-    switch (intent.op) {
-      case 'setQuality':
-        props.store.selectQuality(intent.quality);
-        return;
-      case 'setLine':
-        props.store.selectLine(intent.index);
-        return;
-      case 'toggleDanmaku':
-        props.store.toggleDanmaku();
-        return;
-      case 'retry':
-        props.store.refresh();
-        return;
-      default:
-        emitUiIntent(intent);
-    }
-  };
-
   // UNIQUE STABLE PlayerStageView mounted ONCE — NEVER destroyed/recreated on fullscreen or breakpoint changes!
   const stageNode = PlayerStageView(scope, {
     stage: stageProjection,
@@ -390,10 +358,10 @@ export function LiveRoomView(scope: Scope, props: LiveRoomViewProps): LimChild {
     radius: fixed(0),
     mediaKey: () => room()?.roomId ?? '',
     onBack: () => props.store.back(),
-    onOpenDrawer: handleOpenDrawer,
+    onOpenDrawer: props.store.openDrawer,
     onRetry: () => props.store.refresh(),
     onAuthorClick: handleAuthorClick,
-    onAction: handleStageAction,
+    onAction: props.store.playerAction,
   });
 
   const renderChat = (chatScope: Scope, roomAcc: Accessor<LiveRoomDetailProjection>): LimChild =>

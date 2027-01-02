@@ -1,5 +1,5 @@
 import { engine, hexColor4f, HitMode, NodeShapeKind, SlotKind } from '@lim/ui-core';
-import { createSlot, LimNode, type Accessor, type Scope } from '@lim/signals-runtime';
+import { createSlot, LimNode, watch, type Accessor, type Scope } from '@lim/signals-runtime';
 import { createScalarTweenController } from '../native/motion';
 import { bindMotionMapping } from '../native/motionMapping';
 import { screen } from '../theme/layout';
@@ -16,6 +16,14 @@ export function FocusRing(scope: Scope, dark: Accessor<boolean>, reduced: Access
   const params = { durationSecs: DURATION.micro / 1000, curve: 'ease' as const };
   const fade = createScalarTweenController(scope, opacity.handle, { ...params, initial: 0 });
   const move = createScalarTweenController(scope, progress.handle, { ...params, initial: 1 });
+  let shown = false;
+  function settle() {
+    move.snap(1);
+    fade.snap(shown ? 1 : 0);
+  }
+  watch(scope, reduced, (enabled) => {
+    if (enabled) settle();
+  });
   bindMotionMapping(scope, (m) => {
     const p = m.read(progress.handle);
     const coord = (i: number) => m.lerp(m.read(origin.handle, i), m.read(target.handle, i), p);
@@ -30,13 +38,14 @@ export function FocusRing(scope: Scope, dark: Accessor<boolean>, reduced: Access
     rect: target.handle,
     outline: outline.handle,
     change(visible: boolean) {
+      shown = visible;
+      if (reduced()) return settle();
       const alpha = engine().getSlot(opacity.handle);
-      if (visible && alpha > 0 && !reduced()) {
+      if (visible && alpha > 0) {
         origin.set(engine().getSlot(current.handle));
         move.start(1, { from: 0, ...params });
       } else if (visible) move.snap(1);
-      if (reduced()) fade.snap(visible ? 1 : 0);
-      else fade.start(visible ? 1 : 0, { ...params, from: visible && alpha === 0 ? 0.12 : alpha });
+      fade.start(visible ? 1 : 0, { ...params, from: alpha });
     },
     node: LimNode({
       style: () => screen,

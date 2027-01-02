@@ -1,26 +1,11 @@
 /**
- * Real liquid-glass returning search overlay (`SearchTransitionOverlay`) mounted at chrome level
- * above `NavigationBar` during the 280 ms `Search -> Primary` flight.
- *
- * Drives all geometry, tone, icon scale, and handoff slots from a shared clock via
- * `bindSearchGlassFlight` (`role: 'returning'`) with zero per-frame JS re-entry:
- * - Outer hide wrapper (`overlayHide`) and `NavigationBar` search button (`navSearchHide`)
- *   flip atomically in the same frame on flight completion (zero double-button ghosting).
- * - Morphing pill `GlassSurface` continuously deforms real liquid glass (`DrawOp::Backdrop`)
- *   + outer GPU `<ElevationShadow level="small">` in `GlassSpace(dpr)` from the leaving search bar
- *   down to `dock.search` (`rect`), smoothly blending glass tone via `toneAlpha` (`1 -> 0`).
- * - Unified `<SearchMagnifier>` translates cleanly via `searchIconShift`, scales `20dp -> 25dp`
- *   around center via `iconScale`, and crossfades color/shadow via `toneAlpha` (`1 -> 0`),
- *   matching `SearchBarSection` at `0%` and `NavigationBar` at `100%` with zero color/icon jump.
- * - Idle close: retains real `16dp` draft or placeholder text, right-side `×` glass circle button
- *   (with `<ElevationShadow>`, scaling/fading via `searchChromeShift` + `searchChromeAlpha`), and
- *   captured body sliding `+16dp` & fading via `searchBodyShift` + `searchBodyAlpha`.
- * - Results close: retains left-side `←` back button at `-6dp` offset scaling/fading via
- *   `searchChromeShift` + `searchChromeAlpha` (NEVER renders a right-side `×` button), real `16dp`
- *   query text, and captured results fading out cleanly.
+ * Keep the returning pill in front of the page and behind the track, so the
+ * track samples the same shadow as it does with the docked search button.
+ * The host releases this subtree only after committing the last native sample.
  */
 
 import {
+  ClipScope,
   HitMode,
   SlotKind,
   skia,
@@ -57,7 +42,8 @@ import {
 import { Text } from '../components/Text';
 import { computeGlassAreaPx, resolveWindowGlassMode } from '../contracts/window';
 import { clampGlassDpr, computeGlassSpaceMatrix, type GlassBackdropSlots } from '../native/glass';
-import { bindSearchGlassFlight, type SearchGlassFlightSpec } from '../features/search/searchFlight';
+import { searchPillMaterial } from '../features/search/SearchPill';
+import { bindSearchGlassFlight, type SearchGlassFlightSpec } from '../domain/searchFlight';
 import { bindMotionMapping } from '../native/motionMapping';
 import { emitUiIntent } from '../native/uiIntents';
 import {
@@ -87,7 +73,7 @@ export interface SearchTransitionOverlayHandle {
   readonly node: LimChild;
   readonly active: () => boolean;
   readonly flying: () => boolean;
-  readonly slots: import('../features/search/searchFlight').SearchSlots;
+  readonly slots: import('../domain/searchFlight').SearchSlots;
   readonly searchHeaderHideSlot: SlotHandle<'matrix'>;
   readonly leavingSnapshotSlot: SlotHandle<'image'>;
 }
@@ -105,13 +91,12 @@ export function SearchTransitionOverlay(
   scope.onCleanup(searchStore.bindHeaderHideSlot(searchHeaderHideSlot.handle));
   const leavingSnapshotSlot = createSlot(scope, SlotKind.Image, null);
   const slots = searchStore.flight.mount(scope);
-  // Remain valid across disposal of the leaving subtree. The same native
-  // evaluation transfers the final pixel and the pointer target to the dock.
-  const overlayHide = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  // The hide slots outlive the leaving subtree, including the commit turn.
+  const overlayHide = slots.overlayHide;
   bindMotionMapping(scope, (m) => {
     const returning = m.read(slots.visual, 3);
     const hidden = -32768;
-    m.write(overlayHide.handle, 1, 0, m.select(returning, 0, hidden), 0, 1, 0);
+    m.write(overlayHide, 1, 0, m.select(returning, 0, hidden), 0, 1, 0);
     m.write(
       navSearchHideSlot,
       1,
@@ -144,8 +129,6 @@ export function SearchTransitionOverlay(
 
       const searchShift = createSlot(overlayScope, SlotKind.Matrix, skia().Matrix.identity());
       const searchIconShift = createSlot(overlayScope, SlotKind.Matrix, skia().Matrix.identity());
-      const searchBodyShift = createSlot(overlayScope, SlotKind.Matrix, skia().Matrix.identity());
-      const searchBodyAlpha = createSlot(overlayScope, SlotKind.Scalar, 1);
       const searchBgAlpha = createSlot(overlayScope, SlotKind.Scalar, 1);
       const searchChromeAlpha = createSlot(overlayScope, SlotKind.Scalar, 1);
       const pillTranslation = createSlot(overlayScope, SlotKind.Matrix, skia().Matrix.identity());
@@ -217,8 +200,8 @@ export function SearchTransitionOverlay(
           searchShift: searchShift.handle,
           searchIconShift: searchIconShift.handle,
           searchTextShift: slots.textShift,
-          searchBodyShift: searchBodyShift.handle,
-          searchBodyAlpha: searchBodyAlpha.handle,
+          searchBodyShift: slots.bodyShift,
+          searchBodyAlpha: slots.bodyAlpha,
           searchBgAlpha: searchBgAlpha.handle,
           searchChromeShift: slots.chromeShift,
           searchChromeAlpha: searchChromeAlpha.handle,
@@ -226,7 +209,7 @@ export function SearchTransitionOverlay(
           pillShapeRect: pillShapeRect.handle,
           iconScale: iconScale.handle,
           toneAlpha: toneAlpha.handle,
-          overlayHide: overlayHide.handle,
+          overlayHide: overlayHide,
           navSearchHide: navSearchHideSlot,
           glassSlots: untrack(pillGlassSlotsSig),
         },
@@ -288,6 +271,15 @@ export function SearchTransitionOverlay(
           return [d[0], d[1]] as const;
         },
         dynamic: {
+          rimPlacement: 'inset',
+          uniformOwner: 'external',
+          groupOpacitySlot: null,
+          blurToTint: searchPillMaterial(
+            searchStore.flight,
+            pillRequestedMode,
+            store.chromeConfig,
+            store.dpr,
+          ),
           translationSlot: pillTranslation.handle,
           shapeRectSlot: pillShapeRect.handle,
           toneAlphaSlot: toneAlpha.handle,
@@ -329,11 +321,7 @@ export function SearchTransitionOverlay(
       // Keep the same editor content even if a late projection updates the store.
       const barDisplayText = computed(() => {
         const cur = current();
-        if (cur.mode === 'results') {
-          const q = (cur.query || cur.draft).trim();
-          return q.length > 0 ? { text: q, isPlaceholder: false } : null;
-        }
-        const draft = cur.draft.trim() || cur.query.trim();
+        const draft = cur.editor?.text ?? (cur.draft || cur.query);
         if (draft.length > 0) {
           return { text: draft, isPlaceholder: false };
         }
@@ -343,19 +331,13 @@ export function SearchTransitionOverlay(
 
       const showInlineClear = computed<boolean>(() => {
         const display = barDisplayText();
-        return returningMode() === 'idle' && display !== null && !display.isPlaceholder;
+        return display !== null && !display.isPlaceholder;
       });
-      const showInlineSubmit = computed<boolean>(() => {
-        const display = barDisplayText();
-        if (returningMode() !== 'idle' || display === null || display.isPlaceholder) {
-          return false;
-        }
-        return current().showSubmit;
-      });
+      const showInlineSubmit = computed(() => showInlineClear() && current().showSubmit);
 
       const queryTextNode = Show({
         when: () => (barDisplayText() !== null ? true : null),
-        children: (textScope) =>
+        children: () =>
           LimNode(
             {
               style: computed<TaffyStyle>(() => {
@@ -366,10 +348,11 @@ export function SearchTransitionOverlay(
                   display: t.Display.Flex,
                   flexDirection: t.FlexDirection.Row,
                   alignItems: t.AlignItems.Center,
-                  gap: { width: t.LengthPercentage.length(2) },
+                  // TextInput occupies the outer row with a 4dp inset on both sides.
+                  gap: { width: t.LengthPercentage.length(6) },
                   padding: {
                     left: t.LengthPercentage.length(44),
-                    right: t.LengthPercentage.length(4),
+                    right: t.LengthPercentage.length(showInlineSubmit() ? 4 : 8),
                   },
                   position: t.Position.Absolute,
                   inset: {
@@ -385,24 +368,87 @@ export function SearchTransitionOverlay(
               visual: fixed<VisualSpec>({
                 hit: HitMode.IgnoreSubtree,
                 transform: slots.textShift,
-                layer: { opacity: searchBodyAlpha.handle },
+                layer: { opacity: slots.textAlpha },
               }),
             },
-            Text(textScope, {
-              text: () => barDisplayText()?.text ?? '',
-              fontSize: fixed(SEARCH_BAR_FONT_SIZE),
-              color: () => {
-                const p = palette();
-                return color4f(barDisplayText()?.isPlaceholder ? p.tertiary : p.ink);
+            // Match the original editor viewport. The dock may be taller than
+            // the departing bar, so center this viewport before drawing the caret.
+            LimNode(
+              {
+                style: (): TaffyStyle => ({
+                  display: t.Display.Flex,
+                  flexDirection: t.FlexDirection.Row,
+                  alignItems: t.AlignItems.Center,
+                  flexGrow: 1,
+                  flexShrink: 1,
+                  margin: { right: t.LengthPercentageAuto.length(2) },
+                  minSize: { width: t.Dimension.length(0) },
+                  size: { height: t.Dimension.length(leavingRect()?.[3] ?? destRect()[3]) },
+                  overflow: { x: t.Overflow.Hidden, y: t.Overflow.Hidden },
+                }),
+                // Match TextInput's child clip even at fractional flight offsets.
+                // A node's own overlay extends beyond its content clip.
+                visual: fixed<VisualSpec>({ clip: ClipScope.Children, hit: HitMode.IgnoreSubtree }),
               },
-              maxLines: fixed(1),
-              ellipsis: fixed(true),
-              style: fixed({
-                flexGrow: 1,
-                flexShrink: 1,
-                minSize: { width: t.Dimension.length(0) },
-              }),
-            }),
+              LimNode(
+                {
+                  style: (): TaffyStyle => ({
+                    display: t.Display.Flex,
+                    flexDirection: t.FlexDirection.Row,
+                    alignItems: t.AlignItems.Center,
+                    flexGrow: 1,
+                    flexShrink: 1,
+                    minSize: { width: t.Dimension.length(0) },
+                    size: { height: t.Dimension.length(leavingRect()?.[3] ?? destRect()[3]) },
+                  }),
+                  // The caret is already relative to this viewport, including
+                  // horizontal scroll. Draw it after the text, with no second
+                  // positioning box or opacity layer that could clip the stroke.
+                  visual: (): VisualSpec => {
+                    const editor = current().editor;
+                    const viewport = { hit: HitMode.IgnoreSubtree } as const;
+                    if (!editor || editor.caretOpacity <= 0 || editor.nativeOverlay)
+                      return viewport;
+                    const [x, y, width, height] = editor.caret;
+                    return {
+                      ...viewport,
+                      overlay: [
+                        {
+                          op: 'shape',
+                          geometry: { kind: 'Rect', rect: { x, y, width, height } },
+                          paint: {
+                            color: color4f(palette().accent, editor.caretOpacity),
+                            antiAlias: true,
+                          },
+                        },
+                      ],
+                    };
+                  },
+                },
+                Show({
+                  when: () => !current().editor?.nativeOverlay,
+                  children: (editorScope) =>
+                    LimNode(
+                      {
+                        style: fixed<TaffyStyle>({ flexShrink: 0 }),
+                        visual: (): VisualSpec => ({
+                          hit: HitMode.IgnoreSubtree,
+                          transform: skia().Matrix.translate(-(current().editor?.scrollX ?? 0), 0),
+                        }),
+                      },
+                      Text(editorScope, {
+                        text: () => barDisplayText()?.text ?? '',
+                        fontSize: fixed(SEARCH_BAR_FONT_SIZE),
+                        color: () => {
+                          const p = palette();
+                          return color4f(barDisplayText()?.isPlaceholder ? p.tertiary : p.ink);
+                        },
+                        maxLines: fixed(1),
+                      }),
+                    ),
+                }),
+              ),
+            ),
             Show({
               when: showInlineClear,
               children: (clearScope) =>
@@ -496,7 +542,9 @@ export function SearchTransitionOverlay(
               dynamic: {
                 translationSlot: closeTranslation.handle,
                 shapeRectSlot: closeShapeRect.handle,
-                opacitySlot: searchChromeAlpha.handle,
+                rimPlacement: 'inset',
+                uniformOwner: 'self',
+                groupOpacitySlot: searchChromeAlpha.handle,
                 envelopeWidth: btnSize,
                 envelopeHeight: btnSize,
                 onSlotsChange: (_slots, info) => {
@@ -594,7 +642,7 @@ export function SearchTransitionOverlay(
               Icon(backScope, {
                 name: fixed('back'),
                 size: fixed(20),
-                color: () => color4f(palette().ink),
+                color: () => color4f(palette().secondary),
               }),
             ),
           );
@@ -623,8 +671,8 @@ export function SearchTransitionOverlay(
           LeavingDiscoverySnapshotView(s, {
             ...snapshot,
             clipTop: idleClipTop,
-            shift: searchBodyShift.handle,
-            opacity: searchBodyAlpha.handle,
+            shift: slots.bodyShift,
+            opacity: slots.bodyAlpha,
           }),
       });
 
@@ -688,16 +736,16 @@ export function SearchTransitionOverlay(
           style: rootStyle,
           visual: fixed<VisualSpec>({
             hit: HitMode.PassThroughSelf,
-            transform: overlayHide.handle,
+            transform: overlayHide,
           }),
         },
         resultsFrozenBackdropNode,
-        idleFrozenBodyNode,
         pillGlass,
         magnifierNode,
         queryTextNode,
         idleClosingButtonNode,
         resultsBackButtonNode,
+        idleFrozenBodyNode,
       );
     },
   });

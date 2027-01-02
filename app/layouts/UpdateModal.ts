@@ -1,3 +1,4 @@
+import { updateFraction, updateLabel } from '../domain/presentation';
 /**
  * Shell connector for the in-app update modal (`UpdateModal`).
  *
@@ -38,9 +39,8 @@ export interface UpdateModalState {
     readonly text: string;
   } | null;
   readonly hint: string | null;
-  readonly progressLabel: string | null;
-  readonly progressFraction: number;
-  readonly hasDownloadedBytes: boolean;
+  readonly downloadedBytes: number;
+  readonly totalBytes: number;
   readonly primary: string | null;
   readonly secondary: string;
   readonly browser: string | null;
@@ -270,9 +270,9 @@ export function UpdateModal(
             const p = palette();
             const { state, geom } = snapAcc();
             const w = geom.inner;
-            const frac = clamp(state.progressFraction, 0, 1);
+            const frac = updateFraction(state);
             const rawFill = w * frac;
-            const fillW = Math.min(w, Math.max(state.hasDownloadedBytes ? 6 : 0, rawFill));
+            const fillW = Math.min(w, Math.max(state.downloadedBytes > 0 ? 6 : 0, rawFill));
             const content: DrawOp[] = [
               {
                 op: 'shape',
@@ -438,7 +438,7 @@ export function UpdateModal(
                             }),
                           }),
                           Show({
-                            when: () => snapAcc().state.progressLabel,
+                            when: () => updateLabel(snapAcc().state),
                             children: (pctScope, pctLabelAcc) =>
                               Text(pctScope, {
                                 text: pctLabelAcc,

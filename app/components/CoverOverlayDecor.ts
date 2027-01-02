@@ -19,6 +19,7 @@
 
 import {
   ClipScope,
+  SlotKind,
   HitMode,
   taffy,
   type Color4f,
@@ -33,6 +34,7 @@ import {
   LimNode,
   Show,
   computed,
+  createSlot,
   fixed,
   signal,
   readProp,
@@ -49,6 +51,20 @@ import { COVER_BADGE_DARK_BG, CoverOverlayBadge } from './CoverOverlayBadge';
 import { mergeTaffyStyle } from './Flex';
 
 export type { CoverOverlayBadgeTone, CoverOverlayDecorSpec };
+
+/** One clip covers the matte, image, badges and progress bar, including fractional edges. */
+export function createCoverFrame(scope: Scope) {
+  const visibility = createSlot(scope, SlotKind.Scalar, 1);
+  return {
+    visibilitySlot: visibility.handle,
+    visual: {
+      layer: { opacity: visibility.handle },
+      content: [
+        { op: 'shape', geometry: { kind: 'SelfBox' }, paint: { color: color4f('#000000') } },
+      ],
+    } satisfies VisualSpec,
+  };
+}
 
 export interface CoverOverlayDecorProps {
   readonly width: Prop<number>;

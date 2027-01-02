@@ -25,13 +25,6 @@ use super::{
     list, num, s, video_id,
 };
 
-fn leading_count(text: &str) -> u64 {
-    text.split(|c: char| !c.is_ascii_digit())
-        .find(|part| !part.is_empty())
-        .and_then(|part| part.parse::<u64>().ok())
-        .unwrap_or(0)
-}
-
 fn button_has_cloud_edit(btn: &Button, field: &str) -> bool {
     match &btn.action {
         Action::Input { submit, .. } => {
@@ -348,18 +341,14 @@ pub(crate) fn favorites_projection(
                         list(&page.extra["folders"])
                             .get(row.source)
                             .and_then(|f| f["mediaCount"].as_u64())
-                            .unwrap_or_else(|| {
-                                leading_count(
-                                    row.meta.rsplit(" \u{00b7} ").next().unwrap_or(&row.meta),
-                                )
-                            })
+                            .unwrap_or(row.media_count)
                     } else {
                         local_nodes
                             .iter()
                             .find(|(node, _)| s(&node["id"]) == fid)
                             .filter(|(node, _)| node["videoIds"].is_array())
                             .map(|(node, _)| list(&node["videoIds"]).len() as u64)
-                            .unwrap_or_else(|| leading_count(&row.meta))
+                            .unwrap_or(row.media_count)
                     };
                     let (checked, can_click) = if organize {
                         let has_action = match kind {
@@ -702,7 +691,7 @@ pub(crate) fn favorites_projection(
                     let media_count = node_val
                         .filter(|node| node["videoIds"].is_array())
                         .map(|node| list(&node["videoIds"]).len() as u64)
-                        .unwrap_or_else(|| leading_count(&hit.meta));
+                        .unwrap_or(hit.media_count);
                     let is_root = !root_id.is_empty() && fid == root_id;
                     let has_rename_btn = hit
                         .buttons
@@ -1400,7 +1389,7 @@ mod tests {
         let mut page = Page::default();
         page.folders.nodes.push(FolderHit {
             title: "Root Folder".into(),
-            meta: "3 videos".into(),
+            media_count: 3,
             image: String::new(),
             open: Action::Go(Route::new("favorites", json!({ "folderId": "root" }))),
             buttons: vec![],
@@ -1409,7 +1398,7 @@ mod tests {
         });
         page.folders.nodes.push(FolderHit {
             title: "Sub Folder".into(),
-            meta: "0 videos".into(),
+            media_count: 0,
             image: String::new(),
             open: Action::Go(Route::new("favorites", json!({ "folderId": "sub1" }))),
             buttons: vec![],
@@ -1419,7 +1408,7 @@ mod tests {
         for (source, vid) in ["BV1GAMMA", "BV1BETA", "BV1ALPHA"].into_iter().enumerate() {
             page.folders.videos.push(FolderHit {
                 title: format!("Video {vid}"),
-                meta: String::new(),
+                media_count: 0,
                 image: String::new(),
                 open: Action::Go(Route::new("detail", json!({ "videoId": vid }))),
                 buttons: vec![Button::new(
@@ -1670,7 +1659,7 @@ mod tests {
         let mut organize_page = Page::default();
         organize_page.folders.videos.push(FolderHit {
             title: "Cloud Clip".into(),
-            meta: String::new(),
+            media_count: 0,
             image: String::new(),
             open: Action::Go(Route::new("detail", json!({ "videoId": "BV1ORG1" }))),
             buttons: vec![Button::new(
@@ -1733,7 +1722,7 @@ mod tests {
         picker_page.folders.nodes = vec![
             FolderHit {
                 title: "Folder A".into(),
-                meta: "1 video".into(),
+                media_count: 1,
                 image: String::new(),
                 open: Action::None,
                 buttons: vec![Button::new(
@@ -1748,7 +1737,7 @@ mod tests {
             },
             FolderHit {
                 title: "Folder B".into(),
-                meta: "5 videos".into(),
+                media_count: 5,
                 image: String::new(),
                 open: Action::None,
                 buttons: vec![Button::new(
@@ -1807,6 +1796,24 @@ mod tests {
         assert_eq!(proj["picker"]["rows"][0]["mediaCount"], 1);
         assert_eq!(proj["picker"]["rows"][1]["id"], "2002");
         assert_eq!(proj["picker"]["rows"][1]["mediaCount"], 5);
+
+        let mut partial = picker_page.clone();
+        partial.extra["folders"][0]["mediaCount"] = Value::Null;
+        partial.folders.nodes[0].title = "2027".into();
+        partial.folders.nodes[0].media_count = 42;
+        partial.folders.nodes[1].media_count = 99;
+        let partial_proj = favorites_projection(
+            &vm,
+            &picker_route,
+            &partial,
+            false,
+            false,
+            false,
+            0.0,
+            &mut media,
+        );
+        assert_eq!(partial_proj["picker"]["rows"][0]["mediaCount"], 42);
+        assert_eq!(partial_proj["picker"]["rows"][1]["mediaCount"], 5);
 
         assert_eq!(
             resolve_favorites_action(

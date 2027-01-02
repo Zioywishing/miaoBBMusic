@@ -51,10 +51,12 @@ import {
 import type { GlassSurfaceDynamicInfo } from '../../components/GlassSurface';
 import {
   SEARCH_MAGNIFIER_BAR_SIZE,
+  SEARCH_MAGNIFIER_NAV_SIZE,
   SEARCH_MAGNIFIER_DARK_INK,
   SEARCH_MAGNIFIER_LIGHT_INK,
   SearchMagnifier,
 } from '../../components/SearchMagnifier';
+import { searchPillMaterial } from '../../features/search/SearchPill';
 import type { WindowChromeConfig } from '../../contracts/window';
 import { computeGlassSpaceMatrix, type GlassBackdropSlots } from '../../native/glass';
 import type { SearchDirectJumpView, SearchStore } from '../../stores/search';
@@ -98,7 +100,7 @@ export interface SearchBarFlightSlots {
   readonly searchIconShift: SlotHandle<'matrix'>;
   readonly searchTextShift: SlotHandle<'matrix'>;
   readonly searchChromeShift: SlotHandle<'matrix'>;
-  readonly searchChromeAlpha: SlotHandle<'scalar'>;
+  readonly searchTextAlpha: SlotHandle<'scalar'>;
   readonly pillTranslation: SlotHandle<'matrix'>;
   readonly pillShapeRect: SlotHandle<'vec4'>;
   readonly iconScale?: SlotHandle<'matrix'> | undefined;
@@ -292,7 +294,13 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
     },
     flightSlots?.toneAlpha !== undefined
       ? SearchMagnifier(scope, {
-          size: fixed(SEARCH_MAGNIFIER_BAR_SIZE),
+          size: fixed(SEARCH_MAGNIFIER_NAV_SIZE),
+          style: fixed({
+            size: {
+              width: t.Dimension.length(SEARCH_MAGNIFIER_BAR_SIZE),
+              height: t.Dimension.length(SEARCH_MAGNIFIER_BAR_SIZE),
+            },
+          }),
           onSize: props.onIconSize,
           fromColor: () => (navLight() ? SEARCH_MAGNIFIER_LIGHT_INK : SEARCH_MAGNIFIER_DARK_INK),
           toColor: () => color4f(props.palette().ink),
@@ -309,7 +317,7 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
         }),
   );
 
-  // Input + clear + submit group driven by `searchTextShift` + `searchChromeAlpha`
+  // Input + clear + submit group driven by `searchTextShift` + `searchTextAlpha`
   // (`6d8dfca:src/ui.rs:1118-1147`), keeping text unstretched during pill expansion.
   const textAndSubmitGroup = Row(
     scope,
@@ -325,7 +333,7 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
         ...(flightSlots !== undefined
           ? {
               transform: flightSlots.searchTextShift,
-              layer: { opacity: flightSlots.searchChromeAlpha },
+              layer: { opacity: flightSlots.searchTextAlpha },
             }
           : {}),
       }),
@@ -354,7 +362,15 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
         flexShrink: 1,
         minSize: { width: t.Dimension.length(0) },
       }),
-      onController: props.onTextInputController,
+      onController: (input) => {
+        scope.onCleanup(
+          props.store.flight.bindEditor(() => ({
+            ...input.readPresentation(),
+            showSubmit: untrack(props.store.showSubmitButton),
+          })),
+        );
+        props.onTextInputController?.(input);
+      },
     }),
     submitButton,
   );
@@ -376,11 +392,22 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
       ...(flightSlots !== undefined
         ? {
             dynamic: {
+              rimPlacement: 'inset',
+              uniformOwner: 'external',
+              groupOpacitySlot: null,
               translationSlot: flightSlots.pillTranslation,
               shapeRectSlot: flightSlots.pillShapeRect,
               ...(flightSlots.toneAlpha !== undefined
                 ? {
                     toneAlphaSlot: flightSlots.toneAlpha,
+                    blurToTint: props.glassMode
+                      ? searchPillMaterial(
+                          props.store.flight,
+                          props.glassMode,
+                          props.chrome,
+                          props.dpr,
+                        )
+                      : undefined,
                     fromLight: navLight,
                     toLight: () => !props.dark(),
                   }
@@ -441,7 +468,7 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
  *
  * Keeps `searchChromeShift` in page-origin coordinates so its pivot scales around each button's
  * exact center (`6d8dfca:src/search_ui.rs:682`), and passes `searchChromeAlpha` into
- * `GlassSurface.dynamic.opacitySlot` so the idle close glass backdrop samples the real blurred
+ * `GlassSurface.dynamic.groupOpacitySlot` so the idle close glass backdrop samples the real blurred
  * background rather than an empty enclosing SaveLayer.
  */
 export function SearchBarChromeLayer(scope: Scope, props: SearchBarChromeLayerProps): LimChild {
@@ -537,7 +564,9 @@ export function SearchBarChromeLayer(scope: Scope, props: SearchBarChromeLayerPr
           dynamic: {
             translationSlot: closeTranslation.handle,
             shapeRectSlot: closeShapeRect.handle,
-            opacitySlot: props.searchChromeAlpha,
+            rimPlacement: 'inset',
+            uniformOwner: 'self',
+            groupOpacitySlot: props.searchChromeAlpha,
             envelopeWidth: fixed(SEARCH_BAR_IDLE_HEIGHT),
             envelopeHeight: fixed(SEARCH_BAR_IDLE_HEIGHT),
             onSlotsChange: (_slots, info) => {

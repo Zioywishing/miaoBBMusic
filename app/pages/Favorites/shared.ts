@@ -44,6 +44,7 @@ import {
 import {
   COVER_DECOR_DEFAULT_PROGRESS_TRACK,
   CoverOverlayDecor,
+  createCoverFrame,
   resolveCoverHairlineBorder,
   type CoverOverlayDecorSpec,
 } from '../../components/CoverOverlayDecor';
@@ -621,6 +622,7 @@ export function LibraryVideoTile(scope: Scope, props: LibraryVideoTileProps): Li
   const coverRadius = computed(() => (isMobile() ? 8 : 12));
   const progressRatio = computed<number | null>(() => props.item().progress);
   const actionBtnVisualSize = computed(() => (touchControls() ? HIT_TARGET_MIN : 30));
+  const coverFrame = createCoverFrame(scope);
   const coverDecorSpec = computed<CoverOverlayDecorSpec>(() => {
     const cur = props.item();
     const dur = !cur.unavailable && cur.durationText.length > 0 ? cur.durationText : '';
@@ -770,10 +772,19 @@ export function LibraryVideoTile(scope: Scope, props: LibraryVideoTileProps): Li
         : [];
     return {
       shape,
-      clip: ClipScope.Children,
+      clip: ClipScope.ContentAndChildren,
       hit: HitMode.IgnoreSubtree,
       transform: tactileScale.handle,
-      underlay: [{ op: 'shape', paint: { color: color4f(props.palette().soft), antiAlias: true } }],
+      ...(isUnavailable()
+        ? {
+            underlay: [
+              {
+                op: 'shape' as const,
+                paint: { color: color4f(props.palette().soft), antiAlias: true },
+              },
+            ],
+          }
+        : coverFrame.visual),
       ...(unavailableOverlay.length > 0 ? { overlay: unavailableOverlay } : {}),
     };
   });
@@ -792,7 +803,7 @@ export function LibraryVideoTile(scope: Scope, props: LibraryVideoTileProps): Li
           width: coverWidth,
           height: coverHeight,
           radius: coverRadius,
-          backdrop: () => color4f(props.palette().soft),
+          visibilitySlot: coverFrame.visibilitySlot,
           mediaKey: () => props.item().mediaKey,
           mediaTitle: () => props.item().title,
           mediaInstanceKey: () => {

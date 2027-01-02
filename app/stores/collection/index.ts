@@ -14,7 +14,7 @@ import {
   type LoadFailure,
   type LoadFailurePhase,
 } from '../../contracts/loadFailure';
-import { openFeedCardMenu, setFeedMenuAuthenticated } from '../../features/videoCard/feedMenu';
+import { openFeedCardMenu, setFeedMenuAuthenticated } from '../../domain/feedMenu';
 import type { AnchorBoxTuple, UiIntent } from '../../native/uiIntents';
 import type { TsOverlayStore } from '../overlay';
 
@@ -56,7 +56,7 @@ export function createCollectionStore(deps: CollectionStoreDeps): CollectionStor
         const normalized = next ?? null;
         data(normalized);
         if (normalized !== null) {
-          setFeedMenuAuthenticated(normalized.authenticated);
+          setFeedMenuAuthenticated(deps.overlay, normalized.authenticated);
         }
         if (failure !== undefined) {
           const nextFailure = normalizeLoadFailure(failure);
@@ -77,7 +77,7 @@ export function createCollectionStore(deps: CollectionStoreDeps): CollectionStor
     openCardMenu(card, anchor) {
       const cur = untrack(data);
       if (cur !== null) {
-        setFeedMenuAuthenticated(cur.authenticated);
+        setFeedMenuAuthenticated(deps.overlay, cur.authenticated);
       }
       openFeedCardMenu({
         overlay: deps.overlay,

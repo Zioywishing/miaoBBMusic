@@ -2,6 +2,7 @@ import { flushMockMappings } from '../../native/motionMapping';
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import {
   batch,
+  Show,
   createSlot,
   flushAll,
   flushDeferredDisposals,
@@ -58,11 +59,8 @@ import type {
   SearchUserItemProjection,
 } from '../../contracts/search';
 import type { LimLiquidGlassGlobal } from '../../native/glass';
-import type {
-  SearchGlassFlightSlots,
-  SearchGlassFlightSpec,
-} from '../../features/search/searchFlight';
-import * as flights from '../../features/search/searchFlight';
+import type { SearchGlassFlightSlots, SearchGlassFlightSpec } from '../../domain/searchFlight';
+import * as flights from '../../domain/searchFlight';
 import { observedLayoutCount, syncObservedLayouts } from '../../native/layoutMeasure';
 import type { LimMediaImageGlobal } from '../../native/mediaImage';
 import {
@@ -355,6 +353,10 @@ interface TestHarness {
   findA11yNodes(predicate: (spec: LimA11yNodeSpec) => boolean): NodeHandle[];
   walkSubtree(node: NodeHandle): NodeHandle[];
   collectTexts(node?: NodeHandle): string[];
+  findDrawText(
+    text: string,
+    node?: NodeHandle,
+  ): Extract<NativePictureCmd, { op: 'drawText' }> | undefined;
   findDrawTextFontSize(text: string, node?: NodeHandle): number | undefined;
   assertZeroLeaks(): void;
   cleanup(): void;
@@ -633,7 +635,7 @@ function setupHarness(width = 390, height = 844): TestHarness {
     return matches;
   }
 
-  function findDrawTextFontSize(targetText: string, node: NodeHandle = root): number | undefined {
+  function findDrawText(targetText: string, node: NodeHandle = root) {
     for (const h of walkSubtree(node)) {
       const visual = mock.getNodeVisual(h);
       if (!visual?.content) continue;
@@ -643,7 +645,7 @@ function setupHarness(width = 390, height = 844): TestHarness {
         if (!cmds) continue;
         for (const cmd of cmds) {
           if (cmd.op === 'drawText' && cmd.text === targetText) {
-            return cmd.fontSize;
+            return cmd;
           }
         }
       }
@@ -743,7 +745,8 @@ function setupHarness(width = 390, height = 844): TestHarness {
     findA11yNodes,
     walkSubtree,
     collectTexts,
-    findDrawTextFontSize,
+    findDrawText,
+    findDrawTextFontSize: (text, node) => findDrawText(text, node)?.fontSize,
     assertZeroLeaks,
     cleanup,
   };
@@ -2906,6 +2909,272 @@ function startReturn(
   });
 }
 describe('Search bidirectional glass flight, zero +8dp shift & returning overlay', () => {
+  test.each([
+    [true, '', false],
+    [false, '', false],
+    [true, 'rust', false],
+    [false, ' 试一试 ', false],
+    [true, '', true],
+    [false, '', true],
+    [true, 'rust', true],
+    [false, ' 试一试 ', true],
+  ] as const)(
+    'exit retains the actual editor caret after teardown, visible=%j, draft=%s, blur before route=%j',
+    (visible, draft, blurFirst) => {
+      const h = setupHarness();
+      activeHarness = h;
+      const store = createSearchStore(makeProjection({ editing: true }));
+      const shown = signal(true);
+      let input!: TextInputInstance;
+      store.syncRoute('search', true, false);
+      store.flight.measure('nav', [289, 764, 60, 60]);
+      activeApp = mountLimApp(
+        (scope) => {
+          const overlay = SearchTransitionOverlay(scope, {
+            store: createChromeStore(),
+            searchStore: store,
+            interactions: h.interactions,
+            navSearchHideSlot: createSlot(
+              scope,
+              SlotKind.Matrix,
+              h.mock.core.skia.Matrix.identity(),
+            ).handle,
+          });
+          return [
+            Show({
+              when: shown,
+              children: (pageScope) =>
+                SearchView(pageScope, {
+                  width: () => 390,
+                  height: () => 844,
+                  viewportHeight: () => 844,
+                  frame: () => makeFrame(390, 844),
+                  dark: () => false,
+                  reduced: () => false,
+                  store,
+                  interactions: h.interactions,
+                  onTextInputController: (handle) => {
+                    input = handle;
+                  },
+                }),
+            }),
+            overlay.node,
+          ];
+        },
+        { viewport: 1, root: h.root },
+      );
+      store.flight.measure('idle', [16, 202, 294, 52]);
+      flushAll();
+      input.focus();
+      flushAll();
+      if (draft) input.applyIme(draft, draft.length, draft.length, null, null);
+      flushAll();
+      input.setCaretVisible(visible);
+      flushMockMappings();
+      const world = store.flight.outputs()!;
+      const engine = h.mock.core.engine;
+      const drawCaret = (returning = false) => {
+        const group = h
+          .walkSubtree(h.root)
+          .find((n) => h.mock.getNodeVisual(n)?.transform === world.textShift)!;
+        expect(group).toBeDefined();
+        return h.walkSubtree(group).flatMap((n) => {
+          const v = h.mock.getNodeVisual(n);
+          const alpha = v?.layer?.opacity;
+          const opacity = typeof alpha === 'number' ? alpha : alpha ? engine.getSlot(alpha) : 1;
+          const ops = [...(v?.content ?? []), ...(v?.overlay ?? [])];
+          const caret = ops.filter((op) => op.op === 'shape' && op.geometry?.kind === 'Rect');
+          if (returning && caret.length) {
+            // The captured rect is in editor viewport coordinates. Verify that
+            // its paint host is the same measured viewport that clips the text.
+            expect(h.findDrawText(draft || SEARCH_PLACEHOLDER, n)).toBeDefined();
+            expect(dimLength(h.mock.getNodeStyle(n)?.size?.height)).toBe(52);
+            expect(v?.overlay).toEqual(caret);
+            const clip = engine.parent(n)!;
+            expect(h.mock.getNodeVisual(clip)?.clip).toBe(ClipScope.Children);
+            expect(h.mock.getNodeStyle(clip)?.overflow?.x).toBe(h.mock.core.taffy.Overflow.Hidden);
+          }
+          return ops.flatMap((op) =>
+            op.op === 'shape' && op.geometry?.kind === 'Rect' && opacity > 0
+              ? [{ op, opacity }]
+              : [],
+          );
+        });
+      };
+      const text = draft || SEARCH_PLACEHOLDER;
+      const command = h.findDrawText(text);
+      expect(command?.fontSize).toBe(SEARCH_BAR_FONT_SIZE);
+      const before = drawCaret();
+      expect(before).toHaveLength(visible ? 1 : 0);
+      const hadSubmit = store.showSubmitButton();
+      if (blurFirst) {
+        store.flight.captureEditor();
+        input.blur();
+        flushAll();
+        expect(store.editing()).toBeFalse();
+        expect(drawCaret()).toHaveLength(0);
+      }
+      batch(() => {
+        store.syncRoute('home', false, false);
+        shown(false);
+      });
+      flushAll();
+      flushDeferredDisposals();
+      flushMockMappings();
+      expect(h.findDrawText(text)).toEqual(command);
+      expect(store.flight.leaving()?.showSubmit).toBe(hadSubmit);
+      expect(drawCaret(true)).toEqual(before);
+      stepMockTweens(0.056);
+      flushMockMappings();
+      expect(drawCaret(true)).toEqual(before);
+      expect(engine.getSlot(world.textAlpha)).toBeLessThan(1);
+      activeApp.unmount();
+      activeApp = null;
+      h.assertZeroLeaks();
+    },
+  );
+
+  test.each([56, 140, 224])(
+    'reversing a mounted search at %d ms preserves text, glyph and material',
+    (ms) => {
+      const width = ms === 140 ? 390 : 540;
+      const h = setupHarness(width, 844);
+      activeHarness = h;
+      const store = createSearchStore();
+      const chrome = createChromeStore();
+      const nav = [width - 76, 748, 60, 60] as const;
+      store.syncRoute('home', false, false);
+      store.flight.measure('nav', nav);
+      activeApp = mountLimApp(
+        (scope) => {
+          const overlay = SearchTransitionOverlay(scope, {
+            store: chrome,
+            searchStore: store,
+            interactions: h.interactions,
+            navSearchHideSlot: createSlot(
+              scope,
+              SlotKind.Matrix,
+              h.mock.core.skia.Matrix.identity(),
+            ).handle,
+          });
+          const page = SearchView(scope, {
+            width: () => width,
+            dpr: () => 3,
+            chrome: () => ({ gpu: false, glassMode: 'auto' }),
+            height: () => 844,
+            viewportHeight: () => 844,
+            frame: () => makeFrame(width, 844, 44),
+            dark: () => false,
+            reduced: () => false,
+            navLight: () => false,
+            store,
+            interactions: h.interactions,
+          });
+          return [page, overlay.node];
+        },
+        { viewport: 1, root: h.root },
+      );
+      const world = store.flight.outputs()!;
+      const engine = h.mock.core.engine;
+      const bar = [16, 200, width - 96, 52] as const;
+      store.syncRoute('search', false, false);
+      store.flight.measure('idle', bar);
+      flushAll();
+      flushMockMappings();
+      expect(engine.getSlot(world.clock)).toBe(0);
+      expect(engine.getSlot(world.rect)).toEqual(nav);
+      expect(engine.getSlot(world.textAlpha)).toBe(0);
+      if (width === 540) {
+        const layer = h
+          .walkSubtree(h.root)
+          .map((n) => h.mock.getNodeVisual(n)?.layer)
+          .find((layer) => layer?.backdrop && layer.opacity === world.blurOpacity);
+        expect(layer).toBeDefined();
+        expect(engine.getSlot(world.blurOpacity)).toBe(1);
+      }
+      stepMockTweens(ms / 1000);
+      flushMockMappings();
+      const textLayers = () =>
+        h
+          .walkSubtree(h.root)
+          .map((n) => h.mock.getNodeVisual(n))
+          .filter((v) => v?.transform === world.textShift)
+          .map((v) => v!.layer!.opacity);
+      const body = h
+        .walkSubtree(h.root)
+        .map((n) => h.mock.getNodeVisual(n))
+        .find(
+          (v) =>
+            v?.transform && v.transform === world.bodyShift && v.layer?.opacity === world.bodyAlpha,
+        );
+      expect(body).toBeDefined();
+      expect(engine.getSlot(world.bodyShift)[5]).toBe(engine.getSlot(world.offsets)[1]);
+      expect(engine.getSlot(world.bodyAlpha)).toBe(engine.getSlot(world.alpha)[1]);
+      const sample = () => [
+        engine.getSlot(world.rect),
+        engine.getSlot(world.blurOpacity),
+        engine.getSlot(world.background),
+        engine.getSlot(world.chromeShift),
+        engine.getSlot(world.bodyShift),
+        engine.getSlot(world.bodyAlpha),
+        engine.getSlot(world.textAlpha),
+      ];
+      const displayed = sample();
+      if (ms === 56) expect(engine.getSlot(world.background)).toBeCloseTo(0.104, 8);
+      const before = textLayers();
+      expect(before).toHaveLength(1);
+      const opacity = engine.getSlot(before[0] as SlotHandle<'scalar'>);
+      store.syncRoute('home', false, false);
+      flushAll();
+      flushMockMappings();
+      expect(sample()).toEqual(displayed);
+      const after = textLayers();
+      expect(after).toHaveLength(2);
+      expect(engine.getSlot(after[1] as SlotHandle<'scalar'>)).toBe(opacity);
+      expect(after).toEqual([world.textAlpha, world.textAlpha]);
+      const glyphs = h.walkSubtree(h.root).flatMap((n) => {
+        const visual = h.mock.getNodeVisual(n);
+        const paths = (visual?.content ?? []).flatMap((op) =>
+          op.op === 'shape' &&
+          op.geometry?.kind === 'Path' &&
+          'svg' in op.geometry &&
+          op.geometry.svg === SEARCH_MAGNIFIER_SVG
+            ? [op.geometry.matrix]
+            : [],
+        );
+        if (!paths.length) return [];
+        const scale = engine.getSlot(visual!.transform as SlotHandle<'matrix'>);
+        return [{ paths, scale: scale[0] }];
+      });
+      expect(glyphs).toHaveLength(2);
+      expect(glyphs[0]!.paths).toHaveLength(2);
+      expect(glyphs[0]).toEqual(glyphs[1]!);
+      if (ms === 56) {
+        store.syncRoute('search', false, false);
+        store.flight.measure('idle', bar);
+        flushAll();
+        flushMockMappings();
+        expect(sample()).toEqual(displayed);
+        store.syncRoute('home', false, false);
+        flushAll();
+        flushMockMappings();
+        expect(sample()).toEqual(displayed);
+      }
+      stepMockTweens(0.08);
+      flushMockMappings();
+      const closing = sample();
+      const fading = engine.getSlot(world.textAlpha);
+      expect(fading).toBeLessThan(opacity);
+      store.syncRoute('search', false, false);
+      store.flight.measure('idle', bar);
+      flushAll();
+      flushMockMappings();
+      expect(sample()).toEqual(closing);
+      expect(engine.getSlot(world.textAlpha)).toBe(fading);
+      expect(textLayers()).toEqual([world.textAlpha]);
+    },
+  );
+
   test('SearchView binds active SearchGlassFlight with zero +8dp shift, reactive destRect/glassSlots updates, and unified chrome/dpr resolution', () => {
     const h = setupHarness(1024, 768);
     activeHarness = h;
@@ -3217,6 +3486,13 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     stepMockTweens(0.001);
     flushAll();
     flushMockMappings();
+    expect(engine.getSlot(hide)[2]).toBe(0);
+    expect(engine.getSlot(navHandle.searchShiftSlot)[2]).toBe(-32768);
+    expect(overlayHandle.active()).toBe(true);
+    expect(engine.getSlot(overlayHandle.slots.visual)).toEqual([0, 25, 1, 1]);
+    expect(searchStore.flight.settleCommitted()).toBe(true);
+    flushAll();
+    flushMockMappings();
     expect(engine.getSlot(hide)[2]).toBe(-32768);
     expect(engine.getSlot(navHandle.searchShiftSlot)[2]).toBe(0);
     expect(overlayHandle.active()).toBe(false);
@@ -3303,7 +3579,8 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     expect(lpLength(idleStyle?.inset?.top)).toBe(748);
     expect(dimLength(idleStyle?.size?.height)).toBe(60);
     expect(idleVisual?.transform).toBe(slots.searchTextShift);
-    expect(idleVisual?.layer?.opacity).toBe(slots.searchBodyAlpha);
+    expect(idleVisual?.layer?.opacity).toBe(searchStore.flight.outputs()!.textAlpha);
+    expect(idleVisual?.layer?.opacity).not.toBe(slots.searchBodyAlpha);
 
     // 2) Returning from Search results (leavingRect === null, compact dest height 44):
     //    keeps exact destRect vertical center and tracks live searchTextShift updates.
@@ -3327,6 +3604,7 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
       mini: null,
       nowMs: 32,
     });
+    searchStore.setDraft('现场');
     startReturn(searchStore, 'results', [24, 160, 44, 44], [16, 44, 260, 48], '现场');
     flushAll();
 
@@ -3339,6 +3617,17 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     expect(lpLength(resultsStyle?.inset?.top)).toBe(160);
     expect(dimLength(resultsStyle?.size?.height)).toBe(44);
     expect(resultsVisual?.transform).toBe(slots.searchTextShift);
+
+    expect(
+      h
+        .walkSubtree(resultsQueryBox)
+        .filter(
+          (n) =>
+            dimLength(h.mock.getNodeStyle(n)?.size?.width) === 14 &&
+            h.mock.getNodeVisual(n)?.content?.some((op) => op.op === DrawOpKind.Picture),
+        ),
+    ).toHaveLength(1);
+    expect(lpLength(resultsStyle?.padding?.right)).toBe(8);
 
     const midFlight: Matrix3 = [1, 0, -180, 0, 1, -420, 0, 0, 1];
     h.mock.core.engine.setSlot(slots.searchTextShift, midFlight);
@@ -3840,6 +4129,7 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     const h = setupHarness(480, 844);
     activeHarness = h;
 
+    const paints = spyOn(h.mock.core.skia, 'bindShaderPaint');
     // Software rendering at DPR=3:
     // - destRect 60x60 => 60*60*9 = 32,400 px² (<= 180,000 => blur)
     // - leavingRect 420x52 => 420*52*9 = 196,560 px² (> 180,000 => tint!)
@@ -3902,6 +4192,63 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
       .walkSubtree(pillContainer!)
       .some((n) => h.mock.getNodeVisual(n)?.underlay?.some((op) => op.op === DrawOpKind.Backdrop));
     expect(pillHasBackdrop).toBe(false);
+
+    const blurOpacity = () => {
+      flushMockMappings();
+      const plate = h
+        .walkSubtree(pillContainer!)
+        .map((n) => h.mock.getNodeVisual(n)?.layer)
+        .find((layer) => layer?.backdrop);
+      expect(plate).toBeDefined();
+      return h.mock.core.engine.getSlot(plate!.opacity as SlotHandle<'scalar'>);
+    };
+    const shaderTints = (root: NodeHandle) => {
+      const used = new Set<unknown>(
+        h
+          .walkSubtree(root)
+          .flatMap((n) =>
+            (h.mock.getNodeVisual(n)?.content ?? []).flatMap((op) =>
+              op.op === DrawOpKind.Shape ? [op.paint] : [],
+            ),
+          ),
+      );
+      return paints.mock.calls.flatMap(([spec], idx) => {
+        if (
+          !used.has(paints.mock.results[idx]!.value) ||
+          spec.paint?.style ||
+          !spec.uniforms?.u_tone
+        )
+          return [];
+        const engine = h.mock.core.engine;
+        return [
+          {
+            from: engine.getSlot(spec.uniforms.u_from as SlotHandle<'vec4'>),
+            to: engine.getSlot(spec.uniforms.u_to as SlotHandle<'vec4'>),
+            tone: engine.getSlot(spec.uniforms.u_tone as SlotHandle<'scalar'>),
+          },
+        ];
+      });
+    };
+    expect(blurOpacity()).toBe(0);
+    const navTints = shaderTints(
+      h
+        .walkSubtree(h.root)
+        .find((n) => h.mock.getNodeVisual(n)?.transform === navHandle.searchShiftSlot)!,
+    );
+    const [pill] = shaderTints(pillContainer!);
+    expect(pill?.tone).toBe(1);
+    expect(pill?.to[3]).toBe(212 / 255);
+    expect(pill?.from[3]).toBe(81 / 255);
+    expect(
+      navTints.some((t) => t.tone === 0 && t.from.every((v, i) => v === pill!.from[i])),
+    ).toBeTrue();
+    stepMockTweens(0.056);
+    expect(blurOpacity()).toBeGreaterThan(0);
+    expect(blurOpacity()).toBeLessThan(1);
+    stepMockTweens(0.224);
+    expect(blurOpacity()).toBe(1);
+    expect(shaderTints(pillContainer!)[0]!.tone).toBe(0);
+    paints.mockRestore();
 
     // When leavingRect area at DPR=2 is small (294*52*4 = 61,152 <= 180,000), software auto cleanly uses blur!
     chromeStore.sync({

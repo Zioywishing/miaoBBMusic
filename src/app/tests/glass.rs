@@ -28,12 +28,16 @@ fn fixture(dpr: f32, args: &str, background: sk::Color) -> Vec<u8> {
     let store = Rc::new(RefCell::new(LiquidGlassAdapterStore::new()));
     rt.with_ctx(|ctx| lim_liquid_glass_rquickjs::install(&ctx, engine.clone(), store))
         .unwrap();
+    let motion = Rc::new(RefCell::new(lim_motion_rquickjs::MotionAdapterStore::new()));
+    rt.with_ctx(|ctx| lim_motion_rquickjs::install(&ctx, engine.clone(), motion.clone()))
+        .unwrap();
     rt.eval::<()>(source).unwrap();
     rt.eval::<()>(&format!("mountGlass({dpr},{args})")).unwrap();
     let mut host =
         HeadlessHost::new(VP, ViewMetrics::new([(128. * dpr) as u32; 2], dpr), 2).unwrap();
     engine
         .with_engine(|e| {
+            motion.borrow_mut().sync_mappings(e).unwrap();
             host.draw_frame(e, background.into()).unwrap();
             Ok(())
         })
@@ -191,9 +195,14 @@ fn elevation_respects_theme_and_preserves_sampling_and_content() {
 
 #[test]
 fn lens_directional_highlights_follow_one_lift() {
-    let dpr = 3.;
+    let dpr = 8.;
     let mut diff = Diff::default();
     for lift in [0_f32, 0.5, 1.] {
+        // Halfway between the two middle 56 dp buttons on a 236 dp track.
+        let rx = 24. * (1.15 + 0.1 * lift);
+        let ry = 24. * (0.96 + 0.1 * lift);
+        let ax = rx * 0.48;
+        let ay = ry * 0.87;
         for edge in [true, false] {
             let variant = if edge { "edge" } else { "shine" };
             let pixels = fixture(dpr, &format!("'{variant}',{lift}"), sk::Color::TRANSPARENT);
@@ -202,18 +211,10 @@ fn lens_directional_highlights_follow_one_lift() {
             } else {
                 [100., 8., 0., 32.]
             };
-            // Project the device pixel center onto the golden ellipse's diagonal,
-            // including samples either side of each discontinuity in slope.
-            for stop in [0., 0.1, 0.31, 0.32, 0.33, 0.71, 0.72, 0.73, 0.9, 1.] {
-                let at = |a: f32| ((64. + 24. * a * (2. * stop - 1.)) * dpr).floor() + 0.5;
-                let x = at(0.48);
-                let y = at(0.87);
-                let ax = 28. * 0.48;
-                let ay = 22. * 0.87;
-                let t = (0.5
-                    + 0.5 * ((x / dpr - 64.) * 28. * ax + (y / dpr - 64.) * 22. * ay)
-                        / (24. * (ax * ax + ay * ay)))
-                    .clamp(0., 1.);
+            let projection = |x: f32, y: f32| {
+                (0.5 + 0.5 * (x * ax + y * ay) / (ax * ax + ay * ay)).clamp(0., 1.)
+            };
+            let expected = |t: f32| {
                 let i = if t < 0.32 {
                     0
                 } else if t < 0.72 {
@@ -224,19 +225,69 @@ fn lens_directional_highlights_follow_one_lift() {
                 let knots = [0., 0.32, 0.72, 1.];
                 let value = alpha[i]
                     + (alpha[i + 1] - alpha[i]) * (t - knots[i]) / (knots[i + 1] - knots[i]);
-                let a = if edge {
-                    if lift == 0. {
-                        70.
-                    } else {
-                        (70. + 172. * lift).floor() * value / 255.
-                    }
-                } else {
+                if !edge {
                     value * lift
-                };
-                diff.add(
-                    &pixel(&pixels, dpr, x / dpr, y / dpr),
-                    &[a.round() as u8; 4],
-                );
+                } else if lift == 0. {
+                    70.
+                } else {
+                    (70. + 172. * lift).floor() * value / 255.
+                }
+            };
+            if edge {
+                assert_eq!(pixel(&pixels, dpr, 64., 64.), [0; 4]);
+                let axes = [
+                    (1_f32, 0_f32, rx),
+                    (-1., 0., rx),
+                    (0., 1., ry),
+                    (0., -1., ry),
+                ];
+                for (dx, dy, radius) in axes {
+                    let mut width = 0;
+                    for j in 0..(32. * dpr) as i32 {
+                        let r = (j as f32 + 0.5) / dpr;
+                        let x = dx * r + dy.abs() * 0.5 / dpr;
+                        let y = dy * r + dx.abs() * 0.5 / dpr;
+                        let a = pixel(&pixels, dpr, 64. + x, 64. + y)[3] as f32;
+                        if a > expected(projection(x, y)) * 0.5 {
+                            width += 1;
+                            assert!((radius - r - 0.5).abs() <= 0.5 + 0.5 / dpr);
+                        }
+                    }
+                    assert_eq!(width, dpr as i32, "lift={lift} direction=({dx},{dy})");
+                }
+            }
+            // Sample both slopes at the actual device centers, inside the fully
+            // covered band. The two sides of the ellipse must agree at equal t.
+            for stop in [0., 0.1, 0.31, 0.32, 0.33, 0.71, 0.72, 0.73, 0.9, 1.] {
+                let center = |v: f32| ((v * dpr).floor() + 0.5) / dpr;
+                if stop > 0. && stop < 1. {
+                    let x = center(ax * (2. * stop - 1.));
+                    let y = center(ay * (2. * stop - 1.));
+                    let a = if edge { 0. } else { expected(projection(x, y)) };
+                    diff.add(
+                        &pixel(&pixels, dpr, 64. + x, 64. + y),
+                        &[a.round() as u8; 4],
+                    );
+                }
+                let mut nearest = [(f32::INFINITY, 0., 0.); 2];
+                for j in 0..4096 {
+                    let angle = std::f32::consts::TAU * j as f32 / 4096.;
+                    let x = center((rx - 0.5) * angle.cos());
+                    let y = center((ry - 0.5) * angle.sin());
+                    let error = (projection(x, y) - stop).abs();
+                    let best = &mut nearest[usize::from(x * ay > y * ax)];
+                    if error < best.0 {
+                        *best = (error, x, y);
+                    }
+                }
+                for (error, x, y) in nearest {
+                    assert!(error < 0.012, "unreachable stop {stop}");
+                    let a = expected(projection(x, y));
+                    diff.add(
+                        &pixel(&pixels, dpr, 64. + x, 64. + y),
+                        &[a.round() as u8; 4],
+                    );
+                }
             }
         }
     }

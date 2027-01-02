@@ -1708,6 +1708,9 @@ describe('layout and surface UI primitives', () => {
           light: fixed(true),
           dpr: fixed(2),
           dynamic: {
+            rimPlacement: 'inset',
+            uniformOwner: 'self',
+            groupOpacitySlot: null,
             translationSlot: translationSlot.handle,
             shapeRectSlot: shapeRectSlot.handle,
             toneAlphaSlot: toneSlot.handle,
@@ -1751,9 +1754,11 @@ describe('layout and surface UI primitives', () => {
           light: fixed(true),
           dpr: fixed(2),
           dynamic: {
+            rimPlacement: 'inset',
+            uniformOwner: 'self',
             translationSlot: translationSlot.handle,
             shapeRectSlot: shapeRectSlot.handle,
-            opacitySlot: opacitySlot.handle,
+            groupOpacitySlot: opacitySlot.handle,
             toneAlphaSlot: toneSlot.handle,
             fromLight: fixed(false),
             toLight: fixed(true),

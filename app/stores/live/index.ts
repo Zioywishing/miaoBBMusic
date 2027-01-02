@@ -22,6 +22,7 @@ import {
   type LoadFailure,
   type LoadFailurePhase,
 } from '../../contracts/loadFailure';
+import type { DrawerSectionId } from '../../contracts/drawer';
 import type { PlayerStageProjection } from '../../contracts/player';
 import {
   UI_INTENT_LIMITS,
@@ -30,6 +31,8 @@ import {
   isUiIntentEmitResult,
   type UiIntentEmitResult,
   type UiIntentEmitter,
+  type PlayerActionIntent,
+  type AnchorBoxTuple,
 } from '../../native/uiIntents';
 import { sanitizeCount, sanitizeNonNegative } from '../../utils/collections';
 
@@ -80,6 +83,8 @@ export interface LiveStore {
   loadMore(): void;
   retry(phase?: LoadFailurePhase): void;
   goLogin(): void;
+  openDrawer(section: DrawerSectionId, anchor?: AnchorBoxTuple | null): void;
+  playerAction(intent: PlayerActionIntent): void;
   back(): void;
   reset(): void;
 }
@@ -414,6 +419,33 @@ export function createLiveStore(deps?: LiveStoreDeps): LiveStore {
     emitIntent({ kind: 'liveAction', op: 'goLogin' });
   }
 
+  const handleOpenDrawer = (section: DrawerSectionId, anchor?: AnchorBoxTuple | null): void => {
+    emitIntent({
+      kind: 'playerAction',
+      op: 'openDrawer',
+      section,
+      ...(anchor !== undefined ? { anchor } : {}),
+    });
+  };
+  const handleStageAction = (intent: PlayerActionIntent): void => {
+    switch (intent.op) {
+      case 'setQuality':
+        selectQuality(intent.quality);
+        return;
+      case 'setLine':
+        selectLine(intent.index);
+        return;
+      case 'toggleDanmaku':
+        toggleDanmaku();
+        return;
+      case 'retry':
+        refresh();
+        return;
+      default:
+        emitIntent(intent);
+    }
+  };
+
   function back(): void {
     emitIntent({ kind: 'back' });
   }
@@ -476,6 +508,8 @@ export function createLiveStore(deps?: LiveStoreDeps): LiveStore {
     loadMore,
     retry,
     goLogin,
+    playerAction: handleStageAction,
+    openDrawer: handleOpenDrawer,
     back,
     reset,
   };

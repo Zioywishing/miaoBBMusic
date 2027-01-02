@@ -17,6 +17,7 @@ import {
 } from '@lim/signals-runtime';
 import type { MenuItemSpec, MenuKind } from '../../components/Menu';
 import type { RectBox } from '../../components/Popover';
+import type { TileMenuFactsProjection } from '../../contracts/sections';
 import type { CommandPaletteHostFacts } from '../../contracts/player';
 import type { AnchorBoxTuple, UiIntent } from '../../native/uiIntents';
 import { emitUiIntent } from '../../native/uiIntents';
@@ -135,11 +136,23 @@ export type ActiveTsOverlay =
 
 export type TsOverlayKind = 'menu' | 'confirm' | 'input' | 'composer' | 'palette' | 'help';
 
+export interface ComposerCallbacks {
+  readonly insertEmote: (text: string) => void;
+  readonly eraseBackward: () => void;
+}
+
 export interface TsOverlayStore {
+  readonly feedMenu: {
+    authenticated: boolean;
+    facts: TileMenuFactsProjection | null;
+    refresh: ((facts: TileMenuFactsProjection) => void) | null;
+  };
+  composerCallbacks: ComposerCallbacks | null;
   readonly active: Accessor<ActiveTsOverlay | null>;
   readonly isOpen: Accessor<boolean>;
   readonly activeKind: Accessor<TsOverlayKind | null>;
   readonly immediateSnapToken: Accessor<number>;
+  showLoginHint(): void;
   openMenu(req: TsOverlayMenuRequest): number;
   updateMenuItems(
     overlayId: number,
@@ -181,6 +194,8 @@ export function createTsOverlayStore(
   emitIntent: (intent: UiIntent) => void = emitUiIntent,
 ): TsOverlayStore {
   let nextId = 1;
+  const feedMenu: TsOverlayStore['feedMenu'] = { authenticated: false, facts: null, refresh: null };
+  let composerCallbacks: ComposerCallbacks | null = null;
   const activeSig = signal<ActiveTsOverlay | null>(null);
   const immediateSnapTokenSig = signal(0);
 
@@ -191,9 +206,15 @@ export function createTsOverlayStore(
     emitIntent({ kind: 'run', command: 'ui.dismiss' });
   }
 
+  function prepareOverlay(): void {
+    feedMenu.refresh = null;
+    composerCallbacks = null;
+    detachActiveHostTextInput();
+  }
+
   function openMenu(req: TsOverlayMenuRequest): number {
     if (req.items.length === 0) return 0;
-    detachActiveHostTextInput();
+    prepareOverlay();
     dismissHostModalIfNeeded();
     const id = nextId++;
     activeSig({
@@ -228,7 +249,7 @@ export function createTsOverlayStore(
   }
 
   function openConfirm(req: TsOverlayConfirmRequest): void {
-    detachActiveHostTextInput();
+    prepareOverlay();
     dismissHostModalIfNeeded();
     const id = nextId++;
     activeSig({
@@ -245,7 +266,7 @@ export function createTsOverlayStore(
   }
 
   function openInput(req: TsOverlayInputRequest): void {
-    detachActiveHostTextInput();
+    prepareOverlay();
     dismissHostModalIfNeeded();
     const id = nextId++;
     activeSig({
@@ -265,7 +286,7 @@ export function createTsOverlayStore(
   }
 
   function openComposer(req: TsOverlayComposerRequest): number {
-    detachActiveHostTextInput();
+    prepareOverlay();
     dismissHostModalIfNeeded();
     const id = nextId++;
     activeSig({
@@ -281,7 +302,7 @@ export function createTsOverlayStore(
   }
 
   function openPalette(facts: CommandPaletteHostFacts, onDismiss?: () => void): number {
-    detachActiveHostTextInput();
+    prepareOverlay();
     const id = nextId++;
     activeSig({
       id,
@@ -293,7 +314,7 @@ export function createTsOverlayStore(
   }
 
   function openHelp(onDismiss?: () => void): number {
-    detachActiveHostTextInput();
+    prepareOverlay();
     const id = nextId++;
     activeSig({
       id,
@@ -308,6 +329,7 @@ export function createTsOverlayStore(
     if (cur === null || cur.kind !== 'menu') return false;
     if (index < 0 || index >= cur.items.length) return false;
     if (cur.items[index]?.enabled === false) return false;
+    feedMenu.refresh = null;
     activeSig(null);
     cur.onSelect(index);
     return true;
@@ -343,6 +365,8 @@ export function createTsOverlayStore(
       }
       return false;
     }
+    feedMenu.refresh = null;
+    composerCallbacks = null;
     batch(() => {
       if (immediate) {
         immediateSnapTokenSig(untrack(immediateSnapTokenSig) + 1);
@@ -363,14 +387,24 @@ export function createTsOverlayStore(
   }
 
   function reset(): void {
+    feedMenu.authenticated = false;
+    feedMenu.facts = null;
     dismiss(true);
   }
 
   return {
+    feedMenu,
+    get composerCallbacks() {
+      return composerCallbacks;
+    },
+    set composerCallbacks(value) {
+      composerCallbacks = value;
+    },
     active: activeSig,
     isOpen,
     activeKind,
     immediateSnapToken: immediateSnapTokenSig,
+    showLoginHint: () => emitIntent({ kind: 'run', command: 'ui.loginHint' }),
     openMenu,
     updateMenuItems,
     openConfirm,

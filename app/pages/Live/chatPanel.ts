@@ -76,6 +76,10 @@ const INPUT_BAR_BASE_HEIGHT = 78;
 const LIST_VERTICAL_PADDING = 20;
 const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
 
+export function chatAuthor(msg: Pick<LiveChatMessageItem, 'uname' | 'isSelf'>): string {
+  return msg.uname || (msg.isSelf ? '我' : '观众');
+}
+
 export function resolveSuperChatAccent(msg: Pick<LiveChatMessageItem, 'color' | 'price'>): string {
   const raw = msg.color.trim();
   if (HEX_COLOR_RE.test(raw) && raw.toLowerCase() !== '#ffffff') return raw;
@@ -165,7 +169,7 @@ function renderSuperChatCard(
           shrink: 0,
         },
         Text(scope, {
-          text: () => msg().uname || '观众',
+          text: () => chatAuthor(msg()),
           fontSize: fixed(TYPOGRAPHY.caption),
           fontWeight: fixed(600),
           color: () => color4f(palette().ink),
@@ -242,7 +246,7 @@ function renderDanmakuRow(
       scope,
       { width: () => Math.max(1, itemWidth() - 8), align: 'center', gap: 6, shrink: 0 },
       Text(scope, {
-        text: () => msg().uname || '观众',
+        text: () => chatAuthor(msg()),
         fontSize: fixed(TYPOGRAPHY.micro),
         fontWeight: fixed(600),
         lineHeight: fixed(17),

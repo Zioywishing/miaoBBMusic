@@ -184,15 +184,6 @@ fn confirm(message: impl Into<String>, method: &'static str, payload: Value) -> 
     Action::Confirm(message.into(), Box::new(Action::Run(method, payload)))
 }
 
-fn strings(parts: &[&str]) -> String {
-    parts
-        .iter()
-        .copied()
-        .filter(|s| !s.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ")
-}
-
 fn s(v: &Value) -> &str {
     v.as_str().unwrap_or("").trim()
 }

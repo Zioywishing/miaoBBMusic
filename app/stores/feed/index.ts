@@ -12,7 +12,7 @@
 
 import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
 import type { MenuItemSpec } from '../../components/Menu';
-import { computeVideoCardHeight } from '../../components/VideoCard';
+import { computeVideoCardHeight } from '../../domain/videoCardHeight';
 import {
   normalizeLoadFailure,
   sameLoadFailure,
@@ -33,7 +33,7 @@ import {
   type FeedActionIntent,
   type UiIntentEmitter,
 } from '../../native/uiIntents';
-import { openFeedCardMenu } from '../../features/videoCard/feedMenu';
+import { openFeedCardMenu } from '../../domain/feedMenu';
 import { NARROW_BREAKPOINT, WIDE_BREAKPOINT } from '../../theme/tokens';
 import { clamp, sameArrayBy, sanitizeCount, sanitizeNonNegative } from '../../utils/collections';
 import { extractWeeklySpan, formatDurationSeconds } from '../../utils/format';

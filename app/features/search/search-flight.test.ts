@@ -75,7 +75,10 @@ test('continuous inset remeasurements keep the original deadline and never rever
     prev = current.rect;
   }
   expect(read().rect).toEqual([16, 116, 300, 52]);
+  expect(flight.active()).toBeTrue();
+  expect(flight.settleCommitted()).toBeTrue();
   expect(flight.active()).toBeFalse();
+  expect(flight.settleCommitted()).toBeFalse();
 });
 
 test('Android text never blinks when IME pushes the destination up by 138dp', () => {
@@ -115,9 +118,23 @@ test('nav → idle → nav → idle interrupts both directions using displayed g
   expect(read()).toEqual({ ...returning, returning: 0 });
   expect(flight.leaving()).toBeNull();
   expect(step(240).active).toBe(1);
-  expect(step(41)).toMatchObject({ rect: bar, tone: 1, size: 20, active: 0, background: 1 });
+  expect(flight.settleCommitted()).toBeFalse();
+  expect(step(41)).toMatchObject({ rect: bar, tone: 1, size: 20, active: 1, background: 1 });
+  expect(flight.settleCommitted()).toBeTrue();
+  expect(read()).toMatchObject({ rect: bar, tone: 1, size: 20, active: 0, background: 1 });
   sync('home');
   expect(step(281)).toMatchObject({
+    rect: nav,
+    tone: 0,
+    size: 25,
+    active: 1,
+    returning: 1,
+    background: 0,
+    text: 0,
+  });
+  expect(flight.leaving()?.mode).toBe('idle');
+  expect(flight.settleCommitted()).toBeTrue();
+  expect(read()).toMatchObject({
     rect: nav,
     tone: 0,
     size: 25,
@@ -138,11 +155,13 @@ test('identity is explicit for equal-width navigation and pill, idle and results
   expect(a.tone).toBeCloseTo(coverCurve(100 / 280), 6);
   expect(a.size).toBeCloseTo(28 - 7 * a.tone, 6);
   step(200);
+  expect(flight.settleCommitted()).toBeTrue();
   sync('search', false, true);
   flight.measure('results', [20, 100, 42, 48], 21);
   expect(flight.source()).toBe('idle');
   expect(step(100)).toMatchObject({ tone: 1, size: 21, active: 1 });
   step(200);
+  expect(flight.settleCommitted()).toBeTrue();
   sync('search');
   flight.measure('idle', [20, 100, 38, 52], 21);
   expect(flight.source()).toBe('results');
@@ -163,8 +182,8 @@ test('glass and hit transforms share one field, the magnifier scales about its o
     searchShift: matrix(),
     searchIconShift: matrix(),
     searchTextShift: world.textShift,
-    searchBodyShift: matrix(),
-    searchBodyAlpha: scalar(),
+    searchBodyShift: world.bodyShift,
+    searchBodyAlpha: world.bodyAlpha,
     searchChromeShift: world.chromeShift,
     searchChromeAlpha: scalar(),
     pillTranslation: matrix(),
@@ -227,4 +246,19 @@ test('glass and hit transforms share one field, the magnifier scales about its o
   }
   expect(mock.setStyleCalls.size).toBe(0);
   expect(mock.setVisualCalls.size).toBe(0);
+});
+
+test('a reversal before presentation invalidates the previous completion', () => {
+  const { sync, flight, step, read } = setup();
+  sync('search');
+  flight.measure('idle', bar);
+  const last = step(280);
+  expect(last.active).toBe(1);
+  sync('home');
+  expect(flight.settleCommitted()).toBeFalse();
+  expect(read()).toEqual({ ...last, returning: 1 });
+  expect(step(280).returning).toBe(1);
+  sync('search', true);
+  expect(flight.settleCommitted()).toBeFalse();
+  expect(read()).toMatchObject({ rect: bar, active: 0, returning: 0 });
 });

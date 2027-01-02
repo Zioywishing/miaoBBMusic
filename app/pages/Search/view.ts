@@ -41,7 +41,10 @@ import {
   type VirtualListController,
 } from '../../components';
 import type { GlassSurfaceDynamicInfo } from '../../components/GlassSurface';
-import { SEARCH_MAGNIFIER_BAR_SIZE } from '../../components/SearchMagnifier';
+import {
+  SEARCH_MAGNIFIER_BAR_SIZE,
+  SEARCH_MAGNIFIER_NAV_SIZE,
+} from '../../components/SearchMagnifier';
 import {
   normalizeLoadFailure,
   type LoadFailure,
@@ -57,10 +60,7 @@ import {
 } from '../../contracts/window';
 import { clampGlassDpr, type GlassBackdropSlots } from '../../native/glass';
 import { observeWorldRect, type WorldRectSample } from '../../native/layoutMeasure';
-import {
-  bindSearchGlassFlight,
-  type SearchGlassFlightSpec,
-} from '../../features/search/searchFlight';
+import { bindSearchGlassFlight, type SearchGlassFlightSpec } from '../../domain/searchFlight';
 import type { DomainStores } from '../../stores/domains';
 import {
   DEFAULT_SEARCH_PROJECTION,
@@ -250,9 +250,11 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
   const barWidth = computed<number>(() => Math.min(contentWidth(), SEARCH_BAR_MAX_WIDTH));
   const idleTopPadding = computed<number>(() => {
     const frameY = Math.max(0, props.frame().y);
-    return props.store.idle()
-      ? frameY + computeSearchIdlePadding(effectiveViewportHeight(), frameY)
-      : frameY;
+    if (!props.store.idle()) return frameY;
+    // A binary subpixel grid keeps the row origin and the inverse translation
+    // exactly composable at fractional device scales.
+    const top = frameY + computeSearchIdlePadding(effectiveViewportHeight(), frameY);
+    return Math.round(top * 256) / 256;
   });
 
   // Seed the first frame from the same constraints as the row. Invalidate samples
@@ -305,8 +307,9 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
   const searchIconShift = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
   const searchTextShift =
     world?.textShift ?? createSlot(scope, SlotKind.Matrix, skia().Matrix.identity()).handle;
-  const searchBodyShift = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
-  const searchBodyAlpha = createSlot(scope, SlotKind.Scalar, 1);
+  const searchBodyShift =
+    world?.bodyShift ?? createSlot(scope, SlotKind.Matrix, skia().Matrix.identity()).handle;
+  const searchBodyAlpha = world?.bodyAlpha ?? createSlot(scope, SlotKind.Scalar, 1).handle;
   const searchChromeShift =
     world?.chromeShift ?? createSlot(scope, SlotKind.Matrix, skia().Matrix.identity()).handle;
   const searchChromeAlpha = createSlot(scope, SlotKind.Scalar, 1);
@@ -331,6 +334,7 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
     navLight: navLight(),
     searchLight: !props.dark(),
     iconBaseSize: SEARCH_MAGNIFIER_BAR_SIZE,
+    glyphSize: SEARCH_MAGNIFIER_NAV_SIZE,
     performance:
       pillEffectiveModeSig() === 'performance' || requestedPillGlassMode() === 'performance',
   }));
@@ -342,8 +346,8 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
       searchShift: searchShift.handle,
       searchIconShift: searchIconShift.handle,
       searchTextShift: searchTextShift,
-      searchBodyShift: searchBodyShift.handle,
-      searchBodyAlpha: searchBodyAlpha.handle,
+      searchBodyShift: searchBodyShift,
+      searchBodyAlpha: searchBodyAlpha,
       searchChromeShift: searchChromeShift,
       searchChromeAlpha: searchChromeAlpha.handle,
       pillTranslation: pillTranslation.handle,
@@ -813,7 +817,7 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
           }),
           visual: (): VisualSpec => ({
             hit: HitMode.IgnoreSubtree,
-            layer: { opacity: searchBodyAlpha.handle },
+            layer: { opacity: searchBodyAlpha },
             underlay: [{ op: 'shape', paint: { color: color4f(palette().bg) } }],
           }),
         }),
@@ -827,7 +831,11 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
         padding: computed(() => ({ top: idleTopPadding(), left: leftPad(), right: rightPad() })),
         visual: () => {
           const transform = props.store.headerHideSlot();
-          return { hit: HitMode.PassThroughSelf, ...(transform ? { transform } : {}) };
+          return {
+            hit: HitMode.PassThroughSelf,
+            zIndex: props.store.idle() ? 0 : 1,
+            ...(transform ? { transform } : {}),
+          };
         },
       },
       SearchBarSection(scope, {
@@ -835,7 +843,7 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
         barWidth,
         dark: props.dark,
         dpr,
-        ...(props.glassMode !== undefined ? { glassMode: props.glassMode } : {}),
+        glassMode: requestedPillGlassMode,
         ...(props.chrome !== undefined ? { chrome: props.chrome } : {}),
         navLight,
         palette,
@@ -846,7 +854,7 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
           searchIconShift: searchIconShift.handle,
           searchTextShift: searchTextShift,
           searchChromeShift: searchChromeShift,
-          searchChromeAlpha: searchChromeAlpha.handle,
+          searchTextAlpha: world?.textAlpha ?? searchChromeAlpha.handle,
           pillTranslation: pillTranslation.handle,
           pillShapeRect: pillShapeRect.handle,
           iconScale: iconScale.handle,
@@ -890,8 +898,10 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
         minHeight: 0,
         visual: fixed({
           hit: HitMode.PassThroughSelf,
-          transform: searchBodyShift.handle,
-          layer: { opacity: searchBodyAlpha.handle },
+          transform: searchBodyShift,
+          // Compose text into a transparent group even at full opacity, just
+          // like the isolated body used during the return flight.
+          layer: { opacity: searchBodyAlpha, paint: {} },
         }),
       },
       Show({

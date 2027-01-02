@@ -210,7 +210,6 @@ struct StageBinding {
     poster_asset: String,
     resolved_poster: Option<sk::Image>,
     color_matrix_state: Rc<RefCell<Option<[f32; 20]>>>,
-    brightness_state: Rc<RefCell<f32>>,
     color_rev: f32,
     resting_rect: [f32; 4],
     mirror: bool,
@@ -224,8 +223,6 @@ struct StageBinding {
 pub(crate) struct StageSyncInput<'a> {
     pub stage_active: bool,
     pub video_ready: bool,
-    pub live: bool,
-    pub paused: bool,
     pub audio_only: bool,
     pub position_ms: u64,
     pub duration_ms: u64,
@@ -247,8 +244,6 @@ pub(crate) struct StageSurfaceStore {
     samples: BTreeMap<u32, Sample>,
     glyphs: HashMap<RunKey, Rc<GlyphRun>>,
     gesture: Option<[f32; 4]>,
-    last_tick: Option<std::time::Instant>,
-    live_ms: f64,
     next_id: u32,
     picture_records: usize,
     glyph_shapes: usize,
@@ -299,6 +294,11 @@ impl StageSurfaceStore {
             .map(|(_, b)| b)
     }
 
+    /// The same decoded image selected for drawing, including resolved posters.
+    pub(crate) fn active_texture(&self, engine: &UiEngine) -> Option<sk::Image> {
+        engine.get_slot(self.current()?.frame_slot).ok()?.clone()
+    }
+
     pub(crate) fn gesture_policy(&self) -> Option<GesturePolicy> {
         self.current().map(|stage| stage.policy)
     }
@@ -330,13 +330,9 @@ impl StageSurfaceStore {
         })
     }
 
-    pub(crate) fn moving(&self, pos: u64, live: bool) -> bool {
+    pub(crate) fn moving(&self, pos: u64) -> bool {
         self.current().is_some_and(|b| {
-            let t = if live {
-                self.live_ms as f32
-            } else {
-                pos as f32
-            };
+            let t = pos as f32;
             b.active && t >= b.window[2] && t < b.window[3]
         })
     }
@@ -406,8 +402,6 @@ impl StageSurfaceStore {
             sample.value = [0.; 4];
         }
         self.gesture = None;
-        self.last_tick = None;
-        self.live_ms = 0.;
         self.scrub_override_ms = None;
     }
 
@@ -491,17 +485,8 @@ impl StageSurfaceStore {
         }
         let mut dirty = false;
         let aspect_override = StageAspect::parse(input.aspect);
-        let now = crate::motion::now();
-        if let Some(last) = self.last_tick.replace(now)
-            && input.live
-            && !input.paused
-        {
-            self.live_ms += now.saturating_duration_since(last).as_secs_f64().min(0.1) * 1000.;
-        }
-
         for binding in self.stages.values_mut() {
-            if !engine.contains_node(binding.clip_node)
-                || !engine.contains_node(binding.video_node)
+            if !engine.contains_node(binding.clip_node) || !engine.contains_node(binding.video_node)
             {
                 continue;
             }
@@ -513,9 +498,15 @@ impl StageSurfaceStore {
                         .ok()
                 })
                 .unwrap_or_default();
+            let effective_active = input.stage_active && binding.active;
+            let brightness = if effective_active && input.brightness.is_finite() {
+                input.brightness
+            } else {
+                1.
+            };
             dirty |= engine.set_slot(
                 binding.origin_slot,
-                [origin.x, origin.y, self.live_ms as f32, 0.],
+                [origin.x, origin.y, input.position_ms as f32, brightness],
             )?;
             dirty |= engine.set_slot(
                 binding.playback_slot,
@@ -538,14 +529,7 @@ impl StageSurfaceStore {
                 continue;
             }
 
-            let effective_active = input.stage_active && binding.active;
-            let effective_brightness = if effective_active && input.brightness.is_finite() {
-                input.brightness.clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-
-            // 1) Color matrix & brightness dim overlay update (bumps reactive paint slot only when changed).
+            // Only the video color matrix invalidates the reactive image paint.
             let color_changed = {
                 let mut cur = binding.color_matrix_state.borrow_mut();
                 let next_cm = if effective_active {
@@ -560,16 +544,7 @@ impl StageSurfaceStore {
                     false
                 }
             };
-            let brightness_changed = {
-                let mut cur = binding.brightness_state.borrow_mut();
-                if (*cur - effective_brightness).abs() > 1e-4 {
-                    *cur = effective_brightness;
-                    true
-                } else {
-                    false
-                }
-            };
-            if color_changed || brightness_changed {
+            if color_changed {
                 binding.color_rev += 1.0;
                 engine.set_slot(binding.color_rev_slot, binding.color_rev)?;
                 dirty = true;
@@ -737,7 +712,6 @@ fn configure_stage_nodes(
     video_matrix_slot: Slot<sk::Matrix>,
     color_rev_slot: Slot<f32>,
     color_matrix_state: Rc<RefCell<Option<[f32; 20]>>>,
-    brightness_state: Rc<RefCell<f32>>,
 ) -> std::result::Result<(), lim_ui_core::EngineError> {
     let shape_deps = [stage_rect_slot.into(), stage_radius_slot.into()];
     engine.set_visual(
@@ -753,21 +727,13 @@ fn configure_stage_nodes(
                     Ok(NodeShape::Rect(rect))
                 }
             }),
-            clip: ClipScope::Children,
+            // Apply the texture crop to its matte too. A fractional edge must
+            // have the same device coverage on both sides of a layer handoff.
+            clip: ClipScope::ContentAndChildren,
             hit: HitMode::IgnoreSubtree,
-            underlay: vec![DrawOp::Shape {
+            content: vec![DrawOp::Shape {
                 geometry: None,
                 paint: Reactive::Static(fill_paint(Color::BLACK)),
-                bounds: BoundsPolicy::Auto,
-            }],
-            overlay: vec![DrawOp::Shape {
-                geometry: None,
-                paint: Reactive::dynamic([color_rev_slot.into()], move |ctx| {
-                    let _ = ctx.read(color_rev_slot)?;
-                    let b = (*brightness_state.borrow()).clamp(0.0, 1.0);
-                    let dim_a = (((1.0 - b) * 0.78).clamp(0.0, 0.78) * 255.0).round() as u8;
-                    Ok(fill_paint(Color::from_argb(dim_a, 0, 0, 0)))
-                }),
                 bounds: BoundsPolicy::Auto,
             }],
             ..VisualSpec::default()
@@ -885,7 +851,6 @@ pub(crate) fn install<'js>(
                     let origin_slot = slot("originSlot")?;
                     let spec = parse_stage_spec(&spec_val).map_err(|e| throw_js(&ctx, e))?;
                     let color_matrix_state = Rc::new(RefCell::new(None));
-                    let brightness_state = Rc::new(RefCell::new(1.0f32));
                     to_js_binding(
                         &ctx,
                         eng.with_engine(|engine| {
@@ -899,7 +864,6 @@ pub(crate) fn install<'js>(
                                 video_matrix_slot,
                                 color_rev_slot,
                                 Rc::clone(&color_matrix_state),
-                                Rc::clone(&brightness_state),
                             )
                         }),
                     )?;
@@ -927,7 +891,6 @@ pub(crate) fn install<'js>(
                             poster_asset: spec.poster_asset,
                             resolved_poster: None,
                             color_matrix_state,
-                            brightness_state,
                             color_rev: 0.0,
                             resting_rect: spec.rect,
                             mirror: spec.mirror,

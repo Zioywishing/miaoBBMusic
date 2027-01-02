@@ -1,9 +1,10 @@
 use super::*;
 
 /// All device pixels, including the transparent pixels of antialiased contours.
-fn exact(name: &str, left: &[u8], right: &[u8]) {
+pub(super) fn exact(name: &str, left: &[u8], right: &[u8]) {
     assert_eq!(left.len(), right.len());
     assert!(!left.is_empty());
+    assert_eq!(left.len() % 4, 0);
     let mut changed = 0;
     let mut max = [0u8; 4];
     let mut range = [usize::MAX, 0];
@@ -12,6 +13,9 @@ fn exact(name: &str, left: &[u8], right: &[u8]) {
             continue;
         }
         changed += 1;
+        if changed <= 3 {
+            eprintln!("RGBA {name} index={index} left={a:?} right={b:?}");
+        }
         range[0] = range[0].min(index);
         range[1] = index;
         for i in 0..4 {
@@ -34,25 +38,256 @@ fn begin(b: &mut Bench, name: &str, action: impl FnOnce(&mut Bench)) -> Instant 
     exact(&format!("{name} start"), &before, &start);
     t
 }
-fn end(b: &mut Bench, t: Instant, name: &str, ms: u64) {
-    let at = |n| t + Duration::from_millis(n);
-    let mid = w7_step_draw(b, at(ms / 2));
+// Replay without committing another display frame. Removing the actual search
+// layer must change the pill pixels, even on the final active sample.
+fn replay(b: &mut Bench) -> Vec<u8> {
+    let size = (
+        (b.app.w * b.app.dpr).round() as i32,
+        (b.app.h * b.app.dpr).round() as i32,
+    );
+    let mut surface = sk::surfaces::raster_n32_premul(size).unwrap();
+    let bg = b.app.background_color();
+    let frame = b.engine.prepare_frame(VP).unwrap();
+    frame
+        .replay_frame(
+            surface.canvas(),
+            lim_ui_core::ReplayRequest {
+                repaint: lim_ui_core::RepaintRegion::Full,
+                background: lim_ui_core::Background::Clear(bg),
+            },
+        )
+        .unwrap();
+    frame.abort_frame();
+    let info = sk::ImageInfo::new(size, sk::ColorType::RGBA8888, sk::AlphaType::Premul, None);
+    let mut pixels = vec![0; info.min_row_bytes() * size.1 as usize];
+    assert!(surface.image_snapshot().read_pixels(
+        &info,
+        &mut pixels,
+        info.min_row_bytes(),
+        (0, 0),
+        sk::image::CachingHint::Disallow
+    ));
+    pixels
+}
+
+fn returning_layer(b: &Bench) -> lim_ui_core::Slot<sk::Matrix> {
+    use lim_ui_core::{DrawOp, Prop, Reactive};
+    let slot = b.slot_view().search_overlay_hide;
+    let nodes = w6_collect_tree_with_parents(&b.engine, b.app.scene.root).0;
+    let overlay = nodes.iter().copied().find(|&id| matches!(b.engine.visual(id).unwrap().transform, Prop::Slot(used) if used == slot)).expect("returning overlay mounted");
+    assert!(
+        nodes.iter().any(|&id| {
+            let v = b.engine.visual(id).unwrap();
+            matches!(v.shape, Reactive::Dynamic { .. })
+                && matches!(v.transform, Prop::Slot(_))
+                && v.underlay
+                    .iter()
+                    .any(|op| matches!(op, DrawOp::Backdrop { .. }))
+                && is_node_descendant(&b.engine, overlay, id)
+        }),
+        "returning pill must draw its actual backdrop"
+    );
+    slot
+}
+
+fn search_drawn(b: &mut Bench) {
     let slots = b.slot_view();
+    let returning = b.app.screen.route.name != "search";
+    let visual = *b.engine.get_slot(slots.search_visual).unwrap();
+    assert_eq!(visual[2], 1.);
+    assert_eq!(visual[3], if returning { 1. } else { 0. });
+    let hide = if returning {
+        assert!(b.app.leaving_search_overlay.is_some());
+        returning_layer(b)
+    } else {
+        b.app.scene.script.search_header_hide_slot().unwrap()
+    };
+    let original = *b.engine.get_slot(hide).unwrap();
+    assert_eq!(original, sk::Matrix::new_identity());
+    let rect = *b.engine.get_slot(slots.search_rect).unwrap();
+    let serial = b.engine.committed_frames(VP).unwrap();
+    let shown = replay(b);
+    b.engine
+        .set_slot(hide, crate::scene::hidden_shift())
+        .unwrap();
+    let hidden = replay(b);
+    b.engine.set_slot(hide, original).unwrap();
+    assert_eq!(b.engine.committed_frames(VP).unwrap(), serial);
+    let diff = w7_diff_rgba_region(
+        &shown,
+        &hidden,
+        (b.app.w * b.app.dpr).round() as usize,
+        (b.app.h * b.app.dpr).round() as usize,
+        rect,
+        b.app.dpr,
+    );
+    eprintln!("SEARCH layer contribution {diff:?}");
+    assert!(
+        diff.changed_pixels_gt12 > 20,
+        "invisible search layer {diff:?}"
+    );
+}
+
+fn cover_payload(b: &mut Bench) {
+    use lim_ui_core::{DrawOp, ImageSource};
+    let slots = b.app.scene.script.cover_overlay_slots().unwrap();
+    let nodes = w6_collect_tree_with_parents(&b.engine, b.app.scene.root).0;
+    assert!(
+        [slots.start_image, slots.cover_image]
+            .into_iter()
+            .any(|slot| {
+                b.engine.get_slot(slot).unwrap().is_some()
+                    && nodes.iter().any(|&node| {
+                        b.engine.visual(node).unwrap().content.iter().any(|op| {
+                matches!(op, DrawOp::Image { image: ImageSource::Slot(id), .. } if *id == slot)
+            })
+                    })
+            }),
+        "cover has no mounted texture"
+    );
+    assert_eq!(*b.engine.get_slot(slots.frame_alpha).unwrap(), 1.);
+    // Removing the actual image sources must affect the active frame. Comparing
+    // two mounted snapshots also catches an overlay hidden behind the final tree.
+    let serial = b.engine.committed_frames(VP).unwrap();
+    let shown = replay(b);
+    let sources = [slots.start_image, slots.cover_image].map(|slot| {
+        let value = b.engine.get_slot(slot).unwrap().clone();
+        b.engine.set_slot(slot, None).unwrap();
+        (slot, value)
+    });
+    let blank = replay(b);
+    for (slot, value) in sources {
+        b.engine.set_slot(slot, value).unwrap();
+    }
+    assert_eq!(b.engine.committed_frames(VP).unwrap(), serial);
+    let rect = *b.engine.get_slot(b.slot_view().rect).unwrap();
+    let diff = w7_diff_rgba_region(
+        &shown,
+        &blank,
+        (b.app.w * b.app.dpr).round() as usize,
+        (b.app.h * b.app.dpr).round() as usize,
+        rect,
+        b.app.dpr,
+    );
+    eprintln!("COVER texture contribution {diff:?}");
+    assert!(
+        diff.changed_pixels_gt12 > 20,
+        "invisible cover texture {diff:?}"
+    );
+}
+
+fn distance(a: &[u8], b: &[u8]) -> u64 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| u64::from(x.abs_diff(*y)))
+        .sum()
+}
+
+fn end(b: &mut Bench, t: Instant, name: &str, ms: u64) {
+    end_with(b, t, name, ms, |_| {});
+}
+
+fn end_with(b: &mut Bench, t: Instant, name: &str, ms: u64, prepare: impl FnOnce(&mut Bench)) {
+    let at = |n| t + Duration::from_millis(n);
+    let frame = Duration::from_secs_f64(1. / 120.);
+    let start = b.host.read_presented_rgba().unwrap();
+    let slots = b.slot_view();
+    let rect = if ms == 280 {
+        slots.search_rect
+    } else if name == "fullscreen" {
+        slots.fullscreen_rect
+    } else {
+        slots.rect
+    };
+    if name.starts_with("cover") {
+        cover_payload(b);
+    }
+    let origin = *b.engine.get_slot(rect).unwrap();
+    let first = w7_step_draw(b, t + frame);
+    let first_rect = *b.engine.get_slot(rect).unwrap();
+    assert_ne!(origin, first_rect, "{name} geometry frozen at 8.33ms");
+    assert!(start != first, "{name} frozen at 8.33ms");
+    prepare(b);
+    let mid = w7_step_draw(b, at(ms / 2));
+    let mid_rect = *b.engine.get_slot(rect).unwrap();
+    assert_ne!(first_rect, mid_rect, "{name} geometry cut at start");
+    let penultimate = w7_step_draw(b, at(ms) - frame);
+    let penultimate_rect = *b.engine.get_slot(rect).unwrap();
+    assert_ne!(
+        mid_rect, penultimate_rect,
+        "{name} geometry cut at midpoint"
+    );
+    let progress = if ms == 280 {
+        slots.search_progress
+    } else {
+        slots.page
+    };
+    let p = *b.engine.get_slot(progress).unwrap();
+    assert!(p > 0. && p < 1., "{name} ended early: {p}");
     let last = w7_step_draw(b, at(ms));
+    let full = distance(&start, &last);
+    let head = distance(&start, &first);
+    let tail = distance(&penultimate, &last);
+    eprintln!("CONTINUITY {name} head={head} tail={tail} full={full}");
+    assert!(head * 2 < full && tail * 2 < full, "{name} hard cut");
+    assert!(
+        first != mid && mid != penultimate,
+        "{name} missing intermediate frames"
+    );
     assert!(mid != last, "missing motion in {name}");
     if ms == 280 {
         assert_eq!(*b.engine.get_slot(slots.search_progress).unwrap(), 1.);
         assert!(b.app.search_resources);
+        search_drawn(b);
     } else {
         assert_eq!(*b.engine.get_slot(slots.page).unwrap(), 1.);
         assert!(b.app.animation.is_some());
     }
-    let after = w7_step_draw(b, at(ms + 9));
+    if name.starts_with("cover") {
+        cover_payload(b);
+    } else if name == "fullscreen" {
+        let flight = b
+            .app
+            .animation
+            .as_ref()
+            .unwrap()
+            .motion
+            .fullscreen_frame()
+            .unwrap();
+        assert_eq!(flight.progress, 1.);
+        assert_eq!(b.app.media.rect, Some(flight.rect));
+        let stage = b.app.scene.script.stage_surface().borrow();
+        assert_eq!(stage.last_flight_rect(), Some(flight.rect));
+        assert!(stage.active_gesture_node(&b.engine).is_some());
+    }
+    let after = w7_step_draw(b, at(ms) + frame);
+    if ms == 280 {
+        assert_eq!(b.engine.get_slot(slots.search_visual).unwrap()[2], 0.);
+        assert!(b.app.leaving_search_overlay.is_none());
+    } else if let Some(images) = b.app.scene.script.cover_overlay_slots() {
+        assert!(b.engine.get_slot(images.start_image).unwrap().is_none());
+        assert!(b.engine.get_slot(images.cover_image).unwrap().is_none());
+    }
+    if name == "fullscreen" {
+        assert_eq!(b.engine.get_slot(slots.fullscreen_state).unwrap()[2], 0.);
+        assert!(
+            b.app
+                .scene
+                .script
+                .stage_surface()
+                .borrow()
+                .last_flight_rect()
+                .is_none()
+        );
+    }
     assert!(
         b.app.animation.is_none() && !b.app.search_resources,
         "{name} did not release"
     );
     exact(&format!("{name} end"), &last, &after);
+    let stable = w7_step_draw(b, at(ms + 9));
+    exact(&format!("{name} stable"), &last, &stable);
 }
 
 pub(super) fn home(w: f32, h: f32, dpr: f32) -> Bench {
@@ -79,13 +314,13 @@ fn close(b: &mut Bench) {
 #[test]
 fn search_exact_endpoint_handoff() {
     for (w, h, dpr, dark) in [
+        (1138., 711., 2.25, false),
+        (390., 844., 3., true),
         (390., 844., 1., false),
         (390., 844., 2., false),
         (390., 844., 2.25, true),
         (1280., 800., 2., false),
         (1280., 800., 2., true),
-        (1138., 711., 2.25, false),
-        (390., 844., 3., true),
     ] {
         for mode in ["idle", "draft", "results"] {
             let mut b = home(w, h, dpr);
@@ -164,28 +399,37 @@ fn cover_exact_endpoint_handoff() {
         let mut b = home(390., 844., 1.);
         eprintln!("TEXTURE {width}x{height} live={live} mirror={mirror}");
         let t = begin(&mut b, "cover in", enter_detail);
-        w7_step_draw(&mut b, t + Duration::from_millis(80));
-        // Pin decoded input for the entire handoff, including the incoming crop.
-        // Asynchronous buffering indicators have an independent continuous clock.
-        b.app.player.stop();
-        b.app.player.status.loading = false;
-        b.app.media.current = Some(Action::Play {
-            video_id: s(&b.app.screen.route.params["videoId"]).into(),
-            part_id: "1000".into(),
-            title: "texture".into(),
-            cover: String::new(),
-            start_ms: 0,
+        end_with(&mut b, t, "cover in", 320, |b| {
+            w7_step_draw(b, t + Duration::from_millis(80));
+            // Pin decoded input for the entire handoff, including the incoming crop.
+            // Asynchronous buffering indicators have an independent continuous clock.
+            b.app.player.stop();
+            b.app.player.status.loading = false;
+            b.app.media.current = Some(Action::Play {
+                video_id: s(&b.app.screen.route.params["videoId"]).into(),
+                part_id: "1000".into(),
+                title: "texture".into(),
+                cover: String::new(),
+                start_ms: 0,
+            });
+            let img = w7_synthetic_split_portrait(width, height, [200, 40, 40], [40, 200, 40]);
+            b.app.media.poster = Some(img.clone());
+            if mirror {
+                // The first decoded frame has the same dimensions as the poster.
+                b.app.player.status.video_ready = false;
+                b.app.media.frame = None;
+                b.app.tray_view["mirrorHorizontal"] = json!(true);
+                b.app.invalidate();
+                w7_step_draw(b, t + Duration::from_millis(120));
+            }
+            b.app.media.frame = live.then_some(img);
+            b.app.player.status.video_ready = live;
+            b.app.player.status.paused = !live;
+            b.app.player.status.audio_only = false;
+            b.app.tray_view["mirrorHorizontal"] = json!(mirror);
+            b.app.media.visible = true;
+            b.app.invalidate();
         });
-        let img = w7_synthetic_split_portrait(width, height, [200, 40, 40], [40, 200, 40]);
-        b.app.media.poster = Some(img.clone());
-        b.app.media.frame = live.then_some(img);
-        b.app.player.status.video_ready = live;
-        b.app.player.status.paused = !live;
-        b.app.player.status.audio_only = false;
-        b.app.tray_view["mirrorHorizontal"] = json!(mirror);
-        b.app.media.visible = true;
-        b.app.invalidate();
-        end(&mut b, t, "cover in", 320);
         b.settled();
         let t = begin(&mut b, "cover out", close);
         end(&mut b, t, "cover out", 320);
@@ -284,6 +528,7 @@ struct Cost {
     pictures: usize,
     records: usize,
     shapes: usize,
+    gallery_records: usize,
 }
 fn cost(b: &Bench) -> Cost {
     let view = b.engine.viewport_stats(VP).unwrap();
@@ -298,17 +543,31 @@ fn cost(b: &Bench) -> Cost {
         records: crate::bindings::RECORDINGS.get(),
         pictures: script.resource_stats().pictures + stage.picture_record_count(),
         shapes: stage.glyph_shape_count(),
+        gallery_records: script.gallery_surface().borrow().picture_record_count(),
     }
 }
 
-fn sample_run(b: &mut Bench, name: &str, start: Instant, hz: u32, duration: u64) {
+fn checkpoints(duration: u64) -> [Duration; 5] {
+    [10, 25, 50, 75, 90].map(|pct| Duration::from_micros(duration * 10 * pct))
+}
+
+fn sample_run<T: PartialEq>(
+    b: &mut Bench,
+    name: &str,
+    start: Instant,
+    hz: u32,
+    duration: u64,
+    mut measure: impl FnMut(&mut Bench, Duration) -> T,
+) {
     let initial = cost(b);
+    let mut previous = measure(b, Duration::ZERO);
+    let mut frames = vec![b.host.read_presented_rgba().unwrap()];
+    let checkpoints = checkpoints(duration);
     let mut samples: Vec<_> = (1..)
         .map(|n| Duration::from_secs_f64(n as f64 / hz as f64))
         .take_while(|d| *d < Duration::from_millis(duration))
         .collect();
-    for pct in [10, 25, 50, 75, 90] {
-        let t = Duration::from_micros(duration * 10 * pct);
+    for t in checkpoints {
         let dt = Duration::from_secs_f64(1. / hz as f64);
         for d in [t.saturating_sub(dt), t, t + dt] {
             if !d.is_zero() && d < Duration::from_millis(duration) {
@@ -323,8 +582,22 @@ fn sample_run(b: &mut Bench, name: &str, start: Instant, hz: u32, duration: u64)
         let _f = crate::motion::Frame::at(t);
         b.app.advance_presentation(&mut b.engine, t);
         b.draw_at(t);
+        let current = measure(b, dt);
+        assert!(current != previous, "{name} stalled at {dt:?} {hz}Hz");
+        previous = current;
+        if checkpoints.contains(&dt) {
+            let pixels = b.host.read_presented_rgba().unwrap();
+            for (index, prior) in frames.iter().enumerate() {
+                assert!(
+                    prior != &pixels,
+                    "{name} {hz}Hz at {dt:?} repeats frame {index}"
+                );
+            }
+            frames.push(pixels);
+        }
         assert_eq!(cost(b), initial, "{name} at {dt:?} {hz}Hz");
     }
+    assert_eq!(frames.len(), checkpoints.len() + 1);
     eprintln!(
         "NATIVE {name} {hz}Hz samples={} js=0 update=0 json=0 layout=0 plans=0 pictures=0 shapes=0",
         samples.len()
@@ -345,10 +618,295 @@ fn native_animation_sampling() {
                 "cover" => enter_detail(b),
                 _ => b.app.set_fullscreen(true),
             });
-            sample_run(&mut b, name, t, hz, ms);
+            let sample = |b: &mut Bench, label: &str, t: Instant| {
+                let slots = b.slot_view();
+                let (clock, rect) = match name {
+                    "search" => (slots.search_clock, slots.search_rect),
+                    "cover" => (slots.page, slots.rect),
+                    _ => (slots.page, slots.fullscreen_rect),
+                };
+                let origin = *b.engine.get_slot(rect).unwrap();
+                let mut previous_distance = 0.;
+                sample_run(b, label, t, hz, ms, |b, dt| {
+                    let value = *b.engine.get_slot(clock).unwrap();
+                    let expected = dt.as_secs_f32() * 1000. / ms as f32;
+                    assert!(
+                        (value - expected).abs() < 1e-5,
+                        "{label} {dt:?}: {value} vs {expected}"
+                    );
+                    // Late subpixel samples may round to the same physical rect.
+                    // Each screenshot must nevertheless show a farther point on the path.
+                    let current = *b.engine.get_slot(rect).unwrap();
+                    let distance = current
+                        .iter()
+                        .zip(origin)
+                        .map(|(x, start)| (x - start).abs())
+                        .sum::<f32>();
+                    assert!(distance >= previous_distance, "{label} reversed at {dt:?}");
+                    if checkpoints(ms).contains(&dt) {
+                        assert!(
+                            distance > previous_distance,
+                            "{label} geometry stalled at {dt:?}"
+                        );
+                    }
+                    previous_distance = distance;
+                    value
+                });
+            };
+            sample(&mut b, name, t);
+            let finish = t + Duration::from_millis(ms);
+            w7_step_draw(&mut b, finish);
+            w7_step_draw(&mut b, finish + Duration::from_secs_f64(1. / hz as f64));
+            b.settled();
+            let reverse = match name {
+                "search" => "search-close",
+                "cover" => "cover-out",
+                _ => "fullscreen-out",
+            };
+            let t = begin(&mut b, reverse, |b| {
+                if name == "fullscreen" {
+                    b.app.set_fullscreen(false);
+                } else {
+                    close(b);
+                }
+            });
+            if name == "search" {
+                assert_eq!(
+                    b.engine.get_slot(b.slot_view().search_visual).unwrap()[3],
+                    1.
+                );
+            } else {
+                assert_eq!(b.app.animation.as_ref().unwrap().motion.kind, reverse);
+            }
+            sample(&mut b, reverse, t);
             b.app.teardown(&mut b.engine);
         }
     }
+}
+
+fn start_motion(b: &mut Bench, action: impl FnOnce(&mut Bench)) -> Instant {
+    let t = Instant::now().max(b.app.last_tick) + Duration::from_millis(8);
+    let _f = crate::motion::Frame::at(t);
+    b.app.last_leave = None;
+    action(b);
+    w7_step_draw(b, t);
+    t
+}
+
+fn focus_target(b: &mut Bench, id: NodeId) -> [f32; 4] {
+    let r = b.app.scene.bounds(&mut b.engine, id).unwrap();
+    assert_eq!(
+        *b.engine.get_slot(b.slot_view().focus_rect).unwrap(),
+        [r.left, r.top, r.width(), r.height()]
+    );
+    [r.left - 3., r.top - 3., r.width() + 6., r.height() + 6.]
+}
+
+#[test]
+fn focus_ring_native_only() {
+    let mut b = home(390., 844., 1.);
+    let focusable = b.app.focusable_nodes(&mut b.engine);
+    let (card, rect) = b
+        .ts_clickable_nodes()
+        .into_iter()
+        .find(|(id, r)| {
+            focusable.contains(id) && r.top > 120. && r.bottom < 650. && r.width() > 100.
+        })
+        .expect("visible focusable card");
+    let other = focusable
+        .into_iter()
+        .find(|&id| {
+            b.app.scene.bounds(&mut b.engine, id).is_some_and(|r| {
+                r != rect && r.top > 0. && r.bottom < 844. && r.width() > 0. && r.height() > 0.
+            })
+        })
+        .expect("another visible focus target");
+    let outline = b.slot_view().focus_outline;
+    let t = start_motion(&mut b, |b| b.app.focus = Some(card));
+    let opacity = w6_collect_tree_with_parents(&b.engine, b.app.scene.root)
+        .0
+        .into_iter()
+        .find_map(|node| {
+            let v = b.engine.visual(node).ok()?;
+            if v.z_index == 200
+                && matches!(v.shape, lim_ui_core::Reactive::Dynamic { .. })
+                && let lim_ui_core::Prop::Slot(slot) = v.layer.as_ref()?.opacity
+            {
+                return Some(slot);
+            }
+            None
+        })
+        .expect("focus ring opacity");
+    sample_run(&mut b, "focus-fade", t, 120, 120, |b, _| {
+        *b.engine.get_slot(opacity).unwrap()
+    });
+    w7_step_draw(&mut b, t + Duration::from_millis(130));
+    let t = start_motion(&mut b, |b| b.ts_page_scroll_animate_to(24., 180., 26.));
+    sample_run(&mut b, "focus-scroll", t, 120, 120, |b, _| {
+        let expected = focus_target(b, card);
+        assert_eq!(*b.engine.get_slot(outline).unwrap(), expected);
+        expected
+    });
+    assert!(b.ts_page_scroll_offset()[1] > 0.);
+    b.ts_page_scroll_cancel();
+    let t = start_motion(&mut b, |b| b.app.focus = Some(other));
+    let origin = *b.engine.get_slot(outline).unwrap();
+    sample_run(&mut b, "focus-move", t, 120, 120, |b, _| {
+        *b.engine.get_slot(outline).unwrap()
+    });
+    w7_step_draw(&mut b, t + Duration::from_millis(130));
+    let target = focus_target(&mut b, other);
+    assert_ne!(origin, target);
+    assert_eq!(*b.engine.get_slot(outline).unwrap(), target);
+    let t = start_motion(&mut b, |b| b.app.focus = Some(card));
+    sample_run(&mut b, "focus-interrupt", t, 120, 60, |b, _| {
+        *b.engine.get_slot(outline).unwrap()
+    });
+    let mid = *b.engine.get_slot(outline).unwrap();
+    let expected = focus_target(&mut b, card);
+    assert_ne!(mid, target);
+    assert_ne!(mid, expected);
+    let t = t + Duration::from_millis(60);
+    let _f = crate::motion::Frame::at(t);
+    b.app.set_reduced_motion(true);
+    let snapped = w7_step_draw(&mut b, t);
+    assert_eq!(
+        *b.engine.get_slot(b.slot_view().focus_outline).unwrap(),
+        expected
+    );
+    let later = w7_step_draw(&mut b, t + Duration::from_millis(120));
+    exact("focus reduced", &snapped, &later);
+    b.app.teardown(&mut b.engine);
+}
+
+#[test]
+fn route_sheets_native_only() {
+    for (w, h) in [(390., 844.), (1138., 711.)] {
+        let mut b = home(w, h, 1.);
+        for entering in [true, false] {
+            let t = start_motion(&mut b, |b| {
+                if entering {
+                    b.app.navigate(
+                        &mut b.engine,
+                        Route::new("space", json!({"mid":"10001","tab":"followers"})),
+                        false,
+                    );
+                } else {
+                    close(b);
+                }
+            });
+            let s = b.app.scene.script.sheet_slots().unwrap();
+            let (name, matrix, opacity) = if entering {
+                ("sheet-in", s.enter_matrix, s.enter_opacity)
+            } else {
+                ("sheet-out", s.leave_matrix, s.leave_opacity)
+            };
+            let offset = |b: &Bench| {
+                let m = b.engine.get_slot(matrix).unwrap();
+                if w <= 600. {
+                    assert_eq!(m.translate_x(), 0.);
+                    m.translate_y()
+                } else {
+                    assert_eq!(m.translate_y(), 0.);
+                    m.translate_x()
+                }
+            };
+            let from = offset(&b);
+            let mut previous = from;
+            sample_run(&mut b, name, t, 120, 160, |b, dt| {
+                let current = offset(b);
+                assert!(if entering {
+                    current <= previous
+                } else {
+                    current >= previous
+                });
+                previous = current;
+                if dt == Duration::from_millis(80) {
+                    let alpha = *b.engine.get_slot(opacity).unwrap();
+                    assert!(alpha > 0. && alpha < 1. && current > 0.);
+                }
+                current
+            });
+            assert!((previous - from).abs() > 100.);
+            w7_step_draw(&mut b, t + Duration::from_millis(160));
+            b.settled();
+        }
+        assert!(b.app.leaving_dialog.is_none());
+        b.app.teardown(&mut b.engine);
+    }
+}
+
+#[test]
+fn image_viewer_native_only() {
+    let mut b = home(1280., 800., 1.);
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("dynamic", json!({"dynamicId":"9876543210123456789"})),
+        false,
+    );
+    b.settled();
+    let alpha = |b: &Bench| {
+        b.app
+            .scene
+            .script
+            .gallery_surface()
+            .borrow()
+            .alpha(&b.engine)
+            .unwrap()
+    };
+    for entering in [true, false] {
+        let label = if entering {
+            "排练室拾音机位实拍"
+        } else {
+            "关闭"
+        };
+        let (_, r) = find_ts_clickable_by_label(&mut b, label).unwrap();
+        let t = start_motion(&mut b, |b| b.tap(r.center_x(), r.center_y()));
+        assert!(b.app.viewer_anchored);
+        assert_eq!(
+            b.app.screen.route.name,
+            if entering { "image" } else { "dynamic" }
+        );
+        let name = if entering { "viewer-in" } else { "viewer-out" };
+        let mut prev = alpha(&b);
+        assert_eq!(prev, if entering { 0. } else { 1. });
+        sample_run(&mut b, name, t, 120, 320, |b, dt| {
+            let current = alpha(b);
+            assert!(if entering {
+                current >= prev
+            } else {
+                current <= prev
+            });
+            if !dt.is_zero() {
+                assert!(current > 0. && current < 1., "{name} at {dt:?}: {current}");
+            }
+            prev = current;
+            current
+        });
+        // Read the terminal slot before prepare_scene removes the outgoing gallery.
+        let end = t + Duration::from_millis(320);
+        {
+            let _frame = crate::motion::Frame::at(end);
+            b.app.tick_frame(&mut b.engine, end);
+            assert_eq!(alpha(&b), if entering { 1. } else { 0. });
+            b.draw_at(end);
+        }
+        w7_step_draw(&mut b, t + Duration::from_millis(329));
+        // The mounted viewer keeps a loader clock even when its shader is transparent.
+        // Check the actual handoff instead of waiting for every UI clock to stop.
+        assert!(b.app.previous.is_none() && b.app.leaving_dialog.is_none());
+        assert!(b.app.error.is_none(), "{:?}", b.app.error);
+        assert!(b.app.scene.error.is_none(), "{:?}", b.app.scene.error);
+        assert_eq!(b.app.viewer_anchored, entering);
+        if entering {
+            assert_eq!(b.app.scene.script.gallery_surface().borrow().len(), 1);
+            assert_eq!(alpha(&b), 1.);
+        } else {
+            b.settled();
+        }
+    }
+    assert_eq!(b.app.scene.script.gallery_surface().borrow().len(), 0);
+    b.app.teardown(&mut b.engine);
 }
 
 #[test]
@@ -364,7 +922,9 @@ fn scroll_sticky_native_only() {
     b.ts_page_scroll_animate_to(24., 180., 26.);
     let start = b.app.last_tick + Duration::from_millis(10);
     w7_step_draw(&mut b, start);
-    sample_run(&mut b, "sticky", start, 120, 90);
+    sample_run(&mut b, "sticky", start, 120, 90, |b, _| {
+        b.ts_page_scroll_offset()[1]
+    });
     assert!(b.ts_page_scroll_offset()[1] > 0.);
     let after = find_ts_clickable_by_label(&mut b, "视频").unwrap().1;
     assert_eq!(before, after);
@@ -406,7 +966,37 @@ fn scroll_sticky_native_only() {
     let offset = pull(&b);
     assert!(offset > 0.);
     let before = b.host.read_presented_rgba().unwrap();
-    sample_run(&mut b, "pull", t, 120, 72);
+    // The recognizer holds the release distance until reset. The visible
+    // retraction is a separate native transform on the indicator's parent.
+    let (nodes, parents) = w6_collect_tree_with_parents(&b.engine, b.app.scene.root);
+    let retract = nodes
+        .into_iter()
+        .find_map(|node| {
+            let pos = b.engine.visual(node).ok()?;
+            let lim_ui_core::Prop::Slot(translation) = pos.transform else {
+                return None;
+            };
+            if *b.engine.get_slot(translation).ok()? != sk::Matrix::translate((0., offset)) {
+                return None;
+            }
+            let wrapper = b.engine.visual(*parents.get(&node)?).ok()?;
+            let lim_ui_core::Prop::Slot(retract) = wrapper.transform else {
+                return None;
+            };
+            let lim_ui_core::Prop::Slot(alpha) = wrapper.layer.as_ref()?.opacity else {
+                return None;
+            };
+            Some((retract, alpha))
+        })
+        .expect("mounted pull indicator with motion and fade");
+    sample_run(&mut b, "pull", t, 120, 72, |b, _| {
+        (
+            b.engine.get_slot(retract.0).unwrap().translate_y(),
+            *b.engine.get_slot(retract.1).unwrap(),
+        )
+    });
+    assert!(b.engine.get_slot(retract.0).unwrap().translate_y() < 0.);
+    assert!(*b.engine.get_slot(retract.1).unwrap() < 1.);
     let after = b.host.read_presented_rgba().unwrap();
     let diff = w7_diff_rgba_region(&before, &after, 390, 844, [160., 0., 70., 310.], 1.);
     assert!(
@@ -473,7 +1063,28 @@ fn lens_badge_and_clock_native_only() {
             .borrow()
             .has_active_animations()
     );
-    sample_run(&mut b, "lens", start, 120, 156);
+    let lens = w6_collect_tree_with_parents(&b.engine, b.app.scene.root)
+        .0
+        .into_iter()
+        .find_map(|node| {
+            let v = b.engine.visual(node).ok()?;
+            let size = b.engine.layout(node).ok()?.size;
+            if size.width == 48.
+                && size.height == 48.
+                && v.content.len() == 3
+                && v.content
+                    .iter()
+                    .all(|op| matches!(op, lim_ui_core::DrawOp::Shape { .. }))
+                && let lim_ui_core::Prop::Slot(slot) = v.transform
+            {
+                return Some(slot);
+            }
+            None
+        })
+        .expect("navigation lens transform");
+    sample_run(&mut b, "lens", start, 120, 156, |b, _| {
+        *b.engine.get_slot(lens).unwrap()
+    });
     b.app.teardown(&mut b.engine);
     let mut b = stage();
     let t = b.app.last_tick.max(Instant::now()) + Duration::from_millis(8);
@@ -488,7 +1099,40 @@ fn lens_badge_and_clock_native_only() {
             .borrow()
             .has_active_animations()
     );
-    sample_run(&mut b, "badge", t, 120, 156);
+    let nodes = w6_collect_tree_with_parents(&b.engine, b.app.scene.root).0;
+    let opacity = nodes
+        .iter()
+        .find_map(|&node| {
+            let v = b.engine.visual(node).ok()?;
+            let layer = v.layer.as_ref()?;
+            if layer.backdrop.is_some()
+                && matches!(v.shape, lim_ui_core::Reactive::Dynamic { .. })
+                && let lim_ui_core::Prop::Slot(slot) = layer.opacity
+            {
+                return Some(slot);
+            }
+            None
+        })
+        .expect("pause badge glass opacity");
+    let icon = nodes
+        .iter()
+        .find_map(|&node| {
+            let v = b.engine.visual(node).ok()?;
+            let layer = v.layer.as_ref()?;
+            if layer.backdrop.is_none()
+                && layer.opacity == lim_ui_core::Prop::Slot(opacity)
+                && !matches!(v.shape, lim_ui_core::Reactive::Dynamic { .. })
+                && b.engine.children(node).is_ok_and(|c| !c.is_empty())
+                && let lim_ui_core::Prop::Slot(slot) = v.transform
+            {
+                return Some(slot);
+            }
+            None
+        })
+        .expect("pause badge icon transform");
+    sample_run(&mut b, "badge", t, 120, 156, |b, _| {
+        *b.engine.get_slot(icon).unwrap()
+    });
     b.settled();
     let start = b.app.last_tick.max(Instant::now());
     let before = cost(&b);

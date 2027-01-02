@@ -45,7 +45,11 @@ import {
 } from '../../native/scroll';
 import { setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
 import { createDownloadsPageStore } from '../../stores/downloads';
-import { DRAWER_BATCH_DOWNLOAD_LIMIT, createDrawerStore } from '../../stores/drawer';
+import {
+  DRAWER_BATCH_DOWNLOAD_LIMIT,
+  createDrawerStore,
+  createSubtitleActions,
+} from '../../stores/drawer';
 import { createTsOverlayStore } from '../../stores/overlay';
 import { DARK_PALETTE, HIT_TARGET_MIN, color4f } from '../../theme/tokens';
 import {
@@ -1017,7 +1021,8 @@ describe('SubtitlesSection tracks, offset, local lyrics & retries', () => {
     const h = setupHarness(480, 800);
     activeHarness = h;
     const intents: UiIntent[] = [];
-    setTestUiIntentSink((i) => intents.push(i));
+    const bypassed: UiIntent[] = [];
+    setTestUiIntentSink((i) => bypassed.push(i));
     const overlay = createTsOverlayStore((i) => intents.push(i));
     const sought: number[] = [];
     let loginClicks = 0;
@@ -1034,6 +1039,7 @@ describe('SubtitlesSection tracks, offset, local lyrics & retries', () => {
     activeApp = mountLimApp(
       (scope) =>
         SubtitlesSection(scope, {
+          actions: createSubtitleActions((i) => intents.push(i)),
           tracks: tracksSig,
           currentPositionMs: () => 2000,
           palette: () => DARK_PALETTE,
@@ -1134,6 +1140,7 @@ describe('SubtitlesSection tracks, offset, local lyrics & retries', () => {
       version: 7,
     });
 
+    expect(bypassed).toEqual([]);
     unmountAndAssertZeroLeaks(h);
   });
 });
@@ -1630,6 +1637,7 @@ describe('Wave 6 Stage 2C: layout, safe area, exit preservation & 0.4.0 parity',
     activeApp = mountLimApp(
       (scope) =>
         SubtitlesSection(scope, {
+          actions: createSubtitleActions(),
           tracks: tracksSig,
           currentPositionMs: posMs,
           palette: () => DARK_PALETTE,
@@ -1964,6 +1972,7 @@ describe('Wave 6 Stage 2C: layout, safe area, exit preservation & 0.4.0 parity',
     activeApp = mountLimApp(
       (scope) =>
         SubtitlesSection(scope, {
+          actions: createSubtitleActions(),
           tracks: tracksSig,
           currentPositionMs: posMs,
           palette: () => DARK_PALETTE,

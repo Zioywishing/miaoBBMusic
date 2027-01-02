@@ -20,7 +20,6 @@ import {
 } from '@lim/signals-runtime';
 import { A11yRole, type InteractionRegistry } from '@lim/signals-widgets';
 import { Column, IconActionButton, RetryState, Text } from '../../components';
-import { emitUiIntent } from '../../native/uiIntents';
 import type { DiscussionProjection } from '../../contracts/discussion';
 import { normalizeLoadFailure, type LoadFailure } from '../../contracts/loadFailure';
 import type { PageFrame } from '../../contracts/page';
@@ -264,7 +263,7 @@ export function CommentsView(scope: Scope, props: CommentsViewProps): LimChild {
         reduced: props.reduced,
         interactions: props.interactions,
         pressInScroll: false,
-        onClick: () => emitUiIntent({ kind: 'back' }),
+        onClick: props.store.back,
       }),
       Text(scope, {
         text: fixed('评论'),

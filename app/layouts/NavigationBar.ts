@@ -81,7 +81,7 @@ import {
   type InteractionRegistry,
 } from '@lim/signals-widgets';
 import { ElevationShadow } from '../components/ElevationShadow';
-import { reportGlassFallback, type GlassSurfaceMode } from '../components/GlassSurface';
+import type { GlassSurfaceMode } from '../components/GlassSurface';
 import { SEARCH_MAGNIFIER_NAV_SIZE, SearchMagnifier } from '../components/SearchMagnifier';
 import {
   clampGlassDpr,
@@ -184,6 +184,30 @@ export const LENS_SHINE_SKSL = `
 uniform float u_lift;
 uniform float4 u_lens;
 uniform float u_edge;
+uniform float u_dpr;
+
+// Both AA boundaries use the same signed distance in dp. Two Newton steps
+// find the nearest point starting at the radial intersection.
+float rimCoverage(float2 p, float2 radii) {
+  float2 uv = p / max(radii, float2(0.0001));
+  float rho = length(uv);
+  float bound = (1.0 - rho) * min(radii.x, radii.y);
+  float aa = 0.5 / u_dpr;
+  if (bound > u_edge + aa || bound < -aa) return 0.0;
+  if (rho < 0.0001) return clamp(0.5 + (u_edge - bound) * u_dpr, 0.0, 1.0);
+  float2 q = uv / rho;
+  for (int i = 0; i < 2; ++i) {
+    float2 normalStep = float2(-q.y, q.x);
+    float2 tangent = radii * normalStep;
+    float2 point = radii * q;
+    float2 delta = point - p;
+    float slope = dot(tangent, tangent) - dot(delta, point);
+    q = normalize(q - normalStep * (dot(delta, tangent) / max(slope, 0.0001)));
+  }
+  float depth = sign(1.0 - rho) * length(radii * q - p);
+  return clamp(0.5 + min(depth, u_edge - depth) * u_dpr, 0.0, 1.0);
+}
+
 half4 main(float2 coord) {
   float2 axis = u_lens.zw * float2(0.48, 0.87);
   float2 p = (coord / 24.0 - 1.0) * u_lens.zw;
@@ -192,6 +216,7 @@ half4 main(float2 coord) {
   float shine = t < 0.32 ? mix(stops.x,stops.y,t/0.32)
     : t < 0.72 ? mix(stops.y,stops.z,(t-0.32)/0.40) : mix(stops.z,stops.w,(t-0.72)/0.28);
   float alpha = u_edge > 0.0 ? floor(70.0+172.0*u_lift) * (u_lift > 0.0 ? shine/255.0 : 1.0) : shine*u_lift;
+  if (u_edge > 0.0) alpha *= rimCoverage(p, u_lens.zw);
   return half4(half(alpha/255.0));
 }
 `;
@@ -684,14 +709,14 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
     const effTrack = effectiveTrackGlassMode();
     if (reqTrack !== effTrack) {
       untrack(() => {
-        reportGlassFallback(reqTrack, effTrack);
+        store.reportGlassFallback(reqTrack, effTrack);
       });
     }
     const reqSearch = requestedSearchGlassMode();
     const effSearch = effectiveSearchGlassMode();
     if (reqSearch !== effSearch) {
       untrack(() => {
-        reportGlassFallback(reqSearch, effSearch);
+        store.reportGlassFallback(reqSearch, effSearch);
       });
     }
   });
@@ -730,11 +755,17 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
     paint: { antiAlias: true },
   });
   const shineEffect = createRuntimeShader(scope, LENS_SHINE_SKSL);
+  const lensDpr = createDerivedSlot(scope, SlotKind.Scalar, store.dpr);
   const shinePaint = (edge: boolean) =>
     createShaderPaint(scope, {
       effect: shineEffect.handle,
-      uniforms: { u_lift: liftRef.handle, u_lens: lensShape.handle, u_edge: edge ? 1 : 0 },
-      paint: { antiAlias: true, ...(edge ? { style: PaintStyle.Stroke, strokeWidth: 1 } : {}) },
+      uniforms: {
+        u_lift: liftRef.handle,
+        u_lens: lensShape.handle,
+        u_dpr: lensDpr.handle,
+        u_edge: edge ? 1 : 0,
+      },
+      paint: { antiAlias: true },
     });
   const lensShine = shinePaint(false);
   const lensEdge = shinePaint(true);
@@ -1456,7 +1487,12 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
       hit: HitMode.IgnoreSubtree,
       transform: lensMatrixRef.handle,
       shape: { kind: NodeShapeKind.SelfRRect, radius: PILL_RADIUS },
-      content: [shapeOp(lensFillPaint.handle), shapeOp(lensShine.handle), shapeOp(lensEdge.handle)],
+      content: [
+        shapeOp(lensFillPaint.handle),
+        shapeOp(lensShine.handle),
+        // Extend past the oval so path AA cannot clip the shader's outer half-pixel.
+        shapeOp(lensEdge.handle, { geometry: { kind: 'Rect', rect: [-1, -1, 49, 49] } }),
+      ],
     }),
   });
 
@@ -1492,7 +1528,8 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
     LimNode(
       {
         style: trackWrapperStyle,
-        visual: fixed({ hit: HitMode.PassThroughSelf }),
+        // Taffy keeps the track first. Paint it over the search subtree as during handoff.
+        visual: fixed({ hit: HitMode.PassThroughSelf, zIndex: 1 }),
       },
       LimNode({
         style: fillAbsStyle,

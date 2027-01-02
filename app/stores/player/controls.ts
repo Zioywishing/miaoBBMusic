@@ -76,8 +76,9 @@ export function mapGesture(
   );
 }
 export interface PlayerControlsStore {
-  /** Apply the first visible projection atomically when removing a shared surface. */
-  committingSurface?: boolean;
+  readonly surfaceCovered: Accessor<boolean>;
+  setStageDetached(detached: boolean): void;
+  setSurfaceCovered(covered: boolean): void;
   attachControls(onHide: () => void): () => void;
   readonly policy: Accessor<GesturePolicy | null>;
   rect(key: PlayerRectKey): StageRectTuple | null;
@@ -155,6 +156,8 @@ export function createPlayerControlsStore(): PlayerControlsStore {
     boxes.line(null);
   };
   const stageSig: Signal<PlayerStageProjection | null> = signal<PlayerStageProjection | null>(null);
+  const covered = signal(false);
+  const detached = signal(false);
   const rawVisibleSig = signal(true);
   const lockedSig = signal(false);
   const scrubMsSig = signal<number | null>(null);
@@ -167,7 +170,7 @@ export function createPlayerControlsStore(): PlayerControlsStore {
   // direct state predicate (no playing -> paused edge gate, does NOT exclude `audioOnly`).
   const pauseBadgeActive = computed<boolean>(() => {
     const st = stageSig();
-    if (st === null) return false;
+    if (covered() || st === null) return false;
     return (
       st.active &&
       !st.live &&
@@ -180,8 +183,10 @@ export function createPlayerControlsStore(): PlayerControlsStore {
     );
   });
 
-  const controlsVisible = computed<boolean>(() =>
-    computeEffectiveControlsVisible(stageSig(), rawVisibleSig(), lockedSig(), scrubMsSig()),
+  const controlsVisible = computed<boolean>(
+    () =>
+      !covered() &&
+      computeEffectiveControlsVisible(stageSig(), rawVisibleSig(), lockedSig(), scrubMsSig()),
   );
 
   const barsAlpha = computed<number>(() => {
@@ -208,6 +213,7 @@ export function createPlayerControlsStore(): PlayerControlsStore {
     const st = untrack(stageSig);
     const locked = untrack(lockedSig);
     const held =
+      untrack(covered) ||
       !onHide ||
       !st ||
       !st.active ||
@@ -239,6 +245,16 @@ export function createPlayerControlsStore(): PlayerControlsStore {
 
   return {
     policy,
+    surfaceCovered: computed(() => covered() || detached()),
+    setStageDetached: detached,
+    setSurfaceCovered(next) {
+      if (untrack(covered) === next) return;
+      batch(() => {
+        covered(next);
+        if (!next && untrack(pauseBadgeActive)) pauseBadgeSeqSig(untrack(pauseBadgeSeqSig) + 1);
+      });
+      schedule();
+    },
     attachControls(handler) {
       onHide = handler;
       schedule(true);
@@ -437,6 +453,7 @@ export function createPlayerControlsStore(): PlayerControlsStore {
       batch(() => {
         clearBoxes();
         stageSig(null);
+        covered(false);
         rawVisibleSig(true);
         lockedSig(false);
         scrubMsSig(null);

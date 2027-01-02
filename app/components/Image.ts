@@ -11,7 +11,9 @@ import type {
   Color4f,
   NodeHandle,
   NodeShape,
+  ReactivePaintHandle,
   ReactivePictureHandle,
+  SlotHandle,
   TaffyStyle,
   TaffyStyleFull,
   VisualSpec,
@@ -22,6 +24,7 @@ import {
   computed,
   createSlot,
   deferDisposePicture,
+  deferDisposeReactive,
   readProp,
   readPropOr,
   shallowArrayEqual,
@@ -30,7 +33,7 @@ import {
 } from '@lim/signals-runtime';
 import type { LimChild, NodeAttachment, Prop, Scope } from '@lim/signals-runtime';
 import { autoBounds, makeVisual, pictureOp, rrectShape, shapeOp } from '@lim/signals-widgets';
-import { hostMediaImage } from '../native/mediaImage';
+import { hostMediaImage, imageReveal } from '../native/mediaImage';
 import type { MediaImageFit, MediaImageRole } from '../native/mediaImage';
 import { mergeTaffyStyle } from './Flex';
 
@@ -42,6 +45,8 @@ export interface ImageProps {
   readonly radius?: Prop<number | undefined> | undefined;
   readonly fit?: Prop<MediaImageFit | undefined> | undefined;
   readonly backdrop?: Prop<Color4f | null | undefined> | undefined;
+  /** Shared with sibling decorations when the source is hidden for capture. */
+  readonly visibilitySlot?: SlotHandle<SlotKind.Scalar> | undefined;
   /** Optional opaque video/media ID exposing this mounted cover node as a shared transition anchor. */
   readonly mediaKey?: Prop<string | undefined> | undefined;
   /** Optional display title paired with `mediaKey` for hero poster fallback. */
@@ -55,6 +60,10 @@ export function Image(scope: Scope, props: ImageProps): LimChild {
   const imageSlot = createSlot(scope, SlotKind.Image, null);
   const alphaSlot = createSlot(scope, SlotKind.Scalar, 1);
 
+  const visibility =
+    props.visibilitySlot ??
+    (props.mediaKey === undefined ? undefined : createSlot(scope, SlotKind.Scalar, 1).handle);
+
   const assetKeyVal = () => readProp(props.assetKey);
   const roleVal = (): MediaImageRole => readPropOr(props.role, 'photo');
   const widthVal = () => Math.max(0, readProp(props.width));
@@ -67,6 +76,7 @@ export function Image(scope: Scope, props: ImageProps): LimChild {
   const mediaInstanceKeyVal = (): string => readPropOr(props.mediaInstanceKey, '');
 
   const pictureSig = signal<ReactivePictureHandle | null>(null);
+  let paint: ReactivePaintHandle | undefined;
   let bindingId: number | null = null;
   let boundPicture: ReactivePictureHandle | null = null;
 
@@ -83,6 +93,10 @@ export function Image(scope: Scope, props: ImageProps): LimChild {
   // subsequent retries via `scope.dispose()` / `flushDeferredDisposals()` succeed cleanly.
   scope.onResourceDispose(NativeResourcePhase.Reactive, () => {
     releaseBinding();
+    if (paint !== undefined) {
+      skia().destroyReactive(paint);
+      paint = undefined;
+    }
   });
 
   // Phase 2 (`Picture`): destroy the reactive picture strictly AFTER `removeNode` (Phase 1b)
@@ -113,6 +127,8 @@ export function Image(scope: Scope, props: ImageProps): LimChild {
         imageSlot.handle,
         alphaSlot.handle,
         {
+          reveal: imageReveal,
+          visibilitySlot: visibility,
           fit: fitVal(),
           width: w,
           height: h,
@@ -123,6 +139,7 @@ export function Image(scope: Scope, props: ImageProps): LimChild {
         },
       );
       bindingId = res.id;
+      paint = res.paint;
       boundPicture = res.picture;
       pictureSig(res.picture);
     }
@@ -136,6 +153,10 @@ export function Image(scope: Scope, props: ImageProps): LimChild {
         } catch (err) {
           unbindErr = err;
           hasUnbindErr = true;
+        }
+        if (paint !== undefined) {
+          deferDisposeReactive(paint);
+          paint = undefined;
         }
         if (boundPicture !== null) {
           const pic = boundPicture;
@@ -200,10 +221,24 @@ export function Image(scope: Scope, props: ImageProps): LimChild {
 
     return makeVisual({
       shape,
-      clip: ClipScope.Content,
+      clip: props.visibilitySlot ? ClipScope.None : ClipScope.Content,
       hit: HitMode.IgnoreSubtree,
+      ...(props.visibilitySlot || !visibility
+        ? { layer: { opacity: alphaSlot.handle } }
+        : visibility
+          ? { layer: { opacity: visibility } }
+          : {}),
       ...(bg !== null ? { underlay: [shapeOp({ color: bg }, { bounds: autoBounds() })] } : {}),
-      ...(pic !== null ? { content: [pictureOp(pic, { bounds: autoBounds() })] } : {}),
+      ...(pic !== null
+        ? {
+            content: [
+              pictureOp(pic, {
+                paint: props.visibilitySlot || !visibility ? undefined : paint,
+                bounds: autoBounds(),
+              }),
+            ],
+          }
+        : {}),
     });
   });
 

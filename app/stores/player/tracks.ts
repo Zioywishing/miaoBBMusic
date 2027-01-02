@@ -1,5 +1,5 @@
 import type { Status, Choice, Selection, TrackPanel } from '../../contracts/tracks';
-import { trackPanel, retryLyric } from '../../features/playback/trackPanel';
+import { trackPanel, retryLyric } from '../../domain/trackPanel';
 import { signal, batch } from '@lim/signals-runtime';
 import { presets } from './danmaku';
 import type { DanmakuStyle as Style } from '../../contracts/danmaku';

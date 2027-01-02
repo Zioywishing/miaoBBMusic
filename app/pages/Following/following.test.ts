@@ -28,7 +28,6 @@ import type { FeedCardProjection } from '../../contracts/feed';
 import type { FollowingProjection, PortalCreatorProjection } from '../../contracts/following';
 import type { LoadFailure } from '../../contracts/loadFailure';
 import type { PageFrame } from '../../contracts/page';
-import { resetFeedCardMenuSession } from '../../features/videoCard/feedMenu';
 import type { LimMediaImageGlobal, MediaImageBindOptions } from '../../native/mediaImage';
 import { resetMockTweens, type LimMotionGlobal } from '../../native/motion';
 import {
@@ -370,7 +369,6 @@ function setupHarness(width = 1280, height = 800): TestHarness {
   }
 
   function cleanup(): void {
-    resetFeedCardMenuSession();
     resetA11yRegistry();
     clearPrimaryScrolls();
     clearScrollOffsetObservers();

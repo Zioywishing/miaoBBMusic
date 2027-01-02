@@ -394,7 +394,7 @@ async fn search(
             let target = search_jump(host, q).await.ok_or("无法识别链接，请重试")?;
             out.extra["link"] = json!(true);
             let target = match target {
-                Ok(hit) => Some(hit),
+                Ok((facts, action)) => Some((owner.decide::<String>(facts).await?, action)),
                 Err(error) => {
                     unavailable(&mut out, "链接", error);
                     None
@@ -557,7 +557,7 @@ fn classify_query(query: &str) -> Option<Link> {
     }
 }
 
-pub(super) async fn search_jump(host: &Host, query: &str) -> Option<Result<(String, Action)>> {
+pub(super) async fn search_jump(host: &Host, query: &str) -> Option<Result<(Value, Action)>> {
     let target = match classify_query(query)? {
         Link::Local(value) => value,
         Link::Short(url) => {
@@ -568,7 +568,7 @@ pub(super) async fn search_jump(host: &Host, query: &str) -> Option<Result<(Stri
         }
     };
     let start_ms = num(&target["startSeconds"]).saturating_mul(1000);
-    let (label, action) = match s(&target["targetKind"]) {
+    let (facts, action) = match s(&target["targetKind"]) {
         "video" | "pgc" => {
             let id = if num(&target["epId"]) > 0 {
                 format!("ep{}", num(&target["epId"]))
@@ -578,13 +578,9 @@ pub(super) async fn search_jump(host: &Host, query: &str) -> Option<Result<(Stri
                 s(&target["videoId"]).to_owned()
             };
             let part = num(&target["page"]);
-            let mut label = format!("打开 {id}");
-            if part > 1 {
-                label.push_str(&format!("  ·  P{part}"));
-            }
-            if start_ms > 0 {
-                label.push_str(&format!("  ·  {}", clock(start_ms)));
-            }
+            let facts = json!({
+                "type":"linkLabel","kind":"video","id":id,"part":part,"startMs":start_ms
+            });
             let mut params = json!({"videoId":id});
             if part > 0 {
                 params["partNumber"] = json!(part);
@@ -592,17 +588,20 @@ pub(super) async fn search_jump(host: &Host, query: &str) -> Option<Result<(Stri
             if target["startSeconds"].as_u64().is_some() {
                 params["startMs"] = json!(start_ms);
             }
-            (label, go("detail", params))
+            (facts, go("detail", params))
         }
-        "space" => ("进入个人空间".to_owned(), space_action(&target["mid"])),
+        "space" => (
+            json!({"type":"linkLabel","kind":"space"}),
+            space_action(&target["mid"]),
+        ),
         "live" => (
-            format!("进入直播间 {}", num(&target["roomId"])),
+            json!({"type":"linkLabel","kind":"live","roomId":num(&target["roomId"]).to_string()}),
             go("live", json!({"roomId":target["roomId"]})),
         ),
         _ if bare_id(query) => return None,
         _ => return Some(Err("暂不支持这个链接，可按关键词搜索".into())),
     };
-    Some(Ok((label, action)))
+    Some(Ok((facts, action)))
 }
 
 fn bare_id(query: &str) -> bool {
@@ -711,21 +710,13 @@ async fn live(
 }
 
 pub(super) fn room_card(room: &Value) -> Card {
-    let live = num(&room["liveStatus"]) == 1;
     Card {
         title: s(&room["title"]).to_owned(),
-        meta: join(&[
-            s(&room["uname"]),
-            s(&room["areaName"]).if_empty(s(&room["cateName"])),
-        ]),
+        meta: s(&room["uname"]).to_owned(),
         cover: s(&room["coverResourceId"])
             .if_empty(s(&room["coverUrl"]))
             .to_owned(),
-        badge: if live {
-            format!("直播中  {}", count(&room["online"]))
-        } else {
-            "未开播".into()
-        },
+        badge: String::new(),
         action: Action::None,
     }
 }

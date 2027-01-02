@@ -1110,9 +1110,11 @@ describe('P1-07 disposal failure retry & idempotency', () => {
           light: fixed(false),
           dpr: fixed(2),
           dynamic: {
+            rimPlacement: 'centered',
+            uniformOwner: 'self',
             translationSlot: translationSlot.handle,
             shapeRectSlot: shapeRectSlot.handle,
-            opacitySlot: opacitySlot.handle,
+            groupOpacitySlot: opacitySlot.handle,
             envelopeWidth: fixed(72),
             envelopeHeight: fixed(72),
             rimWidthDp: 2,
@@ -1192,6 +1194,9 @@ describe('P1-07 disposal failure retry & idempotency', () => {
           light: fixed(true),
           dpr: fixed(2),
           dynamic: {
+            rimPlacement: 'inset',
+            uniformOwner: 'self',
+            groupOpacitySlot: null,
             translationSlot: translationSlot.handle,
             shapeRectSlot: shapeRectSlot.handle,
             radiusSlot: radiusSlot.handle,

@@ -59,8 +59,15 @@ import { DURATION } from '../../theme/motion';
 import { HIT_TARGET_MIN, RADIUS, color4f, type ThemePalette } from '../../theme/tokens';
 import { GestureOverlay } from './GestureOverlay';
 import { formatLiveLineLabel } from './LiveOptions';
+import { PlayerTimeline } from './PlayerTimeline';
 import { PauseCenterBadge } from './PauseBadge';
-import { PlayerControls, type PlayerControlsFlightSlots } from './PlayerControls';
+import { tryTransitionInputs } from '../../native/transition';
+import {
+  PlayerControls,
+  createControlSlide,
+  controlSpacing,
+  type PlayerControlsFlightSlots,
+} from './PlayerControls';
 
 export interface PlayerStageViewProps {
   readonly stage: Accessor<PlayerStageProjection>;
@@ -241,8 +248,21 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
   });
   const resolvedToSafe = computed<StageSafeInsetsTuple>(() => toSafeTuple(localSafe()));
 
-  // Track previous resting safe area across fullscreen toggles so StageSurfaceStore can
-  // continuously interpolate `mix(fromSafe, toSafe, flight.progress)` without a 0 ms jump.
+  // Keep the previous layout across a toggle, including its window breakpoint.
+  // A late destination measurement must only update the incoming controls.
+  const transition = tryTransitionInputs();
+  const layout = () => [stageW(), stageH(), windowWidth(), props.stage().fullscreen] as const;
+  let previousLayout = untrack(layout);
+  const source = signal(previousLayout);
+  watch(
+    scope,
+    layout,
+    (next) => {
+      if (next[3] !== previousLayout[3]) source(previousLayout);
+      previousLayout = next;
+    },
+    { equals: shallowArrayEqual },
+  );
   let lastFullscreenState = untrack(() => props.stage().fullscreen);
   let lastRestingSafe: StageSafeInsetsTuple = untrack(resolvedToSafe);
   let hasToggledFullscreen = false;
@@ -303,7 +323,18 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
       request.handle,
     ),
   );
-  const originSlot = createSlot(scope, SlotKind.Vec4, [0, untrack(resolvedStageTopInset), 0, 0]);
+  // The host publishes world origin, media time and device brightness together.
+  const originSlot = createSlot(scope, SlotKind.Vec4, [
+    0,
+    untrack(resolvedStageTopInset),
+    media.positionMs,
+    1,
+  ]);
+  const dim = createSlot(scope, SlotKind.Scalar, 0);
+  bindMotionMapping(scope, (m) => {
+    const brightness = m.clamp(m.read(originSlot.handle, 3), 0, 1);
+    m.write(dim.handle, m.div(m.round(m.mul(m.sub(1, brightness), 0.78 * 255)), 255));
+  });
   const stageRadiusSlot = createSlot(scope, SlotKind.Scalar, untrack(stageRadius));
   const frameSlot = createSlot(scope, SlotKind.Image, null);
   const videoMatrixSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
@@ -315,15 +346,7 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
     untrack(stageH),
   ]);
   const flightClipRadiusSlot = stageRadiusSlot;
-  const topScrimMatrixSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
-  const bottomScrimMatrixSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
-  const topStartShiftSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
-  const topEndShiftSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
-  const bottomStartShiftSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
-  const bottomEndShiftSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
-  const leftCenterShiftSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
   const spinnerShiftSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
-  const contentWidthDeltaSlot = createSlot(scope, SlotKind.Scalar, 0);
 
   const centerShift = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
   const topCenterShift = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
@@ -338,22 +361,45 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
     m.write(bottomRightShift.handle, 1, 0, m.add(x, dw), 0, 1, m.add(y, dh));
   });
 
-  const flightSlots: PlayerControlsFlightSlots = {
-    topScrimMatrixSlot: topScrimMatrixSlot.handle,
-    bottomScrimMatrixSlot: bottomScrimMatrixSlot.handle,
-    topStartShiftSlot: topStartShiftSlot.handle,
-    topEndShiftSlot: topEndShiftSlot.handle,
-    bottomStartShiftSlot: bottomStartShiftSlot.handle,
-    bottomEndShiftSlot: bottomEndShiftSlot.handle,
-    leftCenterShiftSlot: leftCenterShiftSlot.handle,
-    contentWidthDeltaSlot: contentWidthDeltaSlot.handle,
-  };
-
   const topScrimHeightSig = signal<number>(80);
   const bottomScrimHeightSig = signal<number>(112);
   const bottomBaseInsetSig = signal<number>(8);
 
+  const scrubSlot = createSlot(scope, SlotKind.Scalar, -1);
+  const slide = createControlSlide(scope, props.controls.controlsVisible, props.reduced);
+  const initialVisible = untrack(props.controls.controlsVisible);
+  const barsAlphaSlot = createSlot(scope, SlotKind.Scalar, initialVisible ? 1 : 0);
+  const targetAlpha = createSlot(scope, SlotKind.Scalar, 0);
+  const sourceAlpha = createSlot(scope, SlotKind.Scalar, 0);
+  const matrix = () => createSlot(scope, SlotKind.Matrix, skia().Matrix.identity()).handle;
+  const sourceTop = signal(80),
+    sourceBottom = signal(112);
+  const controlSlots = (): PlayerControlsFlightSlots => ({
+    topScrimMatrixSlot: matrix(),
+    bottomScrimMatrixSlot: matrix(),
+    topStartShiftSlot: matrix(),
+    topEndShiftSlot: matrix(),
+    bottomStartShiftSlot: matrix(),
+    bottomEndShiftSlot: matrix(),
+    leftCenterShiftSlot: matrix(),
+    contentWidthDeltaSlot: createSlot(scope, SlotKind.Scalar, 0).handle,
+    headerWidthCorrection: createSlot(scope, SlotKind.Scalar, 0).handle,
+  });
+  const flightSlots = controlSlots(),
+    sourceSlots = controlSlots();
   bindFullscreenMotion(scope, {
+    bars: barsAlphaSlot.handle,
+    alpha: targetAlpha.handle,
+    spacing: () => controlSpacing(stageW(), windowWidth(), props.stage().pip),
+    outgoing: {
+      ...sourceSlots,
+      alpha: sourceAlpha.handle,
+      width: () => source()[0],
+      height: () => source()[1],
+      spacing: () => controlSpacing(source()[0], source()[2], props.stage().pip),
+      topHeight: sourceTop,
+      bottomHeight: sourceBottom,
+    },
     ...flightSlots,
     origin: originSlot.handle,
     rect: flightClipRectSlot.handle,
@@ -368,8 +414,6 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
     bottomHeight: bottomScrimHeightSig,
     bottomBase: bottomBaseInsetSig,
   });
-  const initialVisible = untrack(props.controls.controlsVisible);
-  const barsAlphaSlot = createSlot(scope, SlotKind.Scalar, initialVisible ? 1 : 0);
   const barsAlphaTween = createScalarTweenController(scope, barsAlphaSlot.handle, {
     initial: initialVisible ? 1 : 0,
     curve: 'smooth',
@@ -383,14 +427,14 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
     ([visible, isReduced]) => {
       if (visible) {
         controlsMounted(true);
-        if (isReduced || props.controls.committingSurface) barsAlphaTween.snap(1);
+        if (isReduced) barsAlphaTween.snap(1);
         else
           barsAlphaTween.start(1, {
             durationSecs: STANDARD_FADE_SECS,
             curve: 'smooth',
             reducedMotion: false,
           });
-      } else if (isReduced || props.controls.committingSurface) {
+      } else if (isReduced) {
         barsAlphaTween.snap(0);
         controlsMounted(false);
       } else {
@@ -488,15 +532,8 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
           barsAlphaSlot: barsAlphaSlot.handle,
           flightClipRectSlot: flightClipRectSlot.handle,
           flightClipRadiusSlot: flightClipRadiusSlot.handle,
-          topScrimMatrixSlot: topScrimMatrixSlot.handle,
-          bottomScrimMatrixSlot: bottomScrimMatrixSlot.handle,
-          topStartShiftSlot: topStartShiftSlot.handle,
-          topEndShiftSlot: topEndShiftSlot.handle,
-          bottomStartShiftSlot: bottomStartShiftSlot.handle,
-          bottomEndShiftSlot: bottomEndShiftSlot.handle,
-          leftCenterShiftSlot: leftCenterShiftSlot.handle,
+          ...flightSlots,
           spinnerShiftSlot: spinnerShiftSlot.handle,
-          contentWidthDeltaSlot: contentWidthDeltaSlot.handle,
         },
         buildStageSpec(),
       ).id;
@@ -618,8 +655,12 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
   const actionsWidth = signal(0);
   const headerHeight = signal(0);
   const footerHeight = signal(0);
+  const timelineHeight = signal(0);
+  const timelineSpacing = computed(() =>
+    controlSpacing(stageW(), windowWidth(), props.stage().pip),
+  );
   const cardHeight = 52;
-  const cardBottom = computed(() => Math.max(localSafe().bottom, footerHeight()));
+  const cardBottom = computed(() => Math.max(localSafe().bottom, footerHeight(), timelineHeight()));
   const nextAvailable = computed(() =>
     Math.max(0, stageW() - localSafe().left - localSafe().right - 36),
   );
@@ -653,7 +694,7 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
           (st.live ? '正在连接直播' : st.videoReady ? '正在缓冲' : '正在加载视频'),
       };
     },
-    () => props.reduced() || props.controls.committingSurface === true,
+    props.reduced,
   );
   const boostFade = createPresenceFade<true>(
     scope,
@@ -676,6 +717,47 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
     m.write(centerShift.handle, 1, 0, x, 0, 1, m.add(y, recoil));
   });
   const autoNextFade = createPresenceFade(scope, activeAutoNext, props.reduced);
+
+  // Source-over blending is order dependent. Keep inline below fullscreen
+  // even as the two layouts exchange input ownership during a reversal.
+  const outgoingControls = (fullscreen: boolean) =>
+    Show({
+      when: () =>
+        source()[3] === fullscreen &&
+        transition?.fullscreenActive() === true &&
+        controlsMounted() &&
+        !isLiveOffline() &&
+        source()[3] !== props.stage().fullscreen,
+      children: (cs) =>
+        PlayerControls(cs, {
+          slide,
+          outgoing: true,
+          stage: () => ({ ...props.stage(), fullscreen: source()[3] }),
+          controls: props.controls,
+          palette: props.palette,
+          interactions: props.interactions,
+          reduced: props.reduced,
+          width: () => source()[0],
+          height: () => source()[1],
+          windowWidth: () => source()[2],
+          localSafeArea: () => {
+            const [top, right, bottom, left] = resolvedFromSafe();
+            return { top, right, bottom, left };
+          },
+          flightSlots: sourceSlots,
+          playbackSlot: playbackSlot.handle,
+          onScrimHeightsChange: (top, bottom) => {
+            sourceTop(top);
+            sourceBottom(bottom);
+          },
+          scrubSlot: scrubSlot.handle,
+          barsAlphaSlot: sourceAlpha.handle,
+          interactive: props.controls.controlsVisible,
+          onBack: handleBack,
+          onOpenDrawer: handleOpenDrawer,
+          onAction: dispatchAction,
+        }),
+    });
 
   return LimNode(
     {
@@ -706,6 +788,15 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
       comments.comments,
       comments.controllers,
       SubtitleLayer(layers),
+      LimNode({
+        style: absFillStyle,
+        visual: fixed({
+          hit: HitMode.IgnoreSubtree,
+          shape: { kind: 'SlotRRect', rect: flightClipRectSlot.handle },
+          layer: { opacity: dim.handle },
+          content: [{ op: 'shape', paint: { color: color4f('#000000') } }],
+        }),
+      }),
     ),
     // 2. Gesture overlay (above video/poster, below controls)
     GestureOverlay(scope, {
@@ -1039,10 +1130,12 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
           ),
       }),
       // 9. Controls overlay (faded via native barsAlphaSlot Tween)
+      outgoingControls(false),
       Show({
         when: () => controlsMounted() && !isLiveOffline(),
         children: (cs) =>
           PlayerControls(cs, {
+            slide,
             stage: props.stage,
             controls: props.controls,
             palette: props.palette,
@@ -1060,13 +1153,96 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
               bottomScrimHeightSig(botH);
               bottomBaseInsetSig(baseBottom);
             },
-            dpr,
-            barsAlphaSlot: barsAlphaSlot.handle,
+            scrubSlot: scrubSlot.handle,
+            barsAlphaSlot: transition ? targetAlpha.handle : barsAlphaSlot.handle,
             interactive: props.controls.controlsVisible,
             onBack: handleBack,
             onOpenDrawer: handleOpenDrawer,
             onAction: dispatchAction,
           }),
+      }),
+      outgoingControls(true),
+      // The track is shared by both layouts. Its hit rect, paint and preview
+      // follow the same inset and slide, above both endpoint gradients.
+      Show({
+        when: () =>
+          controlsMounted() &&
+          !props.stage().live &&
+          !(
+            props.stage().fullscreen &&
+            !props.stage().pip &&
+            stageW() > stageH() &&
+            props.controls.locked()
+          ),
+        children: (ts) => {
+          ts.onCleanup(() => {
+            timelineHeight(0);
+            scrubSlot.set(-1);
+          });
+          return Column(
+            ts,
+            {
+              width: '100%',
+              style: fixed<TaffyStyle>({
+                position: t.Position.Absolute,
+                inset: {
+                  left: t.LengthPercentageAuto.length(0),
+                  bottom: t.LengthPercentageAuto.length(0),
+                },
+              }),
+              attach: (node) => observeNodeLayout(node, (box) => timelineHeight(box.height)),
+              padding: () => {
+                const safe = localSafe(),
+                  metrics = timelineSpacing();
+                return {
+                  left: safe.left + metrics.padX,
+                  right: safe.right + metrics.padX,
+                  bottom: HIT_TARGET_MIN + Math.max(safe.bottom, metrics.baseBottom),
+                };
+              },
+              visual: () => ({
+                clip: ClipScope.None,
+                hit: props.controls.controlsVisible()
+                  ? HitMode.PassThroughSelf
+                  : HitMode.IgnoreSubtree,
+                transform: slide.bottomSlideSlot.handle,
+                layer: { opacity: barsAlphaSlot.handle },
+              }),
+            },
+            LimNode(
+              {
+                style: fixed<TaffyStyle>({
+                  flexShrink: 0,
+                  size: { width: t.Dimension.percent(1), height: t.Dimension.auto() },
+                }),
+                visual: fixed({
+                  hit: HitMode.PassThroughSelf,
+                  clip: ClipScope.None,
+                  transform: flightSlots.bottomStartShiftSlot,
+                }),
+              },
+              PlayerTimeline(ts, {
+                stage: props.stage,
+                controls: props.controls,
+                width: '100%',
+                fallbackWidth: () =>
+                  Math.max(
+                    1,
+                    stageW() - localSafe().left - localSafe().right - 2 * timelineSpacing().padX,
+                  ),
+                interactions: props.interactions,
+                reduced: props.reduced,
+                playbackSlot: playbackSlot.handle,
+                scrubSlot: scrubSlot.handle,
+                widthDeltaSlot: flightSlots.contentWidthDeltaSlot,
+                dpr,
+                dark: () => props.palette().dark,
+                stageWidth: stageW,
+                onAction: dispatchAction,
+              }),
+            ),
+          );
+        },
       }),
       // 10. Auto-next countdown floating card (160 ms fade-in/out)
       Show({

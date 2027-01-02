@@ -1,4 +1,13 @@
+const liveErrors = {
+  connection: '直播弹幕连接状态异常，请重试',
+  read: '无法读取直播弹幕',
+  echo: '弹幕已发送，本地显示失败',
+  post: '直播弹幕发送请求无效',
+  toggle: '弹幕开关操作失败',
+} as const;
+
 export type LiveEvent =
+  | { type: 'liveError'; code: keyof typeof liveErrors }
   | { type: 'liveList'; room: boolean; tab: string; cached: boolean; skip: boolean }
   | { type: 'liveRoom'; live: boolean; follow: boolean }
   | {
@@ -25,6 +34,8 @@ export type LiveEvent =
 const retrySeconds = [1, 2, 4, 8, 15];
 export function liveEvent(e: LiveEvent) {
   switch (e.type) {
+    case 'liveError':
+      return liveErrors[e.code];
     case 'liveList': {
       if (e.room) return { source: 'room', areas: 'skip', tabs: [] };
       const followed = e.tab === 'followed';

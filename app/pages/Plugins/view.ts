@@ -1,3 +1,4 @@
+import { formatPluginSize } from '../../domain/presentation';
 import { contentFrame } from '../../components/ContentFrame';
 import {
   For,
@@ -134,7 +135,7 @@ export function PluginsView(scope: Scope, props: PluginsViewProps): LimChild {
             Text(previewScope, {
               text: () => {
                 const p = preview();
-                return `${p.name}  ·  ${p.version}  ·  ${p.sizeLabel}`;
+                return `${p.name}  ·  ${p.version}  ·  ${formatPluginSize(p.sizeBytes)}`;
               },
               fontSize: fixed(16),
               fontWeight: fixed(700),

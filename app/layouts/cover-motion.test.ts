@@ -376,6 +376,7 @@ test('intrinsic image dimensions do not draw an empty black frame or obscure the
   for (const elapsedMs of [0, 240, 320]) {
     ui.update({ ...detail, transition: { ...move, elapsedMs } }, elapsedMs);
     expect(ui.eng.getSlot(ui.slots.frameAlphaSlot)).toBe(0);
+    expect(ui.eng.getSlot(ui.slots.placeholderAlphaSlot)).toBe(elapsedMs < 320 ? 1 : 0);
     expect(ui.animation().kind).toBe('cover-in');
     if (elapsedMs < 320) expect(ui.hiddenTarget()?.rect).toEqual(stage);
     else expect(ui.hiddenTarget()).toBeNull();

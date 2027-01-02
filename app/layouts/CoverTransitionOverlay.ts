@@ -56,6 +56,7 @@ export interface CoverTransitionOverlaySlots {
   readonly frameRectSlot: SlotHandle<SlotKind.Vec4>;
   readonly frameRadiusSlot: SlotHandle<SlotKind.Scalar>;
   readonly frameAlphaSlot: SlotHandle<SlotKind.Scalar>;
+  readonly placeholderAlphaSlot: SlotHandle<SlotKind.Scalar>;
   readonly startImageSlot: SlotHandle<SlotKind.Image>;
   readonly startMatrixSlot: SlotHandle<SlotKind.Matrix>;
   readonly startAlphaSlot: SlotHandle<SlotKind.Scalar>;
@@ -85,6 +86,9 @@ export interface CoverTransitionOverlayFallbackSize {
 }
 
 export interface CoverTransitionOverlayProps {
+  readonly placeholder?: Accessor<string | null>;
+  /** Stage textures use antialiasing at fractional letterbox boundaries. */
+  readonly stageTexture?: Accessor<boolean>;
   readonly width: Accessor<number>;
   readonly height: Accessor<number>;
   readonly palette: Accessor<ThemePalette>;
@@ -124,6 +128,7 @@ export function CoverTransitionOverlay(
   const frameRectSlot = createSlot(scope, SlotKind.Vec4, ZERO_RECT);
   const frameRadiusSlot = createSlot(scope, SlotKind.Scalar, 0);
   const frameAlphaSlot = createSlot(scope, SlotKind.Scalar, 0);
+  const placeholderAlphaSlot = createSlot(scope, SlotKind.Scalar, 0);
 
   // Layer 2: departing visual slice (cover-out stage snapshot / optional cover-in source)
   const startImageSlot = createSlot(scope, SlotKind.Image, null);
@@ -206,25 +211,32 @@ export function CoverTransitionOverlay(
     clip: ClipScope.Children,
   });
 
-  const frameVisual = fixed<VisualSpec>({
-    hit: HitMode.IgnoreSubtree,
-    shape: {
-      kind: 'SlotRRect',
-      rect: frameRectSlot.handle,
-      radius: frameRadiusSlot.handle,
-    },
-    clip: ClipScope.ContentAndChildren,
-    layer: { opacity: frameAlphaSlot.handle },
-    underlay: [
-      {
-        op: 'shape',
-        paint: { color: color4f('#000000'), antiAlias: true },
-        bounds: AUTO_BOUNDS,
+  // Use the flying frame's own geometry for missing artwork. The fallback
+  // fades into the destination without clipping either page around the anchor.
+  const frameVisual = computed<VisualSpec>(() => {
+    const placeholder = props.placeholder?.();
+    return {
+      hit: HitMode.IgnoreSubtree,
+      shape: {
+        kind: 'SlotRRect',
+        rect: frameRectSlot.handle,
+        radius: frameRadiusSlot.handle,
       },
-    ],
+      clip: ClipScope.ContentAndChildren,
+      layer: { opacity: placeholder ? placeholderAlphaSlot.handle : frameAlphaSlot.handle },
+      // Clip the matte and textures together, just like the source card and stage.
+      content: [
+        {
+          op: 'shape',
+          geometry: { kind: 'SlotRRect', rect: frameRectSlot.handle, radius: 0 },
+          paint: { color: color4f(placeholder ?? '#000000') },
+          bounds: AUTO_BOUNDS,
+        },
+      ],
+    };
   });
 
-  const coverImageVisual = fixed<VisualSpec>({
+  const coverImageVisual = computed<VisualSpec>(() => ({
     shape: { kind: 'SelfBox' },
     clip: ClipScope.None,
     hit: HitMode.IgnoreSubtree,
@@ -235,12 +247,14 @@ export function CoverTransitionOverlay(
       {
         op: 'image',
         source: coverImageSlot.handle,
+        // Match the stage texture's fractional contain edges at handoff.
+        ...(props.stageTexture?.() ? { paint: { antiAlias: true } } : {}),
         dst: UNIT_DST,
         sampling: 'linear',
         bounds: AUTO_BOUNDS,
       },
     ],
-  });
+  }));
 
   const startImageVisual = fixed<VisualSpec>({
     shape: { kind: 'SelfBox' },
@@ -330,6 +344,7 @@ export function CoverTransitionOverlay(
     frameRectSlot: frameRectSlot.handle,
     frameRadiusSlot: frameRadiusSlot.handle,
     frameAlphaSlot: frameAlphaSlot.handle,
+    placeholderAlphaSlot: placeholderAlphaSlot.handle,
     startImageSlot: startImageSlot.handle,
     startMatrixSlot: startMatrixSlot.handle,
     startAlphaSlot: startAlphaSlot.handle,

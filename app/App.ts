@@ -1,3 +1,5 @@
+import { hasCoverTexture } from './domain/coverMotion';
+import { bindGlassFallback } from './domain/glass';
 import { FocusRing } from './layouts/FocusRing';
 import { RouteSheets } from './layouts/RouteSheets';
 import { ActivityBar } from './layouts/ActivityBar';
@@ -50,7 +52,6 @@ import {
   taffy,
   type LayoutRect,
   type NodeHandle,
-  type NodeShape,
   type SlotHandle,
   type TaffyStyle,
 } from '@lim/ui-core';
@@ -200,6 +201,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
   }
 
   function App(scope: Scope) {
+    bindGlassFallback(scope, chromeStore);
     updateTiming = initializeTransitionInputs(scope);
     updateTiming(initial);
     const paletteAcc = computed(() => resolvePalette(ui.dark()));
@@ -243,6 +245,19 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       interactions: interactions.registry,
     });
     coverOverlay = CoverTransitionOverlay(scope, {
+      placeholder: computed(() => {
+        const t = ui.state().transition;
+        return t && (t.kind === 'cover-in' || t.kind === 'cover-out') && !hasCoverTexture(t)
+          ? (ui.dark() ? colors.dark : colors.light).canvas
+          : null;
+      }),
+      stageTexture: computed(() => {
+        const t = ui.state().transition;
+        return (
+          !!t?.startImageSize &&
+          (t.resume?.liveHandedOff === true || (t.kind === 'cover-in' && !!t.toLive))
+        );
+      }),
       width: ui.width,
       height: ui.height,
       palette: paletteAcc,
@@ -389,8 +404,9 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
         });
         return true;
       },
-      insertComposerEmote: (text) => insertActiveCommentComposerEmote(text),
-      eraseComposerEmote: () => eraseActiveCommentComposerEmote(),
+      insertComposerEmote: (text) =>
+        insertActiveCommentComposerEmote(selectors.stores.overlay, text),
+      eraseComposerEmote: () => eraseActiveCommentComposerEmote(selectors.stores.overlay),
     });
     interactions.setNavInspectReader(readNavState);
     interactions.setShellMotionReader(readShellMotionState);
@@ -406,7 +422,11 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
         coverOverlay.setPayload(null);
         return false;
       }
-      return coverOverlay.setPayloadFromRegistry(keys, fallbackSize ?? undefined);
+      const found = coverOverlay.setPayloadFromRegistry(keys, fallbackSize ?? undefined);
+      // Resolve the newly mounted badge widths before the first motion sample.
+      flushAll();
+      syncObservedLayouts(viewport, true);
+      return found;
     });
     page = MainLayout(
       scope,
@@ -431,29 +451,6 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
     // parents stable, including through back navigation and fullscreen.
     function pageLayer(leaving: boolean) {
       const hit = leaving ? HitMode.IgnoreSubtree : pass;
-      const hidden = leaving ? ui.hiddenSource : ui.hiddenTarget;
-      const shape = computed<NodeShape>(() => {
-        const hole = hidden();
-        if (!hole) return { kind: 'SelfBox' };
-        const [x, y, width, height] = hole.rect;
-        const bleed = hole.radius > 0 ? ui.pixelSize() : 0;
-        const rect = {
-          x: x - bleed,
-          y: y - bleed,
-          width: width + 2 * bleed,
-          height: height + 2 * bleed,
-        };
-        return {
-          kind: 'Path',
-          fillType: 'evenOdd',
-          commands: [
-            { op: 'addRect', rect: { x: 0, y: 0, width: ui.width(), height: ui.height() } },
-            hole.radius > 0
-              ? { op: 'addRRect', rect, radius: hole.radius + bleed }
-              : { op: 'addRect', rect },
-          ],
-        };
-      });
       const foreground = computed(() => changingPage() && ui.animation().back === leaving);
       const slots = transitions.pageTransitionSlots;
       const frameOpacity = leaving ? slots.outgoingFrameOpacity : slots.incomingFrameOpacity;
@@ -477,8 +474,6 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
             style: slotStyle,
             visual: () => ({
               hit,
-              shape: shape(),
-              clip: hidden() ? 'Children' : 'None',
               transform: translation,
               layer: changingPage() || leaving ? { opacity: opacity } : null,
             }),
@@ -506,8 +501,8 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
           visual: fixed({ hit: pass, transform: captureHideSlot.handle }),
         },
         coverOverlay.node,
-        navigationBar.node,
         searchTransitionOverlay.node,
+        navigationBar.node,
         banner.node,
         activityBar.node,
         LimNode({
@@ -539,9 +534,15 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
   let measuredFrame: ReturnType<typeof ui.frame> | undefined;
   let rect: LayoutRect;
 
-  function update(state: ShellState, now: number) {
-    selectors.stores.playerControls.committingSurface =
-      ui.animation().kind.startsWith('cover-') && state.transition?.kind === 'none';
+  function update(
+    state: ShellState & { searchCommitted?: boolean; surfaceCovered?: boolean },
+    now: number,
+  ) {
+    selectors.stores.playerControls.setStageDetached(false);
+    selectors.stores.playerControls.setSurfaceCovered(
+      state.surfaceCovered ?? state.transition?.kind === 'cover-in',
+    );
+    if (state.searchCommitted) selectors.stores.search.flight.settleCommitted();
     selectors.stores.search.syncRoute(
       state.route,
       state.reduced,
@@ -717,16 +718,31 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       syncMediaImageStatusRevision();
       const result = page.present(input);
       syncObservedLayouts(viewport, true);
-      selectors.stores.playerControls.committingSurface = false;
       const toastMsg = drainPendingToast();
       return toastMsg !== null ? { ...result, pendingToast: toastMsg } : result;
     },
-    startTexture(width: number, height: number) {
+    startTexture(
+      width: number,
+      height: number,
+      stageAspect: string,
+      stageMirror: boolean,
+      stagePoster: boolean,
+    ) {
       const state = ui.state();
       const t = state.transition;
       if (t?.kind !== 'cover-in') return;
       ui.update(
-        { ...state, transition: { ...t, toLive: true, startImageSize: [width, height] } },
+        {
+          ...state,
+          transition: {
+            ...t,
+            toLive: true,
+            stageAspect,
+            stageMirror,
+            stagePoster,
+            startImageSize: [width, height],
+          },
+        },
         0,
       );
       flushAll();
@@ -751,11 +767,21 @@ export const bridge = {
   inspectPresentation() {
     return { ...selectors.stores.chrome.dock(), leaving: selectors.stores.search.flight.leaving() };
   },
+  beginViewportChange() {
+    transitionInputs().retarget();
+  },
+  detachStage() {
+    selectors.stores.playerControls.setStageDetached(true);
+    flushAll();
+  },
+  captureEditor() {
+    selectors.stores.search.flight.captureEditor();
+  },
   resource_change(args: Parameters<typeof resourceChange>) {
     return resourceChange(...args);
   },
-  startTexture(width: number, height: number) {
-    app?.startTexture(width, height);
+  startTexture(width: number, height: number, aspect: string, mirror: boolean, poster: boolean) {
+    app?.startTexture(width, height, aspect, mirror, poster);
   },
   focusChanged(visible: boolean) {
     app?.focusChanged(visible);
@@ -780,9 +806,15 @@ export const bridge = {
   present(input: Parameters<ReturnType<typeof MainLayout>['present']>[0]) {
     if (!app) throw new Error('Missing application mount');
     if (input.snapshot?.authenticated !== undefined) {
-      setFeedMenuAuthenticated(input.snapshot.authenticated === true);
+      setFeedMenuAuthenticated(selectors.stores.overlay, input.snapshot.authenticated === true);
     }
-    syncFeedCardMenuFacts(input.snapshot?.tileMenuFacts);
+    syncFeedCardMenuFacts(selectors.stores.overlay, input.snapshot?.tileMenuFacts);
+    const ime = input.snapshot?.searchData?.imeHeight ?? 0;
+    if (input.route === 'search' && ime > 0)
+      return app.present({
+        ...input,
+        viewportHeight: Math.max(1, input.h - Math.max(ime, input.safeInsets?.bottom ?? 0)),
+      });
     return app.present(input);
   },
   login: loginEvent,
@@ -824,6 +856,12 @@ type ViewportFacts = {
   session: boolean;
   dormant: boolean;
   mini: boolean;
+  ime: number;
+  lastIme: number;
+  nativeEditing: boolean;
+  modal: boolean;
+  inFlight: boolean;
+  results: boolean;
 };
 export function viewport(f: ViewportFacts) {
   const mode = chrome(f.route, f.room);
@@ -832,16 +870,30 @@ export function viewport(f: ViewportFacts) {
   const resume = mode.resume && f.dormant;
   const mini = f.mini && (f.session || resume) && mode.mini && !f.fullscreen;
   const layout = chromeLayout(f.width, f.height, f.safe, primary, mini, f.fullscreen);
+  const top = (bar ? 52 : 0) + (mode.inset && !f.fullscreen ? f.safe[0] : 0);
+  const ime = f.modal
+    ? 0
+    : f.nativeEditing && f.route === 'search' && !f.results && f.inFlight
+      ? Math.max(f.ime, f.lastIme)
+      : f.ime;
+  const padding = layout.bottom + layout.mini;
+  const liquid = resolveGlassMode(f.glass, f.gpu, f.width * f.height * f.dpr * f.dpr) === 'liquid';
   return {
     bar,
     primary,
     resume,
     mini,
-    top: (bar ? 52 : 0) + (mode.inset && !f.fullscreen ? f.safe[0] : 0),
+    top,
     narrow: layout.narrow,
-    padding: layout.bottom + layout.mini,
+    padding,
+    ime,
+    focusBounds: [Math.max(top, f.safe[0]), Math.max(0, f.height - Math.max(ime, padding))],
+    extensionPanelWidth: Math.min(360, Math.max(280, layout.availableWidth - 32)),
+    preloadDistance: 420,
+    sampleScale: liquid ? f.dpr : 0.2,
+    flatBackdrop: f.glass === 'tint',
     filter: { blur: 4, alpha: 0.7, flat: 50 },
-    liquid: resolveGlassMode(f.glass, f.gpu, f.width * f.height * f.dpr * f.dpr) === 'liquid',
+
     lightCanvas: parseInt(colors.light.canvas.slice(1), 16),
     darkCanvas: parseInt(colors.dark.canvas.slice(1), 16),
   };

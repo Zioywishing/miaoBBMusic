@@ -25,7 +25,7 @@ export interface StageSurfaceSlots {
   readonly colorRevSlot: SlotHandle<SlotKind.Scalar>;
   /** Media position, duration, buffered end and scrub override (-1 for none), in ms. */
   readonly playbackSlot: SlotHandle<'vec4'>;
-  /** World origin, live media clock and reserved channel. */
+  /** World origin, media time in milliseconds and brightness. */
   readonly originSlot: SlotHandle<'vec4'>;
   readonly gestureSlot: SlotHandle<'vec4'>;
   readonly contact: SlotHandle<'vec4'>;

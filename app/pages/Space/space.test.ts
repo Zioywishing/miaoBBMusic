@@ -29,7 +29,6 @@ import type {
 } from '../../contracts/space';
 import { ProfileHeaderCard } from '../../features/community/ProfileHeaderCard';
 import { SpaceRelationsPanel } from '../../features/community/SpaceRelationsPanel';
-import { resetFeedCardMenuSession } from '../../features/videoCard/feedMenu';
 import { observedLayoutCount } from '../../native/layoutMeasure';
 import type { LimMediaImageGlobal } from '../../native/mediaImage';
 import type { LimMotionGlobal } from '../../native/motion';
@@ -376,7 +375,6 @@ function setupHarness(width = 1024, height = 768): Harness {
   }
 
   function cleanup(): void {
-    resetFeedCardMenuSession();
     setTestUiIntentSink(null);
     clearPrimaryScrolls();
     clearScrollOffsetObservers();

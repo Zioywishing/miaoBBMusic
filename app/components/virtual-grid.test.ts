@@ -1023,7 +1023,13 @@ describe('VideoCard formatters and component', () => {
     expect(coverStyle.size.height).toEqual(t.Dimension.length(180));
 
     const coverVisual = mock.getNodeVisual(coverContainer!)!;
-    expect(coverVisual.clip).toBe(ClipScope.Children);
+    expect(coverVisual.clip).toBe(ClipScope.ContentAndChildren);
+    expect(coverVisual.content?.[0]).toMatchObject({
+      op: 'shape',
+      geometry: { kind: 'SelfBox' },
+      paint: { color: [0, 0, 0, 1] },
+    });
+    expect(coverVisual.underlay).toBeUndefined();
     expect(coverVisual.transform).toBeDefined();
     expect(coverVisual.shape).toEqual({
       kind: 'RRect',

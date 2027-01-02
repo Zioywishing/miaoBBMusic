@@ -18,6 +18,7 @@ function createInputs(scope: Scope) {
   const sheet = createSlot(scope, SlotKind.Scalar, 1);
   const search = createSlot(scope, SlotKind.Scalar, 1);
   const fullscreenActive = signal(false);
+  const retargets = new Set<() => void>();
   const fullscreenRect = createSlot(scope, SlotKind.Vec4, [0, 0, 0, 0]);
   const fullscreenState = createSlot(scope, SlotKind.Vec4, [0, 0, 0, 0]);
   bindMotionMapping(scope, (m) => {
@@ -37,6 +38,15 @@ function createInputs(scope: Scope) {
       search: search.handle,
       fullscreenRect: fullscreenRect.handle,
       fullscreenActive,
+      onRetarget(owner: Scope, sample: () => void) {
+        retargets.add(sample);
+        owner.onCleanup(() => {
+          retargets.delete(sample);
+        });
+      },
+      retarget() {
+        for (const sample of retargets) sample();
+      },
       fullscreenState: fullscreenState.handle,
     },
     sync(state: Timing) {

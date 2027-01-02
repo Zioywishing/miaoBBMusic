@@ -41,7 +41,7 @@ import {
   confirmLibraryVideoRemove,
   hasLibraryCardMenu,
   openLibraryCardMenu,
-} from '../../features/videoCard/libraryMenu';
+} from '../../domain/libraryMenu';
 import { clamp01, sanitizeCount, sanitizeNonNegative } from '../../utils/collections';
 import {
   formatDurationMs,

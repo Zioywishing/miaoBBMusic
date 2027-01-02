@@ -66,12 +66,15 @@ impl Bench {
         if !self.app.search_resources {
             return None;
         }
+        Some(self.search_sample())
+    }
+    fn search_sample(&self) -> SearchSample {
         let s = self.slot_view();
-        Some(SearchSample {
+        SearchSample {
             current: self.search_box(s.search_rect),
             active: self.engine.get_slot(s.search_visual).unwrap()[2] > 0.,
             value: *self.engine.get_slot(s.search_progress).unwrap(),
-        })
+        }
     }
     fn badge_count(&self) -> usize {
         w6_collect_tree_with_parents(&self.engine, self.app.scene.root)
@@ -1738,6 +1741,31 @@ fn navigation_ignores_search_crossings_cancels_and_returning_to_the_origin() {
     );
 }
 
+// The last flight frame reaches its destination before ownership changes.
+fn assert_search_terminal(b: &Bench) {
+    let flight = b.flight().expect("search resources on the 280ms frame");
+    assert!(!flight.finished());
+    assert_eq!(flight.progress(), 1.);
+    let slots = b.slot_view();
+    assert_eq!(*b.engine.get_slot(slots.search_clock).unwrap(), 1.);
+    assert_eq!(b.engine.get_slot(slots.search_visual).unwrap()[2], 1.);
+    let serial = b
+        .app
+        .search_presented
+        .expect("terminal search frame prepared");
+    assert_eq!(b.engine.committed_frames(VP).unwrap(), serial + 1);
+}
+
+fn assert_search_released(b: &Bench) {
+    assert!(b.flight().is_none());
+    assert!(b.search_sample().finished());
+    assert_eq!(
+        b.engine.get_slot(b.slot_view().search_visual).unwrap()[2],
+        0.
+    );
+    assert!(b.app.leaving_search_overlay.is_none());
+}
+
 #[test]
 fn keyboard_retargets_search_from_the_displayed_position() {
     let mut b = Bench::new();
@@ -1787,8 +1815,10 @@ fn keyboard_retargets_search_from_the_displayed_position() {
             && (last.center_y() - dest.center_y()).abs() < 0.01
             && (last.width() - dest.width()).abs() < 0.01
     );
-    assert!(b.flight().unwrap().finished());
+    assert_search_terminal(&b);
     assert_eq!(alpha, 1.);
+    w7_step_draw(&mut b, start + Duration::from_millis(289));
+    assert_search_released(&b);
 }
 
 #[test]
@@ -10605,7 +10635,7 @@ fn wave6_p02_search_bidirectional_glass_flight_visible_nodes_and_keyframes() {
         {
             let _f = crate::motion::Frame::at(open_base);
             b.app.navigate(&mut b.engine, Route::root("search"), false);
-            b.app.prepare_scene(&mut b.engine, true).unwrap();
+            b.draw_at(open_base);
         }
         assert!(
             b.flight().is_some(),
@@ -10631,7 +10661,7 @@ fn wave6_p02_search_bidirectional_glass_flight_visible_nodes_and_keyframes() {
                 let t = open_base + Duration::from_millis(step_ms);
                 let _f = crate::motion::Frame::at(t);
                 b.app.tick_frame(&mut b.engine, t);
-                b.app.prepare_scene(&mut b.engine, true).unwrap();
+                b.draw_at(t);
             }
             if !matches!(step_ms, 0 | 40 | 80 | 120 | 160 | 220 | 280) {
                 continue;
@@ -10682,9 +10712,9 @@ fn wave6_p02_search_bidirectional_glass_flight_visible_nodes_and_keyframes() {
             prev_progress = flight.progress();
             if step_ms == 280 {
                 assert!(
-                    flight.finished() && dist <= 1.5,
-                    "P02({w}x{h}): t=280ms flight must finish at search_rect (finished={}, dist={dist})",
-                    flight.finished()
+                    flight.progress() == 1. && dist <= 1.5,
+                    "P02({w}x{h}): t=280ms flight must finish at search_rect (progress={}, dist={dist})",
+                    flight.progress()
                 );
             }
 
@@ -10759,6 +10789,10 @@ fn wave6_p02_search_bidirectional_glass_flight_visible_nodes_and_keyframes() {
             "P02({w}x{h}): search body opacity slot must rise across flight (40ms={body_alphas_40:?}, 160ms={body_alphas_160:?})"
         );
 
+        assert_search_terminal(&b);
+        w7_step_draw(&mut b, open_base + Duration::from_millis(289));
+        assert_search_released(&b);
+
         // Settle idle Search cleanly before closing back to Home.
         b.settled();
         assert!(b.flight().is_none());
@@ -10772,7 +10806,7 @@ fn wave6_p02_search_bidirectional_glass_flight_visible_nodes_and_keyframes() {
         {
             let _f = crate::motion::Frame::at(close_base);
             b.app.dispatch(&mut b.engine, run("ui.cancelSearch"));
-            b.app.prepare_scene(&mut b.engine, true).unwrap();
+            b.draw_at(close_base);
         }
         assert_eq!(b.app.screen.route.name, "home");
         assert!(b.flight().is_some());
@@ -10785,7 +10819,7 @@ fn wave6_p02_search_bidirectional_glass_flight_visible_nodes_and_keyframes() {
             let t = close_base + Duration::from_millis(step_ms);
             let _f = crate::motion::Frame::at(t);
             b.app.tick_frame(&mut b.engine, t);
-            b.app.prepare_scene(&mut b.engine, true).unwrap();
+            b.draw_at(t);
 
             if !matches!(step_ms, 40 | 120 | 220 | 280) {
                 continue;
@@ -10891,32 +10925,30 @@ fn wave6_p02_search_bidirectional_glass_flight_visible_nodes_and_keyframes() {
 
             let ov_slot = overlay_hide_slot.expect("overlayHide slot captured at 40ms");
             let nav_slot = nav_search_hide_slot.expect("navSearchHide slot captured at 40ms");
-            if step_ms < 280 {
-                assert_eq!(
-                    *b.engine.get_slot(ov_slot).unwrap(),
-                    sk::Matrix::new_identity(),
-                    "P02({w}x{h} @{step_ms}ms): overlayHide must stay onscreen during flight"
-                );
-                assert_eq!(
-                    *b.engine.get_slot(nav_slot).unwrap(),
-                    crate::scene::hidden_shift(),
-                    "P02({w}x{h} @{step_ms}ms): navSearchHide must stay offscreen during flight"
-                );
-            } else {
-                // Atomic single-frame flip on flight.finished() (280ms): zero double-button overlap!
-                assert!(
-                    b.flight().is_some_and(|f| f.finished()),
-                    "P02({w}x{h}): return search_flight must be finished at 280ms"
-                );
+            assert_eq!(
+                *b.engine.get_slot(ov_slot).unwrap(),
+                sk::Matrix::new_identity(),
+                "P02({w}x{h} @{step_ms}ms): overlayHide must stay onscreen during flight"
+            );
+            assert_eq!(
+                *b.engine.get_slot(nav_slot).unwrap(),
+                crate::scene::hidden_shift(),
+                "P02({w}x{h} @{step_ms}ms): navSearchHide must stay offscreen during flight"
+            );
+            if step_ms == 280 {
+                assert_search_terminal(&b);
+                assert!(b.app.leaving_search_overlay.is_some());
+                w7_step_draw(&mut b, close_base + Duration::from_millis(289));
+                assert_search_released(&b);
                 assert_eq!(
                     *b.engine.get_slot(ov_slot).unwrap(),
                     crate::scene::hidden_shift(),
-                    "P02({w}x{h} @280ms): overlayHide must flip to hidden_shift() on completion frame"
+                    "P02({w}x{h} @289ms): overlayHide must flip to hidden_shift() after terminal commit"
                 );
                 assert_eq!(
                     *b.engine.get_slot(nav_slot).unwrap(),
                     sk::Matrix::new_identity(),
-                    "P02({w}x{h} @280ms): navSearchHide must flip to identity atomically in same frame"
+                    "P02({w}x{h} @289ms): navSearchHide must flip to identity atomically in same frame"
                 );
             }
         }
@@ -13993,6 +14025,16 @@ fn wave7_p110_pull_to_refresh_home_and_following_pixel_gate() {
     }
 }
 
+// Keep the original 272ms/336ms region comparisons, and also test the
+// precise handoff between them with all channels of every pixel.
+fn check_search_handoff(b: &mut Bench, at_272: Instant, name: &str) {
+    let last = w7_step_draw(b, at_272 + Duration::from_millis(8));
+    assert_search_terminal(b);
+    let after = w7_step_draw(b, at_272 + Duration::from_millis(17));
+    assert_search_released(b);
+    transition_boundaries::exact(name, &last, &after);
+}
+
 #[test]
 fn wave7_p110_search_zero_pixel_boundary_gate() {
     let cases = [
@@ -14069,7 +14111,11 @@ fn wave7_p110_search_zero_pixel_boundary_gate() {
                 saw_active_open = true;
             }
         }
-        assert!(saw_active_open, "P1-10 Search open must have active flight frames");
+        assert!(
+            saw_active_open,
+            "P1-10 Search open must have active flight frames"
+        );
+        check_search_handoff(&mut b, t, "search open handoff");
         t += Duration::from_millis(64);
         let after_open = w7_step_draw(&mut b, t);
         let sr = b.app.scene.search_rect.expect("Search bar rect on idle");
@@ -14165,7 +14211,11 @@ fn wave7_p110_search_zero_pixel_boundary_gate() {
                 saw_active_close = true;
             }
         }
-        assert!(saw_active_close, "P1-10 Search idle close must have active flight frames");
+        assert!(
+            saw_active_close,
+            "P1-10 Search idle close must have active flight frames"
+        );
+        check_search_handoff(&mut b, t, "search close_idle handoff");
         t += Duration::from_millis(64);
         let after_close_idle = w7_step_draw(&mut b, t);
         let close_idle_end_diff = w7_diff_rgba_region(
@@ -14442,6 +14492,7 @@ fn wave7_p110_search_zero_pixel_boundary_gate() {
                 last_res_back = frame;
             }
         }
+        check_search_handoff(&mut b, t, "search res_back handoff");
         t += Duration::from_millis(64);
         let after_res_back = w7_step_draw(&mut b, t);
         let end_orb_diff = w7_diff_rgba_region(
@@ -15061,6 +15112,7 @@ fn wave7_p110_cover_fly_in_and_out_zero_pixel_gate() {
             b.tap(hit.anchor.rect.center_x(), hit.anchor.rect.center_y());
         }
         let at0 = w7_step_draw(&mut b, t);
+        transition_boundaries::exact(&format!("cover {route_name} start"), &before, &at0);
         let diff = w7_diff_rgba_region(
             &before,
             &at0,
@@ -15120,6 +15172,7 @@ fn wave7_p110_cover_fly_in_and_out_zero_pixel_gate() {
             b.tap(hit.anchor.rect.center_x(), hit.anchor.rect.center_y());
         }
         let at0 = w7_step_draw(&mut b, t);
+        transition_boundaries::exact("cover related start", &before, &at0);
         let diff = w7_diff_rgba_region(
             &before,
             &at0,
@@ -15207,7 +15260,11 @@ fn wave7_p110_fullscreen_zero_seam_gate() {
             b.app.set_fullscreen(true);
         }
         let enter_t0 = w7_step_draw(&mut b, t);
-        assert!(before_enter == enter_t0, "fullscreen source, live={live_state}");
+        transition_boundaries::exact(
+            &format!("fullscreen source live={live_state}"),
+            &before_enter,
+            &enter_t0,
+        );
         let m0 = b
             .app
             .animation
@@ -16121,7 +16178,7 @@ fn wave7_p110_eight_overlays_zero_frame_cancel_gate() {
     b.app.notice = Some(Notice {
         ticket: 1,
         text: "0帧横幅测试".into(),
-        label: "重试",
+        label: "重试".into(),
         action: Action::Refresh,
         expires: crate::motion::now() + Duration::from_secs(5),
     });

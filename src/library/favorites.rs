@@ -145,7 +145,7 @@ pub(crate) struct Folders {
 #[derive(Clone, Debug)]
 pub(crate) struct FolderHit {
     pub title: String,
-    pub meta: String,
+    pub media_count: u64,
     pub image: String,
     pub open: Action,
     pub buttons: Vec<Button>,
@@ -281,11 +281,7 @@ fn local(vm: &Program, mut core: Value, params: &Value, p: &mut Page) -> Result<
                 source: p.folders.nodes.len(),
                 title: title.into(),
                 image: image.into(),
-                meta: format!(
-                    "{} 个视频 · {} 个子收藏夹",
-                    vids.len(),
-                    list(&child["children"]).len()
-                ),
+                media_count: vids.len() as u64,
                 open: go("favorites", json!({"folderId":cid,"pick":pick})),
                 buttons,
                 private: false,
@@ -299,7 +295,7 @@ fn local(vm: &Program, mut core: Value, params: &Value, p: &mut Page) -> Result<
             p.folders.videos.push(FolderHit {
                 source,
                 title: if title.is_empty() { video } else { title }.into(),
-                meta: String::new(),
+                media_count: 0,
                 image: cover(item).into(),
                 open: detail(video),
                 private: false,
@@ -447,11 +443,7 @@ pub(super) fn cloud_folders(
                     title: title.into(),
                     image: cover(folder).into(),
                     private,
-                    meta: strings(&[
-                        s(&rule["scope"]),
-                        s(&folder["ownerName"]),
-                        &format!("{count} 个视频"),
-                    ]),
+                    media_count: count,
                     open,
                     buttons,
                 });
@@ -562,7 +554,7 @@ fn resources(
                 private: false,
                 title: s(&item["title"]).into(),
                 image: cover(item).into(),
-                meta: String::new(),
+                media_count: 0,
                 open: if invalid {
                     Action::None
                 } else {

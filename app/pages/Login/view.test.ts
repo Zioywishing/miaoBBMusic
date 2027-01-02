@@ -28,6 +28,7 @@ import type { LimMotionGlobal } from '../../native/motion';
 import type { LimScrollGlobal } from '../../native/scroll';
 import { emitUiIntent, setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
 import { createLoginStore } from '../../stores/login';
+import { DURATION } from '../../theme/motion';
 import { DARK_PALETTE, LIGHT_PALETTE, color4f, edgeMargin } from '../../theme/tokens';
 import {
   LOGIN_ACCOUNT_CARD_HEIGHT,
@@ -719,7 +720,9 @@ describe('LoginView pure TS Signals QR states, Image(role="qr"), signed-in UI & 
     const qrBinding = Array.from(harness.activeMediaBindings.values())[0]!;
     expect(qrBinding.assetKey).toBe('m:42');
     expect(qrBinding.role).toBe('qr');
-    expect(qrBinding.opts).toEqual({
+    expect(qrBinding.opts).toStrictEqual({
+      reveal: { durationMs: DURATION.standard, curve: [1 / 3, 2 / 3, 2 / 3, 1] },
+      visibilitySlot: undefined,
       fit: 'contain',
       width: LOGIN_QR_INNER_SIZE,
       height: LOGIN_QR_INNER_SIZE,

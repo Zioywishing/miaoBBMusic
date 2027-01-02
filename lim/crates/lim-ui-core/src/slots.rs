@@ -72,7 +72,6 @@ mod sealed {
         ($($variant:ident($ty:ty) => $equal:expr),+ $(,)?) => {
             #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
             pub enum SlotKind { $($variant),+ }
-            #[derive(Clone)]
             pub enum SlotValue { $($variant($ty)),+ }
             impl SlotKind {
                 pub fn name(self) -> &'static str {
@@ -223,7 +222,6 @@ bitflags! {
 
 type Subscribers = SmallVec<[BindingId; 2]>;
 
-#[derive(Clone)]
 struct SlotEntry {
     value: SlotValue,
     subscribers: Subscribers,
@@ -246,7 +244,6 @@ pub(crate) struct BindingState {
     pub queued_index: usize,
 }
 
-#[derive(Clone)]
 pub(crate) enum ResolvedValue {
     Paint(sk::Paint),
     ImageFilter(sk::ImageFilter),
@@ -285,19 +282,6 @@ impl SlotStore {
             resolved_cache: SecondaryMap::new(),
             dirty_bindings: Vec::new(),
             epoch: 1,
-            size_subscribers: SparseSecondaryMap::new(),
-            gpu_subscribers: Subscribers::new(),
-        }
-    }
-
-    pub(crate) fn retain_values(&self) -> Self {
-        Self {
-            engine_id: self.engine_id,
-            entries: self.entries.clone(),
-            bindings: SlotMap::with_key(),
-            resolved_cache: self.resolved_cache.clone(),
-            dirty_bindings: Vec::new(),
-            epoch: self.epoch,
             size_subscribers: SparseSecondaryMap::new(),
             gpu_subscribers: Subscribers::new(),
         }

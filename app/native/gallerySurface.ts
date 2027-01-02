@@ -2,6 +2,8 @@
 import { skia, SlotKind, type NodeHandle, type SlotHandle } from '@lim/ui-core';
 import { createSlot, type Scope } from '@lim/signals-runtime';
 
+import { imageReveal } from './mediaImage';
+
 export interface GallerySlideSpec {
   readonly assetKey: string;
   readonly width: number;
@@ -83,12 +85,14 @@ export interface GallerySurfaceBindSpec {
 }
 
 interface TextureSpec extends GallerySurfaceBindSpec {
+  readonly reveal: typeof imageReveal;
   readonly textures: readonly { slot: number; assetKey: string; original: boolean }[];
 }
 
 export function textureRequests(spec: GallerySurfaceBindSpec): TextureSpec {
   return {
     ...spec,
+    reveal: imageReveal,
     textures: [1, 0, 2].map((slot) => ({
       slot,
       assetKey: spec.slides[spec.index + slot - 1]?.assetKey ?? '',

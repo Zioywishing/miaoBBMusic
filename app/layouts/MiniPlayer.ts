@@ -93,7 +93,7 @@ export interface MiniPlayerHandle {
   readonly miniProgressSlot: SlotHandle<'matrix'>;
 }
 
-type FadePhase = 'hidden' | 'entering' | 'shown' | 'exiting';
+type FadePhase = 'hidden' | 'shown' | 'exiting';
 
 const FADE_DURATION_SECS = DURATION.standard / 1000; // 0.16 s
 const DRAG_RETURN_DURATION_SECS = DURATION.standard / 1000; // 0.16 s
@@ -428,13 +428,6 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
     });
   }
 
-  const handleEnterSettled = (): void => {
-    if (scope.disposed || scope.closing) return;
-    if (fadePhase === 'entering') {
-      fadePhase = 'shown';
-    }
-  };
-
   const handleExitSettled = (): void => {
     if (scope.disposed || scope.closing) return;
     if (fadePhase !== 'exiting') return;
@@ -502,17 +495,13 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
           miniAlphaTween.snap(1);
         } else if (fadePhase === 'hidden' || fadePhase === 'exiting') {
           const fromHidden = fadePhase === 'hidden';
-          fadePhase = 'entering';
-          miniAlphaTween.start(
-            1,
-            {
-              durationSecs: FADE_DURATION_SECS,
-              curve: 'ease',
-              ...(fromHidden ? { from: 0 } : {}),
-              reducedMotion: false,
-            },
-            handleEnterSettled,
-          );
+          fadePhase = 'shown';
+          miniAlphaTween.start(1, {
+            durationSecs: FADE_DURATION_SECS,
+            curve: 'ease',
+            ...(fromHidden ? { from: 0 } : {}),
+            reducedMotion: false,
+          });
         }
 
         syncPulseClock();
@@ -1228,7 +1217,6 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
       return false;
     }
     return (
-      fadePhase === 'entering' ||
       fadePhase === 'exiting' ||
       miniAlphaTween.isActive() ||
       dragTween.isActive() ||

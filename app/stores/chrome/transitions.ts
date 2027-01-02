@@ -1,7 +1,7 @@
 import { engine, skia, SlotKind, type SlotHandle } from '@lim/ui-core';
 import { computed, createSlot, signal, untrack, type Scope } from '@lim/signals-runtime';
 import type { PageInput } from '../../contracts/sections';
-import type { Transition } from '../../layouts/coverMotion';
+import type { Transition } from '../../domain/coverMotion';
 type ShellState = PageInput & { transition?: Transition | null; compositeCover?: boolean };
 import {
   coverMotion,
@@ -12,7 +12,7 @@ import {
   type Box,
   type CoverRebase,
   type Rect,
-} from '../../layouts/coverMotion';
+} from '../../domain/coverMotion';
 import type { CoverTransitionOverlaySlots } from '../../layouts/CoverTransitionOverlay';
 import { bindMotionMapping, type MotionValue } from '../../native/motionMapping';
 import { DURATION, PAGE_MOTION } from '../../theme/motion';
@@ -191,6 +191,7 @@ export function createTransitions() {
         sameBox(a.startImageSize, b.startImageSize) &&
         sameBox(a.coverImageSize, b.coverImageSize) &&
         sameBox(a.cardSize, b.cardSize) &&
+        a.stagePoster === b.stagePoster &&
         a.stageMirror === b.stageMirror &&
         a.stageAspect === b.stageAspect &&
         a.fromScale === b.fromScale &&

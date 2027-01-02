@@ -381,7 +381,7 @@ pub enum TweenRepeat {
 /// Synchronous completion paths (`reducedMotion: true`, `durationSecs <= 0` with zero delay,
 /// start already within `1e-5` of target, `snap*Tween`, or `cancelTween`) immediately write
 /// the final value, mark the controller inactive (`is_active() == false`), and do **not**
-/// enqueue a [`SettledEvent`]. Asynchronous non-looping runs enqueue
+/// enqueue a [`SettledEvent`]. Store-managed asynchronous non-looping runs enqueue
 /// `SettledEvent { controller_id, run_id }` once elapsed time reaches `duration_secs`.
 /// Looping runs ([`TweenRepeat::Loop`]) remain active as continuous clocks (`clocks_active`)
 /// after any initial delay and never emit a [`SettledEvent`].
@@ -402,6 +402,106 @@ pub struct TweenController {
 }
 
 impl TweenController {
+    /// Start a standalone one-shot run. The initial value is written immediately.
+    /// The caller owns the controller and can drop it to cancel without events.
+    pub fn start_scalar(
+        engine: &mut UiEngine,
+        slot: Slot<f32>,
+        from: f32,
+        to: f32,
+        duration_secs: f32,
+        curve: TweenCurve,
+    ) -> Result<Self, MotionError> {
+        curve.validate()?;
+        if !from.is_finite() || !to.is_finite() {
+            return Err(MotionError::InvalidState("non-finite scalar endpoint"));
+        }
+        if !duration_secs.is_finite() || duration_secs < 0.0 {
+            return Err(MotionError::InvalidState("invalid tween duration"));
+        }
+        let active = duration_secs > 0.0 && (to - from).abs() > TWEEN_VALUE_EPS;
+        let current = if active { from } else { to };
+        let run = Self {
+            payload: TweenPayload::Scalar {
+                slot,
+                from: current,
+                to,
+                current,
+            },
+            curve,
+            duration_secs,
+            origin: None,
+            elapsed_secs: if active { 0.0 } else { duration_secs },
+            delay_remaining_secs: 0.0,
+            repeat: TweenRepeat::None,
+            run_id: 1,
+            active,
+        };
+        run.sync_slot(engine)?;
+        Ok(run)
+    }
+
+    /// Anchor a standalone run on its first sample. Returns whether its slot changed.
+    /// Check [`Self::is_active`] for completion, including unchanged samples.
+    pub fn step_at(
+        &mut self,
+        engine: &mut UiEngine,
+        now: std::time::Instant,
+    ) -> Result<bool, MotionError> {
+        if !self.active {
+            return Ok(false);
+        }
+        self.origin
+            .get_or_insert((now, self.delay_remaining_secs - self.elapsed_secs));
+        self.step_inner(engine, 0.0, Some(now))
+    }
+
+    fn step_inner(
+        &mut self,
+        engine: &mut UiEngine,
+        mut dt: f32,
+        now: Option<std::time::Instant>,
+    ) -> Result<bool, MotionError> {
+        if let (Some(time), Some((start, delay))) = (now, self.origin) {
+            let elapsed = time.saturating_duration_since(start).as_secs_f32() - delay;
+            self.delay_remaining_secs = (-elapsed).max(0.);
+            if elapsed < 0. {
+                return Ok(false);
+            }
+            dt = elapsed.max(self.elapsed_secs);
+            self.elapsed_secs = 0.;
+        } else if now.is_none() {
+            self.origin = None;
+        }
+        if self.delay_remaining_secs > 0.0 {
+            if dt < self.delay_remaining_secs {
+                self.delay_remaining_secs -= dt;
+                return Ok(false);
+            }
+            dt -= self.delay_remaining_secs;
+            self.delay_remaining_secs = 0.0;
+        }
+        let mut next = self.elapsed_secs + dt;
+        if !next.is_finite() {
+            return Err(MotionError::InvalidState(
+                "tween elapsed time overflowed f32",
+            ));
+        }
+        if self.repeat == TweenRepeat::Loop && self.duration_secs > 0.0 {
+            next %= self.duration_secs;
+        }
+        if self.duration_secs <= 0.0 || next >= self.duration_secs {
+            self.elapsed_secs = self.duration_secs.max(0.0);
+            self.snap_current_to_target();
+            self.active = false;
+        } else {
+            self.elapsed_secs = next;
+            let t = (next / self.duration_secs).clamp(0.0, 1.0);
+            self.sample_at(evaluate_curve(self.curve, t))?;
+        }
+        self.sync_slot(engine)
+    }
+
     /// Returns the monotonic run identifier associated with the latest start, snap, or cancel.
     #[must_use]
     pub const fn run_id(&self) -> u64 {
@@ -786,68 +886,16 @@ impl MotionAdapterStore {
             if !tween.active {
                 continue;
             }
-            let mut step_dt = dt;
-            if let (Some(time), Some((start, delay))) = (now, tween.origin) {
-                let elapsed = time.saturating_duration_since(start).as_secs_f32() - delay;
-                tween.delay_remaining_secs = (-elapsed).max(0.);
-                if elapsed < 0. {
-                    animations_active = true;
-                    continue;
-                }
-                step_dt = elapsed.max(tween.elapsed_secs);
-                tween.elapsed_secs = 0.;
-            } else if now.is_none() {
-                tween.origin = None;
-            }
-            if tween.delay_remaining_secs > 0.0 {
-                if step_dt < tween.delay_remaining_secs {
-                    tween.delay_remaining_secs -= step_dt;
-                    animations_active = true;
-                    continue;
-                }
-                step_dt -= tween.delay_remaining_secs;
-                tween.delay_remaining_secs = 0.0;
-            }
-
-            if tween.repeat == TweenRepeat::Loop && tween.duration_secs > 0.0 {
-                let next_elapsed = tween.elapsed_secs + step_dt;
-                if !next_elapsed.is_finite() {
-                    return Err(MotionError::InvalidState(
-                        "tween elapsed time overflowed f32",
-                    ));
-                }
-                let wrapped = next_elapsed % tween.duration_secs;
-                tween.elapsed_secs = wrapped;
-                let t = (wrapped / tween.duration_secs).clamp(0.0, 1.0);
-                let eased = evaluate_curve(tween.curve, t);
-                tween.sample_at(eased)?;
-                clocks_active = true;
-                changed |= tween.sync_slot(engine)?;
-                continue;
-            }
-
-            let next_elapsed = tween.elapsed_secs + step_dt;
-            if !next_elapsed.is_finite() {
-                return Err(MotionError::InvalidState(
-                    "tween elapsed time overflowed f32",
-                ));
-            }
-            if tween.duration_secs <= 0.0 || next_elapsed >= tween.duration_secs {
-                tween.elapsed_secs = tween.duration_secs.max(0.0);
-                tween.snap_current_to_target();
-                tween.active = false;
+            changed |= tween.step_inner(engine, dt, now)?;
+            if !tween.active {
                 self.settled_events.push(SettledEvent {
                     controller_id: id,
                     run_id: tween.run_id,
                 });
             } else {
-                tween.elapsed_secs = next_elapsed;
-                let t = (next_elapsed / tween.duration_secs).clamp(0.0, 1.0);
-                let eased = evaluate_curve(tween.curve, t);
-                tween.sample_at(eased)?;
-                animations_active = true;
+                animations_active |= tween.is_active_animation();
+                clocks_active |= tween.is_active_clock();
             }
-            changed |= tween.sync_slot(engine)?;
         }
 
         // 6. Continuous Clock Drivers
@@ -3564,6 +3612,43 @@ pub fn install<'js>(
 mod tests {
     use super::*;
     use lim_rquickjs::LimJsRuntime;
+
+    #[test]
+    fn standalone_scalar_anchors_once_and_settles_without_events() {
+        use std::time::{Duration, Instant};
+
+        let mut engine = UiEngine::new();
+        let slot = engine.create_slot(5.0_f32);
+        let start = Instant::now();
+        let mut run =
+            TweenController::start_scalar(&mut engine, slot, 2., 6., 0.25, TweenCurve::Linear)
+                .unwrap();
+        assert_eq!(*engine.get_slot(slot).unwrap(), 2.);
+        assert!(!run.step_at(&mut engine, start).unwrap());
+        assert!(
+            run.step_at(&mut engine, start + Duration::from_millis(125))
+                .unwrap()
+        );
+        assert_eq!(*engine.get_slot(slot).unwrap(), 4.);
+        assert!(!run.step_at(&mut engine, start).unwrap());
+        assert_eq!(*engine.get_slot(slot).unwrap(), 4.);
+        assert!(
+            run.step_at(&mut engine, start + Duration::from_secs(1))
+                .unwrap()
+        );
+        assert!(!run.is_active());
+        assert_eq!(*engine.get_slot(slot).unwrap(), 6.);
+        assert!(
+            TweenController::start_scalar(&mut engine, slot, 1., 0., f32::NAN, TweenCurve::Linear,)
+                .is_err()
+        );
+        assert_eq!(*engine.get_slot(slot).unwrap(), 6.);
+        let snap = TweenController::start_scalar(&mut engine, slot, 1., 0., 0., TweenCurve::Linear)
+            .unwrap();
+        assert!(!snap.is_active());
+        assert_eq!(*engine.get_slot(slot).unwrap(), 0.);
+        engine.destroy_slot(slot).unwrap();
+    }
 
     fn setup() -> (EngineHandle, LimJsRuntime, Rc<RefCell<MotionAdapterStore>>) {
         let engine = EngineHandle::new(UiEngine::new());

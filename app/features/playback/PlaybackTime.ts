@@ -43,7 +43,20 @@ export function digit(m: MotionMappingBuilder, value: MotionValue, place: number
 
 const cell = 20;
 const white = color4f('#f8fafc', 224 / 255);
-type Part = { place: number; base?: number; min?: number; label?: string };
+type Part = {
+  place: number;
+  base?: number;
+  min?: number;
+  label?: string;
+  symbols?: string[];
+  width?: number;
+};
+function partWidth(part: Part) {
+  return part.width ?? (part.label ? (part.label === ' / ' ? 12 : 4) : 7);
+}
+function spanAt(parts: Part[], seconds: number) {
+  return parts.reduce((w, p) => w + (seconds >= (p.min ?? 0) ? partWidth(p) : 0), 0);
+}
 
 // A column is a pre-laid-out strip. Scrolling it behind a fixed clip changes
 // the digit without changing the paragraph, node tree or measured widths.
@@ -52,7 +65,8 @@ function columns(scope: Scope, parts: Part[], source: ValueSource, dim = () => f
   const span = createSlot(scope, SlotKind.Scalar, 0);
   const slots = parts.map((part) => ({
     ...part,
-    width: part.label ? (part.label === ' / ' ? 12 : 4) : 7,
+    width: partWidth(part),
+    glyphs: part.symbols ?? (part.label ? [part.label] : Array.from('0123456789')),
     translate: createSlot(scope, SlotKind.Matrix, skia().Matrix.identity()),
     alpha: createSlot(scope, SlotKind.Scalar, 1),
   }));
@@ -76,7 +90,7 @@ function columns(scope: Scope, parts: Part[], source: ValueSource, dim = () => f
           inset: { left: t.LengthPercentageAuto.length(0), top: t.LengthPercentageAuto.length(0) },
           size: {
             width: t.Dimension.length(s.width),
-            height: t.Dimension.length(cell * (s.label ? 1 : 10)),
+            height: t.Dimension.length(cell * s.glyphs.length),
           },
           display: t.Display.Flex,
           flexDirection: t.FlexDirection.Column,
@@ -87,7 +101,7 @@ function columns(scope: Scope, parts: Part[], source: ValueSource, dim = () => f
           layer: { opacity: s.alpha.handle },
         }),
       },
-      ...(s.label ? [s.label] : Array.from('0123456789')).map((text) =>
+      ...s.glyphs.map((text) =>
         Text(scope, {
           text: fixed(text),
           fontWeight: fixed(500),
@@ -121,6 +135,56 @@ function parts(padded: boolean) {
   ];
 }
 
+// Reserve the widest run once per duration. Only the native matrices move as digits carry.
+function centered(
+  scope: Scope,
+  width: Accessor<number>,
+  runs: ReturnType<typeof columns>[],
+  opacity?: SlotHandle<'scalar'>,
+) {
+  const t = taffy();
+  const shifts = runs.map(() => createSlot(scope, SlotKind.Matrix, skia().Matrix.identity()));
+  bindMotionMapping(scope, (m) => {
+    const spans = runs.map((run) => m.read(run.span));
+    const total = spans.reduce((a, b) => m.add(a, b));
+    let x = m.mul(m.sub(width(), total), 0.5);
+    shifts.forEach((shift, i) => {
+      m.write(shift.handle, 1, 0, x, 0, 1, 0);
+      x = m.add(x, spans[i]!);
+    });
+  });
+  return LimNode(
+    {
+      style: () => ({
+        position: t.Position.Relative,
+        flexShrink: 0,
+        size: { width: t.Dimension.length(width()), height: t.Dimension.length(cell) },
+      }),
+      visual: fixed({
+        hit: HitMode.IgnoreSubtree,
+        clip: ClipScope.Children,
+        ...(opacity ? { layer: { opacity } } : {}),
+      }),
+    },
+    ...runs.map((run, i) =>
+      LimNode(
+        {
+          style: fixed({
+            position: t.Position.Absolute,
+            inset: {
+              left: t.LengthPercentageAuto.length(0),
+              top: t.LengthPercentageAuto.length(0),
+            },
+            size: { width: t.Dimension.percent(1), height: t.Dimension.length(cell) },
+          }),
+          visual: fixed({ hit: HitMode.IgnoreSubtree, transform: shifts[i]!.handle }),
+        },
+        ...run.nodes,
+      ),
+    ),
+  );
+}
+
 export function PlaybackTime(
   scope: Scope,
   value: ValueSource,
@@ -129,13 +193,19 @@ export function PlaybackTime(
     showTotal?: Accessor<boolean>;
     pip?: Accessor<boolean>;
     padded?: boolean;
-    width?: number;
+    durationMs?: Accessor<number>;
   } = {},
 ) {
   const t = taffy();
-  const elapsed = columns(scope, parts(!!opts.padded), (m) =>
-    m.floor(m.div(m.max(0, value(m)), 1000)),
-  );
+  const digits = parts(!!opts.padded);
+  const elapsed = columns(scope, digits, (m) => m.floor(m.div(m.max(0, value(m)), 1000)));
+  const duration = opts.durationMs;
+  if (duration && !opts.total)
+    return centered(
+      scope,
+      computed(() => spanAt(digits, duration() / 1000)),
+      [elapsed],
+    );
   const fill = fixed({
     position: t.Position.Absolute,
     inset: { left: t.LengthPercentageAuto.length(0), top: t.LengthPercentageAuto.length(0) },
@@ -146,7 +216,7 @@ export function PlaybackTime(
       style: fixed({
         position: t.Position.Relative,
         size: {
-          width: opts.width ? t.Dimension.length(opts.width) : t.Dimension.percent(1),
+          width: t.Dimension.percent(1),
           height: t.Dimension.length(cell),
         },
         flexShrink: 0,
@@ -176,10 +246,14 @@ export function PlaybackTime(
   );
 }
 
+export function paddedTimeWidth(durationMs: number) {
+  return spanAt(parts(true), durationMs / 1000);
+}
+
 export function ChapterReadout(
   stage: Accessor<PlayerStageProjection>,
   value: ValueSource,
-  thumb?: { width: Accessor<number>; height: Accessor<number> },
+  box: { width: Accessor<number>; height?: Accessor<number> },
 ) {
   const t = taffy();
   const chapters = computed(() =>
@@ -193,8 +267,8 @@ export function ChapterReadout(
       style: () => ({
         position: t.Position.Relative,
         size: {
-          width: t.Dimension.length(thumb ? thumb.width() : 86),
-          height: t.Dimension.length(thumb ? thumb.height() : 20),
+          width: t.Dimension.length(box.width()),
+          height: t.Dimension.length(box.height?.() ?? cell),
         },
       }),
       visual: fixed({ clip: ClipScope.Children, hit: HitMode.IgnoreSubtree }),
@@ -219,17 +293,21 @@ export function ChapterReadout(
             }),
             visual: fixed({ hit: HitMode.IgnoreSubtree, layer: { opacity: alpha.handle } }),
           },
-          thumb
+          box.height
             ? Image(scope, {
                 assetKey: () => ch().coverAsset ?? '',
                 role: fixed('scrub'),
-                width: thumb.width,
-                height: thumb.height,
+                width: box.width,
+                height: box.height,
                 radius: fixed(7),
                 fit: fixed('cover'),
               })
             : Text(scope, {
                 text: () => ch().title,
+                align: fixed('center'),
+                style: fixed({
+                  size: { width: t.Dimension.percent(1), height: t.Dimension.length(cell) },
+                }),
                 color: fixed(white),
                 fontSize: fixed(12),
                 maxLines: fixed(1),
@@ -259,55 +337,46 @@ export function GestureReadout(
       maxLines: fixed(1),
     });
   if (hud().mode === 'seek') {
-    const delta: ValueSource = (m) => m.add(500, m.abs(m.read(gesture, 2)));
-    const sign = LimNode(
-      { style: fixed({ size: { width: t.Dimension.length(10), height: t.Dimension.length(20) } }) },
-      ...['+', '-', '±'].map((symbol, i) => {
-        const alpha = createSlot(scope, SlotKind.Scalar, 0);
-        bindMotionMapping(scope, (m) => {
-          const d = m.read(gesture, 2);
-          m.write(
-            alpha.handle,
-            m.select(
-              m.sub(d, 499),
-              Number(i === 0),
-              m.select(m.sub(-500, d), Number(i === 1), Number(i === 2)),
-            ),
-          );
-        });
-        return LimNode(
-          {
-            style: fixed({ position: t.Position.Absolute }),
-            visual: fixed({ layer: { opacity: alpha.handle } }),
-          },
-          label(symbol),
-        );
-      }),
+    const digits = parts(true);
+    const separator = { place: 1, label: ' / ' };
+    const open = { place: 1, label: ' (', width: 8 };
+    const close = { place: 1, label: ')' };
+    const sign = { place: 1, symbols: ['+', '-', '±'], width: 10 };
+    const punctuation = spanAt([separator, open, sign, close], 0);
+    const width = computed(() => {
+      const ms = stage().durationMs;
+      return 2 * spanAt(digits, ms / 1000) + spanAt(digits, (ms + 500) / 1000) + punctuation;
+    });
+    const elapsed = columns(scope, digits, (m) => m.floor(m.div(m.max(0, value(m)), 1000)));
+    const total = columns(scope, [separator, ...digits, open], (m) =>
+      m.floor(m.div(m.max(0, m.read(playback, 1)), 1000)),
+    );
+    const polarity = columns(scope, [sign], (m) => {
+      const d = m.read(gesture, 2);
+      return m.select(m.sub(500, m.abs(d)), 2, m.select(d, 0, 1));
+    });
+    const delta = columns(scope, [...digits, close], (m) =>
+      m.floor(m.div(m.add(500, m.abs(m.read(gesture, 2))), 1000)),
     );
     return Column(
       scope,
       { align: 'center' },
-      Row(
-        scope,
-        { align: 'center' },
-        PlaybackTime(scope, value, { padded: true, width: 118, total: playback, pip: () => true }),
-        label('('),
-        sign,
-        PlaybackTime(scope, delta, { padded: true, width: 34 }),
-        label(')'),
-      ),
+      centered(scope, width, [elapsed, total, polarity, delta]),
       Show({
         when: () => stage().chapters.length > 0,
-        children: () => ChapterReadout(stage, value),
+        children: () => ChapterReadout(stage, value, { width }),
       }),
     );
   }
   const pct: ValueSource = (m) => m.round(m.mul(100, m.clamp(value(m), 0, 1)));
-  const number = columns(
-    scope,
-    [{ place: 100, min: 100 }, { place: 10, min: 10 }, { place: 1 }],
-    pct,
-  );
+  const percentParts = [
+    { place: 100, min: 100 },
+    { place: 10, min: 10 },
+    { place: 1 },
+    { place: 1, label: '%', width: 12 },
+  ];
+  const number = columns(scope, percentParts, pct);
+  const width = spanAt(percentParts, 100);
   const volume = hud().mode === 'volume';
   const alpha = createSlot(scope, SlotKind.Scalar, 1),
     muted = createSlot(scope, SlotKind.Scalar, 0);
@@ -321,28 +390,24 @@ export function GestureReadout(
     { align: 'center' },
     label(volume ? '音量 ' : '亮度 '),
     LimNode(
-      { style: fixed({ size: { width: t.Dimension.length(38), height: t.Dimension.length(20) } }) },
+      {
+        style: fixed({
+          size: { width: t.Dimension.length(width), height: t.Dimension.length(cell) },
+        }),
+      },
       LimNode(
         {
-          style: fixed({ position: t.Position.Absolute }),
+          style: fixed({
+            position: t.Position.Absolute,
+            size: { width: t.Dimension.length(width), height: t.Dimension.length(cell) },
+            alignItems: t.AlignItems.Center,
+            justifyContent: t.JustifyContent.Center,
+          }),
           visual: fixed({ layer: { opacity: muted.handle } }),
         },
         label('静音'),
       ),
-      Row(
-        scope,
-        { align: 'center', visual: fixed({ layer: { opacity: alpha.handle } }) },
-        LimNode(
-          {
-            style: fixed({
-              size: { width: t.Dimension.length(22), height: t.Dimension.length(cell) },
-            }),
-            visual: fixed({ clip: ClipScope.Children }),
-          },
-          ...number.nodes,
-        ),
-        label('%'),
-      ),
+      centered(scope, () => width, [number], alpha.handle),
     ),
   );
 }

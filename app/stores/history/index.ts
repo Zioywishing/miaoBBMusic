@@ -20,7 +20,7 @@ import {
   canOpenLibraryAuthor,
   hasLibraryCardMenu,
   openLibraryCardMenu,
-} from '../../features/videoCard/libraryMenu';
+} from '../../domain/libraryMenu';
 import {
   chunkIntoRows,
   clamp01,

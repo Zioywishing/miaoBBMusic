@@ -1,4 +1,5 @@
-import { isLiveOptions } from './LiveOptions';
+import { isLiveOptions } from '../../domain/drawerLayout';
+export { drawerLayout, DRAWER_SPLIT_WIDTH, splitDrawerReserve } from '../../domain/drawerLayout';
 import type { PlayerStageProjection } from '../../contracts/player';
 /**
  * Pure window-to-stage local safe-area projection shared by `VideoDetail` and `Live`.
@@ -13,14 +14,9 @@ import { taffy, type NodeHandle, type TaffyStyle } from '@lim/ui-core';
 import type { WindowSafeInsets } from '../../contracts/window';
 import { WIDE_BREAKPOINT } from '../../theme/tokens';
 
-export const DRAWER_SPLIT_WIDTH = 360;
 export const WATCH_RAIL_MEDIUM_WIDTH = 368;
 export const WATCH_RAIL_WIDE_WIDTH = 416;
 export const LIVE_COLUMN_GAP = 1;
-
-export function splitDrawerReserve(width: number, requested: boolean) {
-  return requested && width >= 960 ? DRAWER_SPLIT_WIDTH : 0;
-}
 
 export function readingRailWidth(width: number) {
   return width >= WIDE_BREAKPOINT ? WATCH_RAIL_WIDE_WIDTH : WATCH_RAIL_MEDIUM_WIDTH;
@@ -126,23 +122,4 @@ export function stageHasSplitDrawer(stage?: PlayerStageProjection | null) {
     !stage.pip &&
     !isLiveOptions(stage.live, stage.drawerSection ?? '')
   );
-}
-
-export function drawerLayout(
-  live: boolean,
-  section: string,
-  fullscreen: boolean,
-  width: number,
-  anchor?: readonly number[] | null,
-) {
-  const selector = isLiveOptions(live, section);
-  const split = fullscreen && !selector && splitDrawerReserve(width, true) > 0;
-  const embedded = !fullscreen && !selector && width > 750;
-  return {
-    split,
-    embedded,
-    dockedRight: !selector && (fullscreen || embedded),
-    livePopup:
-      selector && !!anchor && anchor.every(Number.isFinite) && anchor[2]! > 0 && anchor[3]! > 0,
-  };
 }

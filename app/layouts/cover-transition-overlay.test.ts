@@ -177,8 +177,10 @@ describe('CoverTransitionOverlay (P0-06 / P0-07)', () => {
       radius: handle.slots.frameRadiusSlot,
     });
     expect(frameVis.layer).toEqual({ opacity: handle.slots.frameAlphaSlot });
-    expect(frameVis.underlay?.[0]).toMatchObject({
+    expect(frameVis.underlay).toBeUndefined();
+    expect(frameVis.content?.[0]).toMatchObject({
       op: 'shape',
+      geometry: { kind: 'SlotRRect', rect: handle.slots.frameRectSlot, radius: 0 },
       paint: { color: color4f('#000000') },
     });
 

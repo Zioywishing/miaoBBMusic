@@ -21,7 +21,6 @@ import type { CollectionProjection } from '../../contracts/collection';
 import type { FeedCardProjection } from '../../contracts/feed';
 import type { LoadFailure } from '../../contracts/loadFailure';
 import type { PageFrame } from '../../contracts/page';
-import { resetFeedCardMenuSession } from '../../features/videoCard/feedMenu';
 import { observedLayoutCount } from '../../native/layoutMeasure';
 import {
   lookupCoverDecorEntry,
@@ -284,7 +283,6 @@ function setupHarness(width = 1024, height = 768): Harness {
   }
 
   function cleanup(): void {
-    resetFeedCardMenuSession();
     setTestUiIntentSink(null);
     clearPrimaryScrolls();
     clearScrollOffsetObservers();

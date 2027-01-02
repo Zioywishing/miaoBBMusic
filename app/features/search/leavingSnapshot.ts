@@ -11,7 +11,7 @@ import {
 export const SEARCH_BAR_MAX_WIDTH = 640;
 export const SEARCH_BAR_IDLE_HEIGHT = 52;
 export const SEARCH_BAR_RESULTS_HEIGHT = 48;
-export const SEARCH_BAR_IDLE_GAP = 12;
+
 export const SEARCH_BAR_BACK_WIDTH = 44;
 export const SEARCH_BAR_BACK_OFFSET_X = -6;
 export const SEARCH_BAR_FONT_SIZE = 16;
@@ -20,18 +20,11 @@ export const SEARCH_HISTORY_HEADING = '搜索历史';
 export const SEARCH_HISTORY_CLEAR = '清空';
 export const SEARCH_HOT_HEADING = '热门搜索';
 
-export type ReturningSearchMode = 'idle' | 'results';
-
-export interface ReturningSearchProjection {
-  readonly rect: readonly [number, number, number, number];
-  readonly leavingRect?: readonly [number, number, number, number] | null | undefined;
-  readonly light: boolean;
-  readonly query: string;
-  readonly mode: ReturningSearchMode;
-  readonly draft: string;
-  readonly showSubmit: boolean;
-  readonly placeholder?: string | undefined;
-}
+export {
+  SEARCH_BAR_IDLE_GAP,
+  type ReturningSearchMode,
+  type ReturningSearchProjection,
+} from '../../domain/searchFlight';
 
 export interface LeavingDiscoverySnapshotViewProps {
   readonly source: SlotHandle<'image'>;
@@ -60,7 +53,7 @@ export function LeavingDiscoverySnapshotView(
         hit: HitMode.IgnoreSubtree,
         clip: ClipScope.Content,
         ...(props.shift ? { transform: props.shift } : {}),
-        ...(props.opacity ? { layer: { opacity: props.opacity } } : {}),
+        ...(props.opacity ? { layer: { opacity: props.opacity, paint: {} } } : {}),
         shape: {
           kind: NodeShapeKind.Rect,
           rect: { x: 0, y, width, height: Math.max(0, height - y) },
@@ -70,7 +63,7 @@ export function LeavingDiscoverySnapshotView(
             op: 'image',
             source: props.source,
             dst,
-            sampling: 'linear',
+            sampling: 'nearest',
             bounds: { kind: 'Envelope', rect: dst },
           },
         ],

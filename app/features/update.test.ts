@@ -5,7 +5,13 @@ function open() {
   const send = (input: Parameters<typeof update>[0]) => JSON.parse(JSON.stringify(update(input)));
   send({ type: 'show' });
   const display = (canInstall = true) =>
-    send({ type: 'view', commit: '4fc6d56', size: '28 MB', version: '0.4.0-beta', canInstall });
+    send({
+      type: 'view',
+      commit: '4fc6d56',
+      sizeBytes: 28 * 1024 * 1024,
+      version: '0.4.0-beta',
+      canInstall,
+    });
   const begin = () => send({ type: 'begin', canInstall: true });
   return { send, display, begin };
 }
@@ -51,7 +57,7 @@ test('direct browser and local installer actions get distinct controls', () => {
     primary: '前往下载',
     secondary: '关闭',
     browser: null,
-    meta: '安装包 28 MB · 前往浏览器下载',
+    meta: '安装包 28.0 MB · 前往浏览器下载',
   });
   expect(send({ type: 'begin', canInstall: false }).action).toBe('browser');
   expect(display(true)).toMatchObject({ browser: '浏览器打开', secondary: '取消' });

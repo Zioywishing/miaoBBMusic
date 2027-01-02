@@ -41,16 +41,10 @@ impl CoverAnchor {
             radius: 0.,
         }
     }
-
-    pub fn erase(self, canvas: &sk::Canvas, bg: Color, dpr: f32) {
-        let bleed = if self.radius > 0. { 1. / dpr } else { 0. };
-        let rect = self.rect.with_outset((bleed, bleed));
-        let radius = self.radius + bleed;
-        canvas.draw_rrect(sk::RRect::new_rect_xy(rect, radius, radius), &fill(bg));
-    }
 }
 
 pub struct MediaHit {
+    pub visibility: Option<Slot<f32>>,
     pub anchor: CoverAnchor,
     pub scale: f32,
     pub image: Option<sk::Image>,
@@ -63,6 +57,7 @@ pub struct Scene {
     pub viewport: ViewportId,
     pub reduced: bool,
     pub occluded: Slot<f32>,
+    pub hidden_target: Option<(Slot<f32>, f32)>,
     pub backdrop_capture_hide: Slot<sk::Matrix>,
     pub search_rect: Option<Rect>,
 
@@ -94,12 +89,6 @@ pub fn style(x: f32, y: f32, w: f32, h: f32) -> taffy::Style {
         },
         ..Default::default()
     }
-}
-
-pub fn fill(color: Color) -> sk::Paint {
-    let mut p = sk::Paint::default();
-    p.set_color(color).set_anti_alias(true);
-    p
 }
 
 pub fn crop(w: f32, h: f32, img: &sk::Image, contain: bool) -> Rect {
@@ -155,6 +144,7 @@ impl Scene {
             viewport,
             reduced: false,
             occluded: engine.create_slot(0.),
+            hidden_target: None,
             backdrop_capture_hide: engine.create_slot(sk::Matrix::new_identity()),
             search_rect: None,
 
@@ -366,7 +356,13 @@ impl Scene {
         if pw <= 0 || ph <= 0 {
             return Ok(None);
         }
-        let Some(mut surface) = sk::surfaces::raster_n32_premul((pw, ph)) else {
+        let info = sk::ImageInfo::new(
+            (pw, ph),
+            sk::ColorType::RGBA8888,
+            sk::AlphaType::Premul,
+            None,
+        );
+        let Some(mut surface) = sk::surfaces::raster(&info, None, None) else {
             return Ok(None);
         };
         // Snapshot the body alone. In particular the complete header shadow
@@ -382,12 +378,33 @@ impl Scene {
         for slot in exclusions.into_iter().flatten() {
             saved.push((slot, *engine.get_slot(slot)?));
         }
+        // The snapshot is the canonical body. Its live projection applies the
+        // current opacity and translation exactly once, including on reversal.
+        let body = self
+            .script
+            .presentation
+            .map(|s| -> Result<_> {
+                Ok((
+                    s,
+                    *engine.get_slot(s.search_body_shift)?,
+                    *engine.get_slot(s.search_body_alpha)?,
+                ))
+            })
+            .transpose()?;
         let capture = (|| -> Result<()> {
+            if let Some((s, _, _)) = body {
+                engine.set_slot(s.search_body_shift, sk::Matrix::new_identity())?;
+                engine.set_slot(s.search_body_alpha, 1.)?;
+            }
             for &(slot, _) in &saved {
                 engine.set_slot(slot, hidden_shift())?;
             }
             self.capture_page_offscreen(engine, surface.canvas(), bg)
         })();
+        if let Some((s, matrix, alpha)) = body {
+            engine.set_slot(s.search_body_shift, matrix)?;
+            engine.set_slot(s.search_body_alpha, alpha)?;
+        }
         for (slot, previous) in saved {
             engine.set_slot(slot, previous)?;
         }

@@ -41,10 +41,7 @@ import {
   type ChromeSyncInput,
   type MiniPlayerProjection,
 } from '../stores/chrome';
-import {
-  GLASS_FALLBACK_BLUR_NOTICE,
-  resetGlassFallbackNoticeForTest,
-} from '../components/GlassSurface';
+import { GLASS_FALLBACK_BLUR_NOTICE } from '../components/GlassSurface';
 import { SEARCH_MAGNIFIER_SVG } from '../components/SearchMagnifier';
 import { MiniPlayer } from './MiniPlayer';
 import { NavigationBar, lensGeometry } from './NavigationBar';
@@ -414,7 +411,6 @@ function collectAllNodes(
 }
 
 afterEach(() => {
-  resetGlassFallbackNoticeForTest();
   resetMockTweens();
   clearMotionSettledListeners();
   setTestUiIntentSink(null);
@@ -1125,11 +1121,11 @@ describe('NavigationBar', () => {
     flushDeferredDisposals();
 
     // Fresh session verifies one-shot consumeGlassFallbackNotice().
-    resetGlassFallbackNoticeForTest();
-    expect(store.reportGlassFallback('liquid', 'blur')).toBe(GLASS_FALLBACK_BLUR_NOTICE);
-    expect(store.consumeGlassFallbackNotice()).toBe(GLASS_FALLBACK_BLUR_NOTICE);
-    expect(store.glassFallbackNotice()).toBeNull();
-    expect(store.consumeGlassFallbackNotice()).toBeNull();
+    const freshStore = createChromeStore();
+    expect(freshStore.reportGlassFallback('liquid', 'blur')).toBe(GLASS_FALLBACK_BLUR_NOTICE);
+    expect(freshStore.consumeGlassFallbackNotice()).toBe(GLASS_FALLBACK_BLUR_NOTICE);
+    expect(freshStore.glassFallbackNotice()).toBeNull();
+    expect(freshStore.consumeGlassFallbackNotice()).toBeNull();
 
     unsubscribe();
     assertZeroLeaks(mock);

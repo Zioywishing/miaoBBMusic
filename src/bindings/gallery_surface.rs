@@ -28,7 +28,7 @@ use lim_ui_core::{
 
 use crate::{
     bindings::media_image::MediaImageStore,
-    image_view::{ImageFade, ImageRole, ImageStage, ImageTier},
+    image_view::{ImageFade, ImageRole, ImageStage, ImageTier, RevealSpec},
     images::Images,
 };
 
@@ -58,6 +58,7 @@ impl SlideLoadState {
         underlay_slot: Slot<Option<sk::Image>>,
         fade_slot: Slot<f32>,
         underlay_fade_slot: Option<Slot<f32>>,
+        reveal: Option<RevealSpec>,
     ) -> Self {
         let mut state = Self {
             asset_key: String::new(),
@@ -66,7 +67,7 @@ impl SlideLoadState {
             underlay_slot,
             fade_slot,
             underlay_fade_slot,
-            fade: ImageFade::default(),
+            fade: ImageFade::new(reveal),
             stage: ImageStage::Empty,
             loaded_tier: None,
             awaiting: false,
@@ -79,9 +80,7 @@ impl SlideLoadState {
     fn reset(&mut self) {
         self.stage = ImageStage::Empty;
         self.loaded_tier = None;
-        self.fade = ImageFade::default();
-        self.fade.underlay = Some(self.underlay_slot);
-        self.fade.underlay_fade = self.underlay_fade_slot;
+        self.fade.cancel();
         self.awaiting = false;
     }
 
@@ -242,7 +241,10 @@ impl GallerySurfaceStore {
     ) -> Result<bool> {
         let mut dirty = false;
         for binding in self.bindings.values_mut() {
-            if !engine.contains_node(binding.node) {
+            if !engine.contains_node(binding.node) || !engine.contains_node(binding.clip_node) {
+                for slide in &mut binding.slots {
+                    slide.fade.cancel();
+                }
                 continue;
             }
             let effective_reduced = reduced || binding.reduced;
@@ -378,6 +380,7 @@ fn parse_u32(val: &Value<'_>, field: &str) -> std::result::Result<u32, String> {
 }
 
 struct ParsedBindSpec {
+    reveal: Option<RevealSpec>,
     textures: Vec<TextureRequest>,
     stage: Rect,
     reduced: bool,
@@ -456,6 +459,7 @@ fn parse_bind_spec(val: &Value<'_>) -> std::result::Result<ParsedBindSpec, Strin
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     Ok(ParsedBindSpec {
+        reveal: super::media_image::parse_reveal(Some(obj))?,
         textures,
         stage: Rect::from_xywh(sx, sy, sw, sh),
         reduced,
@@ -788,6 +792,7 @@ pub(crate) fn install<'js>(
                                     underlay_slots[0],
                                     fade_slots[0],
                                     underlay_fade_slots[0],
+                                    parsed.reveal,
                                 ),
                                 SlideLoadState::new(
                                     size_slots[1],
@@ -795,6 +800,7 @@ pub(crate) fn install<'js>(
                                     underlay_slots[1],
                                     fade_slots[1],
                                     underlay_fade_slots[1],
+                                    parsed.reveal,
                                 ),
                                 SlideLoadState::new(
                                     size_slots[2],
@@ -802,6 +808,7 @@ pub(crate) fn install<'js>(
                                     underlay_slots[2],
                                     fade_slots[2],
                                     underlay_fade_slots[2],
+                                    parsed.reveal,
                                 ),
                             ],
                             textures: parsed.textures,
@@ -995,6 +1002,7 @@ mod tests {
                             {{slot: 2, assetKey: "", original: false}},
                         ],
                         stageRect: [0, 0, 200, 200],
+                        reveal: {{durationMs: 160, curve: [1/3, 2/3, 2/3, 1]}},
                         reduced: false,
                     }},
                 );

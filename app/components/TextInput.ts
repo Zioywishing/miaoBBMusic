@@ -23,6 +23,7 @@ import {
   type TaffyStyle,
   type TaffyStyleFull,
   type VisualSpec,
+  type Vec4,
 } from '@lim/ui-core';
 import {
   LimNode,
@@ -109,7 +110,17 @@ export interface TextInputProps {
   readonly onController?: ((handle: TextInputInstance) => void) | undefined;
 }
 
+export interface TextInputPresentation {
+  readonly text: string;
+  readonly scrollX: number;
+  readonly nativeOverlay: boolean;
+  readonly caret: Vec4;
+  readonly caretOpacity: number;
+}
+
 export interface TextInputInstance {
+  /** Read once before detaching the editor. No slot can outlive its owner. */
+  readonly readPresentation: () => TextInputPresentation;
   readonly controller: TextInputControllerHandle;
   readonly snapshot: Accessor<TextEditingSnapshot>;
   readonly applyIme: (
@@ -719,6 +730,13 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
   };
 
   const instance: TextInputInstance = {
+    readPresentation: () => ({
+      text: untrack(displayText),
+      scrollX: untrack(scrollOffset)[0],
+      nativeOverlay: untrack(nativeOverlayOwnsText),
+      caret: caretSlot.get(),
+      caretOpacity: caretOpacitySlot.get(),
+    }),
     controller,
     snapshot,
     applyIme,
@@ -1001,14 +1019,8 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     };
   });
 
-  const caretVisual = computed<VisualSpec>(() => {
+  const caretGeometry = computed(() => {
     const snap = snapshot();
-    const active =
-      !nativeOverlayOwnsText() &&
-      isFocused() &&
-      !isEditLocked() &&
-      snap.selectionBase === snap.selectionExtent;
-    const palette = props.palette();
     const fSize = resolvedFontSize();
     const defaultLineH = resolvedLineHeight();
     const topY = textTopOffsetY();
@@ -1022,8 +1034,30 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     const lineH = rect && rect[3] > rect[1] ? rect[3] - rect[1] : defaultLineH;
     const caretH = Math.max(fSize * 1.15, 14);
     const caretY = lineY + Math.max(0, (lineH - caretH) * 0.5);
-    const [scrollX, scrollY] = scrollOffset();
-    caretSlot.set([caretX - scrollX, caretY - scrollY, CARET_WIDTH, caretH]);
+    return { caretX, caretY, caretH };
+  });
+  watch(
+    scope,
+    () => {
+      const { caretX, caretY, caretH } = caretGeometry();
+      const [scrollX, scrollY] = scrollOffset();
+      return [caretX - scrollX, caretY - scrollY, CARET_WIDTH, caretH] as const;
+    },
+    (rect) => {
+      caretSlot.set(rect);
+    },
+    { immediate: true, equals: shallowArrayEqual },
+  );
+
+  const caretVisual = computed<VisualSpec>(() => {
+    const snap = snapshot();
+    const active =
+      !nativeOverlayOwnsText() &&
+      isFocused() &&
+      !isEditLocked() &&
+      snap.selectionBase === snap.selectionExtent;
+    const palette = props.palette();
+    const { caretX, caretY, caretH } = caretGeometry();
     if (!active) {
       return {
         hit: HitMode.IgnoreSubtree,

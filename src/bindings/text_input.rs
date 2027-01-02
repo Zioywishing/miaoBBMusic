@@ -91,35 +91,32 @@ fn parse_u32(val: &Value<'_>, field: &str) -> std::result::Result<u32, String> {
     ))
 }
 
-fn parse_i32_default(obj: &Object<'_>, field: &str, default: i32) -> i32 {
-    let Ok(val) = obj.get::<_, Value<'_>>(field) else {
-        return default;
-    };
-    if let Some(i) = val.as_int() {
-        return i;
+fn required_argb<'js>(ctx: &Ctx<'js>, opts: &Object<'js>, field: &str) -> rquickjs::Result<i32> {
+    let value = opts.get::<_, Value<'js>>(field)?;
+    if let Some(i) = value.as_int() {
+        return Ok(i);
     }
-    if let Some(f) = val.as_float()
-        && f.is_finite()
+    if let Some(f) = value.as_float()
+        && f.fract() == 0.0
+        && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&f)
     {
-        return f as i64 as i32;
+        return Ok(f as i32);
     }
-    default
+    Err(throw_js(
+        ctx,
+        format!("TypeMismatch: expected i32 for '{field}'"),
+    ))
 }
 
-fn parse_f32_default(obj: &Object<'_>, field: &str, default: f32) -> f32 {
-    let Ok(val) = obj.get::<_, Value<'_>>(field) else {
-        return default;
-    };
-    if let Some(i) = val.as_int() {
-        return i as f32;
-    }
-    if let Some(f) = val.as_float()
-        && f.is_finite()
-        && f > 0.0
-    {
-        return f as f32;
-    }
-    default
+fn required_font_size<'js>(ctx: &Ctx<'js>, opts: &Object<'js>) -> rquickjs::Result<f32> {
+    let value = opts.get::<_, Value<'js>>("fontSize")?;
+    value
+        .as_int()
+        .map(f64::from)
+        .or_else(|| value.as_float())
+        .map(|size| size as f32)
+        .filter(|size| size.is_finite() && *size > 0.0)
+        .ok_or_else(|| throw_js(ctx, "TypeMismatch: expected positive finite 'fontSize'"))
 }
 
 fn parse_string_default(obj: &Object<'_>, field: &str) -> String {
@@ -471,7 +468,7 @@ pub(crate) fn install<'js>(
         )?;
     }
 
-    // focus(id, node, options?) -> void
+    // focus(id, node, options) -> void
     {
         let eng = engine;
         let st = Rc::clone(&store);
@@ -483,7 +480,7 @@ pub(crate) fn install<'js>(
                 move |ctx: Ctx<'js>,
                       id_val: Value<'js>,
                       node_val: Value<'js>,
-                      opts_val: rquickjs::function::Opt<Value<'js>>|
+                      opts_obj: Object<'js>|
                       -> rquickjs::Result<()> {
                     let id = parse_u32(&id_val, "id").map_err(|m| throw_js(&ctx, m))?;
                     let node_id = eng
@@ -501,44 +498,24 @@ pub(crate) fn install<'js>(
                     if !ctrl_exists {
                         return Ok(());
                     }
-                    let opts_obj = opts_val.0.as_ref().and_then(Value::as_object);
-                    let multiline = opts_obj
-                        .and_then(|o| o.get::<_, Value<'_>>("multiline").ok())
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(ctrl_multiline);
-                    let search = opts_obj
-                        .and_then(|o| o.get::<_, Value<'_>>("search").ok())
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let suppress_soft_keyboard = opts_obj
-                        .and_then(|o| o.get::<_, Value<'_>>("suppressSoftKeyboard").ok())
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let rich_emotes = opts_obj
-                        .and_then(|o| o.get::<_, Value<'_>>("richEmotes").ok())
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let sending = opts_obj
-                        .and_then(|o| o.get::<_, Value<'_>>("sending").ok())
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let placeholder = opts_obj
-                        .map(|o| parse_string_default(o, "placeholder"))
-                        .unwrap_or_default();
-                    let font_size = opts_obj
-                        .map(|o| parse_f32_default(o, "fontSize", 15.0))
-                        .unwrap_or(15.0);
-                    let ink_argb = opts_obj
-                        .map(|o| parse_i32_default(o, "inkArgb", -15_197_665))
-                        .unwrap_or(-15_197_665);
-                    let muted_argb = opts_obj
-                        .map(|o| parse_i32_default(o, "mutedArgb", -9_474_193))
-                        .unwrap_or(-9_474_193);
+                    let font_size = required_font_size(&ctx, &opts_obj)?;
+                    let ink_argb = required_argb(&ctx, &opts_obj, "inkArgb")?;
+                    let muted_argb = required_argb(&ctx, &opts_obj, "mutedArgb")?;
+                    let flag = |key: &str, default: bool| -> rquickjs::Result<bool> {
+                        Ok(opts_obj.get::<_, Value>(key)?.as_bool().unwrap_or(default))
+                    };
+                    let multiline = flag("multiline", ctrl_multiline)?;
+                    let search = flag("search", false)?;
+                    let suppress_soft_keyboard = flag("suppressSoftKeyboard", false)?;
+                    let rich_emotes = flag("richEmotes", false)?;
+                    let sending = flag("sending", false)?;
+                    let placeholder = parse_string_default(&opts_obj, "placeholder");
                     let mut guard = br
                         .try_borrow_mut()
                         .map_err(|_| throw_js(&ctx, "ReentrantBorrow: ActiveTextFieldBridge"))?;
                     let caret = opts_obj
-                        .and_then(|opts| opts.get::<_, Value>("caretSlot").ok())
+                        .get::<_, Value>("caretSlot")
+                        .ok()
                         .filter(|v| !v.is_undefined())
                         .map(|v| {
                             eng.extract_slot_vec4(&v)
@@ -824,20 +801,42 @@ mod tests {
         assert_eq!(bridge.borrow_mut().set_page_generation(2), Some(id));
         assert!(bridge.borrow().active_target().is_none());
 
+        for options in [
+            "{}",
+            "{ fontSize: 0, inkArgb: -1, mutedArgb: -2 }",
+            "{ fontSize: Infinity, inkArgb: -1, mutedArgb: -2 }",
+            "{ fontSize: 15, mutedArgb: -2 }",
+            "{ fontSize: 15, inkArgb: -1 }",
+            "{ fontSize: 15, inkArgb: 1.5, mutedArgb: -2 }",
+            "{ fontSize: 15, inkArgb: -1, mutedArgb: 2147483648 }",
+        ] {
+            let rejected: bool = vm.eval(&format!(
+                "(() => {{ try {{ __lim_text_input.focus({id}, __testNode, {options}); return false; }} catch (e) {{ return String(e).includes('TypeMismatch'); }} }})()"
+            ))?;
+            assert!(rejected, "expected invalid style to be rejected: {options}");
+            assert!(bridge.borrow().active().is_none());
+        }
+
         // Refocus on generation 2, verify usesNativeEditor() and detach(null) blur notification, then destroy.
         let native_editor: bool = vm.eval("__lim_text_input.usesNativeEditor()")?;
         assert_eq!(native_editor, cfg!(target_os = "android"));
 
         vm.eval::<()>(&format!(
-            "__lim_text_input.focus({id}, __testNode, {{ multiline: false, search: false }});"
+            "__lim_text_input.focus({id}, __testNode, {{ multiline: false, search: false, fontSize: 16.5, inkArgb: -3, mutedArgb: -4 }});"
         ))?;
         assert_eq!(bridge.borrow().active(), Some(id));
+        {
+            let guard = bridge.borrow();
+            let target = guard.active_target().expect("refocused target");
+            assert_eq!(target.font_size, 16.5);
+            assert_eq!((target.ink_argb, target.muted_argb), (-3, -4));
+        }
         vm.eval::<()>("__lim_text_input.detach(null)")?;
         assert!(bridge.borrow().active().is_none());
         assert_eq!(bridge.borrow_mut().take_replaced_controller(), Some(id));
 
         vm.eval::<()>(&format!(
-            "__lim_text_input.focus({id}, __testNode, {{ multiline: false, search: false }});"
+            "__lim_text_input.focus({id}, __testNode, {{ multiline: false, search: false, fontSize: 16.5, inkArgb: -3, mutedArgb: -4 }});"
         ))?;
         assert_eq!(bridge.borrow().active(), Some(id));
         let destroyed: bool = vm.eval(&format!("__lim_text_input.destroy({id})"))?;

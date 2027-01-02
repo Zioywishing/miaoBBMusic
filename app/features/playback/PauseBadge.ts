@@ -30,7 +30,7 @@ import { NARROW_BREAKPOINT, color4f } from '../../theme/tokens';
 export interface PauseCenterBadgeProps {
   readonly stage: Accessor<Pick<PlayerStageProjection, 'fullscreen' | 'audioOnly' | 'videoReady'>>;
   readonly dark: Accessor<boolean>;
-  readonly controls: Pick<PlayerControlsStore, 'pauseBadgeActive' | 'committingSurface'>;
+  readonly controls: Pick<PlayerControlsStore, 'pauseBadgeActive'>;
   readonly width: Accessor<number>;
   readonly height: Accessor<number>;
   readonly windowWidth?: Accessor<number> | undefined;
@@ -103,57 +103,79 @@ export function PauseCenterBadge(scope: Scope, props: PauseCenterBadgeProps): Li
     durationSecs: DURATION.spatial / 1000,
   });
 
+  // The projection may be flushed before the transition declaration. Retain
+  // the previous envelope across that boundary so the glass keeps the same
+  // local origin, including the half-pixel phase of its centered stroke.
+  let wasFullscreen = untrack(props.stage).fullscreen;
+  let sourceDiameter = untrack(diameter);
   watch(
     scope,
-    () => [diameter(), flight?.fullscreenActive() === true, props.reduced()] as const,
-    ([next, active, reduced]) => {
+    () =>
+      [
+        diameter(),
+        flight?.fullscreenActive() === true,
+        props.reduced(),
+        props.stage().fullscreen,
+      ] as const,
+    ([next, active, reduced, fullscreen]) => {
+      if (fullscreen !== wasFullscreen) {
+        sourceDiameter = untrack(mountedDiameterSig);
+        wasFullscreen = fullscreen;
+      }
       mountedDiameterSig(
-        active && !reduced && untrack(mounted) ? Math.max(next, untrack(mountedDiameterSig)) : next,
+        active && !reduced && untrack(mounted)
+          ? Math.max(next, sourceDiameter, untrack(mountedDiameterSig))
+          : next,
       );
     },
     { equals: shallowArrayEqual },
   );
 
+  const reveal = (visible: boolean, isReduced: boolean) => {
+    if (visible) mounted(true);
+    const target = visible ? 1 : 0;
+    const settle = () => {
+      if (!untrack(shouldShow)) {
+        mounted(false);
+
+        mountedDiameterSig(untrack(diameter));
+      }
+    };
+    const distance = Math.abs(phase.get() - target);
+    if (isReduced || distance === 0) {
+      presence.snap(target);
+      settle();
+    } else {
+      presence.start(
+        target,
+        {
+          curve: 'linear',
+          durationSecs: (DURATION.spatial / 1000) * distance,
+          reducedMotion: false,
+        },
+        settle,
+      );
+    }
+  };
+  flight?.onRetarget(scope, () => {
+    if (presence.isActive()) reveal(untrack(shouldShow), untrack(props.reduced));
+  });
   watch(
     scope,
     () => [shouldShow(), props.reduced()] as const,
-    ([visible, isReduced]) => {
-      if (visible) mounted(true);
-      const target = visible ? 1 : 0;
-      const settle = () => {
-        if (!untrack(shouldShow)) {
-          mounted(false);
-
-          mountedDiameterSig(untrack(diameter));
-        }
-      };
-      const distance = Math.abs(phase.get() - target);
-      if (isReduced || props.controls.committingSurface || distance === 0) {
-        presence.snap(target);
-        settle();
-      } else {
-        presence.start(
-          target,
-          {
-            curve: 'linear',
-            durationSecs: (DURATION.spatial / 1000) * distance,
-            reducedMotion: false,
-          },
-          settle,
-        );
-      }
-    },
+    ([visible, isReduced]) => reveal(visible, isReduced),
     { immediate: true, equals: shallowArrayEqual },
   );
 
   return Show({
     when: mounted,
     children: (badgeScope) => {
+      // Keep the initial rounded-rect paths for this badge lifetime. Scaling
+      // rebuilt bars back to the same width changes corner antialiasing.
       const initialD = untrack(mountedDiameterSig);
       const initialSide = untrack(envelopeSide);
       const initialHalf = initialSide * 0.5;
       const initialRad = initialD * 0.5;
-      const initialShown = untrack(shouldShow);
 
       const translationSlot = createSlot(badgeScope, SlotKind.Matrix, skia().Matrix.identity());
       const shapeRectSlot = createSlot(badgeScope, SlotKind.Vec4, [
@@ -162,7 +184,7 @@ export function PauseCenterBadge(scope: Scope, props: PauseCenterBadgeProps): Li
         initialD,
         initialD,
       ]);
-      const opacitySlot = createSlot(badgeScope, SlotKind.Scalar, initialShown ? 1 : 0);
+      const opacitySlot = createSlot(badgeScope, SlotKind.Scalar, phase.get());
       const iconMatrixSlot = createSlot(badgeScope, SlotKind.Matrix, skia().Matrix.identity());
       const hitMatrixSlot = createSlot(badgeScope, SlotKind.Matrix, skia().Matrix.identity());
 
@@ -182,8 +204,10 @@ export function PauseCenterBadge(scope: Scope, props: PauseCenterBadgeProps): Li
         performance: dynamicPerformance,
         spaceScale: () => (hasVideo() ? dynamicSpaceScale() : 1),
         anchor,
+        stageSize: () => [stageW(), stageH()],
         translation: translationSlot.handle,
         icon: iconMatrixSlot.handle,
+        iconSide: initialD,
         hit: hitMatrixSlot.handle,
         rect: shapeRectSlot.handle,
         opacity: opacitySlot.handle,
@@ -217,29 +241,36 @@ export function PauseCenterBadge(scope: Scope, props: PauseCenterBadgeProps): Li
           style: () => ({
             flexShrink: 0,
             size: {
-              width: t.Dimension.length(mountedDiameterSig() * 0.09),
-              height: t.Dimension.length(mountedDiameterSig() * 0.36),
+              width: t.Dimension.length(initialD * 0.09),
+              height: t.Dimension.length(initialD * 0.36),
             },
           }),
           visual: () => ({
             hit: HitMode.IgnoreSubtree,
-            shape: { kind: 'SelfRRect', radius: (mountedDiameterSig() * 0.09) / 2 },
+            shape: { kind: 'SelfRRect', radius: (initialD * 0.09) / 2 },
             content: [{ op: 'shape', paint: { color: color4f(INK), antiAlias: true } }],
           }),
         });
       return LimNode(
         {
-          style: fixed<TaffyStyle>({
+          // Keep the local basis at the stage origin. Otherwise a fullscreen
+          // exit relocates the layout box and counter-translates the clip,
+          // changing how the antialiased rim is rasterized on the first frame.
+          style: computed<TaffyStyle>(() => ({
             position: t.Position.Absolute,
             inset: {
               left: t.LengthPercentageAuto.length(0),
               top: t.LengthPercentageAuto.length(0),
             },
-            size: { width: t.Dimension.percent(1), height: t.Dimension.percent(1) },
+            size: square(envelopeSide()),
             display: t.Display.Flex,
             alignItems: t.AlignItems.Center,
             justifyContent: t.JustifyContent.Center,
-          }),
+          })),
+          onMountNode(h) {
+            stop = observeWorldRect(h, (r) => anchor([r.x, r.y]));
+          },
+          onUnmountNode: () => stop?.(),
           visual: fixed({ hit: HitMode.PassThroughSelf }),
         },
         LimNode(
@@ -253,10 +284,6 @@ export function PauseCenterBadge(scope: Scope, props: PauseCenterBadgeProps): Li
               alignItems: t.AlignItems.Center,
               justifyItems: t.AlignItems.Center,
             }),
-            onMountNode(h) {
-              stop = observeWorldRect(h, (r) => anchor([r.x, r.y]));
-            },
-            onUnmountNode: () => stop?.(),
             visual: fixed({ hit: HitMode.PassThroughSelf }),
           },
           Show({
@@ -275,7 +302,9 @@ export function PauseCenterBadge(scope: Scope, props: PauseCenterBadgeProps): Li
                 dynamic: {
                   translationSlot: translationSlot.handle,
                   shapeRectSlot: shapeRectSlot.handle,
-                  opacitySlot: opacitySlot.handle,
+                  groupOpacitySlot: opacitySlot.handle,
+                  uniformOwner: 'external',
+                  rimPlacement: 'centered',
                   envelopeWidth: envelopeSide,
                   envelopeHeight: envelopeSide,
                   rimWidthDp: 2,
@@ -311,25 +340,30 @@ export function PauseCenterBadge(scope: Scope, props: PauseCenterBadgeProps): Li
               }),
           }),
           LimNode(
-            { style: badgeStyle, visual: foreground },
+            // Scale the caster, never the shadow kernel or its dp offsets.
+            { style: plateStyle, visual: fixed({ hit: HitMode.IgnoreSubtree }) },
             ElevationShadow(badgeScope, {
               level: fixed('small'),
               dark: props.dark,
               dpr,
-              width: mountedDiameterSig,
-              height: mountedDiameterSig,
-              radius: () => mountedDiameterSig() / 2,
+              width: envelopeSide,
+              height: envelopeSide,
+              rectSlot: shapeRectSlot.handle,
+              transformSlot: translationSlot.handle,
+              opacitySlot: opacitySlot.handle,
+              spaceScale: () => (hasVideo() ? dynamicSpaceScale() : 1),
             }),
           ),
           LimNode(
             {
               style: () => ({
-                ...badgeStyle(),
+                ...layer,
+                size: square(initialD),
                 display: t.Display.Flex,
                 flexDirection: t.FlexDirection.Row,
                 alignItems: t.AlignItems.Center,
                 justifyContent: t.JustifyContent.Center,
-                gap: { width: t.LengthPercentage.length(mountedDiameterSig() * 0.11) },
+                gap: { width: t.LengthPercentage.length(initialD * 0.11) },
               }),
               visual: foreground,
             },

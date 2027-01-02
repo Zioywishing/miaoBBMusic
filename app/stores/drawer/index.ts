@@ -1,4 +1,4 @@
-import { drawerLayout } from '../../features/playback/stageSafeArea';
+import { drawerLayout } from '../../domain/drawerLayout';
 /**
  * Application-scoped reactive store (`DrawerStore`) for `PlayerDrawerHost`,
  * `TrackPanel`, `DownloadDrawer`, and `ExtensionDrawer`.
@@ -97,6 +97,7 @@ export interface DrawerStore {
   setAudioFocus(enabled: boolean): void;
   screenshot(): void;
   goLogin(): void;
+  seekSubtitle(ms: number): void;
   setAspect(ratio: 'fit' | 'fill' | '16:9' | '4:3'): void;
   setMirror(enabled: boolean): void;
   setSleepMinutes(minutes: number): void;
@@ -208,6 +209,50 @@ function projectDrawer(
     ...input,
     ...drawerLayout(live, section, fullscreen, viewportWidth ?? 0, anchorRect),
     mediaInfo: { ...mediaInfo, hires, lineLabel },
+  };
+}
+
+export type SubtitleActions = Pick<
+  DrawerStore,
+  | 'setSubtitlesEnabled'
+  | 'setChaptersEnabled'
+  | 'selectPrimaryTrack'
+  | 'selectSecondaryTrack'
+  | 'setSubtitleOffset'
+  | 'retryTrack'
+  | 'tracksManual'
+  | 'lyricOp'
+  | 'goLogin'
+  | 'seekSubtitle'
+>;
+
+export function createSubtitleActions(emit: UiIntentEmitter = emitUiIntent): SubtitleActions {
+  return {
+    goLogin: () => emit({ kind: 'go', route: 'login' }),
+    seekSubtitle: (ms) =>
+      emit({ kind: 'playerAction', op: 'seek', ms: Math.max(0, Math.floor(ms)) }),
+    setSubtitlesEnabled: (enabled) =>
+      emit({ kind: 'drawerAction', op: 'tracksSubtitles', enabled }),
+    setChaptersEnabled: (enabled) => emit({ kind: 'drawerAction', op: 'tracksChapters', enabled }),
+    selectPrimaryTrack: (track) => emit({ kind: 'drawerAction', op: 'tracksPrimary', track }),
+    selectSecondaryTrack: (track) => emit({ kind: 'drawerAction', op: 'tracksSecondary', track }),
+    setSubtitleOffset: (ms) =>
+      emit({
+        kind: 'drawerAction',
+        op: 'tracksOffset',
+        ms: Math.max(-5000, Math.min(5000, Math.round(ms))),
+      }),
+    retryTrack: (target) => emit({ kind: 'drawerAction', op: 'tracksRetry', target }),
+    tracksManual: () => emit({ kind: 'drawerAction', op: 'tracksManual' }),
+    lyricOp: (lyricOp, opts) =>
+      emit({
+        kind: 'drawerAction',
+        op: 'tracksLyricOp',
+        lyricOp,
+        ...(opts?.line !== undefined ? { line: opts.line } : {}),
+        ...(opts?.input !== undefined ? { input: opts.input } : {}),
+        ...(opts?.version !== undefined ? { version: opts.version } : {}),
+      }),
   };
 }
 
@@ -515,7 +560,6 @@ export function createDrawerStore(
     toggleMute: () => emit({ kind: 'playerAction', op: 'toggleMute' }),
     setAudioFocus: (enabled) => emit({ kind: 'playerAction', op: 'setAudioFocus', enabled }),
     screenshot: () => emit({ kind: 'playerAction', op: 'screenshot' }),
-    goLogin: () => emit({ kind: 'go', route: 'login' }),
     setAspect: (ratio) => emit({ kind: 'drawerAction', op: 'setAspect', ratio }),
     setMirror: (enabled) => emit({ kind: 'drawerAction', op: 'setMirror', enabled }),
     setSleepMinutes: (minutes) =>
@@ -544,9 +588,7 @@ export function createDrawerStore(
     seekBookmark: (ms) =>
       emit({ kind: 'drawerAction', op: 'seekBookmark', ms: Math.max(0, Math.floor(ms)) }),
     setDanmakuEnabled: (enabled) => emit({ kind: 'drawerAction', op: 'tracksDanmaku', enabled }),
-    setSubtitlesEnabled: (enabled) =>
-      emit({ kind: 'drawerAction', op: 'tracksSubtitles', enabled }),
-    setChaptersEnabled: (enabled) => emit({ kind: 'drawerAction', op: 'tracksChapters', enabled }),
+    ...createSubtitleActions(emit),
     setDanmakuStyleToggle: (key, value) =>
       emit({ kind: 'drawerAction', op: 'tracksStyleToggle', key, value }),
     setDanmakuStyleNumber: (key, value) =>
@@ -559,25 +601,6 @@ export function createDrawerStore(
       if (HEX_COLOR_RE.test(norm)) danmakuColorSig(norm);
     },
     sendDanmaku,
-    selectPrimaryTrack: (track) => emit({ kind: 'drawerAction', op: 'tracksPrimary', track }),
-    selectSecondaryTrack: (track) => emit({ kind: 'drawerAction', op: 'tracksSecondary', track }),
-    setSubtitleOffset: (ms) =>
-      emit({
-        kind: 'drawerAction',
-        op: 'tracksOffset',
-        ms: Math.max(-5000, Math.min(5000, Math.round(ms))),
-      }),
-    retryTrack: (target) => emit({ kind: 'drawerAction', op: 'tracksRetry', target }),
-    tracksManual: () => emit({ kind: 'drawerAction', op: 'tracksManual' }),
-    lyricOp: (lyricOp, opts) =>
-      emit({
-        kind: 'drawerAction',
-        op: 'tracksLyricOp',
-        lyricOp,
-        ...(opts?.line !== undefined ? { line: opts.line } : {}),
-        ...(opts?.input !== undefined ? { input: opts.input } : {}),
-        ...(opts?.version !== undefined ? { version: opts.version } : {}),
-      }),
     setSubtitleSearchQuery: (q) =>
       subtitleSearchQuerySig(clampUnicodeChars(q, UI_INTENT_LIMITS.queryText)),
     setQueueSearchQuery: (q) =>

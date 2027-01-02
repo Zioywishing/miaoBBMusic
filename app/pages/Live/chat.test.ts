@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { PageScopes } from '../../router/scopes';
 import { chatPanel } from './chat';
-import { estimateChatMessageHeight } from './chatPanel';
+import { chatAuthor, estimateChatMessageHeight } from './chatPanel';
 
 test('直播消息窗口以消息类型起步，换行交给实测行高', () => {
   const msg = {
@@ -60,4 +60,10 @@ test('直播连接提示和发送资格独立，未登录时仅提供登录', ()
   expect(chatPanel(undefined, true, { ...ready, signed: false })).toMatchObject({
     editor: { kind: 'login', dest: 'login' },
   });
+});
+
+test('直播缺名时区分本地回显与其他观众，已知昵称优先', () => {
+  expect(chatAuthor({ uname: '', isSelf: true })).toBe('我');
+  expect(chatAuthor({ uname: '', isSelf: false })).toBe('观众');
+  expect(chatAuthor({ uname: '听众', isSelf: true })).toBe('听众');
 });

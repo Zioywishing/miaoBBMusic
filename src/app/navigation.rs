@@ -59,7 +59,7 @@ pub(super) enum Event {
     UpdateProgress(u64, u64, u64),
     UpdateDownloaded(u64, Result<PathBuf, String>),
     #[cfg(target_os = "android")]
-    ScreenshotSaved(PathBuf, crate::model::Result<()>),
+    ScreenshotSaved(PathBuf, Result<(), &'static str>),
 }
 pub(super) fn download_controller(send: &UiSender) -> crate::download_batch::Controller {
     let tx = send.clone();
@@ -93,7 +93,12 @@ async fn fetch(
         catalog::load(host, route, plan, send).await
     }
 }
-fn crop_stage_snapshot(pic: &sk::Picture, rect: Rect, dpr: f32) -> Option<sk::Image> {
+fn capture_stage(
+    scene: &mut Scene,
+    engine: &mut UiEngine,
+    rect: Rect,
+    dpr: f32,
+) -> Option<sk::Image> {
     let scale = if dpr.is_finite() && dpr > 0.0 {
         dpr
     } else {
@@ -104,14 +109,18 @@ fn crop_stage_snapshot(pic: &sk::Picture, rect: Rect, dpr: f32) -> Option<sk::Im
     if pw <= 0 || ph <= 0 || i64::from(pw) * i64::from(ph) > super::cover::MAX_PIXELS {
         return None;
     }
-    let info = sk::ImageInfo::new_n32_premul((pw, ph), None);
-    let props = crate::surface_props();
-    let mut surface = sk::surfaces::raster(&info, None, Some(&props))?;
+    let info = sk::ImageInfo::new(
+        (pw, ph),
+        sk::ColorType::RGBA8888,
+        sk::AlphaType::Premul,
+        None,
+    );
+    let mut surface = sk::surfaces::raster(&info, None, None)?;
     let c = surface.canvas();
-    c.clear(sk::Color::BLACK);
-    c.scale((scale, scale));
-    c.translate((-rect.left, -rect.top));
-    c.draw_picture(pic, None, None);
+    c.translate((-(rect.left * scale).round(), -(rect.top * scale).round()));
+    scene
+        .capture_page_offscreen(engine, c, scene.script.canvas)
+        .ok()?;
     Some(surface.image_snapshot())
 }
 
@@ -676,11 +685,11 @@ impl App {
                 let later_failed = state["laterFailed"] == true;
                 let block_failed = state["blockFailed"] == true;
                 if later_failed && block_failed {
-                    self.notify("稍后再看和屏蔽状态暂不可用");
+                    self.notify_event("watchAndBlockUnavailable", "");
                 } else if later_failed {
-                    self.notify("稍后再看状态暂不可用");
+                    self.notify_event("watchUnavailable", "");
                 } else if block_failed {
-                    self.notify("屏蔽状态暂不可用");
+                    self.notify_event("blockUnavailable", "");
                 }
                 self.tile_menu_facts = Some((id, state));
                 self.invalidate();
@@ -716,7 +725,7 @@ impl App {
                 Ok(()) => self.save_document(path),
                 Err(e) => {
                     let _ = std::fs::remove_file(path);
-                    self.notify(e);
+                    self.notify_event(e, "");
                 }
             },
             Event::Snapshot(id, stamp, v) if id == self.generation => {
@@ -743,7 +752,7 @@ impl App {
                 if let Ok(portal) = data {
                     self.following.portal = portal;
                 } else if self.screen.route.name == "following" {
-                    self.notify("关注列表加载失败，点按关注可重试");
+                    self.notify_event("followingFailed", "");
                 }
                 if self.screen.route.name == "following" {
                     self.invalidate();
@@ -766,7 +775,7 @@ impl App {
                     Err(error) => {
                         self.invalidate_mutation_domain(method, None, false);
                         self.reset_writes();
-                        self.notify(format!("保存结果待确认，{error}"));
+                        self.notify_event("saveUncertain", &error.to_string());
                         return;
                     }
                 };
@@ -806,11 +815,11 @@ impl App {
                             let msg = if author.is_empty() {
                                 msg
                             } else {
-                                format!("已屏蔽 UP 主「{author}」")
+                                self.event_text("blockedAuthor", author)
                             };
                             self.offer(
                                 msg,
-                                "撤回",
+                                self.event_text("undo", ""),
                                 Action::Run("blocklist.removeUp", json!({"mid":p["mid"]})),
                                 5000,
                             );
@@ -854,7 +863,7 @@ impl App {
                         if let Some(update) = receipt.update {
                             self.apply_write_update(engine, method, payload, update);
                         } else {
-                            self.notify("保存结果待确认");
+                            self.notify_event("saveUncertain", "");
                         }
                     }
                     Err(e) => {
@@ -870,7 +879,7 @@ impl App {
                             {
                                 if let Some(rb) = receipt.rollback {
                                     self.patch_write(rb, reactions::Phase::Rollback(ticket));
-                                    self.notify(format!("操作失败，已恢复：{e}"));
+                                    self.notify_event("operationRestored", &e);
                                 }
                             }
                             Some(Failure::Draft) => {
@@ -883,7 +892,7 @@ impl App {
                                     self.retry_confirm = Some((
                                         self.retry_confirm_seq,
                                         Action::Run(m, p),
-                                        format!("{e}。重试？"),
+                                        self.event_text("retryPrompt", &e),
                                         false,
                                     ));
                                     self.invalidate();
@@ -901,7 +910,7 @@ impl App {
     }
     /// One gate for push, replace and pop. A filter change within a page and a
     /// second navigation during a flight must not record either partly drawn tree.
-    fn begin_change(&mut self, engine: &mut UiEngine, next: &Route) -> bool {
+    fn begin_change(&mut self, next: &Route) -> bool {
         let now = crate::motion::now();
         let router::Change{changed,gallery,leave}=match self.scene.script.program().navigation(
             &json!({"op":"change","from":router::identity(&self.screen.route),"to":router::identity(next)})) {
@@ -943,13 +952,6 @@ impl App {
             }
         };
         self.last_leave = Some(now);
-        if decision.animate
-            && !gallery
-            && self.retained.is_some()
-            && let Err(e) = engine.retain_frame(self.scene.viewport)
-        {
-            self.scene.error = Some(e.into());
-        }
         self.search_resources = decision.search;
         self.search_presented = None;
         self.opening_search = decision.open;
@@ -983,6 +985,10 @@ impl App {
             return;
         };
         if self.scene.layers.is_empty() || self.w <= 1. || self.fullscreen() || self.pip {
+            return;
+        }
+        if let Err(e) = self.scene.script.capture_editor(engine) {
+            self.scene.error = Some(e);
             return;
         }
         let bg = if idle {
@@ -1074,7 +1080,7 @@ impl App {
                 current_offsets.clone(),
             );
         }
-        let changes_view = self.begin_change(engine, &route);
+        let changes_view = self.begin_change(&route);
         if route.name == "image" && self.screen.route.name != "image" {
             let anchor = self.scene.thumbnail_bounds(
                 engine,
@@ -1116,6 +1122,7 @@ impl App {
                 new.stale = false;
             }
         }
+        let mut capture_visibility = None;
         if new.route.name == "detail" {
             let id = s(&new.route.params["videoId"]);
             let viewport = self.page_viewport();
@@ -1136,16 +1143,37 @@ impl App {
                 };
                 std::rc::Rc::make_mut(&mut new.page).poster = Some(hero);
                 if changes_view && let Some(img) = hit.image {
-                    let snapshot = self.prepared_page.take().zip(self.retained).map(
-                        |((mut page, _), (bg, _, _))| {
-                            let c = page.canvas();
-                            c.scale((self.dpr, self.dpr));
-                            anchor.erase(c, bg, self.dpr);
-                            page.image_snapshot()
-                        },
-                    );
-                    if self.screen.route.name == "home"
-                        && self.w > 750.
+                    // Capture the static page with the shared node suppressed at its
+                    // owner. Its backdrop is preserved even on nonuniform surfaces.
+                    if let Some(slot) = hit.visibility
+                        && let Ok(&opacity) = engine.get_slot(slot)
+                        && engine.set_slot(slot, 0.).is_ok()
+                    {
+                        capture_visibility = Some((slot, opacity));
+                    }
+                    // Rasterize the static surroundings once at the presentation
+                    // resolution. A picture replay can round glyph coverage twice.
+                    let surface = self.prepared_page.take().map(|(page, _)| page).or_else(|| {
+                        if !self.renderer_is_gpu && !self.scene.script.narrow {
+                            cover::raster_page(self.physical_size())
+                        } else {
+                            None
+                        }
+                    });
+                    let snapshot = surface.zip(self.retained).and_then(|(mut page, (bg, _, _))| {
+                        self.scene
+                            .capture_page_offscreen(engine, page.canvas(), bg)
+                            .ok()?;
+                        let image = page.image_snapshot();
+                        if !self.renderer_is_gpu {
+                            // The outgoing page layer and compositor share the raster.
+                            self.prepared_page = Some((page, None));
+                        }
+                        Some(image)
+                    });
+                    if self.renderer_is_gpu
+                        && self.screen.route.name == "home"
+                        && !self.scene.script.narrow
                         && !replace
                         && let Some(image) = snapshot.as_ref()
                         && let Some((bg, _, _)) = self.retained
@@ -1210,6 +1238,11 @@ impl App {
                     self.outgoing = None;
                 }
             }
+        }
+        if let Some((slot, opacity)) = capture_visibility
+            && let Err(error) = engine.set_slot(slot, opacity)
+        {
+            self.scene.error = Some(error.into());
         }
         self.screen.offsets = self.collect_page_offsets(engine);
         let old = std::mem::replace(&mut self.screen, new);
@@ -1313,7 +1346,7 @@ impl App {
             Ok(Back::Pop { id }) => match self.retained_pages.remove(&id) {
                 Some(prev) => prev,
                 None => {
-                    self.notify("页面已失效");
+                    self.notify_event("pageExpired", "");
                     return true;
                 }
             },
@@ -1330,15 +1363,12 @@ impl App {
             && matches!(&self.media.transition,
                 Some(media::Transition::Cover { key, source: media::CoverSource::Card { .. }, .. })
                     if key == &id);
-        let resume_live = (self.player.status.video_ready && !self.player.status.audio_only)
-            .then_some(self.media.frame.as_ref())
-            .flatten();
         let resume = if reversing && let Some(animation) = self.animation.as_mut() {
-            animation.interrupt_cover(engine, &mut self.scene, resume_live)
+            animation.interrupt_cover(engine, &mut self.scene)
         } else {
             None
         };
-        let changes_view = self.begin_change(engine, &prev.route) || resume.is_some();
+        let changes_view = self.begin_change(&prev.route) || resume.is_some();
         if self.screen.route.name == "image" {
             let anchor = self.scene.thumbnail_bounds(
                 engine,
@@ -1414,21 +1444,27 @@ impl App {
             None
         };
         let closing_dialog = changes_view && router::is_drawer(&self.screen.route);
+        let stage_snapshot = if resume.is_none()
+            && let Some((anchor, _)) = &cover
+        {
+            capture_stage(&mut self.scene, engine, anchor.rect, self.dpr)
+        } else {
+            None
+        };
         if changes_view {
             if !closing_dialog {
                 self.capture_leaving_search_snapshot(engine);
+                // Separate the stage and its departing page at the source.
+                if stage_snapshot.is_some() {
+                    if let Err(e) = self.scene.script.detach_stage(engine) {
+                        self.scene.error = Some(e);
+                    }
+                    self.prepared_page = None;
+                }
                 self.freeze_page(engine);
             }
             self.previous = Some((self.screen.route.clone(), crate::motion::now()));
         }
-        let stage_snapshot = if resume.is_none()
-            && let Some((anchor, _)) = &cover
-            && let Some(pic) = self.outgoing.as_ref()
-        {
-            crop_stage_snapshot(pic, anchor.rect, self.dpr)
-        } else {
-            None
-        };
         if stop {
             self.stop_media()
         }
@@ -1592,7 +1628,7 @@ impl App {
         }
         if let Some(value) = plan.index {
             let Ok(index) = value.parse::<u64>() else {
-                return self.notify("刷新序号无效");
+                return self.notify_event("invalidRefresh", "");
             };
             self.patch_route(json!({"freshIdx":index,"page":1}));
         }
@@ -1726,7 +1762,7 @@ impl App {
         let (ticket, service, patch) = match response {
             writes::Begin::Duplicate => return,
             writes::Begin::Busy => {
-                self.notify("上一项操作正在保存，请稍候再试");
+                self.notify_event("saveBusy", "");
                 return;
             }
             writes::Begin::Submit { id, service, patch } => (id, service, patch),
@@ -2462,7 +2498,7 @@ fn favorite_receipt_preserves_invalid_siblings_and_rejects_different_folders() {
             source: i,
             private: false,
             title: format!("v{i}"),
-            meta: String::new(),
+            media_count: 0,
             image: String::new(),
             open: Action::None,
             buttons: vec![],

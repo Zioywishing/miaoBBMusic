@@ -34,6 +34,7 @@ import {
   type LimChild,
   type Scope,
 } from '@lim/signals-runtime';
+import { modalBackdropA11y } from './ModalSheet';
 import { useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
 import { createMatrixTweenController, createScalarTweenController } from '../native/motion';
 import { DURATION } from '../theme/motion';
@@ -414,6 +415,7 @@ export function Popover(scope: Scope, props: PopoverProps): PopoverHandle {
     keyed: true,
     children: (childScope) => {
       const dismissInteractive = useInteractive(childScope, props.interactions, {
+        a11y: () => modalBackdropA11y(closingSig() || !props.onDismiss),
         onClick: () => {
           if (!untrack(closingSig)) {
             props.onDismiss?.();

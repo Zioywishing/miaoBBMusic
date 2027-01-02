@@ -81,7 +81,7 @@ fn name(value: &Value) -> &str {
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= 256)
-        .unwrap_or("观众")
+        .unwrap_or_default()
 }
 fn color(value: &Value) -> String {
     if let Some(num) = value.as_f64().filter(|n| (0.0..=16_777_215.0).contains(n)) {
@@ -261,6 +261,12 @@ enum Intent {
     Error,
 }
 
+fn chat_error(program: &Program, code: &'static str) -> String {
+    program
+        .social(&json!({"type":"liveError","code":code}))
+        .unwrap_or_else(|_| code.to_owned())
+}
+
 fn room_id(n: u64) -> String {
     if n == 0 { String::new() } else { n.to_string() }
 }
@@ -269,7 +275,7 @@ impl Observation {
         program.social(&json!({"type":"liveChat","requested":self.requested,"room":room_id(self.room),
             "active":room_id(self.active),"live":self.live,"fresh":self.fresh,"finished":self.finished,
             "status":self.status,"refresh":self.refresh,"offline":self.offline}))
-            .map_err(|_|"直播弹幕连接状态异常，请重试".to_owned())
+            .map_err(|_| chat_error(program, "connection"))
     }
 }
 
@@ -451,7 +457,7 @@ impl LiveChat {
         };
         let now = Instant::now();
         let Ok(mut feed) = active.feed.lock() else {
-            return Err("无法读取直播弹幕".into());
+            return Err(chat_error(program, "read"));
         };
         feed.last_poll = Some(now);
         if !replace && (now < active.publish_at || !feed.dirty) {
@@ -497,7 +503,7 @@ impl LiveChat {
                 &json!({"type":"liveEcho","room":room_id(number(&payload["roomId"])),
             "active":room_id(active.room)}),
             )
-            .map_err(|_| "弹幕已发送，本地显示失败")?;
+            .map_err(|_| chat_error(program, "echo"))?;
         if !echo {
             return Ok(());
         }
@@ -508,7 +514,7 @@ impl LiveChat {
             .filter_map(|key| user[key].as_str())
             .map(str::trim)
             .find(|s| !s.is_empty() && s.len() <= 256)
-            .unwrap_or("我");
+            .unwrap_or_default();
         let timestamp = now_ms();
         update(&active.feed, |feed| {
             feed.push(
@@ -543,7 +549,10 @@ pub(crate) struct Post {
 pub(crate) fn prepare(program: &Program, payload: &Value) -> crate::model::Result<Post> {
     let input = json!({"type":"livePost","room":room_id(number(&payload["roomId"])),
         "length":message(payload).chars().count()});
-    match program.social(&input).map_err(|_| "直播弹幕发送请求无效")? {
+    match program
+        .social(&input)
+        .map_err(|_| chat_error(program, "post"))?
+    {
         PostPlan::Invalid { error } => Err(error),
         PostPlan::Send(plan) => Ok(plan),
     }
@@ -1011,7 +1020,7 @@ impl LiveChat {
         if let Some(active) = self.active.as_mut() {
             active.enabled = program
                 .social(&json!({"type":"liveToggle","room":room_id(active.room)}))
-                .map_err(|_| "弹幕开关操作失败")?;
+                .map_err(|_| chat_error(program, "toggle"))?;
             active.recent.clear();
         }
         Ok(())
@@ -1130,6 +1139,8 @@ mod tests {
         );
         assert!(!Arc::ptr_eq(&previous, &chat.active.as_ref().unwrap().feed));
         assert_eq!(page.extra["messages"][0]["text"], "测试");
+        assert_eq!(page.extra["messages"][0]["isSelf"], true);
+        assert_eq!(page.extra["messages"][0]["uname"], "");
         std::rc::Rc::make_mut(&mut page).extra["room"]["roomId"] = json!(43);
         let next = Route::new("live", json!({"roomId":43}));
         chat.poll(&owner, &host, &runtime, &next, &mut page)
@@ -1255,7 +1266,7 @@ mod tests {
         assert_eq!(feed.messages.len(), HISTORY);
         assert_eq!(feed.messages[0]["text"], "弹幕消息 36");
         assert_eq!(feed.messages[HISTORY - 1]["text"], "弹幕消息 235");
-        assert_eq!(feed.messages[HISTORY - 1]["uname"], "观众");
+        assert_eq!(feed.messages[HISTORY - 1]["uname"], "");
         assert_eq!(feed.unpublished, HISTORY);
     }
     #[test]

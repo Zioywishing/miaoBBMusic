@@ -1,3 +1,4 @@
+import { bindGlassFallback } from '../domain/glass';
 import { afterEach, describe, expect, test } from 'bun:test';
 import {
   ClipScope,
@@ -32,10 +33,6 @@ import {
   GLASS_FALLBACK_BLUR_NOTICE,
   GLASS_FALLBACK_TINT_NOTICE,
   GlassSurface,
-  dismissGlassFallbackNotice,
-  getGlassFallbackNotice,
-  registerGlassFallbackNoticeListener,
-  resetGlassFallbackNoticeForTest,
   type GlassFallbackKind,
 } from './GlassSurface';
 import {
@@ -130,7 +127,6 @@ function installMockLiquidGlass(mock: ReturnType<typeof createStrictMockLimCore>
 }
 
 afterEach(() => {
-  resetGlassFallbackNoticeForTest();
   g.__lim_liquid_glass = undefined;
   g.__lim_core = undefined;
 });
@@ -251,6 +247,119 @@ describe('SearchMagnifier (P1-02)', () => {
 });
 
 describe('GlassSurface P1-01 / P1-09 alignment', () => {
+  test('a 2dp inset rim and tone shader stay on one plate above a slot-faded blur', () => {
+    const { mock, root } = setupMockCore();
+    const owner = createScope();
+    const translate = createSlot(owner, SlotKind.Matrix, mock.core.skia.Matrix.identity());
+    const rect = createSlot(owner, SlotKind.Vec4, [0, 0, 200, 48]);
+    const blur = createSlot(owner, SlotKind.Scalar, 1);
+    const tone = createSlot(owner, SlotKind.Scalar, 0);
+    const enabled = signal(true);
+    const app = mountLimApp(
+      (scope) =>
+        GlassSurface(scope, {
+          mode: fixed('tint'),
+          width: fixed(200),
+          height: fixed(48),
+          radius: fixed(24),
+          light: fixed(false),
+          shadow: fixed(false),
+          dynamic: {
+            rimPlacement: 'inset',
+            rimWidthDp: 2,
+            uniformOwner: 'self',
+            groupOpacitySlot: null,
+            translationSlot: translate.handle,
+            shapeRectSlot: rect.handle,
+            envelopeWidth: fixed(200),
+            envelopeHeight: fixed(48),
+            toneAlphaSlot: tone.handle,
+            blurToTint: { enabled, blurOpacity: blur.handle },
+          },
+        }),
+      { viewport: 0, root },
+    );
+    flushAll();
+    const children = mock.core.engine.children(mock.core.engine.children(root)[0]!);
+    expect(children).toHaveLength(2);
+    const [clip, plate] = children;
+    const sample = mock.core.engine.children(clip!)[0]!;
+    expect(mock.getNodeVisual(clip!)?.shape).toEqual(mock.getNodeVisual(plate!)?.shape);
+    expect(mock.getNodeVisual(clip!)?.transform).toBe(translate.handle);
+    expect(mock.getNodeVisual(sample)?.layer?.opacity).toBe(blur.handle);
+    expect(mock.getNodeVisual(sample)?.layer?.backdrop).toBeDefined();
+    expect(mock.getNodeVisual(sample)?.content).toBeUndefined();
+    expect(mock.getNodeVisual(plate!)?.content).toHaveLength(2);
+    expect(mock.getNodeVisual(plate!)?.content?.[1]).toMatchObject({
+      geometry: { kind: NodeShapeKind.SlotRRect, rect: rect.handle, inset: 0.5 },
+      paint: { __limBrand: 'ReactivePaintHandle' },
+    });
+    mock.setVisualCalls.clear();
+    tone.set(0.4);
+    blur.set(0.6);
+    flushAll();
+    expect(mock.setVisualCalls.size).toBe(0);
+    enabled(false);
+    flushAll();
+    expect(mock.getNodeVisual(sample)?.layer).toBeUndefined();
+    enabled(true);
+    flushAll();
+    expect(mock.getNodeVisual(sample)?.layer?.backdrop).toBeDefined();
+    app.unmount();
+    flushDeferredDisposals();
+    owner.dispose();
+    assertZeroLeaks(mock);
+  });
+
+  test('external uniform ownership survives reactive origin changes without a tone slot', () => {
+    const { mock, root } = setupMockCore();
+    const glass = installMockLiquidGlass(mock);
+    let viewport: GlassBackdropSlots['viewportMeta'];
+    const origin = signal<readonly [number, number]>([12, 34]);
+    const app = mountLimApp(
+      (scope) =>
+        GlassSurface(scope, {
+          mode: fixed('liquid'),
+          width: fixed(80),
+          height: fixed(60),
+          radius: fixed(30),
+          light: fixed(true),
+          shadow: fixed(false),
+          viewportOrigin: origin,
+          dynamic: {
+            rimPlacement: 'centered',
+            rimWidthDp: 1,
+            uniformOwner: 'external',
+            groupOpacitySlot: null,
+            translationSlot: createSlot(scope, SlotKind.Matrix, mock.core.skia.Matrix.identity())
+              .handle,
+            shapeRectSlot: createSlot(scope, SlotKind.Vec4, [0, 0, 80, 60]).handle,
+            envelopeWidth: fixed(80),
+            envelopeHeight: fixed(60),
+            onSlotsChange(slots) {
+              if (!slots) return;
+              expect(mock.core.engine.getSlot(slots.viewportMeta)).toEqual([0, 0, 0, 0]);
+              mock.core.engine.setSlot(slots.viewportMeta, [3, 7, 0, 1]);
+              viewport = slots.viewportMeta;
+            },
+          },
+        }),
+      { viewport: 0, root },
+    );
+    flushAll();
+    origin([22, 66]);
+    flushAll();
+    expect(mock.core.engine.getSlot(viewport!)).toEqual([3, 7, 0, 1]);
+    const plate = mock.core.engine.children(mock.core.engine.children(root)[0]!)[0]!;
+    const rim = mock.getNodeVisual(plate)?.content?.[1];
+    expect(rim?.op).toBe(DrawOpKind.Shape);
+    if (rim?.op === DrawOpKind.Shape) expect(rim.geometry).toBeUndefined();
+    app.unmount();
+    flushDeferredDisposals();
+    expect(glass.liveEffects()).toBe(0);
+    assertZeroLeaks(mock);
+  });
+
   test('pause circle uses one clipped backdrop opacity layer and a 2dp white edge at fractional DPR', () => {
     const { mock, root } = setupMockCore(390, 844, 2.25);
     const glass = installMockLiquidGlass(mock);
@@ -270,9 +379,11 @@ describe('GlassSurface P1-01 / P1-09 alignment', () => {
           dpr: fixed(2.25),
           shadow: fixed(false),
           dynamic: {
+            rimPlacement: 'centered',
+            uniformOwner: 'self',
             shapeRectSlot: rect.handle,
             radiusSlot: radius.handle,
-            opacitySlot: opacity.handle,
+            groupOpacitySlot: opacity.handle,
             translationSlot: translate.handle,
             envelopeWidth: fixed(56),
             envelopeHeight: fixed(56),
@@ -383,6 +494,9 @@ describe('GlassSurface P1-01 / P1-09 alignment', () => {
           dark: fixed(false),
           dpr: fixed(2),
           dynamic: {
+            rimPlacement: 'inset',
+            uniformOwner: 'self',
+            groupOpacitySlot: null,
             translationSlot: translationSlot.handle,
             shapeRectSlot: shapeRectSlot.handle,
             toneAlphaSlot: toneSlot.handle,
@@ -427,9 +541,11 @@ describe('GlassSurface P1-01 / P1-09 alignment', () => {
           dark: fixed(true),
           dpr: fixed(2),
           dynamic: {
+            rimPlacement: 'inset',
+            uniformOwner: 'self',
             translationSlot: translationSlot.handle,
             shapeRectSlot: shapeRectSlot.handle,
-            opacitySlot: opacitySlot.handle,
+            groupOpacitySlot: opacitySlot.handle,
             envelopeWidth: fixed(52),
             envelopeHeight: fixed(52),
           },
@@ -476,27 +592,31 @@ describe('GlassSurface P1-01 / P1-09 alignment', () => {
     expect(resolveGlassModeForArea({ glassMode: 'auto', gpu: true }, 300, 200, 2)).toBe('liquid');
 
     // Software mode on GlassSurface: small plate gets Backdrop blur, large plate gets solid tint (no Backdrop).
+    const chromeStore = createChromeStore();
     const areaApp = mountLimApp(
-      (s) => [
-        GlassSurface(s, {
-          chrome: fixed(swChrome),
-          width: fixed(60),
-          height: fixed(60),
-          radius: fixed(30),
-          light: fixed(false),
-          dpr: fixed(2),
-          shadow: fixed(false),
-        }),
-        GlassSurface(s, {
-          chrome: fixed(swChrome),
-          width: fixed(300),
-          height: fixed(200),
-          radius: fixed(20),
-          light: fixed(false),
-          dpr: fixed(2),
-          shadow: fixed(false),
-        }),
-      ],
+      (s) => {
+        bindGlassFallback(s, chromeStore);
+        return [
+          GlassSurface(s, {
+            chrome: fixed(swChrome),
+            width: fixed(60),
+            height: fixed(60),
+            radius: fixed(30),
+            light: fixed(false),
+            dpr: fixed(2),
+            shadow: fixed(false),
+          }),
+          GlassSurface(s, {
+            chrome: fixed(swChrome),
+            width: fixed(300),
+            height: fixed(200),
+            radius: fixed(20),
+            light: fixed(false),
+            dpr: fixed(2),
+            shadow: fixed(false),
+          }),
+        ];
+      },
       { viewport: 0, root },
     );
     flushAll();
@@ -507,40 +627,43 @@ describe('GlassSurface P1-01 / P1-09 alignment', () => {
     expect(mock.getNodeVisual(smallPlate)?.underlay?.[0]?.op).toBe(DrawOpKind.Backdrop);
     expect(mock.getNodeVisual(largePlate)?.underlay).toBeUndefined();
     // Software auto choosing blur/tint is NOT a filter failure fallback!
-    expect(getGlassFallbackNotice()).toBeNull();
+    expect(chromeStore.glassFallbackNotice()).toBeNull();
     areaApp.unmount();
     flushDeferredDisposals();
 
     // Session-deduplicated liquid -> blur fallback notice when __lim_liquid_glass is unavailable.
     const received: Array<{ notice: string; kind: GlassFallbackKind }> = [];
-    const unsubscribe = registerGlassFallbackNoticeListener((notice, kind) => {
+    const unsubscribe = chromeStore.onGlassFallbackNotice((notice, kind) => {
       received.push({ notice, kind });
     });
-    const chromeStore = createChromeStore();
+
     expect(chromeStore.glassFallbackNotice()).toBeNull();
 
     const fallbackCallbacks: string[] = [];
     const fbApp = mountLimApp(
-      (s) => [
-        GlassSurface(s, {
-          mode: fixed('liquid'),
-          width: fixed(120),
-          height: fixed(52),
-          radius: fixed(26),
-          light: fixed(true),
-          shadow: fixed(false),
-          onGlassFallbackNotice: (msg) => fallbackCallbacks.push(msg),
-        }),
-        GlassSurface(s, {
-          mode: fixed('performance'),
-          width: fixed(120),
-          height: fixed(52),
-          radius: fixed(26),
-          light: fixed(true),
-          shadow: fixed(false),
-          onGlassFallbackNotice: (msg) => fallbackCallbacks.push(msg),
-        }),
-      ],
+      (s) => {
+        bindGlassFallback(s, chromeStore);
+        return [
+          GlassSurface(createScope(s), {
+            mode: fixed('liquid'),
+            width: fixed(120),
+            height: fixed(52),
+            radius: fixed(26),
+            light: fixed(true),
+            shadow: fixed(false),
+            onGlassFallbackNotice: (msg) => fallbackCallbacks.push(msg),
+          }),
+          GlassSurface(createScope(s), {
+            mode: fixed('performance'),
+            width: fixed(120),
+            height: fixed(52),
+            radius: fixed(26),
+            light: fixed(true),
+            shadow: fixed(false),
+            onGlassFallbackNotice: (msg) => fallbackCallbacks.push(msg),
+          }),
+        ];
+      },
       { viewport: 0, root },
     );
     flushAll();
@@ -559,14 +682,19 @@ describe('GlassSurface P1-01 / P1-09 alignment', () => {
     flushDeferredDisposals();
 
     // In a fresh session, blur -> tint fallback emits GLASS_FALLBACK_TINT_NOTICE once.
-    resetGlassFallbackNoticeForTest();
-    received.length = 0;
-    expect(chromeStore.reportGlassFallback('blur', 'tint')).toBe(GLASS_FALLBACK_TINT_NOTICE);
-    expect(received).toEqual([{ notice: GLASS_FALLBACK_TINT_NOTICE, kind: 'blur-to-tint' }]);
-    expect(getGlassFallbackNotice()).toBe(GLASS_FALLBACK_TINT_NOTICE);
-    dismissGlassFallbackNotice();
-    expect(getGlassFallbackNotice()).toBeNull();
-
+    const freshStore = createChromeStore();
+    const freshReceived: typeof received = [];
+    const unsubscribeFresh = freshStore.onGlassFallbackNotice((notice, kind) =>
+      freshReceived.push({ notice, kind }),
+    );
+    expect(freshStore.reportGlassFallback('blur', 'tint')).toBe(GLASS_FALLBACK_TINT_NOTICE);
+    expect(freshReceived).toEqual([{ notice: GLASS_FALLBACK_TINT_NOTICE, kind: 'blur-to-tint' }]);
+    expect(received).toEqual([{ notice: GLASS_FALLBACK_BLUR_NOTICE, kind: 'liquid-to-blur' }]);
+    expect(chromeStore.glassFallbackNotice()).toBeNull();
+    expect(freshStore.glassFallbackNotice()).toBe(GLASS_FALLBACK_TINT_NOTICE);
+    freshStore.dismissGlassFallbackNotice();
+    expect(freshStore.glassFallbackNotice()).toBeNull();
+    unsubscribeFresh();
     unsubscribe();
     expect(color4f('#17191f')).toEqual(SEARCH_MAGNIFIER_LIGHT_INK);
     assertZeroLeaks(mock);

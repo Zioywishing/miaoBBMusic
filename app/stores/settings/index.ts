@@ -13,8 +13,8 @@ import type {
   SettingsDiagnosticsProjection,
   SettingsProjection,
 } from '../../contracts/settings';
-import { logoutPrompt } from '../../features/account/logout';
-import { livePreferences } from '../../features/playback/quality';
+import { logoutPrompt } from '../../domain/logout';
+import { livePreferences } from '../../domain/quality';
 import {
   UI_INTENT_LIMITS,
   clampUnicodeChars,

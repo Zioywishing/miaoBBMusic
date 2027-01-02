@@ -1,5 +1,5 @@
 /** Retained playback progress and slider. Only drag boundaries dispatch intents. */
-import { PlaybackTime, ChapterReadout } from './PlaybackTime';
+import { PlaybackTime, ChapterReadout, paddedTimeWidth } from './PlaybackTime';
 import {
   engine,
   ClipScope,
@@ -278,6 +278,17 @@ export function PlayerTimeline(scope: Scope, props: PlayerTimelineProps): LimChi
         const thumbW = computed(() => (narrow() ? 128 : 160));
         const thumbH = computed(() => (narrow() ? 72 : 90));
         const bubbleH = computed(() => (hasThumb() ? thumbH() + 32.6 : 27.8));
+        const textPadding = 15.4;
+        const gap = 4;
+        const maxWidth = computed(() =>
+          hasThumb() ? thumbW() + 10 : Math.min(thumbW() + 22.8, trackWidth() * 0.78),
+        );
+        const titleWidth = computed(() =>
+          Math.max(
+            0,
+            maxWidth() - 2 * (hasThumb() ? 5 : textPadding) - gap - paddedTimeWidth(durationMs()),
+          ),
+        );
         const measured = signal(0);
         let stop: (() => void) | undefined;
         bubbleScope.onCleanup(() => stop?.());
@@ -285,7 +296,7 @@ export function PlayerTimeline(scope: Scope, props: PlayerTimelineProps): LimChi
         const matrix = createSlot(bubbleScope, SlotKind.Matrix, skia().Matrix.identity());
         bindMotionMapping(bubbleScope, (m) => {
           const w = timelineWidth(m, trackWidth(), widthDeltaSlot);
-          const offset = m.min(m.mul(w, 0.5), hasThumb() ? thumbW() / 2 + 12 : 56);
+          const offset = m.min(m.mul(w, 0.5), bubbleW() / 2 + 8);
           const center = m.clamp(
             m.mul(w, m.div(m.max(0, m.read(scrubSlot)), Math.max(1, durationMs()))),
             offset,
@@ -330,12 +341,10 @@ export function PlayerTimeline(scope: Scope, props: PlayerTimelineProps): LimChi
               align: 'center',
               gap: 4,
               justify: 'center',
-              padding: () => (hasThumb() ? 5 : { left: 15.4, right: 15.4 }),
+              padding: () => (hasThumb() ? 5 : { left: textPadding, right: textPadding }),
               style: computed<TaffyStyle>(() => ({
                 maxSize: {
-                  width: t.Dimension.length(
-                    hasThumb() ? thumbW() + 10 : Math.min(thumbW() + 22.8, trackWidth() * 0.78),
-                  ),
+                  width: t.Dimension.length(maxWidth()),
                 },
                 size: {
                   width: hasThumb() ? t.Dimension.length(bubbleW()) : t.Dimension.auto(),
@@ -362,31 +371,36 @@ export function PlayerTimeline(scope: Scope, props: PlayerTimelineProps): LimChi
             },
             Show({
               when: hasThumb,
-              children: (imgScope) =>
-                props.stage().scrubThumbAsset
-                  ? Image(imgScope, {
-                      assetKey: () => props.stage().scrubThumbAsset,
+              children: () =>
+                Show({
+                  when: () => props.stage().scrubThumbAsset || false,
+                  children: (imgScope, assetKey) =>
+                    Image(imgScope, {
+                      assetKey,
                       role: fixed('scrub'),
                       width: thumbW,
                       height: thumbH,
                       radius: fixed(7),
                       fit: fixed('cover'),
-                    })
-                  : ChapterReadout(props.stage, (m) => m.read(scrubSlot), {
+                    }),
+                  fallback: () =>
+                    ChapterReadout(props.stage, (m) => m.read(scrubSlot), {
                       width: thumbW,
                       height: thumbH,
                     }),
+                }),
             }),
             Row(
               bubbleScope,
-              { align: 'center', gap: 4 },
+              { align: 'center', gap },
               PlaybackTime(bubbleScope, (m) => m.read(scrubSlot), {
                 padded: true,
-                width: durationMs() >= 3600000 ? 58 : 36,
+                durationMs,
               }),
               Show({
                 when: () => props.stage().chapters.length > 0,
-                children: () => ChapterReadout(props.stage, (m) => m.read(scrubSlot)),
+                children: () =>
+                  ChapterReadout(props.stage, (m) => m.read(scrubSlot), { width: titleWidth }),
               }),
             ),
           ),
