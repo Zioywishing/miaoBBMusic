@@ -18,7 +18,7 @@ import {
   type LoadFailurePhase,
 } from '../../contracts/loadFailure';
 import type { SpaceOrder, SpaceProjection, SpaceTab } from '../../contracts/space';
-import { openFeedCardMenu, setFeedMenuAuthenticated } from '../../features/videoCard/feedMenu';
+import { openFeedCardMenu, setFeedMenuAuthenticated } from '../../domain/feedMenu';
 import {
   UI_INTENT_LIMITS,
   clampUnicodeChars,
@@ -87,7 +87,7 @@ export function createSpaceStore(deps: SpaceStoreDeps): SpaceStore {
         const normalized = next ?? null;
         data(normalized);
         if (normalized !== null) {
-          setFeedMenuAuthenticated(normalized.authenticated);
+          setFeedMenuAuthenticated(deps.overlay, normalized.authenticated);
         }
         if (failure !== undefined) {
           const nextFailure = normalizeLoadFailure(failure);
@@ -101,7 +101,7 @@ export function createSpaceStore(deps: SpaceStoreDeps): SpaceStore {
       const normalized = next ?? null;
       relationsSheetData(normalized);
       if (normalized !== null) {
-        setFeedMenuAuthenticated(normalized.authenticated);
+        setFeedMenuAuthenticated(deps.overlay, normalized.authenticated);
       }
     },
     selectTab(tab) {
@@ -192,7 +192,7 @@ export function createSpaceStore(deps: SpaceStoreDeps): SpaceStore {
     openCardMenu(card, anchor) {
       const cur = untrack(data);
       if (cur !== null) {
-        setFeedMenuAuthenticated(cur.authenticated);
+        setFeedMenuAuthenticated(deps.overlay, cur.authenticated);
       }
       openFeedCardMenu({
         overlay: deps.overlay,

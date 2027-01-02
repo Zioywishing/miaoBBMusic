@@ -36,6 +36,7 @@ export function WatchLaterTopTabsBar(scope: Scope, props: WatchLaterTopTabsProps
     scope,
     {
       width: props.width,
+      align: 'center',
       shrink: 0,
       padding: computed(() => ({
         top: props.frameY(),
@@ -80,6 +81,7 @@ export function WatchLaterFilterTabsBar(scope: Scope, props: WatchLaterFilterBar
     scope,
     {
       width: props.width,
+      align: 'center',
       shrink: 0,
       padding: computed(() => ({
         top: WATCH_LATER_FILTER_TOP_GAP,

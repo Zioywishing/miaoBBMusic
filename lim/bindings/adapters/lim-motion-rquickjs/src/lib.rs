@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+mod mapping;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -380,7 +381,7 @@ pub enum TweenRepeat {
 /// Synchronous completion paths (`reducedMotion: true`, `durationSecs <= 0` with zero delay,
 /// start already within `1e-5` of target, `snap*Tween`, or `cancelTween`) immediately write
 /// the final value, mark the controller inactive (`is_active() == false`), and do **not**
-/// enqueue a [`SettledEvent`]. Asynchronous non-looping runs enqueue
+/// enqueue a [`SettledEvent`]. Store-managed asynchronous non-looping runs enqueue
 /// `SettledEvent { controller_id, run_id }` once elapsed time reaches `duration_secs`.
 /// Looping runs ([`TweenRepeat::Loop`]) remain active as continuous clocks (`clocks_active`)
 /// after any initial delay and never emit a [`SettledEvent`].
@@ -392,6 +393,7 @@ pub struct TweenController {
     pub curve: TweenCurve,
     /// Run duration in seconds (`>= 0.0`).
     pub duration_secs: f32,
+    origin: Option<(std::time::Instant, f32)>,
     elapsed_secs: f32,
     delay_remaining_secs: f32,
     repeat: TweenRepeat,
@@ -400,6 +402,106 @@ pub struct TweenController {
 }
 
 impl TweenController {
+    /// Start a standalone one-shot run. The initial value is written immediately.
+    /// The caller owns the controller and can drop it to cancel without events.
+    pub fn start_scalar(
+        engine: &mut UiEngine,
+        slot: Slot<f32>,
+        from: f32,
+        to: f32,
+        duration_secs: f32,
+        curve: TweenCurve,
+    ) -> Result<Self, MotionError> {
+        curve.validate()?;
+        if !from.is_finite() || !to.is_finite() {
+            return Err(MotionError::InvalidState("non-finite scalar endpoint"));
+        }
+        if !duration_secs.is_finite() || duration_secs < 0.0 {
+            return Err(MotionError::InvalidState("invalid tween duration"));
+        }
+        let active = duration_secs > 0.0 && (to - from).abs() > TWEEN_VALUE_EPS;
+        let current = if active { from } else { to };
+        let run = Self {
+            payload: TweenPayload::Scalar {
+                slot,
+                from: current,
+                to,
+                current,
+            },
+            curve,
+            duration_secs,
+            origin: None,
+            elapsed_secs: if active { 0.0 } else { duration_secs },
+            delay_remaining_secs: 0.0,
+            repeat: TweenRepeat::None,
+            run_id: 1,
+            active,
+        };
+        run.sync_slot(engine)?;
+        Ok(run)
+    }
+
+    /// Anchor a standalone run on its first sample. Returns whether its slot changed.
+    /// Check [`Self::is_active`] for completion, including unchanged samples.
+    pub fn step_at(
+        &mut self,
+        engine: &mut UiEngine,
+        now: std::time::Instant,
+    ) -> Result<bool, MotionError> {
+        if !self.active {
+            return Ok(false);
+        }
+        self.origin
+            .get_or_insert((now, self.delay_remaining_secs - self.elapsed_secs));
+        self.step_inner(engine, 0.0, Some(now))
+    }
+
+    fn step_inner(
+        &mut self,
+        engine: &mut UiEngine,
+        mut dt: f32,
+        now: Option<std::time::Instant>,
+    ) -> Result<bool, MotionError> {
+        if let (Some(time), Some((start, delay))) = (now, self.origin) {
+            let elapsed = time.saturating_duration_since(start).as_secs_f32() - delay;
+            self.delay_remaining_secs = (-elapsed).max(0.);
+            if elapsed < 0. {
+                return Ok(false);
+            }
+            dt = elapsed.max(self.elapsed_secs);
+            self.elapsed_secs = 0.;
+        } else if now.is_none() {
+            self.origin = None;
+        }
+        if self.delay_remaining_secs > 0.0 {
+            if dt < self.delay_remaining_secs {
+                self.delay_remaining_secs -= dt;
+                return Ok(false);
+            }
+            dt -= self.delay_remaining_secs;
+            self.delay_remaining_secs = 0.0;
+        }
+        let mut next = self.elapsed_secs + dt;
+        if !next.is_finite() {
+            return Err(MotionError::InvalidState(
+                "tween elapsed time overflowed f32",
+            ));
+        }
+        if self.repeat == TweenRepeat::Loop && self.duration_secs > 0.0 {
+            next %= self.duration_secs;
+        }
+        if self.duration_secs <= 0.0 || next >= self.duration_secs {
+            self.elapsed_secs = self.duration_secs.max(0.0);
+            self.snap_current_to_target();
+            self.active = false;
+        } else {
+            self.elapsed_secs = next;
+            let t = (next / self.duration_secs).clamp(0.0, 1.0);
+            self.sample_at(evaluate_curve(self.curve, t))?;
+        }
+        self.sync_slot(engine)
+    }
+
     /// Returns the monotonic run identifier associated with the latest start, snap, or cancel.
     #[must_use]
     pub const fn run_id(&self) -> u64 {
@@ -571,6 +673,9 @@ impl MotionStepReport {
 /// Retained motion controller store shared between the 120Hz Rust frame loop and QuickJS.
 #[derive(Debug, Default)]
 pub struct MotionAdapterStore {
+    last_sample: Option<std::time::Instant>,
+    mappings: Vec<mapping::Binding>,
+    mapped_at: Option<(usize, u64)>,
     springs: HashMap<u32, SpringSlotController>,
     lenses: HashMap<u32, LiquidLensController>,
     heroes: HashMap<u32, HeroTransitionController>,
@@ -587,6 +692,9 @@ impl MotionAdapterStore {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            last_sample: None,
+            mappings: Vec::new(),
+            mapped_at: None,
             springs: HashMap::new(),
             lenses: HashMap::new(),
             heroes: HashMap::new(),
@@ -617,6 +725,45 @@ impl MotionAdapterStore {
         &mut self,
         engine: &mut UiEngine,
         dt: f32,
+    ) -> Result<MotionStepReport, MotionError> {
+        self.step_inner(engine, dt, None)
+    }
+
+    /// Anchor newly started fixed-duration runs at the current presentation time.
+    /// Existing anchors survive unrelated changes to the graph.
+    pub fn anchor_runs(&mut self, now: std::time::Instant) {
+        let now = self.last_sample.map_or(now, |last| last.max(now));
+        for tween in self.tweens.values_mut() {
+            if tween.active && tween.origin.is_none() && tween.repeat == TweenRepeat::None {
+                tween.origin = Some((now, tween.delay_remaining_secs - tween.elapsed_secs));
+            }
+        }
+    }
+
+    /// Sample fixed-duration runs from a monotonic time. Physics, loops and
+    /// continuous clocks use the supplied integration interval in seconds.
+    pub fn step_all_at(
+        &mut self,
+        engine: &mut UiEngine,
+        now: std::time::Instant,
+        dt: f32,
+    ) -> Result<MotionStepReport, MotionError> {
+        let time = self.last_sample.map_or(now, |last| last.max(now));
+        let interval = if self.last_sample == Some(time) && dt.is_finite() && dt >= 0. {
+            0.
+        } else {
+            dt
+        };
+        let result = self.step_inner(engine, interval, Some(time))?;
+        self.last_sample = Some(time);
+        Ok(result)
+    }
+
+    fn step_inner(
+        &mut self,
+        engine: &mut UiEngine,
+        dt: f32,
+        now: Option<std::time::Instant>,
     ) -> Result<MotionStepReport, MotionError> {
         if !dt.is_finite() || dt < 0.0 {
             return Err(MotionError::InvalidDt("dt must be finite and >= 0"));
@@ -739,56 +886,16 @@ impl MotionAdapterStore {
             if !tween.active {
                 continue;
             }
-            let mut step_dt = dt;
-            if tween.delay_remaining_secs > 0.0 {
-                if step_dt < tween.delay_remaining_secs {
-                    tween.delay_remaining_secs -= step_dt;
-                    animations_active = true;
-                    continue;
-                }
-                step_dt -= tween.delay_remaining_secs;
-                tween.delay_remaining_secs = 0.0;
-            }
-
-            if tween.repeat == TweenRepeat::Loop && tween.duration_secs > 0.0 {
-                let next_elapsed = tween.elapsed_secs + step_dt;
-                if !next_elapsed.is_finite() {
-                    return Err(MotionError::InvalidState(
-                        "tween elapsed time overflowed f32",
-                    ));
-                }
-                let wrapped = next_elapsed % tween.duration_secs;
-                tween.elapsed_secs = wrapped;
-                let t = (wrapped / tween.duration_secs).clamp(0.0, 1.0);
-                let eased = evaluate_curve(tween.curve, t);
-                tween.sample_at(eased)?;
-                clocks_active = true;
-                changed |= tween.sync_slot(engine)?;
-                continue;
-            }
-
-            let next_elapsed = tween.elapsed_secs + step_dt;
-            if !next_elapsed.is_finite() {
-                return Err(MotionError::InvalidState(
-                    "tween elapsed time overflowed f32",
-                ));
-            }
-            if tween.duration_secs <= 0.0 || next_elapsed >= tween.duration_secs {
-                tween.elapsed_secs = tween.duration_secs.max(0.0);
-                tween.snap_current_to_target();
-                tween.active = false;
+            changed |= tween.step_inner(engine, dt, now)?;
+            if !tween.active {
                 self.settled_events.push(SettledEvent {
                     controller_id: id,
                     run_id: tween.run_id,
                 });
             } else {
-                tween.elapsed_secs = next_elapsed;
-                let t = (next_elapsed / tween.duration_secs).clamp(0.0, 1.0);
-                let eased = evaluate_curve(tween.curve, t);
-                tween.sample_at(eased)?;
-                animations_active = true;
+                animations_active |= tween.is_active_animation();
+                clocks_active |= tween.is_active_clock();
             }
-            changed |= tween.sync_slot(engine)?;
         }
 
         // 6. Continuous Clock Drivers
@@ -811,6 +918,7 @@ impl MotionAdapterStore {
             self.settled_events[settled_start..].sort_by_key(|e| (e.run_id, e.controller_id));
         }
 
+        changed |= self.sync_mappings(engine)?;
         Ok(MotionStepReport {
             animations_active,
             clocks_active,
@@ -1349,6 +1457,8 @@ pub fn install<'js>(
 ) -> lim_rquickjs::rquickjs::Result<()> {
     let ns = Object::new(ctx.clone())?;
 
+    mapping::install(ctx, &ns, engine.clone(), Rc::clone(&store))?;
+
     // createSpring(slot, params) -> number
     {
         let eng = engine.clone();
@@ -1362,6 +1472,7 @@ pub fn install<'js>(
                       params_val: Value<'js>|
                       -> lim_rquickjs::rquickjs::Result<u32> {
                     let slot = to_js_binding(&ctx, eng.extract_slot_scalar(&slot_val))?;
+                    mapping::check_target(&ctx, &st, slot.erase())?;
                     let Some(obj) = params_val.as_object() else {
                         return Err(throw_js(
                             &ctx,
@@ -1589,6 +1700,10 @@ pub fn install<'js>(
                         } else {
                             Some(to_js_binding(&ctx, eng.extract_slot_vec4(&deform_slot_val))?)
                         };
+                    mapping::check_target(&ctx, &st, geom_slot.erase())?;
+                    if let Some(s) = deform_slot {
+                        mapping::check_target(&ctx, &st, s.erase())?;
+                    }
 
                     let spring = Spring::new(stiffness, damping, 1.0)
                         .map_err(|e| throw_js(&ctx, format!("MotionError: {e}")))?;
@@ -1855,6 +1970,10 @@ pub fn install<'js>(
                         } else {
                             Some(to_js_binding(&ctx, eng.extract_slot_scalar(&alpha_slot_val))?)
                         };
+                    mapping::check_target(&ctx, &st, matrix_slot.erase())?;
+                    if let Some(s) = alpha_slot {
+                        mapping::check_target(&ctx, &st, s.erase())?;
+                    }
                     let Some(obj) = params_val.as_object() else {
                         return Err(throw_js(
                             &ctx,
@@ -2049,6 +2168,10 @@ pub fn install<'js>(
                                 eng.extract_slot_scalar(&energy_slot_val),
                             )?)
                         };
+                    mapping::check_target(&ctx, &st, matrix_slot.erase())?;
+                    if let Some(s) = energy_slot {
+                        mapping::check_target(&ctx, &st, s.erase())?;
+                    }
                     let Some(obj) = params_val.as_object() else {
                         return Err(throw_js(
                             &ctx,
@@ -2335,6 +2458,7 @@ pub fn install<'js>(
                       speed_val: Opt<Value<'js>>|
                       -> lim_rquickjs::rquickjs::Result<u32> {
                     let slot = to_js_binding(&ctx, eng.extract_slot_scalar(&slot_val))?;
+                    mapping::check_target(&ctx, &st, slot.erase())?;
                     let speed = match speed_val.0 {
                         None => 1.0,
                         Some(v) if v.is_undefined() || v.is_null() => 1.0,
@@ -2424,6 +2548,7 @@ pub fn install<'js>(
                       params_val: Opt<Value<'js>>|
                       -> lim_rquickjs::rquickjs::Result<u32> {
                     let slot = to_js_binding(&ctx, eng.extract_slot_scalar(&slot_val))?;
+                    mapping::check_target(&ctx, &st, slot.erase())?;
                     let params = opt_object(&params_val.0, "createScalarTween params")
                         .map_err(|m| throw_js(&ctx, m))?;
                     let initial = match params {
@@ -2462,6 +2587,7 @@ pub fn install<'js>(
                             },
                             curve,
                             duration_secs,
+                            origin: None,
                             elapsed_secs: 0.0,
                             delay_remaining_secs: 0.0,
                             repeat: TweenRepeat::None,
@@ -2488,6 +2614,7 @@ pub fn install<'js>(
                       params_val: Opt<Value<'js>>|
                       -> lim_rquickjs::rquickjs::Result<u32> {
                     let slot = to_js_binding(&ctx, eng.extract_slot_vec4(&slot_val))?;
+                    mapping::check_target(&ctx, &st, slot.erase())?;
                     let params = opt_object(&params_val.0, "createVec4Tween params")
                         .map_err(|m| throw_js(&ctx, m))?;
                     let initial = match params {
@@ -2526,6 +2653,7 @@ pub fn install<'js>(
                             },
                             curve,
                             duration_secs,
+                            origin: None,
                             elapsed_secs: 0.0,
                             delay_remaining_secs: 0.0,
                             repeat: TweenRepeat::None,
@@ -2552,6 +2680,7 @@ pub fn install<'js>(
                       params_val: Opt<Value<'js>>|
                       -> lim_rquickjs::rquickjs::Result<u32> {
                     let slot = to_js_binding(&ctx, eng.extract_slot_matrix(&slot_val))?;
+                    mapping::check_target(&ctx, &st, slot.erase())?;
                     let params = opt_object(&params_val.0, "createMatrixTween params")
                         .map_err(|m| throw_js(&ctx, m))?;
                     let pivot = match params {
@@ -2601,6 +2730,7 @@ pub fn install<'js>(
                             },
                             curve,
                             duration_secs,
+                            origin: None,
                             elapsed_secs: 0.0,
                             delay_remaining_secs: 0.0,
                             repeat: TweenRepeat::None,
@@ -2672,6 +2802,7 @@ pub fn install<'js>(
                         if let Some(c) = common.curve_opt {
                             tween.curve = c;
                         }
+                        tween.origin = None;
                         tween.elapsed_secs = 0.0;
                         tween.run_id = run_id;
 
@@ -2781,6 +2912,7 @@ pub fn install<'js>(
                         if let Some(c) = common.curve_opt {
                             tween.curve = c;
                         }
+                        tween.origin = None;
                         tween.elapsed_secs = 0.0;
                         tween.run_id = run_id;
 
@@ -2894,6 +3026,7 @@ pub fn install<'js>(
                         if let Some(c) = common.curve_opt {
                             tween.curve = c;
                         }
+                        tween.origin = None;
                         tween.elapsed_secs = 0.0;
                         tween.run_id = run_id;
 
@@ -2991,6 +3124,7 @@ pub fn install<'js>(
                         let tween = guard.tweens.get_mut(&id).ok_or_else(|| {
                             throw_js(&ctx, format!("InvalidHandle: unknown tween id {id}"))
                         })?;
+                        tween.origin = None;
                         tween.elapsed_secs = 0.0;
                         tween.delay_remaining_secs = 0.0;
                         tween.repeat = TweenRepeat::None;
@@ -3057,6 +3191,7 @@ pub fn install<'js>(
                         let tween = guard.tweens.get_mut(&id).ok_or_else(|| {
                             throw_js(&ctx, format!("InvalidHandle: unknown tween id {id}"))
                         })?;
+                        tween.origin = None;
                         tween.elapsed_secs = 0.0;
                         tween.delay_remaining_secs = 0.0;
                         tween.repeat = TweenRepeat::None;
@@ -3129,6 +3264,7 @@ pub fn install<'js>(
                         let tween = guard.tweens.get_mut(&id).ok_or_else(|| {
                             throw_js(&ctx, format!("InvalidHandle: unknown tween id {id}"))
                         })?;
+                        tween.origin = None;
                         tween.elapsed_secs = 0.0;
                         tween.delay_remaining_secs = 0.0;
                         tween.repeat = TweenRepeat::None;
@@ -3232,6 +3368,7 @@ pub fn install<'js>(
                     guard.clear_settled_for(id);
                     if let Some(tween) = guard.tweens.get_mut(&id) {
                         tween.active = false;
+                        tween.origin = None;
                         tween.elapsed_secs = 0.0;
                         tween.delay_remaining_secs = 0.0;
                         tween.repeat = TweenRepeat::None;
@@ -3475,6 +3612,43 @@ pub fn install<'js>(
 mod tests {
     use super::*;
     use lim_rquickjs::LimJsRuntime;
+
+    #[test]
+    fn standalone_scalar_anchors_once_and_settles_without_events() {
+        use std::time::{Duration, Instant};
+
+        let mut engine = UiEngine::new();
+        let slot = engine.create_slot(5.0_f32);
+        let start = Instant::now();
+        let mut run =
+            TweenController::start_scalar(&mut engine, slot, 2., 6., 0.25, TweenCurve::Linear)
+                .unwrap();
+        assert_eq!(*engine.get_slot(slot).unwrap(), 2.);
+        assert!(!run.step_at(&mut engine, start).unwrap());
+        assert!(
+            run.step_at(&mut engine, start + Duration::from_millis(125))
+                .unwrap()
+        );
+        assert_eq!(*engine.get_slot(slot).unwrap(), 4.);
+        assert!(!run.step_at(&mut engine, start).unwrap());
+        assert_eq!(*engine.get_slot(slot).unwrap(), 4.);
+        assert!(
+            run.step_at(&mut engine, start + Duration::from_secs(1))
+                .unwrap()
+        );
+        assert!(!run.is_active());
+        assert_eq!(*engine.get_slot(slot).unwrap(), 6.);
+        assert!(
+            TweenController::start_scalar(&mut engine, slot, 1., 0., f32::NAN, TweenCurve::Linear,)
+                .is_err()
+        );
+        assert_eq!(*engine.get_slot(slot).unwrap(), 6.);
+        let snap = TweenController::start_scalar(&mut engine, slot, 1., 0., 0., TweenCurve::Linear)
+            .unwrap();
+        assert!(!snap.is_active());
+        assert_eq!(*engine.get_slot(slot).unwrap(), 0.);
+        engine.destroy_slot(slot).unwrap();
+    }
 
     fn setup() -> (EngineHandle, LimJsRuntime, Rc<RefCell<MotionAdapterStore>>) {
         let engine = EngineHandle::new(UiEngine::new());
@@ -3890,7 +4064,7 @@ mod tests {
     }
 
     #[test]
-    fn clock_only_drives_scheduling_closure_and_stops_cleanly_on_pause_or_destroy() {
+    fn clock_only_drives_scheduling_closure_and_stops_cleanly_on_stop_or_destroy() {
         let (engine, rt, store) = setup();
 
         let clock_id: u32 = rt
@@ -3927,15 +4101,15 @@ mod tests {
 
         // Pausing the clock immediately clears has_active_clocks and wants_next_frame.
         rt.eval::<()>(&format!("__lim_motion.setClockRunning({clock_id}, false);"))
-            .expect("pause clock");
+            .expect("stop clock");
         assert!(!store.borrow().has_active_clocks());
         assert!(!store.borrow().wants_next_frame());
-        let paused_report = engine
+        let stopped_report = engine
             .with_engine(|e| Ok(store.borrow_mut().step_all_detailed(e, 0.05).expect("step")))
-            .expect("step paused clock");
-        assert!(!paused_report.clocks_active);
-        assert!(!paused_report.changed);
-        assert!(!paused_report.wants_next_frame());
+            .expect("step stopped clock");
+        assert!(!stopped_report.clocks_active);
+        assert!(!stopped_report.changed);
+        assert!(!stopped_report.wants_next_frame());
 
         // Resume, then destroy: has_active_clocks and wants_next_frame must drop to false immediately.
         rt.eval::<()>(&format!(

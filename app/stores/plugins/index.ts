@@ -338,7 +338,7 @@ function samePreview(
     a.author === b.author &&
     a.signed === b.signed &&
     a.signerShort === b.signerShort &&
-    a.sizeLabel === b.sizeLabel &&
+    a.sizeBytes === b.sizeBytes &&
     a.warning === b.warning &&
     a.replacing === b.replacing &&
     a.deferred === b.deferred &&
@@ -459,7 +459,8 @@ function sameParam(a: PluginParamProjection, b: PluginParamProjection): boolean 
     a.id === b.id &&
     a.label === b.label &&
     a.value === b.value &&
-    a.displayText === b.displayText &&
+    a.physicalValue === b.physicalValue &&
+    a.unit === b.unit &&
     a.isBoolean === b.isBoolean &&
     a.min === b.min &&
     a.max === b.max &&

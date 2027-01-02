@@ -49,6 +49,7 @@ import {
 } from '../../components';
 import {
   CoverOverlayDecor,
+  createCoverFrame,
   resolveCoverHairlineBorder,
   type CoverOverlayDecorSpec,
 } from '../../components/CoverOverlayDecor';
@@ -432,6 +433,7 @@ function EpisodeRow(
   const slotHeight = EPISODE_ROW_HEIGHT + 1;
 
   const coverBorderColor = computed(() => resolveCoverHairlineBorder(props.palette()));
+  const coverFrame = createCoverFrame(scope);
   const coverDecorSpec = computed<CoverOverlayDecorSpec>(() => ({
     borderColor: coverBorderColor(),
   }));
@@ -556,7 +558,8 @@ function EpisodeRow(
           })),
           visual: fixed<VisualSpec>({
             shape: { kind: 'SelfRRect', radius: 10 },
-            clip: ClipScope.Children,
+            ...coverFrame.visual,
+            clip: ClipScope.ContentAndChildren,
             hit: HitMode.IgnoreSubtree,
           }),
         },
@@ -570,7 +573,7 @@ function EpisodeRow(
           height: coverH,
           radius: fixed(10),
           fit: fixed('cover'),
-          backdrop: () => color4f(props.palette().soft),
+          visibilitySlot: coverFrame.visibilitySlot,
         }),
         CoverOverlayDecor(scope, {
           width: coverW,

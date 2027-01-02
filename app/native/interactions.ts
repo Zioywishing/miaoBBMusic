@@ -365,7 +365,11 @@ export function createAppInteractions(): AppInteractions {
         return false;
       }
       const handler = coverOverlayHandler;
-      return runBatched(() => handler(keys, fallbackSize));
+      // The handler measures the mounted decoration immediately after
+      // installing it. Flush the keyed branch before it reads Taffy geometry.
+      const result = handler(keys, fallbackSize);
+      flushAll();
+      return result;
     },
     dispatchScrollEvents(events: readonly ScrollStateEvent[]): void {
       if (!Array.isArray(events) || events.length === 0) return;

@@ -100,12 +100,23 @@ export type MessageActionIntent =
 export type DownloadActionIntent =
   | {
       readonly kind: 'downloadAction';
-      readonly op: 'play' | 'detail' | 'pause' | 'resume' | 'cancel' | 'remove';
+      readonly op: 'play';
+      readonly id: string;
+      readonly title: string;
+    }
+  | {
+      readonly kind: 'downloadAction';
+      readonly op: 'playAll';
+      readonly titles: readonly (readonly [id: string, title: string])[];
+    }
+  | {
+      readonly kind: 'downloadAction';
+      readonly op: 'detail' | 'pause' | 'resume' | 'cancel' | 'remove';
       readonly id: string;
     }
   | {
       readonly kind: 'downloadAction';
-      readonly op: 'clearAll' | 'playAll';
+      readonly op: 'clearAll';
     }
   | {
       readonly kind: 'downloadAction';

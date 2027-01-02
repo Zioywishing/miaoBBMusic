@@ -1,3 +1,4 @@
+import { drawerLayout } from '../../domain/drawerLayout';
 /**
  * Application-scoped reactive store (`DrawerStore`) for `PlayerDrawerHost`,
  * `TrackPanel`, `DownloadDrawer`, and `ExtensionDrawer`.
@@ -7,6 +8,7 @@
 
 import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
 import type {
+  DrawerFacts,
   DownloadCandidateItem,
   DrawerSectionId,
   PlayerDrawerProjection,
@@ -80,7 +82,7 @@ export interface DrawerStore {
   readonly sceneManageMode: Accessor<boolean>;
   readonly pluginOrderExpanded: Accessor<boolean>;
   readonly isExitFrozen: Accessor<boolean>;
-  sync(next: PlayerDrawerProjection | null): void;
+  sync(next: DrawerFacts | PlayerDrawerProjection | null): void;
   settleExit(): void;
   reset(): void;
   close(): void;
@@ -95,6 +97,7 @@ export interface DrawerStore {
   setAudioFocus(enabled: boolean): void;
   screenshot(): void;
   goLogin(): void;
+  seekSubtitle(ms: number): void;
   setAspect(ratio: 'fit' | 'fill' | '16:9' | '4:3'): void;
   setMirror(enabled: boolean): void;
   setSleepMinutes(minutes: number): void;
@@ -191,12 +194,75 @@ export interface DrawerStore {
   ): void;
 }
 
+function projectDrawer(
+  input: DrawerFacts | PlayerDrawerProjection | null,
+): PlayerDrawerProjection | null {
+  if (!input) return null;
+  if ('split' in input && input.viewportWidth === undefined) return input;
+  const { live, section, fullscreen, viewportWidth, anchorRect, mediaInfo } = input;
+  const codec = mediaInfo.audioCodec.trim().toLowerCase();
+  const hires =
+    !mediaInfo.flacFallback &&
+    (codec === 'hi-res flac' || (mediaInfo.audioQuality === 30251 && (!codec || codec === 'flac')));
+  const lineLabel = input.liveLines[input.liveLineIndex]?.trim() ?? '';
+  return {
+    ...input,
+    ...drawerLayout(live, section, fullscreen, viewportWidth ?? 0, anchorRect),
+    mediaInfo: { ...mediaInfo, hires, lineLabel },
+  };
+}
+
+export type SubtitleActions = Pick<
+  DrawerStore,
+  | 'setSubtitlesEnabled'
+  | 'setChaptersEnabled'
+  | 'selectPrimaryTrack'
+  | 'selectSecondaryTrack'
+  | 'setSubtitleOffset'
+  | 'retryTrack'
+  | 'tracksManual'
+  | 'lyricOp'
+  | 'goLogin'
+  | 'seekSubtitle'
+>;
+
+export function createSubtitleActions(emit: UiIntentEmitter = emitUiIntent): SubtitleActions {
+  return {
+    goLogin: () => emit({ kind: 'go', route: 'login' }),
+    seekSubtitle: (ms) =>
+      emit({ kind: 'playerAction', op: 'seek', ms: Math.max(0, Math.floor(ms)) }),
+    setSubtitlesEnabled: (enabled) =>
+      emit({ kind: 'drawerAction', op: 'tracksSubtitles', enabled }),
+    setChaptersEnabled: (enabled) => emit({ kind: 'drawerAction', op: 'tracksChapters', enabled }),
+    selectPrimaryTrack: (track) => emit({ kind: 'drawerAction', op: 'tracksPrimary', track }),
+    selectSecondaryTrack: (track) => emit({ kind: 'drawerAction', op: 'tracksSecondary', track }),
+    setSubtitleOffset: (ms) =>
+      emit({
+        kind: 'drawerAction',
+        op: 'tracksOffset',
+        ms: Math.max(-5000, Math.min(5000, Math.round(ms))),
+      }),
+    retryTrack: (target) => emit({ kind: 'drawerAction', op: 'tracksRetry', target }),
+    tracksManual: () => emit({ kind: 'drawerAction', op: 'tracksManual' }),
+    lyricOp: (lyricOp, opts) =>
+      emit({
+        kind: 'drawerAction',
+        op: 'tracksLyricOp',
+        lyricOp,
+        ...(opts?.line !== undefined ? { line: opts.line } : {}),
+        ...(opts?.input !== undefined ? { input: opts.input } : {}),
+        ...(opts?.version !== undefined ? { version: opts.version } : {}),
+      }),
+  };
+}
+
 export function createDrawerStore(
   deps?: DrawerStoreDeps,
-  initial: PlayerDrawerProjection | null = null,
+  facts: DrawerFacts | PlayerDrawerProjection | null = null,
 ): DrawerStore {
   const emit: UiIntentEmitter = deps?.emitIntent ?? emitUiIntent;
 
+  const initial = projectDrawer(facts);
   const projectionSig = signal<PlayerDrawerProjection | null>(initial);
   const frozenProjectionSig = signal<PlayerDrawerProjection | null>(null);
   const selectedPartIdsSig = signal<readonly string[]>(EMPTY_IDS);
@@ -301,7 +367,8 @@ export function createDrawerStore(
     }
   }
 
-  function sync(next: PlayerDrawerProjection | null): void {
+  function sync(input: DrawerFacts | PlayerDrawerProjection | null): void {
+    const next = projectDrawer(input);
     batch(() => {
       const prev = untrack(projectionSig);
       const prevActive = prev !== null && prev.open ? prev : untrack(frozenProjectionSig);
@@ -476,16 +543,23 @@ export function createDrawerStore(
         emit({ kind: 'drawerAction', op: 'close' });
       }
     },
-    setQuality: (quality) => emit({ kind: 'playerAction', op: 'setQuality', quality }),
+    setQuality: (quality) => {
+      const live = untrack(projectionSig)?.live;
+      emit({ kind: 'playerAction', op: 'setQuality', quality });
+      if (live) emit({ kind: 'drawerAction', op: 'close' });
+    },
     setAudioQuality: (quality) => emit({ kind: 'playerAction', op: 'setAudioQuality', quality }),
-    setLine: (index) => emit({ kind: 'playerAction', op: 'setLine', index }),
+    setLine: (index) => {
+      const live = untrack(projectionSig)?.live;
+      emit({ kind: 'playerAction', op: 'setLine', index });
+      if (live) emit({ kind: 'drawerAction', op: 'close' });
+    },
     setSpeed: (speed) => emit({ kind: 'playerAction', op: 'setSpeed', speed }),
     setVolume: (volume) =>
       emit({ kind: 'playerAction', op: 'setVolume', volume: Math.max(0, Math.min(1, volume)) }),
     toggleMute: () => emit({ kind: 'playerAction', op: 'toggleMute' }),
     setAudioFocus: (enabled) => emit({ kind: 'playerAction', op: 'setAudioFocus', enabled }),
     screenshot: () => emit({ kind: 'playerAction', op: 'screenshot' }),
-    goLogin: () => emit({ kind: 'go', route: 'login' }),
     setAspect: (ratio) => emit({ kind: 'drawerAction', op: 'setAspect', ratio }),
     setMirror: (enabled) => emit({ kind: 'drawerAction', op: 'setMirror', enabled }),
     setSleepMinutes: (minutes) =>
@@ -514,9 +588,7 @@ export function createDrawerStore(
     seekBookmark: (ms) =>
       emit({ kind: 'drawerAction', op: 'seekBookmark', ms: Math.max(0, Math.floor(ms)) }),
     setDanmakuEnabled: (enabled) => emit({ kind: 'drawerAction', op: 'tracksDanmaku', enabled }),
-    setSubtitlesEnabled: (enabled) =>
-      emit({ kind: 'drawerAction', op: 'tracksSubtitles', enabled }),
-    setChaptersEnabled: (enabled) => emit({ kind: 'drawerAction', op: 'tracksChapters', enabled }),
+    ...createSubtitleActions(emit),
     setDanmakuStyleToggle: (key, value) =>
       emit({ kind: 'drawerAction', op: 'tracksStyleToggle', key, value }),
     setDanmakuStyleNumber: (key, value) =>
@@ -529,25 +601,6 @@ export function createDrawerStore(
       if (HEX_COLOR_RE.test(norm)) danmakuColorSig(norm);
     },
     sendDanmaku,
-    selectPrimaryTrack: (track) => emit({ kind: 'drawerAction', op: 'tracksPrimary', track }),
-    selectSecondaryTrack: (track) => emit({ kind: 'drawerAction', op: 'tracksSecondary', track }),
-    setSubtitleOffset: (ms) =>
-      emit({
-        kind: 'drawerAction',
-        op: 'tracksOffset',
-        ms: Math.max(-5000, Math.min(5000, Math.round(ms))),
-      }),
-    retryTrack: (target) => emit({ kind: 'drawerAction', op: 'tracksRetry', target }),
-    tracksManual: () => emit({ kind: 'drawerAction', op: 'tracksManual' }),
-    lyricOp: (lyricOp, opts) =>
-      emit({
-        kind: 'drawerAction',
-        op: 'tracksLyricOp',
-        lyricOp,
-        ...(opts?.line !== undefined ? { line: opts.line } : {}),
-        ...(opts?.input !== undefined ? { input: opts.input } : {}),
-        ...(opts?.version !== undefined ? { version: opts.version } : {}),
-      }),
     setSubtitleSearchQuery: (q) =>
       subtitleSearchQuerySig(clampUnicodeChars(q, UI_INTENT_LIMITS.queryText)),
     setQueueSearchQuery: (q) =>

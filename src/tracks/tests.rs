@@ -293,7 +293,7 @@ async fn opening_drawer_early_preserves_disabled_settings_and_resets_on_reopen()
     settle(&mut t).await;
     assert!(!t.danmaku_enabled() && !t.subtitles_enabled());
     assert!(t.catalog.idle() && t.comments.idle());
-    assert_eq!(t.danmaku_font_size(), 17.);
+    assert_eq!(t.danmaku_style().font_size, 17.);
     assert!(matches!(
         action(&t, "字号 17"),
         Action::Run("tracks.style", _)
@@ -314,8 +314,10 @@ async fn danmaku_drawer_sets_absolute_values_and_keeps_key_only_controls() {
     t.open("BV1FIXTURE001", "1000");
     t.handle("tracks.showStyle", json!({})).unwrap();
     settle(&mut t).await;
-    let initial = t.danmaku(5250)[0].clone();
-    assert_eq!(t.danmaku_font_size(), 20.);
+    let initial = t.danmaku_style();
+    let initial_window = window(&t, 5250);
+    assert_eq!(initial_window["comments"][0]["rgb"], 0xffffff);
+    assert_eq!(t.danmaku_style().font_size, 20.);
     for (key, value, label) in [
         ("opacity", 0.65, "不透明度 65%"),
         ("area", 0.75, "范围 75%"),
@@ -331,25 +333,28 @@ async fn danmaku_drawer_sets_absolute_values_and_keeps_key_only_controls() {
             Action::Run("tracks.style", json!({"key":key}))
         );
     }
-    let current = t.danmaku(5250)[0].clone();
-    assert_eq!(current.3, 0xa6ffffff);
-    assert!(current.1 < initial.1 && current.2 > initial.2);
-    assert_eq!(t.danmaku_font_size(), 26.);
+    let current = t.danmaku_style();
+    assert_eq!(current.opacity, 0.65);
+    assert_eq!(current.speed, 1.3);
+    assert_eq!(current.area, 0.75);
+    assert_eq!(window(&t, 5250)["comments"], initial_window["comments"]);
+    assert_eq!(t.danmaku_style().font_size, 26.);
     assert!(
         t.handle("tracks.style", json!({"key":"fontSize","value":"16"}))
             .is_err()
     );
-    assert_eq!(t.danmaku_font_size(), 26.);
+    assert_eq!(t.danmaku_style().font_size, 26.);
     press(&mut t, "字号");
-    assert_eq!(t.danmaku_font_size(), 28.);
+    assert_eq!(t.danmaku_style().font_size, 28.);
     press(&mut t, "滚动");
-    assert!(t.danmaku(5250).is_empty());
+    assert!(!t.danmaku_style().scroll);
     t.handle("tracks.style", json!({"key":"fontSize","value":-1}))
         .unwrap();
-    assert_eq!(t.danmaku_font_size(), 14.);
+    assert_eq!(t.danmaku_style().font_size, 14.);
     t.open("BV1FIXTURE001", "1000");
     settle(&mut t).await;
-    assert_eq!(t.danmaku(5250)[0], initial);
+    assert_eq!(t.danmaku_style(), initial);
+    assert_eq!(window(&t, 5250), initial_window);
 }
 
 #[tokio::test]
@@ -359,7 +364,12 @@ async fn default_off_chapters_only_then_enable_tracks_and_clear() {
     assert!(t.poll());
     settle(&mut t).await;
     assert!(t.catalog.idle() && t.lyrics.idle() && t.chapters.idle() && t.comments.idle());
-    assert!(t.subtitle(0).is_empty() && t.danmaku(1500).is_empty());
+    assert!(
+        t.subtitle(0).is_empty()
+            && window(&t, 1500)["comments"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+    );
 
     press(&mut t, "章节");
     settle(&mut t).await;
@@ -375,11 +385,13 @@ async fn default_off_chapters_only_then_enable_tracks_and_clear() {
     assert_eq!(opening, t.subtitle(5199));
     assert_eq!(t.subtitle(5200), "");
     assert!(!t.subtitle(5400).is_empty());
-    assert!(t.danmaku(1499).is_empty());
-    let first = t.danmaku(1500);
-    assert_eq!(first[0].3, 0xd9ffffff);
-    assert!(first[0].1 > t.danmaku(3000)[0].1);
-    assert_eq!(first, t.danmaku(1500));
+    let first = window(&t, 1500);
+    assert_eq!(first["comments"][0]["time"], 1500);
+    assert_eq!(first["comments"][0]["mode"], "scroll");
+    assert_eq!(first["comments"][0]["rgb"], 0xffffff);
+    assert_eq!(first, window(&t, 1499));
+    assert_eq!(first, window(&t, 3000));
+    assert_eq!(first, window(&t, 1500));
 
     press(&mut t, "延后");
     assert_eq!(t.subtitle(499), "");
@@ -394,13 +406,19 @@ async fn default_off_chapters_only_then_enable_tracks_and_clear() {
 
     press(&mut t, "弹幕设置");
     press(&mut t, "滚动");
-    assert!(t.danmaku(1500).is_empty());
-    // Fixed top comments fade in over 120 ms from their start time (8200 ms).
-    assert_eq!(t.danmaku(8200)[0].3 & 0x00ff_ffff, 0x00fb_7299);
-    assert_eq!(t.danmaku(8200)[0].3 >> 24, 0);
-    assert_eq!(t.danmaku(8320)[0].3, 0xd9fb7299);
+    assert!(!t.danmaku_style().scroll);
+    let next = window(&t, 8200);
+    let fixed = next["comments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["time"] == 8200)
+        .unwrap();
+    assert_eq!(fixed["mode"], "top");
+    assert_eq!(fixed["rgb"], 0xfb7299);
+    assert_eq!(next, window(&t, 8320));
     press(&mut t, "弹幕");
-    assert!(t.danmaku(8320).is_empty());
+    assert_eq!(window(&t, 8320)["comments"], json!([]));
     t.clear();
     assert!(t.poll() && !t.poll());
     assert!(t.projection_json()["hasVideo"] == false && t.subtitle(0).is_empty());
@@ -463,7 +481,7 @@ async fn player_settings_patch_round_trips_through_native_host_and_another_part(
     t.open("BV1FIXTURE001", "1001");
     settle(&mut t).await;
     assert_eq!(t.primary, Some(Choice::Online(1)));
-    assert_eq!(t.danmaku_font_size(), 26.);
+    assert_eq!(t.danmaku_style().font_size, 26.);
     assert!(!t.danmaku_enabled());
     t.handle("tracks.style", json!({"key":"opacity","value":0.65}))
         .unwrap();
@@ -497,7 +515,12 @@ async fn fresh_settings_override_open_and_cancel_old_requests_without_writing_ba
     t.apply_settings(&all);
     assert!(t.poll());
     settle(&mut t).await;
-    assert!(!t.subtitle(0).is_empty() && !t.danmaku(1500).is_empty());
+    assert!(
+        !t.subtitle(0).is_empty()
+            && !window(&t, 1500)["comments"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+    );
     t.apply_settings(&all);
     assert!(!t.poll());
     t.apply_settings(&json!({
@@ -506,8 +529,9 @@ async fn fresh_settings_override_open_and_cancel_old_requests_without_writing_ba
     }));
     settle(&mut t).await;
     assert_eq!(t.primary, Some(Choice::Online(1)));
-    assert_eq!(t.danmaku(1500)[0].3, 0x66ffffff);
-    assert_eq!(t.danmaku_font_size(), 24.);
+    assert_eq!(window(&t, 1500)["comments"][0]["rgb"], 0xffffff);
+    assert_eq!(t.danmaku_style().opacity, 0.4);
+    assert_eq!(t.danmaku_style().font_size, 24.);
     assert!(t.chapters.idle() && !has_seek(&t, 45_000));
     assert!(t.take_settings_patch().is_none());
     t.clear();
@@ -584,12 +608,17 @@ async fn toolbar_toggles_and_reopen_follow_saved_settings_and_blocklist() {
     t.open("BV1FIXTURE001", "1000");
     settle(&mut t).await;
     assert!(t.danmaku_enabled() && !t.subtitles_enabled());
-    assert_eq!(t.danmaku(1500)[0].3, 0x66ffffff);
-    assert!(t.danmaku(9200).is_empty());
+    assert_eq!(window(&t, 1500)["comments"][0]["rgb"], 0xffffff);
+    assert_eq!(t.danmaku_style().opacity, 0.4);
+    assert!(!window(&t, 9200)["comments"].to_string().contains("现场"));
     t.handle("tracks.danmaku", json!({})).unwrap();
     t.handle("tracks.subtitles", json!({})).unwrap();
     assert!(t.subtitles_enabled() && !t.danmaku_enabled());
-    assert!(t.danmaku(1500).is_empty());
+    assert!(
+        window(&t, 1500)["comments"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    );
     assert!(
         t.handle("tracks.danmaku", json!({"enabled":"yes"}))
             .is_err()
@@ -725,6 +754,10 @@ fn cue_boundaries_gaps_and_nested_overlaps() {
     assert_eq!(cues.at(20), "inner");
 }
 
+fn window(t: &Tracks, ms: u64) -> Value {
+    t.window(ms, &Default::default())
+}
+
 fn filter_policy() -> danmaku::Filter {
     let owner = crate::script::Script::new().unwrap().program();
     let plan:Value=owner.tracks(&json!({"type":"sync",
@@ -747,7 +780,7 @@ fn danmaku_filtering_modes_duration_and_density() {
         {"timeMs":1000,"mode":1,"text":"spoiler123"},
         {"timeMs":1000,"mode":7,"text":"script"}
     ]});
-    let mut stream = Stream::parse(
+    let stream = Stream::parse(
         &page,
         &json!({"keywords":[
             {"pattern":"Blocked.*"},{"pattern":"spoiler[0-9]+","isRegex":true}
@@ -755,35 +788,29 @@ fn danmaku_filtering_modes_duration_and_density() {
         filter_policy(),
     )
     .unwrap();
-    let mut style = Style::read(&json!({"opacity":0.5}));
-    stream.layout(style, true);
-    let frame = stream.at(2000);
+    let frame = stream.range(0, 2001, 40);
     assert_eq!(frame.len(), 4);
-    assert_eq!(frame[0].3, 0x80000000);
-    assert_eq!(frame[1].3, 0x80abcdef);
-    assert_eq!(frame[1].1, 0.5);
-    assert!(frame[0].1 > frame[2].1);
-    assert!(frame[1].2 < frame[3].2);
-    for (_, x, y, _) in &frame {
-        assert!((0.0..=1.0).contains(x) && (0.0..=1.0).contains(y));
-    }
-    assert_eq!(stream.at(4999).len(), 4);
-    assert_eq!(stream.at(5000).len(), 3);
-    assert_eq!(stream.at(5500).len(), 2);
-    assert!(stream.at(8500).is_empty());
-    assert_eq!(stream.at(2000), frame);
-    style.speed = 1.5;
-    style.top = false;
-    stream.layout(style, false);
-    assert_eq!(stream.at(2000).len(), 3);
-    assert!(stream.at(6000).is_empty());
+    assert_eq!(frame[0]["mode"], "scroll");
+    assert_eq!(frame[1]["mode"], "top");
+    assert_eq!(frame[2]["mode"], "reverse");
+    assert_eq!(frame[3]["mode"], "bottom");
+    assert_eq!(frame[0]["rgb"], 0);
+    assert_eq!(frame[1]["rgb"], 0xabcdef);
+    assert_eq!(stream.range(0, 1500, 40).len(), 3);
+    assert_eq!(stream.range(1500, 1600, 40)[0]["id"], 3);
+    assert_eq!(
+        stream.visible([1., 0.5, 0.4, 0.5]),
+        Some(("上".into(), 0.5, 0.4, 0x80abcdef))
+    );
+    assert!(stream.visible([4., 0.5, 0.4, 0.5]).is_none());
+    assert!(stream.visible([1., 0.5, 0.4, 0.]).is_none());
+    assert!(stream.visible([1., f32::NAN, 0.4, 1.]).is_none());
 
     let burst = vec![json!({"timeMs":0,"mode":1,"text":"弹幕"}); 100];
-    let mut dense = Stream::parse(&json!({"items":burst}), &json!({}), filter_policy()).unwrap();
-    dense.layout(Style::read(&json!({"area":0.25})), false);
-    let visible = dense.at(1);
-    assert_eq!(visible.len(), 2);
-    assert_ne!(visible[0].2, visible[1].2);
+    let dense = Stream::parse(&json!({"items":burst}), &json!({}), filter_policy()).unwrap();
+    assert_eq!(dense.len(), 100);
+    assert_eq!(dense.range(0, 1, 40).len(), 40);
+    assert!(dense.range(1, 2, 40).is_empty());
 }
 
 fn submit(t: &mut Tracks, action: Action, input: &str) -> Result<()> {
@@ -1064,7 +1091,7 @@ async fn subtitle_lines_emit_all_cues_for_full_search() {
 }
 
 #[test]
-fn scrolling_danmaku_enters_and_exits_fully_outside_edges_and_fixed_fades() {
+fn filtered_window_preserves_direction_and_fixed_timestamps_for_retained_animation() {
     let page = json!({
         "items": [
             {"timeMs": 1000, "mode": 1, "color": "#ffffff", "text": "这是一条足够长的滚动弹幕"},
@@ -1072,47 +1099,16 @@ fn scrolling_danmaku_enters_and_exits_fully_outside_edges_and_fixed_fades() {
             {"timeMs": 2000, "mode": 5, "color": "#fb7299", "text": "顶部固定弹幕"}
         ]
     });
-    let mut stream = danmaku::Stream::parse(&page, &json!([]), filter_policy()).unwrap();
-    let style = danmaku::Style::read(&json!({
-        "opacity": 0.85, "speed": 1.0, "fontSize": 20.0, "area": 1.0
-    }));
-    stream.layout(style, false);
-
-    // At exact start (age == 0), scroll enters completely past right edge
-    // (> 1.0 + half_width) and reverse enters completely past left edge (< -half_width).
-    // "这是一条足够长的滚动弹幕" = 12 CJK chars -> half_width = 0.30.
-    // "逆向弹幕测试" = 6 CJK chars -> half_width = 0.15.
-    let start = stream.at(1000);
-    let scroll_start = start.iter().find(|d| d.0.contains("滚动弹幕")).unwrap();
-    assert!(scroll_start.1 > 1.30, "scroll start x={}", scroll_start.1);
-    let rev_start = start.iter().find(|d| d.0.contains("逆向弹幕")).unwrap();
-    assert!(rev_start.1 < -0.15, "reverse start x={}", rev_start.1);
-
-    // Right before scroll_ms (7500 ms), scroll has exited completely past left edge
-    // (< -half_width) and reverse has exited completely past right edge (> 1.0 + half_width).
-    let end = stream.at(8499);
-    let scroll_end = end.iter().find(|d| d.0.contains("滚动弹幕")).unwrap();
-    assert!(scroll_end.1 < -0.30, "scroll end x={}", scroll_end.1);
-    let rev_end = end.iter().find(|d| d.0.contains("逆向弹幕")).unwrap();
-    assert!(rev_end.1 > 1.15, "reverse end x={}", rev_end.1);
-
-    // Top fixed comment fades in over 120 ms and fades out over the final 120 ms of its 4000 ms life.
-    let top_alpha = |at: u64| {
-        stream
-            .at(at)
-            .into_iter()
-            .find(|d| d.0 == "顶部固定弹幕")
-            .map(|d| d.3 >> 24)
-    };
-    let a0 = top_alpha(2000).unwrap();
-    let a_mid_in = top_alpha(2060).unwrap();
-    let a_full = top_alpha(2120).unwrap();
-    let a_mid_out = top_alpha(5940).unwrap();
-    assert_eq!(a0, 0);
-    assert!(a_mid_in > 0 && a_mid_in < a_full);
-    assert_eq!(a_full, 0xd9);
-    assert!(a_mid_out > 0 && a_mid_out < a_full);
-    assert!(top_alpha(6000).is_none());
+    let stream = danmaku::Stream::parse(&page, &json!([]), filter_policy()).unwrap();
+    let rows = stream.range(1000, 2001, 3);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["mode"], "scroll");
+    assert_eq!(rows[1]["mode"], "reverse");
+    assert_eq!(rows[2]["mode"], "top");
+    assert_eq!(rows[2]["time"], 2000);
+    assert_eq!(stream.visible([2., 0.5, 0.1, 0.85]).unwrap().3, 0xd9fb7299);
+    // Full-edge entry/exit and fractional alpha assertions now run against
+    // the actual numeric slots in danmaku-layout.test.ts.
 }
 
 #[tokio::test]

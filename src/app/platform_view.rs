@@ -159,7 +159,7 @@ mod presentation {
             let facts = Facts {
                 op: "presentation",
                 route: app.screen.route.name,
-                narrow: app.w <= crate::app::layout_metrics::NARROW,
+                narrow: app.scene.script.narrow,
                 dark: app
                     .retained
                     .map_or(app.override_dark || app.system_dark, |(_, dark, _)| dark),
@@ -529,7 +529,11 @@ mod presentation {
                     },
                     size: target.font_size,
                     alpha: if search && app.previous.is_some() {
-                        app.search_flight.as_ref().map_or(1., |f| f.text_alpha())
+                        app.scene
+                            .script
+                            .presentation
+                            .and_then(|slots| engine.get_slot(slots.text_alpha).copied().ok())
+                            .unwrap_or(1.)
                     } else {
                         1.
                     },
@@ -558,7 +562,7 @@ mod presentation {
 mod fixtures {
     use super::*;
     use crate::model::Action;
-    use lim_ui_core::{UiEngine, skia_safe as sk};
+    use lim_ui_core::UiEngine;
     use serde_json::Value;
     fn safe_props(v: &Value) -> Value {
         // Avoid text, credentials, media URLs, identifiers from accounts, etc.
@@ -695,62 +699,6 @@ mod fixtures {
         }
     }
 
-    fn describe(action: &Action) -> (String, Value) {
-        let (name, props) = match action {
-            Action::Go(r) => (format!("go.{}", r.name), safe_props(&r.params)),
-            Action::Replace(r) => (format!("replace.{}", r.name), safe_props(&r.params)),
-            Action::Back => ("back".into(), Value::Null),
-            Action::Refresh => ("refresh".into(), Value::Null),
-            Action::Play {
-                part_id, start_ms, ..
-            } => (
-                "play".into(),
-                safe_props(&json!({"partId":part_id,"startMs":start_ms})),
-            ),
-            Action::Live { .. } => ("live".into(), Value::Null),
-            // Stable names in the read-only tablet fixture protocol.
-            Action::Run("ui.control", v) => {
-                let fields = match v["kind"].as_str().unwrap_or_default() {
-                    "episodeTab" => json!({"watchQueue":v["tab"]}),
-                    "searchFilters" => json!({"filterOpen":v["value"]}),
-                    "chooseList" => json!({"drawerQueueTab":v["tab"]}),
-                    "chooseSeason" => json!({"drawerSeason":v["index"]}),
-                    "drawerReorder" => json!({"drawerReorder":v["enabled"]}),
-                    // Mirror the old object shape. Never echo the input.
-                    "findEpisode" => json!({}),
-                    "sortComments" => json!({"commentSort":v["order"]}),
-                    "aspect" => json!({"aspectRatio":v["ratio"]}),
-                    "mirror" => json!({"mirrorHorizontal":v["enabled"]}),
-                    "scenes" => json!({"drawerManageScenes":v["enabled"]}),
-                    "expandedInfo" | "descriptionOpen" => {
-                        json!({(v["kind"].as_str().unwrap()):v["value"]})
-                    }
-                    "photo" => json!({"index":v["index"]}),
-                    _ => Value::Null,
-                };
-                ("ui.params".into(), safe_props(&fields))
-            }
-            Action::Run("ui.favorite" | "ui.comments" | "ui.dismissSuggestions", v) => {
-                ("ui.params".into(), safe_props(v))
-            }
-            Action::Run(key, v) => (key.to_string(), safe_props(v)),
-            Action::Menu(b) => (
-                "menu".into(),
-                json!(
-                    b.iter()
-                        .take(16)
-                        .map(|b| describe(&b.action).0)
-                        .collect::<Vec<_>>()
-                ),
-            ),
-            Action::Confirm(_, a) => (format!("confirm.{}", describe(a).0), Value::Null),
-            Action::Input { submit, .. } => (format!("input.{}", describe(submit).0), Value::Null),
-            Action::None => ("slider".into(), Value::Null),
-        };
-        (name, props)
-    }
-
-    // Only built-in fixture scene names are public. Saved names may be user text.
     fn extension(item: &Value, task: &Value) -> Value {
         let st = &item["stats"];
         let scene = item["graph"]["active"].as_str().filter(|name| {
@@ -884,7 +832,14 @@ mod fixtures {
         "width":(app.w*dpr).round(),"height":((app.h - app.keyboard.height).max(0.) * dpr).round(),
         "extensions":ext,"scroll":scroll,"targets":targets});
             if app.screen.route.name == "image" {
-                state["galleryZoom"] = json!(app.scene.viewer.zoom());
+                state["galleryZoom"] = json!(
+                    app.scene
+                        .script
+                        .gallery_surface()
+                        .borrow()
+                        .pose(engine)
+                        .map_or(1., |p| p[0])
+                );
             }
             Some(state)
         }

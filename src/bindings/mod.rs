@@ -8,9 +8,16 @@ use lim_rquickjs::{
 use serde::{Serialize, de::DeserializeOwned};
 use std::rc::Rc;
 
+// Count the actual VM entry and wire encoder sites, independent of view updates.
+#[cfg(test)]
+thread_local! {
+ pub(crate) static RECORDINGS:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
+ pub(crate) static JS_ENTRIES:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
+ pub(crate) static ENCODINGS:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
+}
+pub(crate) mod deadline;
 pub(crate) mod extension_panel_host;
 pub(crate) mod gallery_surface;
-pub(crate) mod glass_motion;
 pub(crate) mod media_image;
 mod reply;
 pub(crate) use reply::{Controller, Decision};
@@ -49,6 +56,8 @@ impl Program {
         overlays,
         session,
         platform,
+        viewport,
+        resource_change,
         composer,
         documents,
         login,
@@ -76,10 +85,14 @@ impl Program {
         let _scope = lim_ui_core::profile::scope("App.controller");
         let data = {
             let _encode = lim_ui_core::profile::scope("App.encode");
+            #[cfg(test)]
+            ENCODINGS.set(ENCODINGS.get() + 1);
             serde_json::to_vec(input)?
         };
         let output = {
             let _phase = self.0.engine().enter_phase(EnginePhase::Script)?;
+            #[cfg(test)]
+            JS_ENTRIES.set(JS_ENTRIES.get() + 1);
             self.0.with_ctx(|ctx| {
                 let invoke = || -> rquickjs::Result<String> {
                     let app: Object = ctx.globals().get("__app")?;

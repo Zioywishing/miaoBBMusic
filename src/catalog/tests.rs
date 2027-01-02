@@ -346,7 +346,17 @@ async fn link_plan_keeps_ids_and_explicit_zero_without_tracking_fields() {
         let page = load(&host, &Route::new("search", json!({"query":query})))
             .await
             .unwrap();
-        let target = route(&page.link.as_ref().unwrap().target.as_ref().unwrap().1);
+        let (label, action) = page.link.as_ref().unwrap().target.as_ref().unwrap();
+        assert_eq!(
+            label,
+            match name {
+                "detail" => "打开 BV1FIXTURE001  ·  P2",
+                "live" => "进入直播间 18446744073709551615",
+                "space" => "进入个人空间",
+                _ => unreachable!(),
+            }
+        );
+        let target = route(action);
         assert_eq!(target.name, name);
         assert_eq!(target.params, params);
     }

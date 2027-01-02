@@ -1,3 +1,4 @@
+import { contentFrame } from '../../components/ContentFrame';
 import {
   For,
   LimNode,
@@ -73,6 +74,7 @@ export interface MountedMessagesPage {
 }
 
 export interface MessagesViewProps {
+  readonly maxWidth?: Accessor<number> | undefined;
   readonly width: Accessor<number>;
   readonly height: Accessor<number>;
   readonly viewportHeight: Accessor<number>;
@@ -124,70 +126,19 @@ function hasVisibleThumb(item: MessageItemView, viewportWidth: number): boolean 
   );
 }
 
-function estimateTextLines(
-  text: string,
-  maxWidth: number,
-  fontSize: number,
-  maxLines?: number,
-): number {
-  if (text.length === 0 || maxWidth <= 0 || fontSize <= 0) return 0;
-  let total = 0;
-  const paragraphs = text.split('\n');
-  for (let i = 0; i < paragraphs.length; i++) {
-    const para = paragraphs[i]!;
-    if (para.length === 0) {
-      total += 1;
-      continue;
-    }
-    let width = 0;
-    for (const ch of Array.from(para)) {
-      const cp = ch.codePointAt(0) ?? 0;
-      width += cp > 0xff ? fontSize : fontSize * 0.56;
-    }
-    total += Math.max(1, Math.ceil(width / maxWidth));
-  }
-  return maxLines !== undefined ? Math.min(total, maxLines) : total;
-}
-
 export function estimateMessageRowHeight(
   item: MessageItemView,
   index: number,
-  contentWidth: number,
+  _contentWidth: number,
   viewportWidth: number,
   coarse: boolean,
 ): number {
   const padY = resolveRowPadY(viewportWidth);
   const avatar = resolveAvatarSize(viewportWidth);
-  const gap = resolveAvatarGap(viewportWidth);
   const thumb = hasVisibleThumb(item, viewportWidth);
-  const left = item.system ? 0 : avatar + gap;
-  const right = thumb ? MESSAGES_THUMB_WIDTH + gap : 0;
-  const bodyWidth = Math.max(80, contentWidth - left - right);
-
-  const titleFont = item.system ? 14.08 : 13.125;
-  const titleLineH = titleFont * 1.45;
-  const timeW = item.timeText.length > 0 ? item.timeText.length * 11.8 * 0.65 + 8 : 0;
-  const headW = Math.max(40, bodyWidth - timeW);
-
-  let innerH: number;
-  if (item.system) {
-    const titleLines = Math.max(1, estimateTextLines(item.title, headW, titleFont));
-    innerH = titleLines * titleLineH;
-  } else {
-    const headText = item.summary.length > 0 ? `${item.title} ${item.summary}` : item.title;
-    const headLines = Math.max(1, estimateTextLines(headText, headW, 13.125));
-    innerH = headLines * (13.125 * 1.45);
-  }
-
-  if (item.content.length > 0) {
-    const contentLines = estimateTextLines(item.content, bodyWidth, 14);
-    innerH += 6.4 + contentLines * (14 * 1.55);
-  }
-
-  if (!item.system && item.quote.length > 0) {
-    const quoteLines = estimateTextLines(item.quote, Math.max(40, bodyWidth - 24.4), 12.48, 2);
-    innerH += 6.4 + 14.4 + quoteLines * (12.48 * 1.45);
-  }
+  let innerH = (item.system ? 14.08 : 13.125) * 1.45;
+  if (item.content) innerH += 6.4 + 14 * 1.55;
+  if (!item.system && item.quote) innerH += 6.4 + 14.4 + 12.48 * 1.45;
 
   if (!item.system && item.controls.length > 0) {
     const touch = viewportWidth <= MESSAGES_MOBILE_BREAKPOINT || coarse;
@@ -214,9 +165,11 @@ export function MessagesView(scope: Scope, props: MessagesViewProps): LimChild {
   const layoutMetrics = computed(() => {
     const f = props.frame();
     const w = props.width();
-    const contentWidth = Math.max(1, Math.min(MESSAGES_MAX_WIDTH, f.width));
-    const leftPad = f.x + Math.max(0, f.width - contentWidth) * 0.5;
-    const rightPad = Math.max(0, w - leftPad - contentWidth);
+    const { contentWidth, leftPad, rightPad } = contentFrame(
+      w,
+      f,
+      props.maxWidth?.() ?? MESSAGES_MAX_WIDTH,
+    );
     const bottomPad = f.bottom + edgeMargin(w);
     const listViewportHeight = Math.max(1, props.viewportHeight() - f.y - MESSAGES_TABS_HEIGHT);
     return {
@@ -333,14 +286,6 @@ export function MessagesView(scope: Scope, props: MessagesViewProps): LimChild {
     index: Accessor<number>,
   ): LimChild => {
     const showThumb = computed(() => hasVisibleThumb(item(), props.width()));
-    const bodyColumnWidth = computed(() => {
-      const cur = item();
-      const leftOffset = cur.system ? 0 : avatarSize() + avatarGap();
-      const rightOffset = showThumb() ? MESSAGES_THUMB_WIDTH + avatarGap() : 0;
-      return Math.max(1, contentWidth() - leftOffset - rightOffset);
-    });
-    const quoteTextMaxWidth = computed(() => Math.max(1, bodyColumnWidth() - 24.4));
-
     const bodyInteractive = useInteractive(itemScope, props.interactions, {
       onClick: () => {
         const cur = item();
@@ -418,7 +363,7 @@ export function MessagesView(scope: Scope, props: MessagesViewProps): LimChild {
                 if (cur.system || !cur.canOpenActor) return null;
                 return {
                   role: A11yRole.Button,
-                  label: `${cur.title || cur.avatarFallback || '用户'} 个人空间`,
+                  label: `${cur.title || '用户'} 个人空间`,
                 };
               },
             });
@@ -575,7 +520,6 @@ export function MessagesView(scope: Scope, props: MessagesViewProps): LimChild {
                   lineHeight: fixed(12.48 * 1.45),
                   color: () => color4f(palette().muted),
                   maxLines: fixed(2),
-                  maxWidth: quoteTextMaxWidth,
                   ellipsis: fixed(true),
                   style: fixed({
                     flexGrow: 1,
@@ -743,6 +687,7 @@ export function MessagesView(scope: Scope, props: MessagesViewProps): LimChild {
       {
         width: props.width,
         height: listViewportHeight,
+        align: 'center',
         padding: computed(() => ({
           top: LIST_TOP_SPACING,
           left: leftPad(),
@@ -759,7 +704,7 @@ export function MessagesView(scope: Scope, props: MessagesViewProps): LimChild {
         Column(
           skelScope,
           {
-            width: '100%',
+            width: contentWidth,
             shrink: 0,
             visual: fixed({ hit: HitMode.IgnoreSubtree }),
           },
@@ -827,6 +772,7 @@ export function MessagesView(scope: Scope, props: MessagesViewProps): LimChild {
       {
         width: props.width,
         height: listViewportHeight,
+        align: 'center',
         padding: computed(() => ({
           top: LIST_TOP_SPACING,
           left: leftPad(),
@@ -867,6 +813,7 @@ export function MessagesView(scope: Scope, props: MessagesViewProps): LimChild {
       {
         width: props.width,
         height: listViewportHeight,
+        align: 'center',
         padding: computed(() => ({
           top: LIST_TOP_SPACING,
           left: leftPad(),
@@ -916,6 +863,7 @@ export function MessagesView(scope: Scope, props: MessagesViewProps): LimChild {
     });
 
     return VirtualList<MessageItemView>(itemsScope, {
+      contentWidth,
       items: props.store.items,
       keyOf: (item, idx) => (item.id.length > 0 ? item.id : `msg-${item.index}-${idx}`),
       itemHeight: (item, idx) =>
@@ -1044,6 +992,7 @@ export function MessagesView(scope: Scope, props: MessagesViewProps): LimChild {
         authScope,
         {
           width: props.width,
+          align: 'center',
           shrink: 0,
           padding: computed(() => ({
             top: layoutMetrics().frameY,
@@ -1178,10 +1127,8 @@ function readMessagesFrame(address: MessagesPageAddress): PageFrame {
   const rail = address.w > NARROW_BREAKPOINT ? 60 + margin : 0;
   const left = margin + rail + (address.safeLeft ?? 0);
   const right = margin + (address.safeRight ?? 0);
-  const available = Math.max(1, address.w - left - right);
-  const limit = address.w < WIDE_BREAKPOINT ? 780 : 828;
-  const width = Math.min(available, limit);
-  const x = left + (available - width) * 0.5;
+  const width = Math.max(1, address.w - left - right);
+  const x = left;
   const y = address.top + margin;
   return {
     x,
@@ -1202,6 +1149,12 @@ export function mountMessagesPage(scope: Scope, ctx: MessagesPageContext): Mount
     height: () => ctx.address().h,
     viewportHeight: () => ctx.address().viewportHeight,
     frame: () => readMessagesFrame(ctx.address()),
+    maxWidth: () =>
+      ctx.address().snapshot?.frame
+        ? MESSAGES_MAX_WIDTH
+        : ctx.address().w < WIDE_BREAKPOINT
+          ? 780
+          : 828,
     dark: ctx.dark,
     reduced: ctx.reduced,
     store,

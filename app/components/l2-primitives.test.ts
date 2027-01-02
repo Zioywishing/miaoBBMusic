@@ -29,7 +29,7 @@ import type {
 } from '@lim/signals-widgets';
 import { createStrictMockLimCore } from '../../lim/bindings/js/signals-runtime/tests/mockLimCore';
 import { createAppInteractions } from '../native/interactions';
-import { observedLayoutCount } from '../native/layoutMeasure';
+import { observedLayoutCount, syncObservedLayouts } from '../native/layoutMeasure';
 import {
   clearMotionSettledListeners,
   dispatchMotionSettledEvents,
@@ -39,7 +39,6 @@ import {
   type LimMotionGlobal,
   type SpringCreateParams,
 } from '../native/motion';
-import { SPRING_PRESETS } from '../theme/motion';
 import { DARK_PALETTE, LIGHT_PALETTE, color4f, type ThemePalette } from '../theme/tokens';
 import { Badge, Chip, type BadgeTone } from './Badge';
 import { CoverOverlayBadge, type CoverOverlayBadgeTone } from './CoverOverlayBadge';
@@ -136,6 +135,7 @@ function installMockMotion(mock: ReturnType<typeof createStrictMockLimCore>) {
   const calls: string[] = [];
   const liveSprings = new Set<number>();
   const liveElastics = new Set<number>();
+  const rects = new Map<number, SlotHandle<'vec4'>>();
   const liveScalarTweens = new Set<number>();
   const liveMatrixTweens = new Set<number>();
   const springSlots = new Map<number, SlotHandle<'scalar'>>();
@@ -208,6 +208,23 @@ function installMockMotion(mock: ReturnType<typeof createStrictMockLimCore>) {
       elasticSlots.delete(id);
       calls.push(`destroyElastic:${id}`);
     },
+    createVec4Tween(slot, params) {
+      const id = nextId++;
+      rects.set(id, slot);
+      calls.push(`createVec4Tween:${id}:${params?.curve}:${params?.durationSecs}`);
+      return id;
+    },
+    startVec4Tween(id, target, options) {
+      calls.push(
+        `startVec4Tween:${id}:${target.join(',')}:${options?.durationSecs}:${options?.curve}`,
+      );
+      mock.core.engine.setSlot(rects.get(id)!, target);
+      return 1;
+    },
+    snapVec4Tween(id, value) {
+      calls.push(`snapVec4Tween:${id}:${value.join(',')}`);
+      mock.core.engine.setSlot(rects.get(id)!, value);
+    },
     createScalarTween(slot, params) {
       const id = nextId++;
       liveScalarTweens.add(id);
@@ -216,6 +233,7 @@ function installMockMotion(mock: ReturnType<typeof createStrictMockLimCore>) {
       return id;
     },
     startScalarTween(id, target, opts) {
+      if (opts?.from !== undefined) calls.push(`fromScalarTween:${id}:${opts.from}`);
       calls.push(
         `startScalarTween:${id}:${target}:${opts?.durationSecs ?? ''}:${opts?.curve ?? ''}`,
       );
@@ -259,6 +277,7 @@ function installMockMotion(mock: ReturnType<typeof createStrictMockLimCore>) {
     setMatrixTweenPivot() {},
     cancelTween() {},
     destroyTween(id) {
+      rects.delete(id);
       if (liveScalarTweens.delete(id)) {
         scalarTweenSlots.delete(id);
         calls.push(`destroyScalarTween:${id}`);
@@ -276,7 +295,7 @@ function installMockMotion(mock: ReturnType<typeof createStrictMockLimCore>) {
     hasActiveAnimations: () => false,
   };
 
-  return { calls, liveSprings, liveElastics, liveScalarTweens, liveMatrixTweens };
+  return { calls, rects, liveSprings, liveElastics, liveScalarTweens, liveMatrixTweens };
 }
 
 function collectSubtree(
@@ -547,7 +566,7 @@ describe('Switch primitive', () => {
 });
 
 describe('Tabs, SegmentedControl, and createTabContentFade', () => {
-  test('Tabs slides underline/capsule indicator via Slot<Matrix> with zero reflow, handles disabled & reducedMotion', () => {
+  test('Tabs slides underline/capsule indicator via Slot<Vec4> with zero reflow, handles disabled & reducedMotion', () => {
     const { mock, root } = setupMockCore();
     const a11yNodes = installMockA11y();
     const motion = installMockMotion(mock);
@@ -595,11 +614,11 @@ describe('Tabs, SegmentedControl, and createTabContentFade', () => {
     expect(a11yNodes.get(tab2!)).toMatchObject({ role: A11yRole.Tab, disabled: true });
     expect(mock.getNodeVisual(tab2!)?.layer?.opacity).toBe(0.45);
 
-    // Indicator uses Slot<Matrix> with SPRING_PRESETS.standard
-    expect(mock.getNodeVisual(indicator!)?.transform).toBeDefined();
-    expect(motion.calls).toContain(
-      `createElastic:1:${SPRING_PRESETS.standard.stiffness}:${SPRING_PRESETS.standard.damping}:${SPRING_PRESETS.standard.stiffness}`,
-    );
+    expect(mock.getNodeVisual(indicator!)?.shape).toMatchObject({
+      kind: NodeShapeKind.SlotRRect,
+      rect: motion.rects.get(1),
+    });
+    expect(motion.calls).toContain('createVec4Tween:1:smooth:0.16');
 
     // Record indicator setStyle count before switch — zero layout reflow on switch!
     const indicatorStyleCountBefore = mock.setStyleCalls.get(indicator!)?.length ?? 0;
@@ -608,11 +627,11 @@ describe('Tabs, SegmentedControl, and createTabContentFade', () => {
     interactions.bridge.dispatchNodeClick(tab2!);
     expect(selected).toEqual([]);
 
-    // Clicking second tab fires onSelect and slides indicator via setElasticTarget
+    // Clicking second tab fires onSelect and slides indicator via startVec4Tween
     // cellWidth = 300 / 3 = 100, barWidth = 28 -> tab 1 tx = 100 + (100 - 28)/2 = 136
     interactions.bridge.dispatchNodeClick(tab1!);
     expect(selected).toEqual(['episodes']);
-    expect(motion.calls).toContain('setElasticTarget:1:1,1,136,0');
+    expect(motion.calls).toContain('startVec4Tween:1:136,41.5,28,2.5:0.16:smooth');
     expect(mock.setStyleCalls.get(indicator!)?.length ?? 0).toBe(indicatorStyleCountBefore);
 
     // Reduced motion snaps immediately
@@ -620,7 +639,7 @@ describe('Tabs, SegmentedControl, and createTabContentFade', () => {
     interactions.bridge.dispatchNodeClick(tab0!);
     expect(selected).toEqual(['episodes', 'comments']);
     // tab 0 tx = 0 + (100 - 28)/2 = 36
-    expect(motion.calls).toContain('snapElastic:1:1,1,36,0');
+    expect(motion.calls).toContain('snapVec4Tween:1:36,41.5,28,2.5');
 
     // Theme switch updates indicator color cleanly
     paletteSig(DARK_PALETTE);
@@ -631,6 +650,7 @@ describe('Tabs, SegmentedControl, and createTabContentFade', () => {
 
     app.unmount();
     flushDeferredDisposals();
+    expect(motion.rects.size).toBe(0);
     expect(motion.liveElastics.size).toBe(0);
     assertZeroLeaks(mock);
 
@@ -674,7 +694,7 @@ describe('Tabs, SegmentedControl, and createTabContentFade', () => {
 
   test('Tabs compact layout left-aligns natural-width tabs with inline countText and slides underline across measured tabs', () => {
     const { mock, root } = setupMockCore();
-    const { boundSpecs } = installMockText(mock);
+    const { boundSpecs, updatedSpecs } = installMockText(mock);
     const motion = installMockMotion(mock);
     const interactions = createAppInteractions();
     const t = mock.core.taffy;
@@ -715,6 +735,8 @@ describe('Tabs, SegmentedControl, and createTabContentFade', () => {
 
     // Inline muted count text rendered cleanly beside label (not heavy badge pill).
     expect(boundSpecs.some((s) => s.text === '评论' && s.fontSize === 16)).toBe(true);
+    expect(boundSpecs.find((s) => s.text === '评论')?.weight).toBe(700);
+    expect(boundSpecs.find((s) => s.text === '选集')?.weight).toBe(500);
     expect(
       boundSpecs.some(
         (s) =>
@@ -725,16 +747,20 @@ describe('Tabs, SegmentedControl, and createTabContentFade', () => {
     ).toBe(true);
     expect(observedLayoutCount()).toBe(3);
 
-    // Clicking tab1 slides indicator smoothly via setElasticTarget
+    const layout = mock.core.engine.layout.bind(mock.core.engine);
+    mock.core.engine.layout = (n) => ({ ...layout(n), x: n === tab1 ? 100 : n === tab2 ? 200 : 0 });
+    syncObservedLayouts(0, true);
+    // Clicking tab1 slides indicator smoothly via startVec4Tween
     interactions.bridge.dispatchNodeClick(tab1!);
     expect(activeSig()).toBe('queue');
-    expect(motion.calls.some((c) => c.startsWith('setElasticTarget:1:'))).toBe(true);
+    expect(updatedSpecs.some((s) => s.text === '选集' && s.weight === 700)).toBe(true);
+    expect(motion.calls.some((c) => c.startsWith('startVec4Tween:1:'))).toBe(true);
 
     // Clicking tab2 under reducedMotion snaps immediately
     reducedSig(true);
     interactions.bridge.dispatchNodeClick(tab2!);
     expect(activeSig()).toBe('related');
-    expect(motion.calls.some((c) => c.startsWith('snapElastic:1:'))).toBe(true);
+    expect(motion.calls.some((c) => c.startsWith('snapVec4Tween:1:'))).toBe(true);
     expect(mock.getNodeVisual(indicator!)?.shape).toMatchObject({
       kind: NodeShapeKind.SlotRRect,
       radius: 1.5,
@@ -743,10 +769,54 @@ describe('Tabs, SegmentedControl, and createTabContentFade', () => {
     app.unmount();
     flushDeferredDisposals();
     expect(observedLayoutCount()).toBe(0);
+    expect(motion.rects.size).toBe(0);
     expect(motion.liveElastics.size).toBe(0);
     assertZeroLeaks(mock);
   });
 
+  test('compact underline is centered on the measured label and ignores count string length', () => {
+    const { mock, root } = setupMockCore();
+    installMockText(mock);
+    const interactions = createAppInteractions();
+    const count = signal('1');
+    const app = mountLimApp(
+      (s) =>
+        Tabs(s, {
+          items: () => [{ id: 'a', label: '评论', countText: count(), underlineWidth: 24 }],
+          layout: 'compact',
+          activeId: () => 'a',
+          onSelect: () => {},
+          palette: () => LIGHT_PALETTE,
+          reduced: () => true,
+          interactions: interactions.registry,
+        }),
+      { viewport: 0, root },
+    );
+    try {
+      const container = mock.core.engine.children(root)[0]!;
+      const indicator = mock.core.engine.children(container)[1]!;
+      const tab = mock.core.engine.children(container)[0]!;
+      const label = mock.core.engine.children(tab)[0]!;
+      const layout = mock.core.engine.layout.bind(mock.core.engine);
+      mock.core.engine.layout = (n) => ({
+        ...layout(n),
+        x: n === tab ? 18 : n === label ? 7 : 0,
+        width: n === label ? 42 : 100,
+      });
+      syncObservedLayouts(0, true);
+      const rect = (mock.getNodeVisual(indicator)!.shape as { rect: SlotHandle<'vec4'> }).rect;
+      const before = mock.core.engine.getSlot(rect);
+      expect(before[0]).toBe(34);
+      count('999999');
+      flushAll();
+      syncObservedLayouts(0, true);
+      expect(mock.core.engine.getSlot(rect)).toEqual(before);
+    } finally {
+      app.unmount();
+      flushDeferredDisposals();
+    }
+    assertZeroLeaks(mock);
+  });
   test('FilterPills renders white elevated active pill over transparent borderless inactive labels', () => {
     const { mock, root } = setupMockCore();
     const motion = installMockMotion(mock);
@@ -798,14 +868,26 @@ describe('Tabs, SegmentedControl, and createTabContentFade', () => {
     const darkIndVis = mock.getNodeVisual(indicator!)!;
     expect(firstShapeColor(darkIndVis.content)).toEqual(color4f(DARK_PALETTE.surfaceElevated));
 
+    const layout = mock.core.engine.layout.bind(mock.core.engine);
+    mock.core.engine.layout = (n) => ({ ...layout(n), x: n === pill1 ? 100 : 0 });
+    syncObservedLayouts(0, true);
     // Selecting another pill updates activeId and slides indicator
     interactions.bridge.dispatchNodeClick(pill1!);
     expect(activeSig()).toBe('click');
-    expect(motion.calls.some((c) => c.startsWith('setElasticTarget:1:'))).toBe(true);
+    expect(motion.calls.some((c) => c.startsWith('startVec4Tween:1:'))).toBe(true);
+
+    // A new label width after the switch must retarget the running indicator.
+    g.__lim_motion!.isActive = (id) => id === 1;
+    motion.calls.length = 0;
+    mock.core.engine.layout = (n) => ({ ...layout(n), x: n === pill1 ? 102 : 0 });
+    syncObservedLayouts(0, true);
+    expect(motion.calls.some((c) => c.startsWith('startVec4Tween:1:102,'))).toBe(true);
+    expect(motion.calls.some((c) => c.startsWith('snapVec4Tween:1:'))).toBe(false);
 
     app.unmount();
     flushDeferredDisposals();
     expect(observedLayoutCount()).toBe(0);
+    expect(motion.rects.size).toBe(0);
     expect(motion.liveElastics.size).toBe(0);
     assertZeroLeaks(mock);
   });
@@ -858,6 +940,18 @@ describe('Tabs, SegmentedControl, and createTabContentFade', () => {
     });
 
     const [indicator, seg0, seg1, seg2] = mock.core.engine.children(container);
+    const t = mock.core.taffy;
+    expect(mock.getNodeStyle(container)?.alignItems).toBe(t.AlignItems.Center);
+    for (const segment of [seg0!, seg1!, seg2!]) {
+      const style = mock.getNodeStyle(segment)!;
+      expect(style.minSize?.height).toEqual(t.Dimension.length(44));
+      expect(style.margin?.top ?? t.Style.default().margin.top).toEqual(
+        t.Style.default().margin.top,
+      );
+      expect(style.margin?.bottom ?? t.Style.default().margin.bottom).toEqual(
+        t.Style.default().margin.bottom,
+      );
+    }
     const indVis = mock.getNodeVisual(indicator!)!;
     expect(indVis.shape).toMatchObject({ kind: NodeShapeKind.SlotRRect, radius: 9 });
     expect(firstShapeColor(indVis.content)).toEqual(color4f(LIGHT_PALETTE.surface));
@@ -871,18 +965,18 @@ describe('Tabs, SegmentedControl, and createTabContentFade', () => {
     const indStyleCallsBefore = mock.setStyleCalls.get(indicator!)?.length ?? 0;
     interactions.bridge.dispatchNodeClick(seg2!);
     expect(picked).toEqual(['draw']);
-    expect(motion.calls).toContain('setElasticTarget:1:1,1,200,0');
+    expect(motion.calls).toContain('startVec4Tween:1:200,0,100,34:0.16:smooth');
     expect(mock.setStyleCalls.get(indicator!)?.length ?? 0).toBe(indStyleCallsBefore);
 
     // Reduced motion snaps to segment 1 (tx = 100)
     reducedSig(true);
     interactions.bridge.dispatchNodeClick(seg1!);
     expect(picked).toEqual(['draw', 'all']);
-    expect(motion.calls).toContain('snapElastic:1:1,1,100,0');
+    expect(motion.calls).toContain('snapVec4Tween:1:100,0,100,34');
 
     // Click segment 0 while reduced
     interactions.bridge.dispatchNodeClick(seg0!);
-    expect(motion.calls).toContain('snapElastic:1:1,1,0,0');
+    expect(motion.calls).toContain('snapVec4Tween:1:0,0,100,34');
 
     paletteSig(DARK_PALETTE);
     flushAll();
@@ -892,11 +986,12 @@ describe('Tabs, SegmentedControl, and createTabContentFade', () => {
 
     app.unmount();
     flushDeferredDisposals();
+    expect(motion.rects.size).toBe(0);
     expect(motion.liveElastics.size).toBe(0);
     assertZeroLeaks(mock);
   });
 
-  test('createTabContentFade shares 160ms spring rhythm and respects reducedMotion with zero leaks', () => {
+  test('createTabContentFade shares the 160ms smooth tween and respects reducedMotion with zero leaks', () => {
     const { mock } = setupMockCore();
     const motion = installMockMotion(mock);
 
@@ -907,23 +1002,22 @@ describe('Tabs, SegmentedControl, and createTabContentFade', () => {
     const opacitySlot = createTabContentFade(s, keySig, reducedSig);
     expect(opacitySlot.kind).toBe(SlotKind.Scalar);
     expect(opacitySlot.get()).toBe(1);
-    expect(motion.calls).toContain(
-      `createSpring:1:${SPRING_PRESETS.standard.stiffness}:${SPRING_PRESETS.standard.damping}:1`,
-    );
+    expect(motion.calls).toContain('createScalarTween:1:smooth:1');
 
-    // Switching tab dips opacity to 0.45 and springs back to 1.0
+    // Switching tab dips opacity to 0.45 and tweens back to 1.0
     keySig('tab-b');
-    expect(motion.calls).toContain('snapSpring:1:0.45');
-    expect(motion.calls).toContain('setSpringTarget:1:1');
+    expect(motion.calls).toContain('fromScalarTween:1:0.45');
+    expect(motion.calls).toContain('startScalarTween:1:1:0.16:smooth');
 
     // Under reducedMotion, tab switch snaps directly to 1.0 without fade dip
     reducedSig(true);
     motion.calls.length = 0;
     keySig('tab-c');
-    expect(motion.calls).toEqual(['snapSpring:1:1']);
+    expect(motion.calls).toEqual(['snapScalarTween:1:1']);
     expect(opacitySlot.get()).toBe(1);
 
     s.dispose();
+    expect(motion.liveScalarTweens.size).toBe(0);
     expect(motion.liveSprings.size).toBe(0);
     assertZeroLeaks(mock);
   });
@@ -961,6 +1055,12 @@ describe('Tabs, SegmentedControl, and createTabContentFade', () => {
 
     const container = mock.core.engine.children(root)[0]!;
     const [, tab1, tab2, indicator] = mock.core.engine.children(container);
+    const originalLayout = mock.core.engine.layout.bind(mock.core.engine);
+    mock.core.engine.layout = (node) => ({
+      ...originalLayout(node),
+      x: node === tab1 ? 128 : node === tab2 ? 256 : 0,
+    });
+    syncObservedLayouts(0, true);
     const shape = mock.getNodeVisual(indicator!)?.shape;
     expect(shape?.kind).toBe(NodeShapeKind.SlotRRect);
     const rectSlot = (shape as { readonly kind: 'SlotRRect'; readonly rect: SlotHandle<'vec4'> })
@@ -1055,8 +1155,9 @@ describe('Tabs, SegmentedControl, and createTabContentFade', () => {
       expect(st.minSize.width).toEqual(t.Dimension.length(44));
       expect(st.minSize.height).toEqual(t.Dimension.length(44));
       expect(st.size.height).toEqual(t.Dimension.length(44));
-      expect(st.margin.top).toEqual(t.LengthPercentageAuto.length(-4));
-      expect(st.margin.bottom).toEqual(t.LengthPercentageAuto.length(-4));
+      expect(mock.getNodeStyle(tabsContainer!)?.alignItems).toEqual(t.AlignItems.Center);
+      expect(st.margin.top).toEqual(t.Style.default().margin.top);
+      expect(st.margin.bottom).toEqual(t.Style.default().margin.bottom);
     }
 
     // FilterPills: container height stays exact 34dp, inner visual pill stays 34dp, interactive pill >= 44x44dp
@@ -1068,8 +1169,9 @@ describe('Tabs, SegmentedControl, and createTabContentFade', () => {
       expect(st.minSize.width).toEqual(t.Dimension.length(44));
       expect(st.minSize.height).toEqual(t.Dimension.length(44));
       expect(st.size.height).toEqual(t.Dimension.length(44));
-      expect(st.margin.top).toEqual(t.LengthPercentageAuto.length(-5));
-      expect(st.margin.bottom).toEqual(t.LengthPercentageAuto.length(-5));
+      expect(mock.getNodeStyle(pillsContainer!)?.alignItems).toEqual(t.AlignItems.Center);
+      expect(st.margin.top).toEqual(t.Style.default().margin.top);
+      expect(st.margin.bottom).toEqual(t.Style.default().margin.bottom);
       const innerVisualPill = mock.core.engine.children(pillNode)[0]!;
       const innerStyle = mock.getNodeStyle(innerVisualPill) as TaffyStyleFull;
       expect(innerStyle.size.height).toEqual(t.Dimension.length(34));

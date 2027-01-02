@@ -49,7 +49,6 @@ import { color4f, type ThemePalette } from '../../theme/tokens';
 export const PULL_INDICATOR_CONTAINER_SIZE = 40;
 const PULL_CIRCLE_SIZE = 36;
 const PULL_CIRCLE_RADIUS = 18;
-const PULL_CIRCLE_INSET = (PULL_INDICATOR_CONTAINER_SIZE - PULL_CIRCLE_SIZE) * 0.5;
 const PULL_ICON_SIZE = 18;
 const PULL_RETRACT_SHIFT_Y = -18;
 const PULL_MOTION_SECS = DURATION.micro / 1000;
@@ -58,6 +57,7 @@ const PULL_EDGE_ONLY_THRESHOLD = Number.POSITIVE_INFINITY;
 export interface PullRefreshIndicatorProps {
   readonly controller: Accessor<ScrollControllerHandle | null>;
   readonly width: Accessor<number>;
+  readonly dpr?: Accessor<number> | undefined;
   readonly topOffset: Accessor<number>;
   readonly palette: Accessor<ThemePalette>;
   readonly reduced: Accessor<boolean>;
@@ -275,13 +275,11 @@ export function PullRefreshIndicator(scope: Scope, props: PullRefreshIndicatorPr
     alignItems: t.AlignItems.Center,
     justifyContent: t.JustifyContent.Center,
     inset: {
-      left: t.LengthPercentageAuto.length(
-        Math.max(0, props.width() * 0.5 - PULL_INDICATOR_CONTAINER_SIZE * 0.5),
-      ),
-      top: t.LengthPercentageAuto.length(props.topOffset() - 42),
+      left: t.LengthPercentageAuto.length(0),
+      right: t.LengthPercentageAuto.length(0),
+      top: t.LengthPercentageAuto.length(props.topOffset() - PULL_INDICATOR_CONTAINER_SIZE - 2),
     },
     size: {
-      width: t.Dimension.length(PULL_INDICATOR_CONTAINER_SIZE),
       height: t.Dimension.length(PULL_INDICATOR_CONTAINER_SIZE),
     },
   });
@@ -332,20 +330,6 @@ export function PullRefreshIndicator(scope: Scope, props: PullRefreshIndicatorPr
                 transform: pullScaleSlot.handle,
               }),
             },
-            // Analytical GPU outer elevation shadow (`level="small"`, `radius=18`, aligned to 36×36 circle)
-            ElevationShadow(indicatorScope, {
-              level: fixed('small'),
-              dark: () => props.palette().dark,
-              width: fixed(PULL_CIRCLE_SIZE),
-              height: fixed(PULL_CIRCLE_SIZE),
-              radius: fixed(PULL_CIRCLE_RADIUS),
-              style: fixed<TaffyStyle>({
-                inset: {
-                  left: t.LengthPercentageAuto.length(PULL_CIRCLE_INSET),
-                  top: t.LengthPercentageAuto.length(PULL_CIRCLE_INSET),
-                },
-              }),
-            }),
             // 36×36dp solid circle (`palette.surface` fill + 1px `palette.line` stroke)
             LimNode(
               {
@@ -383,6 +367,15 @@ export function PullRefreshIndicator(scope: Scope, props: PullRefreshIndicatorPr
                   };
                 },
               },
+              // Analytical GPU outer elevation shadow (`level="small"`, `radius=18`, aligned to 36×36 circle)
+              ElevationShadow(indicatorScope, {
+                level: fixed('small'),
+                dpr: props.dpr,
+                dark: () => props.palette().dark,
+                width: fixed(PULL_CIRCLE_SIZE),
+                height: fixed(PULL_CIRCLE_SIZE),
+                radius: fixed(PULL_CIRCLE_RADIUS),
+              }),
               // 18×18dp icon container rotated `0 -> 300 deg` around `[9, 9]` at 120Hz
               LimNode(
                 {

@@ -1119,9 +1119,8 @@ describe('UpdateModal', () => {
     blockDismiss: false,
     status: null,
     hint: null,
-    progressLabel: null,
-    progressFraction: 0,
-    hasDownloadedBytes: false,
+    downloadedBytes: 0,
+    totalBytes: 0,
     primary: '立即更新',
     secondary: '取消',
     browser: '浏览器打开',
@@ -1215,9 +1214,8 @@ describe('UpdateModal', () => {
       notes: '1. 新增原生 TS 浮层\n2. 优化动效连贯性',
       blockDismiss: true,
       status: { kind: 'meter', height: 44, offset: 0, text: '正在下载安装包…' },
-      progressLabel: '12.3 MB / 24.6 MB (50%)',
-      progressFraction: 0.5,
-      hasDownloadedBytes: true,
+      downloadedBytes: 12897485,
+      totalBytes: 25794970,
       primary: null,
       secondary: '取消',
     });
@@ -1300,9 +1298,8 @@ describe('UpdateModal', () => {
       ...sampleAvailable,
       blockDismiss: true,
       status: { kind: 'meter', height: 44, offset: 0, text: '正在下载安装包…' },
-      progressLabel: '0 B / 24.6 MB (0%)',
-      progressFraction: 0,
-      hasDownloadedBytes: false,
+      downloadedBytes: 0,
+      totalBytes: 25794970,
       primary: null,
     });
 
@@ -1338,7 +1335,7 @@ describe('UpdateModal', () => {
     expect(readDimLength(wideStyle.padding.left)).toBe(24);
 
     // Progress bar (6dp height): 0 downloaded bytes -> 1 draw op (track only);
-    // hasDownloadedBytes=true with tiny fraction -> 2 draw ops (track + >= 6dp fill)
+    // downloadedBytes > 0 with tiny fraction -> 2 draw ops (track + >= 6dp fill)
     const barNode = walkTree(mock, cardNode).find(
       (n) => readDimLength(mock.getNodeStyle(n)?.size?.height) === 6,
     )!;
@@ -1348,9 +1345,8 @@ describe('UpdateModal', () => {
       ...sampleAvailable,
       blockDismiss: true,
       status: { kind: 'meter', height: 44, offset: 0, text: '正在下载安装包…' },
-      progressLabel: '128 KB / 24.6 MB (1%)',
-      progressFraction: 0.001,
-      hasDownloadedBytes: true,
+      downloadedBytes: 131072,
+      totalBytes: 131072000,
       primary: null,
     });
     flushAll();
@@ -1497,7 +1493,15 @@ describe('Expired runId settled completion immunity', () => {
     handle.present(baseShellState(), { epoch: 1, revision: 1, expired: true });
     flushAll();
     expect(mock.core.engine.children(root)).toHaveLength(1);
-    const bannerNode = mock.core.engine.children(root)[0]!;
+    const anchor = mock.core.engine.children(root)[0]!;
+    expect(mock.getNodeStyle(anchor)?.justifyContent).toBe(mock.core.taffy.JustifyContent.Center);
+    const bannerNode = mock.core.engine.children(anchor)[0]!;
+    const actions = mock.core.engine.children(bannerNode);
+    expect(actions).toHaveLength(2);
+    expect(mock.getNodeStyle(bannerNode)?.alignItems).toBe(mock.core.taffy.AlignItems.Center);
+    expect(mock.getNodeStyle(actions[0]!)?.flexGrow).toBe(1);
+    expect(mock.getNodeStyle(actions[1]!)?.flexShrink).toBe(0);
+    expect(mock.getNodeStyle(actions[1]!)?.size?.width).toMatchObject({ value: 48 });
     expect(mock.getNodeVisual(bannerNode)?.shape).toEqual({ kind: 'SelfRRect', radius: 24 });
 
     const openRun = fakeMotion.startedScalarRuns[fakeMotion.startedScalarRuns.length - 1]!;

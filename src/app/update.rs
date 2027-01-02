@@ -58,7 +58,13 @@ impl UpdateDialog {
     // the render data without crossing the VM boundary.
     pub(super) fn project(&mut self, program: &crate::bindings::Program) -> anyhow::Result<()> {
         let m = &self.manifest;
-        let view:UpdateView=program.updater(&json!({"type":"view","canInstall":self.can_install,"version":m.version,"commit":m.commit,"size":crate::updater::format_bytes(m.apk_size)}))?;
+        let view: UpdateView = program.updater(&json!({
+            "type": "view",
+            "canInstall": self.can_install,
+            "version": m.version,
+            "commit": m.commit,
+            "sizeBytes": m.apk_size,
+        }))?;
         self.view = Some(view);
         Ok(())
     }

@@ -4,8 +4,6 @@
  * handles resolved natively by `MediaImageStore` and `GallerySurfaceStore`.
  */
 
-import type { PageFrame } from './page';
-
 export interface ImageSlideProjection {
   readonly assetKey: string;
   readonly width: number;
@@ -15,7 +13,6 @@ export interface ImageSlideProjection {
 }
 
 export interface ImageViewerProjection {
-  readonly frame: PageFrame;
   readonly index: number;
   readonly count: number;
   readonly slides: readonly ImageSlideProjection[];

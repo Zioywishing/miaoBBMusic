@@ -147,8 +147,7 @@ pub(super) async fn list(
             "changed":data["next"]!=p["next"]||data["nextOffset"]!=p["offset"]
         }))
         .await?;
-    let title = &controls.title;
-    let mut out = page(format!("{title}  ·  {}", count(&data["total"])));
+    let mut out = page(controls.title);
     // Keep exactly one list. The discussion lane derives actions from each
     // visible row and the canonical target (including oidStr for non-video replies).
     if controls.pager {

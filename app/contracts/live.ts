@@ -34,9 +34,10 @@ export interface LiveRoomCardItem {
   readonly coverAsset: string;
   readonly faceAsset: string;
   readonly areaName: string;
+  readonly cateName: string;
   readonly parentAreaName: string;
   readonly online: number;
-  readonly onlineLabel: string;
+  readonly liveStatus: number;
   readonly isLive: boolean;
 }
 
@@ -73,6 +74,7 @@ export interface LiveRoomDetailProjection {
   readonly title: string;
   readonly description: string;
   readonly areaName: string;
+  readonly cateName: string;
   readonly parentAreaName: string;
   readonly online: number;
   readonly liveStatus: number;

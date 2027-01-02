@@ -7,11 +7,11 @@
  * tap-to-flash-lock-button directly in TS without `setTimeout` or frame-by-frame polling.
  */
 
-import { HitMode, SlotKind, taffy, type NodeHandle, type TaffyStyle } from '@lim/ui-core';
+import { HitMode, taffy, type NodeHandle, type TaffyStyle } from '@lim/ui-core';
 import {
   LimNode,
   computed,
-  createSlot,
+  watch,
   fixed,
   untrack,
   type Accessor,
@@ -20,7 +20,8 @@ import {
 } from '@lim/signals-runtime';
 import { useInteractive, type InteractionRegistry, type PointerDetail } from '@lim/signals-widgets';
 import type { GestureHudProjection, PlayerStageProjection } from '../../contracts/player';
-import { createScalarTweenController } from '../../native/motion';
+import { armDeadline } from '../../native/deadline';
+import { gesturePolicy } from '../../stores/player/controls';
 import type { PlayerActionIntent } from '../../native/uiIntents';
 import type { PlayerControlsStore } from '../../stores/player/controls';
 
@@ -39,7 +40,7 @@ export interface GestureOverlayProps {
 const DOUBLE_TAP_WINDOW_MS = 280;
 const DOUBLE_TAP_MAX_DIST_DP = 56;
 const DOUBLE_TAP_SEEK_MS = 10_000;
-const DOUBLE_TAP_HUD_DURATION_SECS = 0.65;
+const DOUBLE_TAP_HUD_MS = 650;
 
 export function GestureOverlay(scope: Scope, props: GestureOverlayProps): LimChild {
   const t = taffy();
@@ -49,38 +50,20 @@ export function GestureOverlay(scope: Scope, props: GestureOverlayProps): LimChi
   let preTapVisible = true;
   let localBoosting = false;
   let speedBeforeBoost = 1;
-  let hudGen = 0;
-
-  const hudTimerSlot = createSlot(scope, SlotKind.Scalar, 0);
-  const hudTimerTween = createScalarTweenController(scope, hudTimerSlot.handle, {
-    initial: 0,
-    curve: 'linear',
-    durationSecs: DOUBLE_TAP_HUD_DURATION_SECS,
-  });
-
-  const clearTransientHud = (): void => {
-    hudGen += 1;
-    hudTimerTween.snap(0);
+  let timer: ReturnType<typeof armDeadline> | undefined;
+  const clearTransientHud = () => {
+    timer?.cancel();
+    timer = undefined;
     props.controls.setGestureHud(null);
   };
-
-  const showTransientHud = (hud: GestureHudProjection): void => {
-    const token = ++hudGen;
+  const showTransientHud = (hud: GestureHudProjection) => {
+    timer?.cancel();
     props.controls.setGestureHud(hud);
-    hudTimerTween.start(
-      1,
-      {
-        from: 0,
-        durationSecs: DOUBLE_TAP_HUD_DURATION_SECS,
-        curve: 'linear',
-        reducedMotion: false,
-      },
-      () => {
-        if (hudGen === token && !scope.disposed) {
-          props.controls.setGestureHud(null);
-        }
-      },
-    );
+    timer = armDeadline(DOUBLE_TAP_HUD_MS, () => {
+      timer = undefined;
+      if (!scope.disposed && untrack(props.controls.gestureHud) === hud)
+        props.controls.setGestureHud(null);
+    });
   };
 
   const readNowMs = (pointer?: PointerDetail | null): number => {
@@ -100,6 +83,13 @@ export function GestureOverlay(scope: Scope, props: GestureOverlayProps): LimChi
     props.onAction({ kind: 'playerAction', op: 'setSpeed', speed: restore });
   };
 
+  watch(
+    scope,
+    () => gesturePolicy(props.stage(), props.controls.locked()).boostSpeed,
+    (speed) => {
+      if (!speed) endBoostIfActive();
+    },
+  );
   scope.onCleanup(() => {
     endBoostIfActive();
     clearTransientHud();
@@ -124,12 +114,6 @@ export function GestureOverlay(scope: Scope, props: GestureOverlayProps): LimChi
           op: 'setControlsVisible',
           visible: untrack(props.controls.controlsVisible),
         });
-        return;
-      }
-
-      // Close any open live popover on stage tap.
-      if (untrack(props.controls.activeLivePopover) !== null) {
-        props.controls.setActiveLivePopover(null);
         return;
       }
 
@@ -203,24 +187,14 @@ export function GestureOverlay(scope: Scope, props: GestureOverlayProps): LimChi
     },
     onLongPress: () => {
       const st = untrack(props.stage);
-      if (
-        untrack(props.controls.locked) ||
-        !st.gesturesEnabled ||
-        st.live ||
-        st.paused ||
-        st.ended ||
-        st.audioOnly ||
-        st.pip ||
-        (st.error !== null && st.error.length > 0)
-      ) {
-        return;
-      }
+      const { boostSpeed } = gesturePolicy(st, untrack(props.controls.locked));
+      if (!boostSpeed) return;
       if (localBoosting) return;
       speedBeforeBoost = Number.isFinite(st.speed) && st.speed >= 0.25 ? st.speed : 1;
       localBoosting = true;
       lastTapMs = 0;
       props.controls.setLocalBoost(true);
-      props.onAction({ kind: 'playerAction', op: 'setSpeed', speed: 2.0 });
+      props.onAction({ kind: 'playerAction', op: 'setSpeed', speed: boostSpeed });
     },
     onPressChange: (pressed) => {
       if (!pressed) {

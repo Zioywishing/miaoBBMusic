@@ -168,15 +168,6 @@ impl Shortcuts {
         }
     }
 
-    pub(crate) fn ime_position(&self, app: &App, engine: &mut UiEngine) -> (f32, f32) {
-        if let Some(target) = app.active_ts_text_target()
-            && let Some(rect) = app.scene.bounds(engine, target.node_id)
-        {
-            return (rect.left, rect.bottom.min(app.h - 10.));
-        }
-        app.ime_position()
-    }
-
     pub(crate) fn handle_key_event(
         &mut self,
         app: &mut App,
@@ -341,11 +332,7 @@ impl Shortcuts {
             (None, 0)
         };
         let status = &app.player.status;
-        let split_drawer = app.active_drawer.as_deref().is_some_and(|sec| {
-            (app.fullscreen() || app.pip())
-                && app.w >= 960.
-                && !crate::projections::drawer::is_live_selector(status.live, sec)
-        });
+        let split_drawer = app.scene.script.drawer_split();
         let queue_row = if app.active_drawer.as_deref() == Some("queue") {
             let reading = app.queue.reading();
             if reading.items.is_empty() {

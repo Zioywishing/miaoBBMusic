@@ -32,6 +32,7 @@ import {
   stepMockTweens,
   type LimMotionGlobal,
 } from '../native/motion';
+import { flushMockMappings } from '../native/motionMapping';
 import { setTestUiIntentSink, type LimUiIntentsGlobal, type UiIntent } from '../native/uiIntents';
 import {
   computeDockGeometry,
@@ -40,10 +41,7 @@ import {
   type ChromeSyncInput,
   type MiniPlayerProjection,
 } from '../stores/chrome';
-import {
-  GLASS_FALLBACK_BLUR_NOTICE,
-  resetGlassFallbackNoticeForTest,
-} from '../components/GlassSurface';
+import { GLASS_FALLBACK_BLUR_NOTICE } from '../components/GlassSurface';
 import { SEARCH_MAGNIFIER_SVG } from '../components/SearchMagnifier';
 import { MiniPlayer } from './MiniPlayer';
 import { NavigationBar, lensGeometry } from './NavigationBar';
@@ -125,6 +123,7 @@ function baseMini(overrides: Partial<MiniPlayerProjection> = {}): MiniPlayerProj
 
 function installMockLiquidGlass(mock: ReturnType<typeof createStrictMockLimCore>) {
   const boundModes: string[] = [];
+  const bindings: GlassBackdropSlots[] = [];
   const disposalOrder: string[] = [];
   let liveEffects = 0;
   let nextEffId = 1;
@@ -155,6 +154,7 @@ function installMockLiquidGlass(mock: ReturnType<typeof createStrictMockLimCore>
     spec: GlassBackdropSpec,
     slots: GlassBackdropSlots,
   ): ReactiveImageFilterHandle => {
+    bindings.push(slots);
     boundModes.push(`${kind}:${spec.tier}:${spec.material}:${spec.dpr ?? 1}`);
     const eff = mock.core.skia.compileRuntimeShader('half4 main(float2 p) { return half4(1); }');
     const filter = mock.core.skia.bindBackdropFilter({
@@ -198,6 +198,7 @@ function installMockLiquidGlass(mock: ReturnType<typeof createStrictMockLimCore>
 
   return {
     boundModes,
+    bindings,
     disposalOrder,
     liveEffects: () => liveEffects,
   };
@@ -410,7 +411,6 @@ function collectAllNodes(
 }
 
 afterEach(() => {
-  resetGlassFallbackNoticeForTest();
   resetMockTweens();
   clearMotionSettledListeners();
   setTestUiIntentSink(null);
@@ -537,6 +537,9 @@ describe('NavigationBar', () => {
 
     const navRoot = mock.core.engine.children(root)[0]!;
     const [trackWrapper, searchWrapper] = mock.core.engine.children(navRoot);
+    expect(mock.getNodeStyle(navRoot)?.flexDirection).toBe(mock.core.taffy.FlexDirection.Row);
+    expect(mock.getNodeStyle(trackWrapper!)?.position).toBe(mock.core.taffy.Position.Relative);
+    expect(mock.getNodeStyle(searchWrapper!)?.position).toBe(mock.core.taffy.Position.Relative);
     const trackChildren = mock.core.engine.children(trackWrapper!);
     const searchChildren = mock.core.engine.children(searchWrapper!);
     const trackFace = trackChildren[trackChildren.length - 1]!;
@@ -701,17 +704,21 @@ describe('NavigationBar', () => {
 
     const navRoot = mock.core.engine.children(root)[0]!;
     const [trackWrapper, searchWrapper] = mock.core.engine.children(navRoot);
-    const [trackShadow, trackBackdrop, trackPlate] = mock.core.engine.children(trackWrapper!);
-    const [searchShadow, searchBackdrop, searchPlate, searchFace] = mock.core.engine.children(
-      searchWrapper!,
-    );
+    const [trackBackdrop, trackShadow] = mock.core.engine.children(trackWrapper!);
+    const [searchBackdrop, searchShadow, searchFace] = mock.core.engine.children(searchWrapper!);
 
-    // Both track pill and independent search circle mount ElevationShadow strictly before backdrop plates!
+    // Both track pill and independent search circle mount ElevationShadow after backdrop sampling!
     expect(mock.getNodeVisual(trackShadow!)?.underlay?.[0]?.op).toBe(DrawOpKind.Shape);
     expect(mock.getNodeVisual(searchShadow!)?.underlay?.[0]?.op).toBe(DrawOpKind.Shape);
     // Single-pass tone-mixed plate tint & rim have ZERO SaveLayers (fixing mid-transition double-alpha error!).
-    expect(mock.getNodeVisual(trackPlate!)?.layer).toBeUndefined();
-    expect(mock.getNodeVisual(searchPlate!)?.layer).toBeUndefined();
+    expect(mock.getNodeVisual(trackBackdrop!)?.layer).toBeUndefined();
+    expect(mock.getNodeVisual(trackBackdrop!)?.content?.[1]).toMatchObject({
+      geometry: { kind: 'RRect', rx: 29.5 * 2.25, ry: 29.5 * 2.25 },
+    });
+    expect(mock.getNodeVisual(searchBackdrop!)?.layer).toBeUndefined();
+    expect(mock.getNodeVisual(searchBackdrop!)?.content?.[1]).toMatchObject({
+      geometry: { kind: 'RRect', rx: 29.5 * 2.25, ry: 29.5 * 2.25 },
+    });
     // Search face mounts unified `<SearchMagnifier>` with exact 0.4.0 SVG path and zero SaveLayers.
     const magnifierNode = mock.core.engine.children(searchFace!)[0]!;
     const magOps = mock.getNodeVisual(magnifierNode)?.content ?? [];
@@ -734,6 +741,54 @@ describe('NavigationBar', () => {
     expect(liquidTransform[0]).toBeCloseTo(1 / 2.25, 4);
     expect(glass.liveEffects()).toBe(1);
 
+    const optics = glass.bindings[0]!;
+    const [, , lens, face] = mock.core.engine.children(trackWrapper!);
+    const matrix = mock.getNodeVisual(lens!)?.transform as SlotHandle<'matrix'>;
+    const tabs = mock.core.engine.children(face!);
+    interactions.bridge.dispatchNodeDrag(face!, 34, 30, DragPhase.Down);
+    interactions.bridge.dispatchNodeDrag(face!, 62, 30, DragPhase.Move);
+    mock.setVisualCalls.clear();
+    mock.setStyleCalls.clear();
+    for (const dt of [0, 0.016, 0.048, 0.064]) {
+      stepMockTweens(dt);
+      flushMockMappings();
+      const { position, lift } = handle.inspect();
+      expect(position).toBeCloseTo(0.5, 5);
+      const [x, y, rx, ry] = lensGeometry(store.dock(), position, lift);
+      const [ox, oy, orx, ory] = mock.core.engine.getSlot(optics.lensGeom);
+      const opticalLift = mock.core.engine.getSlot(optics.lensLift);
+      expect(opticalLift).toBeCloseTo(0.28 + lift * 0.72, 5);
+      expect(ox).toBeCloseTo(x, 5);
+      expect(oy).toBeCloseTo(y, 5);
+      expect(orx * (1 + 0.14 * opticalLift)).toBeCloseTo(rx, 5);
+      expect(ory * (1 + 0.14 * opticalLift)).toBeCloseTo(ry, 5);
+      const transform = mock.core.engine.getSlot(matrix);
+      expect(transform[0] * 24).toBeCloseTo(rx, 5);
+      expect(transform[4] * 24).toBeCloseTo(ry, 5);
+      expect(transform[2] + rx).toBeCloseTo(x, 5);
+      expect(transform[5] + ry).toBeCloseTo(y, 5);
+      expect(mock.core.engine.getSlot(optics.lensState)[1]).toBeCloseTo(lift * 0.65, 5);
+      expect(mock.core.engine.getSlot(optics.pointerLight)[2]).toBeCloseTo(0.36 + 0.48 * lift, 5);
+      for (const tab of tabs.slice(0, 2)) {
+        const box = mock.core.engine.children(tab)[0]!;
+        const glyph = mock.core.engine.children(box)[0]!;
+        const glyphMatrix = mock.getNodeVisual(glyph)?.transform as SlotHandle<'matrix'>;
+        expect(mock.core.engine.getSlot(glyphMatrix)[0]).toBeCloseTo(
+          (22.25 * (1 + 0.05 * lift)) / 24,
+          5,
+        );
+        for (const layer of mock.core.engine.children(glyph)) {
+          expect(
+            mock.core.engine.getSlot(
+              mock.getNodeVisual(layer)!.layer!.opacity as SlotHandle<'scalar'>,
+            ),
+          ).toBeCloseTo(0.5, 5);
+        }
+      }
+    }
+    expect(mock.setStyleCalls.size).toBe(0);
+    expect(mock.setVisualCalls.size).toBe(0);
+    interactions.bridge.dispatchNodeDrag(face!, 62, 30, DragPhase.Cancel);
     // Light plain tab ('messages') switches navLight to true.
     store.sync(baseSyncInput({ width: 390, height: 844, dpr: 2.25, route: 'messages' }));
     expect(store.navLight()).toBe(true);
@@ -860,6 +915,7 @@ describe('NavigationBar', () => {
       { viewport: 0, root },
     );
     flushAll();
+    flushMockMappings();
 
     // Without __lim_liquid_glass, NavigationBar degrades liquid -> blur and surfaces session notice once.
     expect(store.glassFallbackNotice()).toBe(GLASS_FALLBACK_BLUR_NOTICE);
@@ -868,11 +924,13 @@ describe('NavigationBar', () => {
     // Begin showing on primary route, then immediately hide on frame 0 (curShown === 0) -> snaps directly to 0!
     store.sync(baseSyncInput({ route: 'home', glassMode: 'liquid' }));
     flushAll();
+    flushMockMappings();
     expect(handle.active()).toBe(true);
     expect(handle.inspect().shown).toBeCloseTo(0, 4);
 
     store.sync(baseSyncInput({ route: 'detail', glassMode: 'liquid' }));
     flushAll();
+    flushMockMappings();
     expect(handle.inspect().shown).toBe(0);
     expect((mock.core.engine.getSlot(handle.navShiftSlot) as Matrix3)[2]).toBe(-32768);
     expect((mock.core.engine.getSlot(handle.miniShiftSlot) as Matrix3)[5]).toBeCloseTo(0, 4);
@@ -880,16 +938,20 @@ describe('NavigationBar', () => {
     // Show and advance halfway -> reversing now transitions smoothly from exact current shown fraction!
     store.sync(baseSyncInput({ route: 'home', glassMode: 'liquid' }));
     flushAll();
+    flushMockMappings();
     stepMockTweens(0.08);
+    flushMockMappings();
     const midShown = handle.inspect().shown;
     expect(midShown).toBeGreaterThan(0.1);
     expect(midShown).toBeLessThan(1);
 
     store.sync(baseSyncInput({ route: 'detail', glassMode: 'liquid' }));
     flushAll();
+    flushMockMappings();
     expect(handle.active()).toBe(true);
     expect(handle.inspect().shown).toBeCloseTo(midShown, 3);
     stepMockTweens(0.24);
+    flushMockMappings();
     expect(handle.inspect().shown).toBe(0);
 
     app.unmount();
@@ -911,6 +973,7 @@ describe('NavigationBar', () => {
       { viewport: 0, root },
     );
     flushAll();
+    flushMockMappings();
 
     let recordCount = 0;
     mock.setOnRecordPictureHook(() => {
@@ -926,6 +989,7 @@ describe('NavigationBar', () => {
     const lift = store.dock().track.height + 12; // 72
     store.sync(baseSyncInput({ route: 'detail', safeBottom: 16 }));
     flushAll();
+    flushMockMappings();
     expect(handle.active()).toBe(true);
     const immediateMiniShift = mock.core.engine.getSlot(handle.miniShiftSlot) as Matrix3;
     expect(immediateMiniShift[5]).toBeCloseTo(-lift, 3);
@@ -936,6 +1000,7 @@ describe('NavigationBar', () => {
 
     // Step halfway (120 ms) -> nav shifts down +(104+16)*(1-shown), miniShift = -lift*shown.
     expect(stepMockTweens(0.12)).toBe(true);
+    flushMockMappings();
     const midShown = handle.inspect().shown;
     expect(midShown).toBeGreaterThan(0);
     expect(midShown).toBeLessThan(1);
@@ -948,6 +1013,7 @@ describe('NavigationBar', () => {
 
     // Finish at 240 ms -> onSettled snaps nav offscreen (-32768), miniShift settled to 0, STILL 0 setVisual!
     expect(stepMockTweens(0.12)).toBe(false);
+    flushMockMappings();
     expect(handle.active()).toBe(false);
     expect(handle.inspect().shown).toBe(0);
     expect((mock.core.engine.getSlot(handle.navShiftSlot) as Matrix3)[2]).toBe(-32768);
@@ -959,9 +1025,11 @@ describe('NavigationBar', () => {
     // Return to primary route ('home') -> miniShift starts at +lift and glides to 0 as shown goes 0 -> 1.
     store.sync(baseSyncInput({ route: 'home', safeBottom: 16 }));
     flushAll();
+    flushMockMappings();
     expect((mock.core.engine.getSlot(handle.miniShiftSlot) as Matrix3)[5]).toBeCloseTo(lift, 3);
     mock.setVisualCalls.clear();
     stepMockTweens(0.12);
+    flushMockMappings();
     const backShown = handle.inspect().shown;
     expect((mock.core.engine.getSlot(handle.miniShiftSlot) as Matrix3)[5]).toBeCloseTo(
       lift * (1 - backShown),
@@ -974,18 +1042,23 @@ describe('NavigationBar', () => {
       baseSyncInput({ width: 1138, height: 711, safeLeft: 10, safeBottom: 0, route: 'home' }),
     );
     flushAll();
+    flushMockMappings();
     stepMockTweens(0.24);
+    flushMockMappings();
     store.sync(
       baseSyncInput({ width: 1138, height: 711, safeLeft: 10, safeBottom: 0, route: 'detail' }),
     );
     flushAll();
+    flushMockMappings();
     mock.setVisualCalls.clear();
     stepMockTweens(0.12);
+    flushMockMappings();
     const wideShown = handle.inspect().shown;
     const wideNav = mock.core.engine.getSlot(handle.navShiftSlot) as Matrix3;
     expect(wideNav[2]).toBeCloseTo(-(24 + 84 + 10) * (1 - wideShown), 3);
     expect(mock.core.engine.getSlot(handle.miniShiftSlot)).toEqual([1, 0, 0, 0, 1, 0, 0, 0, 1]);
     stepMockTweens(0.12);
+    flushMockMappings();
     expect(mock.setVisualCalls.size).toBe(0);
     expect(recordCount).toBe(0);
 
@@ -1048,11 +1121,11 @@ describe('NavigationBar', () => {
     flushDeferredDisposals();
 
     // Fresh session verifies one-shot consumeGlassFallbackNotice().
-    resetGlassFallbackNoticeForTest();
-    expect(store.reportGlassFallback('liquid', 'blur')).toBe(GLASS_FALLBACK_BLUR_NOTICE);
-    expect(store.consumeGlassFallbackNotice()).toBe(GLASS_FALLBACK_BLUR_NOTICE);
-    expect(store.glassFallbackNotice()).toBeNull();
-    expect(store.consumeGlassFallbackNotice()).toBeNull();
+    const freshStore = createChromeStore();
+    expect(freshStore.reportGlassFallback('liquid', 'blur')).toBe(GLASS_FALLBACK_BLUR_NOTICE);
+    expect(freshStore.consumeGlassFallbackNotice()).toBe(GLASS_FALLBACK_BLUR_NOTICE);
+    expect(freshStore.glassFallbackNotice()).toBeNull();
+    expect(freshStore.consumeGlassFallbackNotice()).toBeNull();
 
     unsubscribe();
     assertZeroLeaks(mock);
@@ -1258,6 +1331,36 @@ describe('MiniPlayer', () => {
       value: 44,
     });
 
+    expect(miniHandle.miniPlaybackSlot?.kind).toBe(SlotKind.Vec4);
+    expect(mock.core.engine.getSlot(miniHandle.miniPlaybackSlot)).toEqual([30000, 120000, 0, 1]);
+    expect(mock.core.engine.getSlot(miniHandle.miniProgressSlot)).toEqual([
+      0.25, 0, 0, 0, 1, 0, 0, 0, 1,
+    ]);
+    expect(mock.getNodeVisual(cardChildren[1]!)?.transform).toBe(miniHandle.miniProgressSlot);
+    mock.setVisualCalls.clear();
+    mock.setStyleCalls.clear();
+    for (const [pos, duration, expected] of [
+      [70000, 100000, 0.7],
+      [120001, 120000, 1],
+      [45, 0, 0],
+      [-30, 100, 0],
+    ] as const) {
+      mock.core.engine.setSlot(miniHandle.miniPlaybackSlot, [pos, duration, 0, 1]);
+      flushMockMappings();
+      expect(mock.core.engine.getSlot(miniHandle.miniProgressSlot)).toEqual([
+        expected,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        1,
+      ]);
+    }
+    expect(mock.setVisualCalls.size).toBe(0);
+    expect(mock.setStyleCalls.size).toBe(0);
     // Steady-state non-loading has ZERO active animations / clocks (only ElevationShadow effect, zero pulse shader).
     expect(miniHandle.active()).toBe(false);
     expect(mock.liveEffectCount()).toBe(1);
@@ -1423,6 +1526,7 @@ describe('MiniPlayer', () => {
     expect((mock.core.engine.getSlot(outerMatrixSlot) as Matrix3)[5]).toBeCloseTo(0, 3);
 
     stepMockTweens(0.044); // 44ms of 160ms -> ease ≈ 0.8 -> alpha ≈ 0.2, dy ≈ 12.8
+    flushMockMappings();
     const midAlpha = mock.core.engine.getSlot(outerAlphaSlot) as number;
     expect(midAlpha).toBeGreaterThan(0.1);
     expect(midAlpha).toBeLessThan(0.35);

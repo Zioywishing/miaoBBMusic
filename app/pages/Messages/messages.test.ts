@@ -1,3 +1,4 @@
+import { syncObservedLayouts } from '../../native/layoutMeasure';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { flushAll, mountLimApp, signal, type MountedLimApp } from '@lim/signals-runtime';
 import type {
@@ -116,10 +117,10 @@ function makeMessageItem(overrides: Partial<MessageItemProjection> = {}): Messag
     index,
     id: `msg-${index}`,
     system: false,
-    title: `用户${index}`,
+    title: '',
+    actorName: `用户${index}`,
     summary: '回复了你的评论',
     avatarAsset: `m:avatar-${index}`,
-    avatarFallback: '用',
     thumbAsset: `m:thumb-${index}`,
     timeMs: Date.now() - 180_000,
     content: `这是第 ${index} 条测试消息正文内容`,
@@ -141,7 +142,7 @@ function makeSystemItem(overrides: Partial<MessageItemProjection> = {}): Message
     title: `系统公告 ${index}`,
     summary: '',
     avatarAsset: '',
-    avatarFallback: '',
+    actorName: '',
     thumbAsset: `m:ignored-thumb-${index}`,
     timeMs: Date.now() - 86_400_000,
     content: '您的投稿已通过审核，现已发布上线。',
@@ -190,6 +191,10 @@ interface TestHarness {
   readonly interactions: InteractionRegistry;
   readonly a11yNodes: Map<NodeHandle, LimA11yNodeSpec>;
   readonly activeScrolls: Set<number>;
+  readonly rectTweens: Map<number, SlotHandle<'vec4'>>;
+  readonly rectEvents: { kind: 'snap' | 'target'; x: number }[];
+  readonly fadeEvents: SpringEvent[];
+  readonly scalarTweens: Map<number, SlotHandle<'scalar'>>;
   readonly activeElastics: Set<number>;
   readonly activeSprings: Set<number>;
   readonly activeMediaBindings: Map<number, { readonly assetKey: string; readonly role: string }>;
@@ -313,7 +318,47 @@ function setupHarness(width = 390, height = 844): TestHarness {
     mock.core.engine.setSlot(rec.slot, mat);
   }
 
+  const rectTweens = new Map<number, SlotHandle<'vec4'>>();
+  const rectEvents: { kind: 'snap' | 'target'; x: number }[] = [];
+  const fadeEvents: SpringEvent[] = [];
+  const scalarTweens = new Map<number, SlotHandle<'scalar'>>();
+  let nextTweenId = 1;
   g.__lim_motion = {
+    createVec4Tween(slot) {
+      const id = nextTweenId++;
+      rectTweens.set(id, slot);
+      return id;
+    },
+    startVec4Tween(id, value) {
+      rectEvents.push({ kind: 'target', x: value[0] });
+      mock.core.engine.setSlot(rectTweens.get(id)!, value);
+      return 1;
+    },
+    snapVec4Tween(id, value) {
+      rectEvents.push({ kind: 'snap', x: value[0] });
+      mock.core.engine.setSlot(rectTweens.get(id)!, value);
+    },
+    createScalarTween(slot) {
+      const id = nextTweenId++;
+      scalarTweens.set(id, slot);
+      return id;
+    },
+    startScalarTween(id, target, options) {
+      if (options?.from !== undefined) fadeEvents.push({ kind: 'snap', value: options.from, id });
+      fadeEvents.push({ kind: 'target', value: target, id });
+      mock.core.engine.setSlot(scalarTweens.get(id)!, target);
+      return 1;
+    },
+    snapScalarTween(id, value) {
+      fadeEvents.push({ kind: 'snap', value, id });
+      mock.core.engine.setSlot(scalarTweens.get(id)!, value);
+    },
+    cancelTween() {},
+    destroyTween(id) {
+      rectTweens.delete(id);
+      scalarTweens.delete(id);
+    },
+
     createSpring(slot, params) {
       const id = nextSpringId++;
       activeSprings.add(id);
@@ -432,6 +477,10 @@ function setupHarness(width = 390, height = 844): TestHarness {
     interactions,
     a11yNodes,
     activeScrolls,
+    rectTweens,
+    rectEvents,
+    fadeEvents,
+    scalarTweens,
     activeElastics,
     activeSprings,
     activeMediaBindings,
@@ -457,6 +506,24 @@ afterEach(() => {
     activeHarness.cleanup();
     activeHarness = null;
   }
+});
+
+test('message headings and Unicode avatar initials come from raw facts', () => {
+  const store = createMessagesStore(
+    undefined,
+    makeProjection({
+      items: [
+        makeMessageItem({ actorName: ' 🐱甲 ', title: 'ignored' }),
+        makeSystemItem({ index: 1, title: '' }),
+        makeMessageItem({ index: 2, actorName: '' }),
+      ],
+    }),
+  );
+  expect(store.items()[0]).toMatchObject({ title: '🐱甲', avatarFallback: '🐱' });
+  expect(store.items()[1]?.title).toBe('系统通知');
+  expect(store.items()[2]?.avatarFallback).toBe('B');
+  store.sync(makeProjection({ items: [makeMessageItem({ actorName: 'alice' })] }));
+  expect(store.items()[0]).toMatchObject({ title: 'alice', avatarFallback: 'A' });
 });
 
 describe('MessagesStore domain state, optimistic like, and semantic intents', () => {
@@ -954,8 +1021,12 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     expect(intents).toEqual([{ kind: 'replace', route: 'messages', params: { tab: 'at' } }]);
 
     // Host syncs new tab with reducedMotion = false -> fade dips 0.45 -> 1.0 & indicator animates
-    harness.springEvents.length = 0;
-    harness.elasticEvents.length = 0;
+    const measuredTab = tabByLabel('@我的');
+    const layout = harness.mock.core.engine.layout.bind(harness.mock.core.engine);
+    harness.mock.core.engine.layout = (n) => ({ ...layout(n), x: n === measuredTab ? 108 : 0 });
+    syncObservedLayouts(1, true);
+    harness.fadeEvents.length = 0;
+    harness.rectEvents.length = 0;
     store.sync(
       makeProjection({
         authenticated: true,
@@ -967,13 +1038,13 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     );
     flushAll();
 
-    expect(harness.springEvents).toContainEqual(
+    expect(harness.fadeEvents).toContainEqual(
       expect.objectContaining({ kind: 'snap', value: 0.45 }),
     );
-    expect(harness.springEvents).toContainEqual(
+    expect(harness.fadeEvents).toContainEqual(
       expect.objectContaining({ kind: 'target', value: 1.0 }),
     );
-    expect(harness.elasticEvents.some((e) => e.kind === 'target')).toBeTrue();
+    expect(harness.rectEvents.some((e) => e.kind === 'target')).toBeTrue();
 
     // Now '回复我的' shows red dot and '@我的' hides red dot
     expect(hasDotBadge(tabByLabel('回复我的'))).toBeTrue();
@@ -982,8 +1053,8 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     // Enable reducedMotion -> tab switch snaps straight to 1.0 and snaps elastic indicator
     reduced(true);
     flushAll();
-    harness.springEvents.length = 0;
-    harness.elasticEvents.length = 0;
+    harness.fadeEvents.length = 0;
+    harness.rectEvents.length = 0;
     store.sync(
       makeProjection({
         authenticated: true,
@@ -995,10 +1066,10 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     );
     flushAll();
 
-    expect(harness.springEvents.some((e) => e.value === 0.45)).toBeFalse();
-    expect(harness.springEvents.some((e) => e.kind === 'snap' && e.value === 1.0)).toBeTrue();
-    expect(harness.elasticEvents.some((e) => e.kind === 'snap')).toBeTrue();
-    expect(harness.elasticEvents.some((e) => e.kind === 'target')).toBeFalse();
+    expect(harness.fadeEvents.some((e) => e.value === 0.45)).toBeFalse();
+    expect(harness.fadeEvents.some((e) => e.kind === 'snap' && e.value === 1.0)).toBeTrue();
+    expect(harness.rectEvents.some((e) => e.kind === 'snap')).toBeTrue();
+    expect(harness.rectEvents.some((e) => e.kind === 'target')).toBeFalse();
 
     // Dark theme switches sticky header background to DARK_PALETTE.bg
     dark(true);
@@ -1026,7 +1097,7 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
       makeProjection({
         authenticated: true,
         tab: 'reply',
-        items: [makeMessageItem({ index: 0, title: '不支持消息', bodyAction: 'unsupported' })],
+        items: [makeMessageItem({ index: 0, actorName: '不支持消息', bodyAction: 'unsupported' })],
       }),
     );
 
@@ -1216,7 +1287,7 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
       makeMessageItem({
         index: i,
         id: `bulk-${i}`,
-        title: `用户${i}`,
+        actorName: `用户${i}`,
         content:
           i % 2 === 0
             ? `较长的测试回复正文内容，用于验证变高估算函数第 ${i} 条消息。`
@@ -1277,6 +1348,15 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     const hWithQuote = estimateMessageRowHeight(viewItems[0]!, 0, 358, 390, false);
     const hWithoutQuote = estimateMessageRowHeight(viewItems[1]!, 1, 358, 390, false);
     expect(hWithQuote).toBeGreaterThan(hWithoutQuote);
+    expect(
+      estimateMessageRowHeight(
+        { ...viewItems[0]!, content: '中😀'.repeat(300) },
+        0,
+        358,
+        390,
+        false,
+      ),
+    ).toBe(hWithQuote);
 
     // Scroll into the middle via native scroll offset observer -> window slides & topSpacer grows
     const scrollId = listCtrl!.nativeController()!.id!;
@@ -1343,9 +1423,8 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
       makeMessageItem({
         index: 0,
         id: 'm-0',
-        title: '小春',
+        actorName: '小春',
         summary: '回复了你的评论',
-        avatarFallback: '春',
         avatarAsset: 'm:avatar-0',
         thumbAsset: 'm:thumb-0',
         timeMs: Date.now() - 300_000,
@@ -1595,7 +1674,7 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
         authenticated: true,
         tab: 'reply',
         counts: { reply: 0, at: 2, like: 1, system: 0 },
-        items: [makeMessageItem({ index: 0, title: '测试UP' }), makeSystemItem({ index: 1 })],
+        items: [makeMessageItem({ index: 0, actorName: '测试UP' }), makeSystemItem({ index: 1 })],
       }),
     );
     address(loadedAddr);
@@ -1603,8 +1682,8 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     flushAll();
 
     expect(harness.activeScrolls.size).toBe(1);
-    expect(harness.activeElastics.size).toBe(1);
-    expect(harness.activeSprings.size).toBe(1);
+    expect(harness.rectTweens.size).toBe(1);
+    expect(harness.scalarTweens.size).toBe(1);
     expect(harness.activeMediaBindings.size).toBe(2);
 
     const actorBtn = harness.findA11yNodes(
@@ -1624,7 +1703,9 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     expect(harness.mock.liveEffectCount()).toBe(0);
     expect(harness.mock.liveReactiveCount()).toBe(0);
     expect(harness.activeScrolls.size).toBe(0);
+    expect(harness.rectTweens.size).toBe(0);
     expect(harness.activeElastics.size).toBe(0);
+    expect(harness.scalarTweens.size).toBe(0);
     expect(harness.activeSprings.size).toBe(0);
     expect(harness.activeMediaBindings.size).toBe(0);
     expect(harness.activeCapabilities.size).toBe(0);
@@ -1729,7 +1810,7 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
         authenticated: true,
         tab: 'reply',
         hasMore: true,
-        items: [makeMessageItem({ index: 0, title: '已加载消息' })],
+        items: [makeMessageItem({ index: 0, actorName: '已加载消息' })],
       }),
       { phase: 'refresh', message: '刷新消息失败', retryable: true },
     );
@@ -1761,7 +1842,7 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
         tab: 'reply',
         hasMore: false,
         appending: false,
-        items: [makeMessageItem({ index: 0, title: '已加载消息' })],
+        items: [makeMessageItem({ index: 0, actorName: '已加载消息' })],
       }),
       { phase: 'append', message: '加载更多消息失败', retryable: true },
     );

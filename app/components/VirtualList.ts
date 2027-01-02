@@ -7,6 +7,7 @@
  * scroll out of the active window.
  */
 
+import { ContentFrame } from './ContentFrame';
 import { HitMode, taffy } from '@lim/ui-core';
 import type { SlotHandle, TaffyStyle, TaffyStyleFull } from '@lim/ui-core';
 import {
@@ -57,9 +58,11 @@ export interface ComputeLinearWindowOptions {
 }
 
 export interface VirtualListProps<T> {
+  readonly contentWidth?: Accessor<number> | undefined;
   readonly items: Accessor<readonly T[]>;
   readonly keyOf: (item: T, index: number) => string | number;
   readonly fixedItemHeight?: number | Accessor<number> | undefined;
+  readonly onItemMeasured?: ((item: T, height: number) => void) | undefined;
   readonly itemHeightOf?: ((item: T, index: number) => number) | undefined;
   readonly itemHeight?: number | ((item: T, index: number) => number) | undefined;
   readonly viewportHeight: Accessor<number>;
@@ -584,100 +587,69 @@ export function VirtualList<T>(scope: Scope, props: VirtualListProps<T>): LimChi
     checkEndReached(y);
   };
 
+  // Native layout dispatch batches visible rows. Rebuild offsets and adjust the
+  // first visible row once per batch, including invalidation of off-screen widths.
+  const pending = new Map<string | number, { index: number; width: number; height: number }>();
+  const revision = signal(0);
   const recordMeasuredItemHeight = (
     key: string | number,
-    hintedIndex: number,
-    rawWidth: number,
-    rawHeight: number,
-  ): void => {
-    if (variableHeightFn === null || variableOffsets === null) return;
-    if (!Number.isFinite(rawHeight) || rawHeight <= 0) return;
-
-    const nextH = rawHeight;
-    if (Number.isFinite(rawWidth) && rawWidth > 0) {
-      if (lastMeasuredWidth !== null && Math.abs(rawWidth - lastMeasuredWidth) > 1) {
-        measuredHeights.clear();
-      }
-      lastMeasuredWidth = rawWidth;
-    }
-
-    const list = untrack(props.items);
-    const count = list.length;
-    if (count === 0) return;
-
-    let idx = -1;
-    if (
-      hintedIndex >= 0 &&
-      hintedIndex < count &&
-      props.keyOf(list[hintedIndex]!, hintedIndex) === key
-    ) {
-      idx = hintedIndex;
-    } else {
-      for (let i = 0; i < count; i++) {
-        if (props.keyOf(list[i]!, i) === key) {
-          idx = i;
-          break;
-        }
-      }
-    }
-    if (idx < 0) return;
-
-    const prevMeasured = measuredHeights.get(key);
-    const prevH =
-      prevMeasured !== undefined
-        ? prevMeasured
-        : sanitizeNonNegative(variableHeightFn(list[idx]!, idx));
-    if (Math.abs(nextH - prevH) <= 0.5) return;
-
-    const curScrollY =
-      hasLiveNativeScroll && nativeCtrl !== null
-        ? sanitizeNonNegative(nativeCtrl.offset()[1])
-        : untrack(offsetSig);
-    const originY = untrack(listOriginY);
-    const localScrollTop = curScrollY - originY;
-    let delta = 0;
-    if (localScrollTop > 0) {
-      const oldOffsets = untrack(variableOffsets);
-      const gap = untrack(resolvedGap);
-      const totalH = oldOffsets[count]!;
-      let lo = 0;
-      let hi = count;
-      while (lo < hi) {
-        const mid = (lo + hi) >>> 1;
-        const bottomMid = mid + 1 < count ? oldOffsets[mid + 1]! - gap : totalH;
-        if (bottomMid > localScrollTop) {
-          hi = mid;
-        } else {
-          lo = mid + 1;
-        }
-      }
-      const anchorIdx = Math.min(count, lo);
-      if (idx < anchorIdx) {
-        delta = nextH - prevH;
-      }
-    }
-
-    measuredHeights.set(key, nextH);
-    measuredVersionSig(untrack(measuredVersionSig) + 1);
-
-    if (Math.abs(delta) > 0.5) {
-      const nextY = sanitizeNonNegative(curScrollY + delta);
-      if (nativeCtrl !== null) {
-        const prevNativeY = sanitizeNonNegative(nativeCtrl.offset()[1]);
-        nativeCtrl.scrollTo([0, nextY]);
-        const afterNativeY = sanitizeNonNegative(nativeCtrl.offset()[1]);
-        const appliedY =
-          afterNativeY !== prevNativeY || prevNativeY === nextY ? afterNativeY : nextY;
-        if (untrack(offsetSig) !== appliedY) {
-          offsetSig(appliedY);
-          notifyOffsetChange(appliedY);
-        }
-      } else if (untrack(offsetSig) !== nextY) {
-        offsetSig(nextY);
-        notifyOffsetChange(nextY);
-      }
-    }
+    index: number,
+    width: number,
+    height: number,
+  ) => {
+    if (!(height > 0 && width > 0 && Number.isFinite(height) && Number.isFinite(width))) return;
+    pending.set(key, { index, width, height });
+    revision(untrack(revision) + 1);
   };
+  if (variableOffsets && variableHeightFn) {
+    scope.onCleanup(() => pending.clear());
+    watch(scope, revision, () => {
+      const list = untrack(props.items);
+      const before = untrack(variableOffsets);
+      const scroll =
+        hasLiveNativeScroll && nativeCtrl
+          ? sanitizeNonNegative(nativeCtrl.offset()[1])
+          : untrack(offsetSig);
+      const local = scroll - untrack(listOriginY);
+      const gap = untrack(resolvedGap);
+      let lo = 0,
+        hi = list.length;
+      while (local > 0 && lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (before[mid + 1]! - (mid + 1 < list.length ? gap : 0) > local) hi = mid;
+        else lo = mid + 1;
+      }
+      let changed = false;
+      for (const [key, { index, width, height }] of pending) {
+        const item = list[index];
+        if (item === undefined || props.keyOf(item, index) !== key) continue;
+        if (lastMeasuredWidth !== null && Math.abs(lastMeasuredWidth - width) > 1) {
+          changed = changed || measuredHeights.size > 0;
+          measuredHeights.clear();
+        }
+        lastMeasuredWidth = width;
+        const previous =
+          measuredHeights.get(key) ?? sanitizeNonNegative(variableHeightFn(item, index));
+        props.onItemMeasured?.(item, height);
+        if (Math.abs(height - previous) <= 0.5) continue;
+        measuredHeights.set(key, height);
+        changed = true;
+      }
+      pending.clear();
+      if (!changed) return;
+      measuredVersionSig(untrack(measuredVersionSig) + 1);
+      const delta = untrack(variableOffsets)[lo]! - before[lo]!;
+      if (Math.abs(delta) > 0.5) {
+        const target = sanitizeNonNegative(scroll + delta);
+        nativeCtrl?.scrollTo([0, target]);
+        const applied = nativeCtrl ? sanitizeNonNegative(nativeCtrl.offset()[1]) : target;
+        if (untrack(offsetSig) !== applied) {
+          offsetSig(applied);
+          notifyOffsetChange(applied);
+        }
+      }
+    });
+  }
 
   const scrollToOffset = (rawY: number, animated = false): void => {
     const y = sanitizeNonNegative(rawY);
@@ -828,6 +800,9 @@ export function VirtualList<T>(scope: Scope, props: VirtualListProps<T>): LimChi
     props.footer !== undefined ? props.footer(scope) : null,
   ];
 
+  const body = props.contentWidth
+    ? [ContentFrame(scope, props.contentWidth, ...listChildren)]
+    : listChildren;
   if (extScroll !== undefined) {
     const bindExternal = (ctrl: ScrollControllerHandle | null): void => {
       detachScrollObserver?.();
@@ -882,7 +857,7 @@ export function VirtualList<T>(scope: Scope, props: VirtualListProps<T>): LimChi
         style: reactiveEmbeddedStyle ? computed(buildEmbeddedStyle) : fixed(buildEmbeddedStyle()),
         visual: fixed({ hit: HitMode.PassThroughSelf }),
       },
-      ...listChildren,
+      ...body,
     );
   }
 
@@ -915,6 +890,6 @@ export function VirtualList<T>(scope: Scope, props: VirtualListProps<T>): LimChi
         }
       },
     },
-    ...listChildren,
+    ...body,
   );
 }

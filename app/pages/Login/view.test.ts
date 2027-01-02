@@ -28,6 +28,7 @@ import type { LimMotionGlobal } from '../../native/motion';
 import type { LimScrollGlobal } from '../../native/scroll';
 import { emitUiIntent, setTestUiIntentSink, type UiIntent } from '../../native/uiIntents';
 import { createLoginStore } from '../../stores/login';
+import { DURATION } from '../../theme/motion';
 import { DARK_PALETTE, LIGHT_PALETTE, color4f, edgeMargin } from '../../theme/tokens';
 import {
   LOGIN_ACCOUNT_CARD_HEIGHT,
@@ -719,7 +720,9 @@ describe('LoginView pure TS Signals QR states, Image(role="qr"), signed-in UI & 
     const qrBinding = Array.from(harness.activeMediaBindings.values())[0]!;
     expect(qrBinding.assetKey).toBe('m:42');
     expect(qrBinding.role).toBe('qr');
-    expect(qrBinding.opts).toEqual({
+    expect(qrBinding.opts).toStrictEqual({
+      reveal: { durationMs: DURATION.standard, curve: [1 / 3, 2 / 3, 2 / 3, 1] },
+      visibilitySlot: undefined,
       fit: 'contain',
       width: LOGIN_QR_INNER_SIZE,
       height: LOGIN_QR_INNER_SIZE,
@@ -785,9 +788,12 @@ describe('LoginView pure TS Signals QR states, Image(role="qr"), signed-in UI & 
     expect(errorLabelNodes).toHaveLength(1);
     const errorBannerNodes = harness.walkSubtree(harness.root).filter((n) => {
       const vis = harness.mock.getNodeVisual(n);
-      return vis?.shape?.kind === 'RRect' && 'radius' in vis.shape && vis.shape.radius === 10;
+      return vis?.shape?.kind === 'SelfRRect' && 'radius' in vis.shape && vis.shape.radius === 10;
     });
     expect(errorBannerNodes).toHaveLength(1);
+    expect(
+      dimLength(harness.mock.getNodeStyle(errorBannerNodes[0]!)?.size?.height),
+    ).toBeUndefined();
     expect(harness.mock.getNodeVisual(errorBannerNodes[0]!)?.underlay?.[0]).toMatchObject({
       op: 'shape',
       paint: { color: color4f(LIGHT_PALETTE.danger, 0.09) },
@@ -1122,7 +1128,7 @@ describe('LoginView pure TS Signals QR states, Image(role="qr"), signed-in UI & 
     });
     const errorBanner = harness.walkSubtree(qrCardCompact).find((n) => {
       const vis = harness.mock.getNodeVisual(n);
-      return vis?.shape?.kind === 'RRect' && 'radius' in vis.shape && vis.shape.radius === 10;
+      return vis?.shape?.kind === 'SelfRRect' && 'radius' in vis.shape && vis.shape.radius === 10;
     })!;
     expect(harness.mock.getNodeVisual(errorBanner)?.underlay?.[0]).toMatchObject({
       op: 'shape',

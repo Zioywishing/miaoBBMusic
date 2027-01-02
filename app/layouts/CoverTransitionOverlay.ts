@@ -21,7 +21,7 @@
  *    at the card's original layout dimensions (`cardWidth × cardHeight`) scaled uniformly
  *    without reflow so badges, progress bar, tint, and 1px stroke match static cards 1:1.
  *
- * Also exposes `readingAlphaSlot` (`Slot<Scalar>`) driven by `transition_motion.rs`
+ * Also exposes `readingAlphaSlot` (`Slot<Scalar>`) derived from fullscreen progress
  * during fullscreen transitions (`1 -> 0` enter, `0 -> 1` exit, `1` idle).
  */
 
@@ -49,7 +49,6 @@ import {
 } from '@lim/signals-runtime';
 import { CoverOverlayDecor, type CoverOverlayDecorSpec } from '../components/CoverOverlayDecor';
 import { lookupCoverDecorEntry } from '../native/mediaImage';
-import { DURATION, smoothCurve } from '../theme/motion';
 import { color4f, type ThemePalette } from '../theme/tokens';
 
 export interface CoverTransitionOverlaySlots {
@@ -57,6 +56,7 @@ export interface CoverTransitionOverlaySlots {
   readonly frameRectSlot: SlotHandle<SlotKind.Vec4>;
   readonly frameRadiusSlot: SlotHandle<SlotKind.Scalar>;
   readonly frameAlphaSlot: SlotHandle<SlotKind.Scalar>;
+  readonly placeholderAlphaSlot: SlotHandle<SlotKind.Scalar>;
   readonly startImageSlot: SlotHandle<SlotKind.Image>;
   readonly startMatrixSlot: SlotHandle<SlotKind.Matrix>;
   readonly startAlphaSlot: SlotHandle<SlotKind.Scalar>;
@@ -86,6 +86,9 @@ export interface CoverTransitionOverlayFallbackSize {
 }
 
 export interface CoverTransitionOverlayProps {
+  readonly placeholder?: Accessor<string | null>;
+  /** Stage textures use antialiasing at fractional letterbox boundaries. */
+  readonly stageTexture?: Accessor<boolean>;
   readonly width: Accessor<number>;
   readonly height: Accessor<number>;
   readonly palette: Accessor<ThemePalette>;
@@ -106,40 +109,6 @@ const ZERO_RECT: readonly [number, number, number, number] = [0, 0, 0, 0];
 const UNIT_DST = Object.freeze({ x: 0, y: 0, width: 1, height: 1 });
 const AUTO_BOUNDS = Object.freeze({ kind: 'Auto' as const });
 
-export interface CoverOutAlphaSample {
-  readonly coverAlpha: number;
-  readonly startAlpha: number;
-}
-
-export interface CoverOutAlphaOptions {
-  readonly hasCoverImage?: boolean | undefined;
-  readonly hasStartImage?: boolean | undefined;
-  readonly resumeStartAlpha?: number | undefined;
-}
-
-/**
- * Deterministic `cover-out` layer alpha parity with `src/app/transition_motion.rs`:
- * the lower target cover stays fully opaque (`1.0`) whenever present while the upper
- * departing stage slice fades smoothly to `0.0` over `DURATION.micro` (`120 ms`),
- * eliminating any dark-backdrop dip when white-on-white surfaces crossfade.
- */
-export function sampleCoverOutAlphas(
-  elapsedMs: number,
-  options?: CoverOutAlphaOptions,
-): CoverOutAlphaSample {
-  const hasCover = options?.hasCoverImage ?? true;
-  const hasStart = options?.hasStartImage ?? true;
-  const safeElapsed = Number.isFinite(elapsedMs) ? Math.max(0, elapsedMs) : 0;
-  const release = smoothCurve(safeElapsed / DURATION.micro);
-  const startFrom =
-    options?.resumeStartAlpha !== undefined && Number.isFinite(options.resumeStartAlpha)
-      ? Math.max(0, Math.min(1, options.resumeStartAlpha))
-      : 1;
-  const startAlpha = hasStart ? Math.max(0, Math.min(1, startFrom * (1 - release))) : 0;
-  const coverAlpha = hasCover ? 1 : 0;
-  return { coverAlpha, startAlpha };
-}
-
 function sanitizePositive(val: number, fallback: number): number {
   return Number.isFinite(val) && val > 0 ? val : fallback;
 }
@@ -159,6 +128,7 @@ export function CoverTransitionOverlay(
   const frameRectSlot = createSlot(scope, SlotKind.Vec4, ZERO_RECT);
   const frameRadiusSlot = createSlot(scope, SlotKind.Scalar, 0);
   const frameAlphaSlot = createSlot(scope, SlotKind.Scalar, 0);
+  const placeholderAlphaSlot = createSlot(scope, SlotKind.Scalar, 0);
 
   // Layer 2: departing visual slice (cover-out stage snapshot / optional cover-in source)
   const startImageSlot = createSlot(scope, SlotKind.Image, null);
@@ -179,25 +149,13 @@ export function CoverTransitionOverlay(
 
   const payloadSig = signal<CoverTransitionOverlayPayload | null>(null);
 
-  const resetOverlaySlots = (): void => {
-    clipRectSlot.set(ZERO_RECT);
-    frameRectSlot.set(ZERO_RECT);
-    frameRadiusSlot.set(0);
-    frameAlphaSlot.set(0);
-    startImageSlot.set(null);
-    startMatrixSlot.set(skia().Matrix.identity());
-    startAlphaSlot.set(0);
-    coverImageSlot.set(null);
-    coverMatrixSlot.set(skia().Matrix.identity());
-    coverAlphaSlot.set(0);
-    decorMatrixSlot.set(skia().Matrix.identity());
-    decorAlphaSlot.set(0);
-  };
-
   const setPayload = (payload: CoverTransitionOverlayPayload | null): void => {
     if (payload === null) {
       payloadSig(null);
-      resetOverlaySlots();
+      // Only end the resource lease. The transition mapping owns all numeric
+      // outputs, including the final pose while a new lease is being attached.
+      startImageSlot.set(null);
+      coverImageSlot.set(null);
       return;
     }
     payloadSig({
@@ -253,25 +211,32 @@ export function CoverTransitionOverlay(
     clip: ClipScope.Children,
   });
 
-  const frameVisual = fixed<VisualSpec>({
-    hit: HitMode.IgnoreSubtree,
-    shape: {
-      kind: 'SlotRRect',
-      rect: frameRectSlot.handle,
-      radius: frameRadiusSlot.handle,
-    },
-    clip: ClipScope.ContentAndChildren,
-    layer: { opacity: frameAlphaSlot.handle },
-    underlay: [
-      {
-        op: 'shape',
-        paint: { color: color4f('#000000'), antiAlias: true },
-        bounds: AUTO_BOUNDS,
+  // Use the flying frame's own geometry for missing artwork. The fallback
+  // fades into the destination without clipping either page around the anchor.
+  const frameVisual = computed<VisualSpec>(() => {
+    const placeholder = props.placeholder?.();
+    return {
+      hit: HitMode.IgnoreSubtree,
+      shape: {
+        kind: 'SlotRRect',
+        rect: frameRectSlot.handle,
+        radius: frameRadiusSlot.handle,
       },
-    ],
+      clip: ClipScope.ContentAndChildren,
+      layer: { opacity: placeholder ? placeholderAlphaSlot.handle : frameAlphaSlot.handle },
+      // Clip the matte and textures together, just like the source card and stage.
+      content: [
+        {
+          op: 'shape',
+          geometry: { kind: 'SlotRRect', rect: frameRectSlot.handle, radius: 0 },
+          paint: { color: color4f(placeholder ?? '#000000') },
+          bounds: AUTO_BOUNDS,
+        },
+      ],
+    };
   });
 
-  const coverImageVisual = fixed<VisualSpec>({
+  const coverImageVisual = computed<VisualSpec>(() => ({
     shape: { kind: 'SelfBox' },
     clip: ClipScope.None,
     hit: HitMode.IgnoreSubtree,
@@ -282,12 +247,14 @@ export function CoverTransitionOverlay(
       {
         op: 'image',
         source: coverImageSlot.handle,
+        // Match the stage texture's fractional contain edges at handoff.
+        ...(props.stageTexture?.() ? { paint: { antiAlias: true } } : {}),
         dst: UNIT_DST,
         sampling: 'linear',
         bounds: AUTO_BOUNDS,
       },
     ],
-  });
+  }));
 
   const startImageVisual = fixed<VisualSpec>({
     shape: { kind: 'SelfBox' },
@@ -377,6 +344,7 @@ export function CoverTransitionOverlay(
     frameRectSlot: frameRectSlot.handle,
     frameRadiusSlot: frameRadiusSlot.handle,
     frameAlphaSlot: frameAlphaSlot.handle,
+    placeholderAlphaSlot: placeholderAlphaSlot.handle,
     startImageSlot: startImageSlot.handle,
     startMatrixSlot: startMatrixSlot.handle,
     startAlphaSlot: startAlphaSlot.handle,

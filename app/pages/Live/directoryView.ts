@@ -11,6 +11,7 @@
  *   and `RetryState`.
  */
 
+import { feedContentFrame } from '../../components/ContentFrame';
 import {
   For,
   LimNode,
@@ -219,9 +220,10 @@ function buildSkeletonGrid(
 
 export function LiveDirectoryView(scope: Scope, props: LiveDirectoryViewProps): LimChild {
   const t = taffy();
-  const contentWidth = computed(() => Math.max(1, props.frame().width));
-  const leftPad = computed(() => Math.max(0, props.frame().x));
-  const rightPad = computed(() => Math.max(0, props.width() - props.frame().x - contentWidth()));
+  const frame = computed(() => feedContentFrame(props.width(), props.frame()));
+  const contentWidth = computed(() => frame().contentWidth);
+  const leftPad = computed(() => frame().leftPad);
+  const rightPad = computed(() => frame().rightPad);
 
   const activeTab = computed<LiveDirectoryTab>(() => props.store.directory()?.tab ?? 'popular');
   const authenticated = computed(() => props.store.directory()?.authenticated === true);
@@ -498,6 +500,7 @@ export function LiveDirectoryView(scope: Scope, props: LiveDirectoryViewProps): 
         }),
       },
       VirtualGrid<LiveRoomCardItem>(gridScope, {
+        contentWidth,
         items: visibleRooms,
         keyOf: (room, idx) => (room.roomId.length > 0 ? room.roomId : `live:${idx}`),
         columns: () => gridMetrics().columns,
@@ -674,6 +677,7 @@ export function LiveDirectoryView(scope: Scope, props: LiveDirectoryViewProps): 
       scope,
       {
         width: props.width,
+        align: 'center',
         padding: computed(() => ({ top: props.frame().y, left: leftPad(), right: rightPad() })),
         shrink: 0,
         visual: fixed({ hit: HitMode.PassThroughSelf }),

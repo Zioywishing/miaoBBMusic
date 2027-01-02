@@ -7,6 +7,7 @@
  * across initial/refresh/append phases, and explicitly registers `primaryScroll`.
  */
 
+import { feedPageFrame, feedContentFrame } from '../../components/ContentFrame';
 import {
   For,
   LimNode,
@@ -68,16 +69,12 @@ import {
 import { FOLLOWING_FEED_TABS, type FollowingStore } from '../../stores/following';
 import {
   HIT_TARGET_MIN,
-  NARROW_BREAKPOINT,
   RADIUS,
   TYPOGRAPHY,
-  WIDE_BREAKPOINT,
   color4f,
-  edgeMargin,
   resolvePalette,
   type ThemePalette,
 } from '../../theme/tokens';
-import { sanitizeNonNegative } from '../../utils/collections';
 import { FollowingUpStrip, upStripHeight } from './upStrip';
 
 export const FOLLOWING_TABS_HEIGHT = 44;
@@ -155,6 +152,7 @@ export interface MountedFollowingPage {
 }
 
 export interface FollowingViewProps {
+  readonly dpr?: Accessor<number> | undefined;
   readonly width: Accessor<number>;
   readonly height: Accessor<number>;
   readonly viewportHeight: Accessor<number>;
@@ -191,29 +189,7 @@ export function readFollowingFrame(address: FollowingPageAddress): PageFrame {
       bottom: projected.bottom,
     };
   }
-  const w = Math.max(1, sanitizeNonNegative(address.w, 1));
-  const h = Math.max(1, sanitizeNonNegative(address.h, 1));
-  const edge = edgeMargin(w);
-  const rail = w > NARROW_BREAKPOINT && !address.fullscreen ? 60 + edge : 0;
-  const left = Math.min(w * 0.5, edge + rail + sanitizeNonNegative(address.safeLeft));
-  const right = Math.min(w * 0.5, edge + sanitizeNonNegative(address.safeRight));
-  const available = Math.max(1, w - left - right);
-  const limit = w < WIDE_BREAKPOINT ? 1032 : 1248;
-  const contentWidth = Math.min(available, limit);
-  const x = left + (available - contentWidth) * 0.5;
-  const top = sanitizeNonNegative(address.top);
-  const y = Math.min(h, top + edge);
-  return {
-    x,
-    y,
-    width: contentWidth,
-    height: Math.max(1, h - y),
-    top,
-    bottom: Math.min(
-      Math.max(0, h - y),
-      sanitizeNonNegative(address.bottom) + sanitizeNonNegative(address.mini),
-    ),
-  };
+  return feedPageFrame(address);
 }
 
 export function toFollowingProjection(address: FollowingPageAddress): FollowingProjection {
@@ -496,16 +472,11 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
   const t = taffy();
   const palette = computed(() => resolvePalette(props.dark()));
   const narrow = computed(() => props.width() <= FOLLOWING_MOBILE_BREAKPOINT);
-  const contentWidth = computed(() => Math.max(1, props.frame().width));
-  const leftPad = computed(() => Math.max(0, props.frame().x));
-  const rightPad = computed(() => Math.max(0, props.width() - props.frame().x - contentWidth()));
+  const frame = computed(() => feedContentFrame(props.width(), props.frame()));
+  const contentWidth = computed(() => frame().contentWidth);
+  const leftPad = computed(() => frame().leftPad);
+  const rightPad = computed(() => frame().rightPad);
   const streamWidth = computed(() => Math.min(FOLLOWING_STREAM_MAX_WIDTH, contentWidth()));
-  const streamLeftPad = computed(() =>
-    Math.max(0, props.frame().x + (contentWidth() - streamWidth()) * 0.5),
-  );
-  const streamRightPad = computed(() =>
-    Math.max(0, props.width() - streamLeftPad() - streamWidth()),
-  );
   const stripSectionGap = computed(() => (narrow() ? 16 : 18));
   const pinnedHeaderHeight = computed(() => {
     const f = props.frame();
@@ -727,6 +698,7 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
       gridCtrl = null;
     });
     return VirtualGrid<FeedCardProjection>(videoScope, {
+      contentWidth,
       items: videoItems,
       keyOf: (card) =>
         card.mediaKey.length > 0 ? `${card.mediaKey}:${card.index}` : `video:${card.index}`,
@@ -906,6 +878,7 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
       listCtrl = null;
     });
     return VirtualList<DynamicPostProjection>(dynScope, {
+      contentWidth: streamWidth,
       items: dynamicItems,
       keyOf: (post, idx) => (post.id.length > 0 ? post.id : `dyn:${idx}`),
       itemHeightOf: (post) => estimateDynamicCardHeight(post, narrow()),
@@ -920,8 +893,8 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
       ...(initialOffset > 0 ? { initialOffset } : {}),
       padding: computed(() => ({
         top: 16,
-        left: streamLeftPad(),
-        right: streamRightPad(),
+        left: leftPad(),
+        right: rightPad(),
         bottom: props.frame().bottom + 24,
       })),
       onEndReached: () => props.store.loadMore(),
@@ -1059,6 +1032,7 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
           headerScope,
           {
             width: props.width,
+            align: 'center',
             padding: computed(() => ({
               top: props.frame().y,
               left: leftPad(),
@@ -1133,6 +1107,7 @@ export function FollowingView(scope: Scope, props: FollowingViewProps): LimChild
         when: () => !props.store.showLoginGate(),
         children: (pullScope) =>
           PullRefreshIndicator(pullScope, {
+            dpr: props.dpr,
             controller: activePullScrollCtrl,
             width: props.width,
             topOffset: () => 0,
@@ -1152,6 +1127,7 @@ export function mountFollowingPage(scope: Scope, ctx: FollowingPageContext): Mou
   });
 
   const node = FollowingView(scope, {
+    dpr: () => ctx.address().dpr,
     width: () => ctx.address().w,
     height: () => ctx.address().h,
     viewportHeight: () => ctx.address().viewportHeight,

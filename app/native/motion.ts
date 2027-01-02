@@ -120,6 +120,7 @@ export interface MatrixTweenStartOptions {
 }
 
 export interface LimMotionGlobal {
+  setCompletion?(id: number, run: number): void;
   createSpring(slot: SlotHandle<'scalar'>, params: SpringCreateParams): number;
   setSpringTarget(id: number, target: number): void;
   snapSpring(id: number, value: number): void;
@@ -819,6 +820,7 @@ export function createScalarTweenController(
         pendingCallbackRunId = 0;
         const runId = api.startScalarTween!(rawId, target, opts);
         activeRunId = runId;
+        api.setCompletion?.(rawId, onSettled !== undefined && api.isActive(rawId) ? runId : 0);
         if (onSettled !== undefined) {
           if (api.isActive(rawId)) {
             pendingCallback = onSettled;
@@ -834,6 +836,7 @@ export function createScalarTweenController(
         pendingCallback = null;
         pendingCallbackRunId = 0;
         api.snapScalarTween!(rawId, value);
+        api.setCompletion?.(rawId, 0);
         activeRunId = api.currentRunId?.(rawId) ?? activeRunId + 1;
       },
       cancel() {
@@ -841,6 +844,7 @@ export function createScalarTweenController(
         pendingCallback = null;
         pendingCallbackRunId = 0;
         api.cancelTween!(rawId);
+        api.setCompletion?.(rawId, 0);
         activeRunId = api.currentRunId?.(rawId) ?? activeRunId + 1;
       },
       current() {
@@ -858,6 +862,7 @@ export function createScalarTweenController(
       destroy() {
         if (destroyed) return;
         api.destroyTween!(rawId);
+        api.setCompletion?.(rawId, 0);
         destroyed = true;
         pendingCallback = null;
         pendingCallbackRunId = 0;
@@ -1088,6 +1093,7 @@ export function createVec4TweenController(
         pendingCallbackRunId = 0;
         const runId = api.startVec4Tween!(rawId, target, opts);
         activeRunId = runId;
+        api.setCompletion?.(rawId, onSettled !== undefined && api.isActive(rawId) ? runId : 0);
         if (onSettled !== undefined) {
           if (api.isActive(rawId)) {
             pendingCallback = onSettled;
@@ -1103,6 +1109,7 @@ export function createVec4TweenController(
         pendingCallback = null;
         pendingCallbackRunId = 0;
         api.snapVec4Tween!(rawId, value);
+        api.setCompletion?.(rawId, 0);
         activeRunId = api.currentRunId?.(rawId) ?? activeRunId + 1;
       },
       cancel() {
@@ -1110,6 +1117,7 @@ export function createVec4TweenController(
         pendingCallback = null;
         pendingCallbackRunId = 0;
         api.cancelTween!(rawId);
+        api.setCompletion?.(rawId, 0);
         activeRunId = api.currentRunId?.(rawId) ?? activeRunId + 1;
       },
       current() {
@@ -1127,6 +1135,7 @@ export function createVec4TweenController(
       destroy() {
         if (destroyed) return;
         api.destroyTween!(rawId);
+        api.setCompletion?.(rawId, 0);
         destroyed = true;
         pendingCallback = null;
         pendingCallbackRunId = 0;
@@ -1367,6 +1376,7 @@ export function createMatrixTweenController(
         pendingCallbackRunId = 0;
         const runId = api.startMatrixTween!(rawId, target, opts);
         activeRunId = runId;
+        api.setCompletion?.(rawId, onSettled !== undefined && api.isActive(rawId) ? runId : 0);
         if (onSettled !== undefined) {
           if (api.isActive(rawId)) {
             pendingCallback = onSettled;
@@ -1382,6 +1392,7 @@ export function createMatrixTweenController(
         pendingCallback = null;
         pendingCallbackRunId = 0;
         api.snapMatrixTween!(rawId, value, pivot);
+        api.setCompletion?.(rawId, 0);
         activeRunId = api.currentRunId?.(rawId) ?? activeRunId + 1;
       },
       setPivot(pivot) {
@@ -1393,6 +1404,7 @@ export function createMatrixTweenController(
         pendingCallback = null;
         pendingCallbackRunId = 0;
         api.cancelTween!(rawId);
+        api.setCompletion?.(rawId, 0);
         activeRunId = api.currentRunId?.(rawId) ?? activeRunId + 1;
       },
       current() {
@@ -1410,6 +1422,7 @@ export function createMatrixTweenController(
       destroy() {
         if (destroyed) return;
         api.destroyTween!(rawId);
+        api.setCompletion?.(rawId, 0);
         destroyed = true;
         pendingCallback = null;
         pendingCallbackRunId = 0;

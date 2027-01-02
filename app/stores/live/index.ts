@@ -22,6 +22,7 @@ import {
   type LoadFailure,
   type LoadFailurePhase,
 } from '../../contracts/loadFailure';
+import type { DrawerSectionId } from '../../contracts/drawer';
 import type { PlayerStageProjection } from '../../contracts/player';
 import {
   UI_INTENT_LIMITS,
@@ -30,6 +31,8 @@ import {
   isUiIntentEmitResult,
   type UiIntentEmitResult,
   type UiIntentEmitter,
+  type PlayerActionIntent,
+  type AnchorBoxTuple,
 } from '../../native/uiIntents';
 import { sanitizeCount, sanitizeNonNegative } from '../../utils/collections';
 
@@ -80,6 +83,8 @@ export interface LiveStore {
   loadMore(): void;
   retry(phase?: LoadFailurePhase): void;
   goLogin(): void;
+  openDrawer(section: DrawerSectionId, anchor?: AnchorBoxTuple | null): void;
+  playerAction(intent: PlayerActionIntent): void;
   back(): void;
   reset(): void;
 }
@@ -118,6 +123,16 @@ function countNewlyArrivedMessages(
   return nextMessages.length;
 }
 
+function roomPresentation<
+  T extends { isLive: boolean; liveStatus: number; areaName: string; cateName: string },
+>(room: T): T {
+  const areaName = room.areaName.trim() || room.cateName.trim();
+  const isLive = room.liveStatus === 1 || room.isLive;
+  return areaName === room.areaName && isLive === room.isLive
+    ? room
+    : { ...room, areaName, isLive };
+}
+
 export function createLiveStore(deps?: LiveStoreDeps): LiveStore {
   const emitIntent: UiIntentEmitter = deps?.emitIntent ?? emitUiIntent;
 
@@ -144,10 +159,14 @@ export function createLiveStore(deps?: LiveStoreDeps): LiveStore {
   const pending = computed<boolean>(() => projectionSig()?.pending === true);
   const coarse = computed<boolean>(() => projectionSig()?.coarse === true);
   const fullscreen = computed<boolean>(() => projectionSig()?.fullscreen === true);
-  const directory = computed<LiveDirectoryProjection | null>(
-    () => projectionSig()?.directory ?? null,
-  );
-  const room = computed<LiveRoomDetailProjection | null>(() => projectionSig()?.room ?? null);
+  const directory = computed<LiveDirectoryProjection | null>(() => {
+    const raw = projectionSig()?.directory;
+    return raw ? { ...raw, rooms: raw.rooms.map(roomPresentation) } : null;
+  });
+  const room = computed<LiveRoomDetailProjection | null>(() => {
+    const raw = projectionSig()?.room;
+    return raw ? roomPresentation(raw) : null;
+  });
   const stage = computed<PlayerStageProjection | null>(() => projectionSig()?.stage ?? null);
   const initialScrollY = computed<number>(() =>
     sanitizeNonNegative(projectionSig()?.initialScrollY),
@@ -400,6 +419,33 @@ export function createLiveStore(deps?: LiveStoreDeps): LiveStore {
     emitIntent({ kind: 'liveAction', op: 'goLogin' });
   }
 
+  const handleOpenDrawer = (section: DrawerSectionId, anchor?: AnchorBoxTuple | null): void => {
+    emitIntent({
+      kind: 'playerAction',
+      op: 'openDrawer',
+      section,
+      ...(anchor !== undefined ? { anchor } : {}),
+    });
+  };
+  const handleStageAction = (intent: PlayerActionIntent): void => {
+    switch (intent.op) {
+      case 'setQuality':
+        selectQuality(intent.quality);
+        return;
+      case 'setLine':
+        selectLine(intent.index);
+        return;
+      case 'toggleDanmaku':
+        toggleDanmaku();
+        return;
+      case 'retry':
+        refresh();
+        return;
+      default:
+        emitIntent(intent);
+    }
+  };
+
   function back(): void {
     emitIntent({ kind: 'back' });
   }
@@ -462,6 +508,8 @@ export function createLiveStore(deps?: LiveStoreDeps): LiveStore {
     loadMore,
     retry,
     goLogin,
+    playerAction: handleStageAction,
+    openDrawer: handleOpenDrawer,
     back,
     reset,
   };

@@ -415,6 +415,7 @@ export function WatchReadingTabs(scope: Scope, props: WatchReadingTabsProps): Li
               visual: fixed({ hit: HitMode.PassThroughSelf }),
             },
             SubtitlesSection(subScope, {
+              actions: props.store.subtitleActions,
               tracks: () => proj()?.tracks ?? null,
               currentPositionMs: () => proj()?.currentPositionMs ?? 0,
               palette: props.palette,

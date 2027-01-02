@@ -28,7 +28,6 @@ import type { FeedCardProjection } from '../../contracts/feed';
 import type { FollowingProjection, PortalCreatorProjection } from '../../contracts/following';
 import type { LoadFailure } from '../../contracts/loadFailure';
 import type { PageFrame } from '../../contracts/page';
-import { resetFeedCardMenuSession } from '../../features/videoCard/feedMenu';
 import type { LimMediaImageGlobal, MediaImageBindOptions } from '../../native/mediaImage';
 import { resetMockTweens, type LimMotionGlobal } from '../../native/motion';
 import {
@@ -181,6 +180,7 @@ interface TestHarness {
   readonly a11yNodes: Map<NodeHandle, LimA11yNodeSpec>;
   readonly activeScrolls: Set<number>;
   readonly activeSprings: Set<number>;
+  readonly rectTweens: Map<number, SlotHandle<'vec4'>>;
   readonly activeElastics: Set<number>;
   readonly activeMediaBindings: Map<
     number,
@@ -259,7 +259,25 @@ function setupHarness(width = 1280, height = 800): TestHarness {
     },
   };
 
+  const rectTweens = new Map<number, SlotHandle<'vec4'>>();
+  let nextTweenId = 1;
   g.__lim_motion = {
+    createVec4Tween(slot) {
+      const id = nextTweenId++;
+      rectTweens.set(id, slot);
+      return id;
+    },
+    startVec4Tween(id, value) {
+      mock.core.engine.setSlot(rectTweens.get(id)!, value);
+      return 1;
+    },
+    snapVec4Tween(id, value) {
+      mock.core.engine.setSlot(rectTweens.get(id)!, value);
+    },
+    cancelTween() {},
+    destroyTween(id) {
+      rectTweens.delete(id);
+    },
     createSpring(slot, params) {
       const id = nextSpringId++;
       activeSprings.add(id);
@@ -351,7 +369,6 @@ function setupHarness(width = 1280, height = 800): TestHarness {
   }
 
   function cleanup(): void {
-    resetFeedCardMenuSession();
     resetA11yRegistry();
     clearPrimaryScrolls();
     clearScrollOffsetObservers();
@@ -372,6 +389,7 @@ function setupHarness(width = 1280, height = 800): TestHarness {
     a11yNodes,
     activeScrolls,
     activeSprings,
+    rectTweens,
     activeElastics,
     activeMediaBindings,
     findA11yNodes,
@@ -552,9 +570,9 @@ describe('FollowingView & mountFollowingPage', () => {
     );
     flushAll();
 
-    // Primary scroll is registered in video mode and tabs indicator elastic exists.
+    // Primary scroll is registered in video mode and the tab indicator owns a native rectangle tween.
     expect(getPrimaryScrollId()).not.toBeNull();
-    expect(h.activeElastics.size).toBeGreaterThan(0);
+    expect(h.rectTweens.size).toBeGreaterThan(0);
 
     // Clicking live creator in UP strip navigates to creator space (openAuthor per UI spec).
     const liveCreatorNodes = h.findA11yNodes(
@@ -619,6 +637,9 @@ describe('FollowingView & mountFollowingPage', () => {
     mountedPage!.sync(dynAddr);
     flushAll();
     expect(getPrimaryScrollId()).not.toBeNull();
+    expect(estimateDynamicCardHeight(makeDynamic({ text: '👩‍💻中'.repeat(200) }), false)).toBe(
+      estimateDynamicCardHeight(makeDynamic({ text: 'W' }), false),
+    );
     expect(estimateDynamicCardHeight(makeDynamic(), false)).toBeGreaterThan(120);
 
     // Unmount cleanly releases every native resource.
@@ -628,6 +649,7 @@ describe('FollowingView & mountFollowingPage', () => {
     flushDeferredDisposals();
     expect(h.activeScrolls.size).toBe(0);
     expect(h.activeSprings.size).toBe(0);
+    expect(h.rectTweens.size).toBe(0);
     expect(h.activeElastics.size).toBe(0);
     expect(h.activeMediaBindings.size).toBe(0);
     expect(getPrimaryScrollId()).toBeNull();

@@ -52,22 +52,11 @@ pub(crate) fn messages_projection(
     let mut items = Vec::with_capacity(page.messages.len().min(raw_items.len()));
     for (index, (binding, item)) in page.messages.iter().zip(raw_items).enumerate() {
         let system = binding.system;
-        let title = if system {
-            let t = s(&item["title"]);
-            if t.is_empty() {
-                binding.title_fallback.as_str()
-            } else {
-                t
-            }
-        } else {
-            s(&item["actorName"])
-        };
         let avatar_asset = if system {
             String::new()
         } else {
             media_images.register_asset(s(&item["actorAvatarResourceId"]))
         };
-        let avatar_fallback = if title.is_empty() { "B" } else { title };
         let thumb_asset = if system {
             String::new()
         } else {
@@ -99,14 +88,14 @@ pub(crate) fn messages_projection(
             "index": index,
             "id": row_id,
             "system": system,
-            "title": title,
-            "summary": if system { "" } else { binding.summary.as_str() },
+            "title": s(&item["title"]),
+            "actorName": s(&item["actorName"]),
+            "summary": binding.summary,
             "avatarAsset": avatar_asset,
-            "avatarFallback": avatar_fallback,
             "thumbAsset": thumb_asset,
             "timeMs": normalize_timestamp_ms(&item["time"]),
             "content": s(&item["content"]),
-            "quote": if system { "" } else { s(&item["sourceExcerpt"]) },
+            "quote": s(&item["sourceExcerpt"]),
             "canOpenActor": !system && binding.actor(item) != Action::None,
             "bodyAction": body_action,
             "canOpenCover": !system && binding.cover(item) != Action::None,
@@ -204,7 +193,6 @@ mod tests {
     fn message_control_resolves_by_stable_item_id_after_list_prepend() {
         let binding: crate::library::MessageBinding = serde_json::from_value(json!({
             "system": false,
-            "titleFallback": "",
             "summary": "replied",
             "actor": "actor",
             "body": "detail",
@@ -226,7 +214,6 @@ mod tests {
 
         let notice_binding: crate::library::MessageBinding = serde_json::from_value(json!({
             "system": false,
-            "titleFallback": "",
             "summary": "unsupported",
             "actor": "none",
             "body": "notice",
@@ -280,6 +267,9 @@ mod tests {
         );
         assert!(proj.get("unsupportedNotice").is_none());
         assert_eq!(proj["items"][0]["id"], "2002");
+        assert_eq!(proj["items"][0]["actorName"], "ActorNew");
+        assert_eq!(proj["items"][0]["title"], "");
+        assert!(proj["items"][0].get("avatarFallback").is_none());
         assert_eq!(proj["items"][0]["timeMs"], 1_700_000_100_000_u64);
         assert_eq!(proj["items"][0]["bodyAction"], "open");
         assert_eq!(

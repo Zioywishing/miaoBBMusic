@@ -158,28 +158,23 @@ export function estimateSearchUserRowHeight(viewportWidth: number): number {
 
 export function estimateSearchPgcRowHeight(
   items: readonly SearchPgcItemView[],
-  cardWidth: number,
+  _cardWidth: number,
   viewportWidth: number,
 ): number {
   const compact = viewportWidth <= 420;
-  const { pad, posterWidth, posterHeight, gap } = searchPgcPosterDims(viewportWidth);
-  const bodyW = Math.max(80, cardWidth - pad * 2 - posterWidth - gap);
+  const { pad, posterHeight } = searchPgcPosterDims(viewportWidth);
   let maxH = pad * 2 + posterHeight;
 
   for (let i = 0; i < items.length; i++) {
     const item = items[i]!;
     const titleFont = compact ? 14 : 15;
-    const scoreReserve = item.scoreValue.length > 0 ? 54 : 0;
-    const titleLines =
-      item.title.length * titleFont * 0.82 > Math.max(40, bodyW - scoreReserve) ? 2 : 1;
-    let body = Math.max(titleLines * titleFont * 1.4, scoreReserve > 0 ? 22 : 0);
+    let body = Math.max(titleFont * 1.4, item.scoreValue ? 22 : 0);
     if (item.meta.length > 0) body += 5.6 + 17.4;
     if (item.indexShowText.length > 0 || item.badgeLabel.length > 0) {
       body += 5.6 + (item.badgeLabel.length > 0 ? 19.4 : 18);
     }
     if (item.desc.trim().length > 0) {
-      const descLines = compact ? 1 : item.desc.length * 12.48 * 0.8 > bodyW ? 2 : 1;
-      body += 5.6 + descLines * 12.48 * 1.5;
+      body += 5.6 + 12.48 * 1.5;
     }
     maxH = Math.max(maxH, Math.ceil(pad * 2 + Math.max(posterHeight, body)));
   }

@@ -1023,7 +1023,13 @@ describe('VideoCard formatters and component', () => {
     expect(coverStyle.size.height).toEqual(t.Dimension.length(180));
 
     const coverVisual = mock.getNodeVisual(coverContainer!)!;
-    expect(coverVisual.clip).toBe(ClipScope.Children);
+    expect(coverVisual.clip).toBe(ClipScope.ContentAndChildren);
+    expect(coverVisual.content?.[0]).toMatchObject({
+      op: 'shape',
+      geometry: { kind: 'SelfBox' },
+      paint: { color: [0, 0, 0, 1] },
+    });
+    expect(coverVisual.underlay).toBeUndefined();
     expect(coverVisual.transform).toBeDefined();
     expect(coverVisual.shape).toEqual({
       kind: 'RRect',
@@ -2338,6 +2344,11 @@ describe('W7-A VirtualList externalScroll & native Pull-to-Refresh + PullRefresh
     ]);
     flushAll();
     expect(mock.core.engine.children(root)).toHaveLength(2);
+    const indicatorRow = mock.core.engine.children(root)[1]!;
+    const indicatorStyle = mock.getNodeStyle(indicatorRow)!;
+    expect(indicatorStyle.justifyContent).toBe(mock.core.taffy.JustifyContent.Center);
+    expect(indicatorStyle.inset?.left).toEqual(mock.core.taffy.LengthPercentageAuto.length(0));
+    expect(indicatorStyle.inset?.right).toEqual(mock.core.taffy.LengthPercentageAuto.length(0));
     const picsAfterMount = mock.livePictureCount();
 
     // 6. Edge flip `pullArmed: true` cross-fades dual static refresh icons with ZERO Picture re-recording
@@ -2564,6 +2575,9 @@ describe('W7-A VirtualList externalScroll & native Pull-to-Refresh + PullRefresh
 
     expect(listCtrl).not.toBeNull();
     const withOneLineTextH = listCtrl!.window().totalHeight;
+    discussion.sync(makeProj('👩‍💻中'.repeat(120)));
+    flushAll();
+    expect(listCtrl!.window().totalHeight).toBe(withOneLineTextH);
 
     // Pure-image comment (`message: ''` or whitespace) must NOT add a phantom 22dp text line!
     discussion.sync(makeProj(''));

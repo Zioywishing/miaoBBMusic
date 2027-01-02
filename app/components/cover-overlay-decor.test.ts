@@ -26,7 +26,7 @@ import {
 } from '@lim/signals-widgets';
 import { createStrictMockLimCore } from '../../lim/bindings/js/signals-runtime/tests/mockLimCore';
 import { createAppInteractions } from '../native/interactions';
-import { observedLayoutCount } from '../native/layoutMeasure';
+import { observedLayoutCount, syncObservedLayouts } from '../native/layoutMeasure';
 import {
   clearCoverDecorRegistry,
   lookupCoverDecorEntry,
@@ -128,13 +128,10 @@ function setupHarness() {
     return out;
   };
 
-  const liveTexts = (): string[] => {
-    const out: string[] = [];
-    for (const n of walk(root)) {
-      const spec = textsByNode.get(n);
-      if (spec) out.push(spec.text);
-    }
-    return out;
+  const visibleTexts = (node: NodeHandle = root): string[] => {
+    if (mock.getNodeVisual(node)?.layer?.opacity === 0) return [];
+    const spec = textsByNode.get(node);
+    return [...(spec ? [spec.text] : []), ...mock.core.engine.children(node).flatMap(visibleTexts)];
   };
 
   const findA11y = (label: string): NodeHandle | undefined => {
@@ -159,7 +156,7 @@ function setupHarness() {
     textsByNode,
     mediaBinds,
     walk,
-    liveTexts,
+    visibleTexts,
     findA11y,
     assertZeroLeaks,
   };
@@ -178,9 +175,9 @@ afterEach(() => {
 describe('CoverOverlayDecor & pure-TS decor registry (P0-08)', () => {
   test('renders top-left badge, bottom-left play count (Lucide play), bottom-right duration, progress bar, tint, and 1px stroke, and auto-hides play count on narrow cards', () => {
     // Pure collision math check
-    expect(shouldShowCoverLeftBadge(260, '12.5万', '12:34')).toBe(true);
-    expect(shouldShowCoverLeftBadge(104, '12.5万', '12:34')).toBe(false);
-    expect(shouldShowCoverLeftBadge(104, '12.5万', '')).toBe(true);
+    expect(shouldShowCoverLeftBadge(260, 70, 46)).toBe(true);
+    expect(shouldShowCoverLeftBadge(104, 70, 46)).toBe(false);
+    expect(shouldShowCoverLeftBadge(104, 70, 0)).toBe(true);
 
     const h = setupHarness();
     const widthSig = signal(280);
@@ -231,14 +228,17 @@ describe('CoverOverlayDecor & pure-TS decor registry (P0-08)', () => {
     });
 
     // Wide card shows top-left, bottom-left play count (with play icon child), and bottom-right duration
-    expect(h.liveTexts()).toEqual(['热门', '12.5万', '12:34']);
+    expect(h.visibleTexts()).toEqual(['热门', '12.5万', '12:34']);
     const decorChildren = h.mock.core.engine.children(decorRoot);
     // [progressBar, topLeftBadge, leftPlayBadge, rightDurationBadge]
     expect(decorChildren).toHaveLength(4);
-    const playBadgeChildren = h.mock.core.engine.children(decorChildren[2]!);
+    const playWrapper = decorChildren[2]!;
+    const playBadge = h.mock.core.engine.children(playWrapper)[0]!;
+    const playBadgeChildren = h.mock.core.engine.children(playBadge);
+    expect(h.mock.getNodeVisual(playWrapper)?.layer?.opacity).toBeUndefined();
     // Leading Lucide `play` icon + play count text
     expect(playBadgeChildren).toHaveLength(2);
-    expect(h.mock.getNodeVisual(decorChildren[2]!)?.underlay?.[0]).toMatchObject({
+    expect(h.mock.getNodeVisual(playBadge)?.underlay?.[0]).toMatchObject({
       op: 'shape',
       paint: { color: COVER_DECOR_DEFAULT_BADGE_SHADE },
     });
@@ -253,7 +253,9 @@ describe('CoverOverlayDecor & pure-TS decor registry (P0-08)', () => {
       heightSig(58.5);
     });
     flushAll();
-    expect(h.liveTexts()).toEqual(['热门', '12:34']);
+    expect(h.mock.getNodeVisual(playWrapper)?.layer?.opacity).toBe(0);
+    expect(h.mock.getNodeVisual(decorChildren[3]!)?.layer?.opacity).toBeUndefined();
+    expect(h.visibleTexts()).toEqual(['热门', '12:34']);
 
     // Custom Me 110/255 white progress track
     specSig({
@@ -275,6 +277,32 @@ describe('CoverOverlayDecor & pure-TS decor registry (P0-08)', () => {
 
     app.unmount();
     flushDeferredDisposals();
+    h.assertZeroLeaks();
+  });
+
+  test('measured badge collision responds to native font changes even when text and cover size stay fixed', () => {
+    const h = setupHarness();
+    let badgeWidth = 110;
+    h.mock.core.engine.layout = () => ({ x: 0, y: 0, width: badgeWidth, height: 18 });
+    const app = mountLimApp(
+      (s) =>
+        CoverOverlayDecor(s, {
+          width: () => 180,
+          height: () => 100,
+          spec: () => ({ leftText: '1', durationText: '0:01' }),
+        }),
+      { viewport: 0, root: h.root },
+    );
+    try {
+      syncObservedLayouts(0, true);
+      expect(h.visibleTexts()).toEqual(['0:01']);
+      badgeWidth = 49;
+      syncObservedLayouts(0, true);
+      expect(h.visibleTexts()).toEqual(['1', '0:01']);
+    } finally {
+      app.unmount();
+      flushDeferredDisposals();
+    }
     h.assertZeroLeaks();
   });
 

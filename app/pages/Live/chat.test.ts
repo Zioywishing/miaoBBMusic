@@ -1,6 +1,24 @@
 import { expect, test } from 'bun:test';
 import { PageScopes } from '../../router/scopes';
 import { chatPanel } from './chat';
+import { chatAuthor, estimateChatMessageHeight } from './chatPanel';
+
+test('直播消息窗口以消息类型起步，换行交给实测行高', () => {
+  const msg = {
+    id: 'a',
+    uid: '1',
+    kind: 'danmaku' as const,
+    uname: 'u',
+    text: 'a',
+    color: '',
+    price: 0,
+    isSelf: false,
+    timestampMs: 0,
+  };
+  const seed = estimateChatMessageHeight(msg, 260);
+  expect(estimateChatMessageHeight({ ...msg, text: '👩‍💻中文'.repeat(100) }, 260)).toBe(seed);
+  expect(estimateChatMessageHeight({ ...msg, kind: 'superchat' }, 260)).toBeGreaterThan(seed);
+});
 
 test('房间开合与回到底部只属于入栈的页面，离页和切账号后无法写入', () => {
   const scope = new PageScopes();
@@ -42,4 +60,10 @@ test('直播连接提示和发送资格独立，未登录时仅提供登录', ()
   expect(chatPanel(undefined, true, { ...ready, signed: false })).toMatchObject({
     editor: { kind: 'login', dest: 'login' },
   });
+});
+
+test('直播缺名时区分本地回显与其他观众，已知昵称优先', () => {
+  expect(chatAuthor({ uname: '', isSelf: true })).toBe('我');
+  expect(chatAuthor({ uname: '', isSelf: false })).toBe('观众');
+  expect(chatAuthor({ uname: '听众', isSelf: true })).toBe('听众');
 });

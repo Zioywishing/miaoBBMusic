@@ -379,13 +379,6 @@ impl Extensions {
             let p = &self.state["preview"];
             let plan = &self.view["preview"];
             let bytes = p["sizeBytes"].as_u64().unwrap_or(0);
-            let size_label = if bytes < 1024 {
-                format!("{bytes} B")
-            } else if bytes < 1024 * 1024 {
-                format!("{:.1} KiB", bytes as f64 / 1024.)
-            } else {
-                format!("{:.1} MiB", bytes as f64 / 1_048_576.)
-            };
             let replacing = plan["replace"] == true;
             json!({
                 "id": s(&p["id"]),
@@ -394,7 +387,7 @@ impl Extensions {
                 "author": s(&p["author"]),
                 "signed": p["signed"] == true,
                 "signerShort": s(&p["signer"]).chars().take(12).collect::<String>(),
-                "sizeLabel": size_label,
+                "sizeBytes": bytes,
                 "warning": s(&plan["warning"]),
                 "replacing": replacing,
                 "deferred": self.deferred,
@@ -707,23 +700,16 @@ impl Extensions {
                 let hi = param["max"].as_f64().unwrap_or(1.0);
                 let step = param["step"].as_f64().unwrap_or(0.0);
                 let is_boolean = step == 1.0 && lo == 0.0 && hi == 1.0;
-                let display_text = if param["min"].is_number() {
-                    let val = crate::plugin_support::physical(param, f);
-                    let text = format!("{val:.2}");
-                    format!(
-                        "{}{}",
-                        text.trim_end_matches('0').trim_end_matches('.'),
-                        s(&param["unit"])
-                    )
-                } else {
-                    format!("{:.0}%", f * 100.0)
-                };
+                let physical = param["min"]
+                    .is_number()
+                    .then(|| crate::plugin_support::physical(param, f));
                 json!({
                     "index": index,
                     "id": s(&param["id"]),
                     "label": s(&param["label"]),
                     "value": f,
-                    "displayText": display_text,
+                    "physicalValue": physical,
+                    "unit": s(&param["unit"]),
                     "isBoolean": is_boolean,
                     "min": lo,
                     "max": hi,
@@ -1382,7 +1368,7 @@ mod tests {
                 "values": [1.0, 0.5],
                 "parameters": [
                     {"id": "bypass", "label": "Bypass", "min": 0, "max": 1, "step": 1},
-                    {"id": "gain", "label": "Gain", "min": 0, "max": 10, "step": 0.5}
+                    {"id": "gain", "label": "Gain", "min": 0, "max": 10, "step": 0.5, "unit": "dB"}
                 ]
             }]
         });
@@ -1421,6 +1407,8 @@ mod tests {
         }));
         assert_eq!(detail["item"]["parameters"][0]["isBoolean"], true);
         assert_eq!(detail["item"]["parameters"][1]["isBoolean"], false);
+        assert_eq!(detail["item"]["parameters"][1]["physicalValue"], 5.0);
+        assert_eq!(detail["item"]["parameters"][1]["unit"], "dB");
         assert!(matches!(
             ext.resolve_intent(&ExtensionActionOp::SetParam {
                 id: "test.external".into(),

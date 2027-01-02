@@ -1,5 +1,4 @@
 use super::*;
-use crate::app::layout_metrics as chrome;
 use crate::projections::num;
 use std::rc::Rc;
 
@@ -60,7 +59,7 @@ pub(super) enum Event {
     UpdateProgress(u64, u64, u64),
     UpdateDownloaded(u64, Result<PathBuf, String>),
     #[cfg(target_os = "android")]
-    ScreenshotSaved(PathBuf, crate::model::Result<()>),
+    ScreenshotSaved(PathBuf, Result<(), &'static str>),
 }
 pub(super) fn download_controller(send: &UiSender) -> crate::download_batch::Controller {
     let tx = send.clone();
@@ -94,7 +93,12 @@ async fn fetch(
         catalog::load(host, route, plan, send).await
     }
 }
-fn crop_stage_snapshot(pic: &sk::Picture, rect: Rect, dpr: f32) -> Option<sk::Image> {
+fn capture_stage(
+    scene: &mut Scene,
+    engine: &mut UiEngine,
+    rect: Rect,
+    dpr: f32,
+) -> Option<sk::Image> {
     let scale = if dpr.is_finite() && dpr > 0.0 {
         dpr
     } else {
@@ -105,14 +109,18 @@ fn crop_stage_snapshot(pic: &sk::Picture, rect: Rect, dpr: f32) -> Option<sk::Im
     if pw <= 0 || ph <= 0 || i64::from(pw) * i64::from(ph) > super::cover::MAX_PIXELS {
         return None;
     }
-    let info = sk::ImageInfo::new_n32_premul((pw, ph), None);
-    let props = crate::surface_props();
-    let mut surface = sk::surfaces::raster(&info, None, Some(&props))?;
+    let info = sk::ImageInfo::new(
+        (pw, ph),
+        sk::ColorType::RGBA8888,
+        sk::AlphaType::Premul,
+        None,
+    );
+    let mut surface = sk::surfaces::raster(&info, None, None)?;
     let c = surface.canvas();
-    c.clear(sk::Color::BLACK);
-    c.scale((scale, scale));
-    c.translate((-rect.left, -rect.top));
-    c.draw_picture(pic, None, None);
+    c.translate((-(rect.left * scale).round(), -(rect.top * scale).round()));
+    scene
+        .capture_page_offscreen(engine, c, scene.script.canvas)
+        .ok()?;
     Some(surface.image_snapshot())
 }
 
@@ -677,11 +685,11 @@ impl App {
                 let later_failed = state["laterFailed"] == true;
                 let block_failed = state["blockFailed"] == true;
                 if later_failed && block_failed {
-                    self.notify("稍后再看和屏蔽状态暂不可用");
+                    self.notify_event("watchAndBlockUnavailable", "");
                 } else if later_failed {
-                    self.notify("稍后再看状态暂不可用");
+                    self.notify_event("watchUnavailable", "");
                 } else if block_failed {
-                    self.notify("屏蔽状态暂不可用");
+                    self.notify_event("blockUnavailable", "");
                 }
                 self.tile_menu_facts = Some((id, state));
                 self.invalidate();
@@ -717,7 +725,7 @@ impl App {
                 Ok(()) => self.save_document(path),
                 Err(e) => {
                     let _ = std::fs::remove_file(path);
-                    self.notify(e);
+                    self.notify_event(e, "");
                 }
             },
             Event::Snapshot(id, stamp, v) if id == self.generation => {
@@ -744,7 +752,7 @@ impl App {
                 if let Ok(portal) = data {
                     self.following.portal = portal;
                 } else if self.screen.route.name == "following" {
-                    self.notify("关注列表加载失败，点按关注可重试");
+                    self.notify_event("followingFailed", "");
                 }
                 if self.screen.route.name == "following" {
                     self.invalidate();
@@ -767,7 +775,7 @@ impl App {
                     Err(error) => {
                         self.invalidate_mutation_domain(method, None, false);
                         self.reset_writes();
-                        self.notify(format!("保存结果待确认，{error}"));
+                        self.notify_event("saveUncertain", &error.to_string());
                         return;
                     }
                 };
@@ -807,11 +815,11 @@ impl App {
                             let msg = if author.is_empty() {
                                 msg
                             } else {
-                                format!("已屏蔽 UP 主「{author}」")
+                                self.event_text("blockedAuthor", author)
                             };
                             self.offer(
                                 msg,
-                                "撤回",
+                                self.event_text("undo", ""),
                                 Action::Run("blocklist.removeUp", json!({"mid":p["mid"]})),
                                 5000,
                             );
@@ -855,7 +863,7 @@ impl App {
                         if let Some(update) = receipt.update {
                             self.apply_write_update(engine, method, payload, update);
                         } else {
-                            self.notify("保存结果待确认");
+                            self.notify_event("saveUncertain", "");
                         }
                     }
                     Err(e) => {
@@ -871,7 +879,7 @@ impl App {
                             {
                                 if let Some(rb) = receipt.rollback {
                                     self.patch_write(rb, reactions::Phase::Rollback(ticket));
-                                    self.notify(format!("操作失败，已恢复：{e}"));
+                                    self.notify_event("operationRestored", &e);
                                 }
                             }
                             Some(Failure::Draft) => {
@@ -884,7 +892,7 @@ impl App {
                                     self.retry_confirm = Some((
                                         self.retry_confirm_seq,
                                         Action::Run(m, p),
-                                        format!("{e}。重试？"),
+                                        self.event_text("retryPrompt", &e),
                                         false,
                                     ));
                                     self.invalidate();
@@ -914,118 +922,80 @@ impl App {
         if !changed {
             return false;
         }
-        let mut prev_search_flight = self.search_flight.take();
-        if let (Some(prev), Some(dest)) = (&mut prev_search_flight, self.scene.search_rect)
-            && !prev.finished()
-        {
-            let _ = prev.sample(dest, now);
-        }
-        let active_search_rect = prev_search_flight
-            .as_ref()
-            .filter(|f| !f.finished() && f.current.width() > 0.5 && f.current.height() > 0.5)
-            .map(|f| f.current);
-        let reversing_search = ((self.screen.route.name == "search"
-            && (next.name == "search" || chrome::primary(next)))
-            || (chrome::primary(&self.screen.route) && next.name == "search"))
-            && active_search_rect.is_some();
-        self.interrupted_search_rect = if chrome::primary(&self.screen.route)
-            && next.name == "search"
-        {
-            active_search_rect
-        } else {
-            None
-        };
         self.tile_menu_facts = None;
-        let search_flight_already_finished = prev_search_flight
-            .as_ref()
-            .is_some_and(|f| f.finished());
-        let interrupted = (self.previous.is_some() && !search_flight_already_finished)
-            || self.media.transition.is_some()
-            || self
-                .last_leave
-                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(120));
-        self.last_leave = Some(now);
-        let animate = !self.reduced && (!interrupted || gallery || reversing_search);
-        let leaving_search_to_primary =
-            self.screen.route.name == "search" && chrome::primary(next);
-        let leaving_idle_search = self.screen.route.name == "search"
-            && s(&self.screen.route.params["query"]).is_empty()
-            && (next.name != "search" || !s(&next.params["query"]).is_empty());
-        if animate && leaving_idle_search {
-            self.leaving_search_bg = self.search_background.take();
-        } else {
-            self.leaving_search_bg = None;
-            if next.name != "search" || !s(&next.params["query"]).is_empty() {
-                self.search_background = None;
-            }
+        #[derive(serde::Deserialize)]
+        struct Change {
+            animate: bool,
+            search: bool,
+            leave: bool,
+            capture: bool,
+            open: bool,
         }
-        let start_search_rect = active_search_rect.or(self.scene.search_rect);
-        self.leaving_search_overlay = if animate && leaving_search_to_primary {
-            start_search_rect.map(|rect| {
-                let query = s(&self.screen.route.params["query"]).trim().to_owned();
-                let idle = query.is_empty()
-                    || (self.screen.route.params["literal"] != true
-                        && self.screen.page.extra["link"] == true);
-                let mode = if idle { "idle" } else { "results" };
-                let draft = self
-                    .active_input_text()
-                    .filter(|t| !t.is_empty())
-                    .or_else(|| {
-                        self.ts_input_text_cache
-                            .as_deref()
-                            .filter(|t| !t.is_empty())
-                            .map(str::to_owned)
-                    })
-                    .unwrap_or_else(|| query.clone());
-                let [bg_alpha_start, body_alpha_start, chrome_alpha_start] =
-                    if active_search_rect.is_some() {
-                        self.last_search_alphas
-                    } else {
-                        [1.0, 1.0, 1.0]
-                    };
-                render::LeavingSearchOverlay {
-                    rect,
-                    mode,
-                    draft,
-                    snapshot: None,
-                    bg_alpha_start,
-                    body_alpha_start,
-                    chrome_alpha_start,
-                }
-            })
-        } else {
-            None
+        let idle = |r: &Route| r.name == "search" && s(&r.params["query"]).is_empty();
+        let paused = self
+            .last_leave
+            .map(|t| now.saturating_duration_since(t).as_millis());
+        let decision: Change = match self.scene.script.program().resource_change(&json!([
+            self.screen.route.name,
+            next.name,
+            idle(&self.screen.route),
+            idle(next),
+            self.previous.is_some() || self.media.transition.is_some(),
+            gallery,
+            self.reduced,
+            paused
+        ])) {
+            Ok(value) => value,
+            Err(e) => {
+                self.notify(e.to_string());
+                return false;
+            }
         };
+        self.last_leave = Some(now);
+        self.search_resources = decision.search;
+        self.search_presented = None;
+        self.opening_search = decision.open;
+        self.leaving_search_bg = decision
+            .leave
+            .then(|| self.search_background.take())
+            .flatten();
+        if !idle(next) {
+            self.search_background = None;
+        }
+        self.leaving_search_overlay = decision.capture.then(|| render::LeavingSearchOverlay {
+            idle: idle(&self.screen.route)
+                || (self.screen.route.params["literal"] != true
+                    && self.screen.page.extra["link"] == true),
+            snapshot: None,
+        });
         self.media.transition = None;
         self.animation = None;
         self.previous = None;
         self.leaving_dialog = None;
         self.outgoing = None;
-        if animate
-            && self.screen.route.name == "search"
-            && (next.name == "search" || chrome::primary(next))
-        {
-            self.search_flight = start_search_rect.map(render::SearchFlight::new);
-        }
-        animate
+        decision.animate
     }
 
     fn capture_leaving_search_snapshot(&mut self, engine: &mut UiEngine) {
         let Some(idle) = self
             .leaving_search_overlay
             .as_ref()
-            .map(|leaving| leaving.mode == "idle")
+            .map(|leaving| leaving.idle)
         else {
             return;
         };
         if self.scene.layers.is_empty() || self.w <= 1. || self.fullscreen() || self.pip {
             return;
         }
+        if let Err(e) = self.scene.script.capture_editor(engine) {
+            self.scene.error = Some(e);
+            return;
+        }
         let bg = if idle {
             sk::Color::TRANSPARENT
         } else {
             self.retained
-                .map_or_else(|| canvas_bg(self.system_dark), |(bg, _, _)| bg)
+                .map_or_else(|| self.scene.script.canvas, |(bg, _, _)| bg)
         };
         if let Ok(Some(img)) = self
             .scene
@@ -1118,7 +1088,16 @@ impl App {
                 Rect::from_wh(self.w, self.h),
                 self.mouse,
             );
-            self.scene.viewer.open(anchor, changes_view);
+            self.viewer_anchored = anchor.is_some();
+            if let Err(err) = self.scene.script.viewer_transition(
+                engine,
+                true,
+                anchor.map(|r| [r.left, r.top, r.width(), r.height()]),
+                changes_view,
+            ) {
+                self.scene.error = Some(err);
+            }
+            self.viewer_contacts = Default::default();
         }
         self.return_page = None;
         let mut new = Screen::new(route);
@@ -1143,6 +1122,7 @@ impl App {
                 new.stale = false;
             }
         }
+        let mut capture_visibility = None;
         if new.route.name == "detail" {
             let id = s(&new.route.params["videoId"]);
             let viewport = self.page_viewport();
@@ -1163,16 +1143,37 @@ impl App {
                 };
                 std::rc::Rc::make_mut(&mut new.page).poster = Some(hero);
                 if changes_view && let Some(img) = hit.image {
-                    let snapshot = self.prepared_page.take().zip(self.retained).map(
-                        |((mut page, _), (bg, _, _))| {
-                            let c = page.canvas();
-                            c.scale((self.dpr, self.dpr));
-                            anchor.erase(c, bg, self.dpr);
-                            page.image_snapshot()
-                        },
-                    );
-                    if self.screen.route.name == "home"
-                        && self.w > 750.
+                    // Capture the static page with the shared node suppressed at its
+                    // owner. Its backdrop is preserved even on nonuniform surfaces.
+                    if let Some(slot) = hit.visibility
+                        && let Ok(&opacity) = engine.get_slot(slot)
+                        && engine.set_slot(slot, 0.).is_ok()
+                    {
+                        capture_visibility = Some((slot, opacity));
+                    }
+                    // Rasterize the static surroundings once at the presentation
+                    // resolution. A picture replay can round glyph coverage twice.
+                    let surface = self.prepared_page.take().map(|(page, _)| page).or_else(|| {
+                        if !self.renderer_is_gpu && !self.scene.script.narrow {
+                            cover::raster_page(self.physical_size())
+                        } else {
+                            None
+                        }
+                    });
+                    let snapshot = surface.zip(self.retained).and_then(|(mut page, (bg, _, _))| {
+                        self.scene
+                            .capture_page_offscreen(engine, page.canvas(), bg)
+                            .ok()?;
+                        let image = page.image_snapshot();
+                        if !self.renderer_is_gpu {
+                            // The outgoing page layer and compositor share the raster.
+                            self.prepared_page = Some((page, None));
+                        }
+                        Some(image)
+                    });
+                    if self.renderer_is_gpu
+                        && self.screen.route.name == "home"
+                        && !self.scene.script.narrow
                         && !replace
                         && let Some(image) = snapshot.as_ref()
                         && let Some((bg, _, _)) = self.retained
@@ -1224,9 +1225,7 @@ impl App {
         {
             self.stop_media()
         }
-        let opening_search = new.route.name == "search"
-            && s(&new.route.params["query"]).is_empty()
-            && chrome::primary(&self.screen.route);
+        let opening_search = self.opening_search;
         if (changes_view || opening_search) && !router::is_drawer(&new.route) {
             self.capture_leaving_search_snapshot(engine);
             let ready = self.prepared_page.as_mut().and_then(|(_, pic)| pic.take());
@@ -1235,15 +1234,15 @@ impl App {
                 self.search_background = ready
                     .map(|pic| (pic, true))
                     .or_else(|| self.outgoing.clone().map(|pic| (pic, false)));
-                if changes_view {
-                    let button = chrome::Dock::at(self.w, self.h, self.safe, true).search;
-                    let start_rect = self.interrupted_search_rect.take().unwrap_or(button);
-                    self.search_flight = Some(render::SearchFlight::new(start_rect));
-                } else {
-                    self.interrupted_search_rect = None;
+                if !changes_view {
                     self.outgoing = None;
                 }
             }
+        }
+        if let Some((slot, opacity)) = capture_visibility
+            && let Err(error) = engine.set_slot(slot, opacity)
+        {
+            self.scene.error = Some(error.into());
         }
         self.screen.offsets = self.collect_page_offsets(engine);
         let old = std::mem::replace(&mut self.screen, new);
@@ -1347,7 +1346,7 @@ impl App {
             Ok(Back::Pop { id }) => match self.retained_pages.remove(&id) {
                 Some(prev) => prev,
                 None => {
-                    self.notify("页面已失效");
+                    self.notify_event("pageExpired", "");
                     return true;
                 }
             },
@@ -1364,11 +1363,8 @@ impl App {
             && matches!(&self.media.transition,
                 Some(media::Transition::Cover { key, source: media::CoverSource::Card { .. }, .. })
                     if key == &id);
-        let resume_live = (self.player.status.video_ready && !self.player.status.audio_only)
-            .then_some(self.media.frame.as_ref())
-            .flatten();
         let resume = if reversing && let Some(animation) = self.animation.as_mut() {
-            animation.interrupt_cover(engine, &mut self.scene, resume_live)
+            animation.interrupt_cover(engine, &mut self.scene)
         } else {
             None
         };
@@ -1380,7 +1376,16 @@ impl App {
                 Rect::from_wh(self.w, self.h),
                 self.mouse,
             );
-            self.scene.viewer.close(anchor, changes_view);
+            self.viewer_anchored = anchor.is_some();
+            if let Err(err) = self.scene.script.viewer_transition(
+                engine,
+                false,
+                anchor.map(|r| [r.left, r.top, r.width(), r.height()]),
+                changes_view,
+            ) {
+                self.scene.error = Some(err);
+            }
+            self.viewer_contacts = Default::default();
         }
         if !changes_view || prev.stale || prev.route.name != "home" {
             self.return_page = None;
@@ -1439,21 +1444,27 @@ impl App {
             None
         };
         let closing_dialog = changes_view && router::is_drawer(&self.screen.route);
+        let stage_snapshot = if resume.is_none()
+            && let Some((anchor, _)) = &cover
+        {
+            capture_stage(&mut self.scene, engine, anchor.rect, self.dpr)
+        } else {
+            None
+        };
         if changes_view {
             if !closing_dialog {
                 self.capture_leaving_search_snapshot(engine);
+                // Separate the stage and its departing page at the source.
+                if stage_snapshot.is_some() {
+                    if let Err(e) = self.scene.script.detach_stage(engine) {
+                        self.scene.error = Some(e);
+                    }
+                    self.prepared_page = None;
+                }
                 self.freeze_page(engine);
             }
             self.previous = Some((self.screen.route.clone(), crate::motion::now()));
         }
-        let stage_snapshot = if resume.is_none()
-            && let Some((anchor, _)) = &cover
-            && let Some(pic) = self.outgoing.as_ref()
-        {
-            crop_stage_snapshot(pic, anchor.rect, self.dpr)
-        } else {
-            None
-        };
         if stop {
             self.stop_media()
         }
@@ -1617,7 +1628,7 @@ impl App {
         }
         if let Some(value) = plan.index {
             let Ok(index) = value.parse::<u64>() else {
-                return self.notify("刷新序号无效");
+                return self.notify_event("invalidRefresh", "");
             };
             self.patch_route(json!({"freshIdx":index,"page":1}));
         }
@@ -1751,7 +1762,7 @@ impl App {
         let (ticket, service, patch) = match response {
             writes::Begin::Duplicate => return,
             writes::Begin::Busy => {
-                self.notify("上一项操作正在保存，请稍候再试");
+                self.notify_event("saveBusy", "");
                 return;
             }
             writes::Begin::Submit { id, service, patch } => (id, service, patch),
@@ -2487,7 +2498,7 @@ fn favorite_receipt_preserves_invalid_siblings_and_rejects_different_folders() {
             source: i,
             private: false,
             title: format!("v{i}"),
-            meta: String::new(),
+            media_count: 0,
             image: String::new(),
             open: Action::None,
             buttons: vec![],

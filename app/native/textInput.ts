@@ -7,13 +7,14 @@
  * idempotent destruction, and automatically binds teardown to the owning `Scope`.
  */
 
-import type { NodeHandle } from '@lim/ui-core';
+import type { NodeHandle, SlotHandle, SlotKind } from '@lim/ui-core';
 import type { Scope } from '@lim/signals-runtime';
 
 export type TextAffinity = 'upstream' | 'downstream';
 export type SelectionHandleKind = 'caret' | 'start' | 'end';
 
 export interface TextInputHostFocusOptions {
+  readonly caretSlot?: SlotHandle<SlotKind.Vec4>;
   readonly multiline: boolean;
   readonly search: boolean;
   readonly suppressSoftKeyboard?: boolean | undefined;

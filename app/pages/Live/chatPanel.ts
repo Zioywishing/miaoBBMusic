@@ -76,6 +76,10 @@ const INPUT_BAR_BASE_HEIGHT = 78;
 const LIST_VERTICAL_PADDING = 20;
 const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
 
+export function chatAuthor(msg: Pick<LiveChatMessageItem, 'uname' | 'isSelf'>): string {
+  return msg.uname || (msg.isSelf ? '我' : '观众');
+}
+
 export function resolveSuperChatAccent(msg: Pick<LiveChatMessageItem, 'color' | 'price'>): string {
   const raw = msg.color.trim();
   if (HEX_COLOR_RE.test(raw) && raw.toLowerCase() !== '#ffffff') return raw;
@@ -85,11 +89,8 @@ export function resolveSuperChatAccent(msg: Pick<LiveChatMessageItem, 'color' | 
   return '#2a9df4';
 }
 
-export function estimateChatMessageHeight(msg: LiveChatMessageItem, contentWidth: number): number {
-  const safeW = Number.isFinite(contentWidth) ? Math.max(120, contentWidth) : 280;
-  const charsPerLine = Math.max(8, Math.floor((safeW - 24) / 14));
-  const lines = Math.max(1, Math.ceil(Math.max(1, msg.text.length) / charsPerLine));
-  return (msg.kind === 'superchat' ? 56 : 28) + lines * 20;
+export function estimateChatMessageHeight(msg: LiveChatMessageItem, _contentWidth: number): number {
+  return msg.kind === 'superchat' ? 76 : 48;
 }
 
 function formatChatStatusMeta(
@@ -168,7 +169,7 @@ function renderSuperChatCard(
           shrink: 0,
         },
         Text(scope, {
-          text: () => msg().uname || '观众',
+          text: () => chatAuthor(msg()),
           fontSize: fixed(TYPOGRAPHY.caption),
           fontWeight: fixed(600),
           color: () => color4f(palette().ink),
@@ -245,7 +246,7 @@ function renderDanmakuRow(
       scope,
       { width: () => Math.max(1, itemWidth() - 8), align: 'center', gap: 6, shrink: 0 },
       Text(scope, {
-        text: () => msg().uname || '观众',
+        text: () => chatAuthor(msg()),
         fontSize: fixed(TYPOGRAPHY.micro),
         fontWeight: fixed(600),
         lineHeight: fixed(17),
@@ -322,6 +323,8 @@ export function LiveChatPanel(scope: Scope, props: LiveChatPanelProps): LimChild
 
   let listCtrl: VirtualListController | null = null;
   let programmaticScrolling = false;
+  const measuredHeights = new Map<string, number>();
+  watch(scope, listInnerWidth, () => measuredHeights.clear());
   let prevMsgIds: string[] = untrack(messages).map((m) => m.id);
   let prevMsgHeights: number[] = untrack(messages).map(
     (m) => estimateChatMessageHeight(m, untrack(listInnerWidth)) + 6,
@@ -376,7 +379,7 @@ export function LiveChatPanel(scope: Scope, props: LiveChatPanelProps): LimChild
           if (evictedCount > 0) {
             let evictedHeight = 0;
             for (let i = 0; i < evictedCount; i++) {
-              evictedHeight += prevMsgHeights[i] ?? 0;
+              evictedHeight += measuredHeights.get(prevMsgIds[i]!) ?? prevMsgHeights[i] ?? 0;
             }
             if (evictedHeight > 0) {
               const curY = untrack(listCtrl.offsetY);
@@ -392,6 +395,8 @@ export function LiveChatPanel(scope: Scope, props: LiveChatPanelProps): LimChild
         }
       }
 
+      const kept = new Set(nextIds);
+      for (const id of measuredHeights.keys()) if (!kept.has(id)) measuredHeights.delete(id);
       prevMsgIds = nextIds;
       prevMsgHeights = nextHeights;
     },
@@ -636,7 +641,8 @@ export function LiveChatPanel(scope: Scope, props: LiveChatPanelProps): LimChild
       VirtualList<LiveChatMessageItem>(scope, {
         items: messages,
         keyOf: (item, idx) => (item.id.length > 0 ? item.id : `chat:${idx}`),
-        itemHeightOf: (item) => estimateChatMessageHeight(item, untrack(listInnerWidth)),
+        itemHeightOf: (item) => estimateChatMessageHeight(item, listInnerWidth()),
+        onItemMeasured: (item, height) => measuredHeights.set(item.id, height + 6),
         width: panelWidth,
         viewportHeight: listViewportHeight,
         ...(props.primaryScroll !== undefined ? { primary: props.primaryScroll } : {}),
@@ -645,6 +651,13 @@ export function LiveChatPanel(scope: Scope, props: LiveChatPanelProps): LimChild
         onScrollOffsetChange: handleScrollOffsetChange,
         onController: (ctrl) => {
           listCtrl = ctrl;
+          watch(
+            scope,
+            () => ctrl.window().totalHeight,
+            () => {
+              if (untrack(props.store.autoScroll)) scrollListToBottom(false);
+            },
+          );
           props.onListController?.(ctrl);
           if (untrack(props.store.autoScroll) && untrack(messages).length > 0)
             scrollListToBottom(false);

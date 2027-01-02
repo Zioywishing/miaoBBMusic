@@ -14,6 +14,8 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
+mod mapping;
+pub use mapping::{Mapping, MappingOp, OutputRef};
 
 /// Threshold around `ζ = 1.0` treated as critically damped to avoid
 /// division by near-zero `sqrt(|1 - ζ²|)`.

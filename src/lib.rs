@@ -17,8 +17,6 @@ pub mod app;
 pub use app::{LaunchOptions, MiaoBiliHostApp};
 #[cfg(not(target_os = "android"))]
 pub mod desktop;
-mod gallery;
-mod glass;
 #[cfg(target_os = "android")]
 #[path = "android_playback.rs"]
 mod playback;

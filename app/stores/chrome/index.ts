@@ -1,14 +1,12 @@
 import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
 import {
   GLASS_FALLBACK_AUTO_DISMISS_MS,
-  consumeGlassFallbackNotice,
-  dismissGlassFallbackNotice,
-  getGlassFallbackNotice,
-  registerGlassFallbackNoticeListener,
-  reportGlassFallback,
+  GLASS_FALLBACK_BLUR_NOTICE,
+  GLASS_FALLBACK_TINT_NOTICE,
+  resolveGlassFallbackKind,
   type GlassFallbackNoticeListener,
   type GlassSurfaceMode,
-} from '../../components/GlassSurface';
+} from '../../domain/glass';
 export { GLASS_FALLBACK_AUTO_DISMISS_MS };
 import {
   GLASS_BLUR_SOFTWARE_AREA_MAX_PX,
@@ -16,9 +14,62 @@ import {
   resolveWindowGlassMode,
   type WindowChromeConfig,
 } from '../../contracts/window';
-import { destinations, isPrimary } from '../../layouts/Chrome';
+import { destinations, isPrimary } from '../../domain/chrome';
 import type { Dest } from '../../router/routes';
 import { NARROW_BREAKPOINT, edgeMargin } from '../../theme/tokens';
+
+export function chromeLayout(
+  width: number,
+  height: number,
+  safeInsets: readonly [number, number, number, number],
+  primary: boolean,
+  mini: boolean,
+  fullscreen: boolean,
+  selector = false,
+) {
+  const [top, right, bottom, left] = safeInsets;
+  const narrow = width <= NARROW_BREAKPOINT;
+  const reserve = primary && narrow && !fullscreen ? 92 : 0;
+  const bar = mini && !fullscreen ? 84 : 0;
+  return {
+    narrow,
+    split: fullscreen && !selector && width >= 960,
+    bottom: bottom + reserve,
+    mini: bar,
+    availableWidth: Math.max(0, width - left - right),
+    availableHeight: Math.max(0, height - top - bottom - reserve - bar),
+  };
+}
+
+// Floating controls never shorten the scroll viewport. The end padding
+// belongs to the content, so covers can pass underneath the glass.
+export function pageFrame(
+  s: import('../../contracts/sections').PageInput,
+  page: { view: string; wide: boolean; sticky?: boolean },
+) {
+  const { w, h, fullscreen, route } = s;
+  const primary = isPrimary(route);
+  const flush = fullscreen || page.view === 'watch' || page.sticky;
+  const edge = flush ? 0 : edgeMargin(w);
+  const rail = primary && w > NARROW_BREAKPOINT && !fullscreen ? 60 + edge : 0;
+  const left = Math.min(w / 2, edge + rail + (flush ? 0 : (s.safeLeft ?? 0)));
+  const side = Math.min(w / 2, edge + (flush ? 0 : (s.safeRight ?? 0)));
+  const top = Math.min(h, s.top + edge);
+  const limit = flush
+    ? w
+    : page.wide
+      ? w < 1280
+        ? 1032
+        : 1248
+      : route === 'messages'
+        ? w < 1280
+          ? 780
+          : 828
+        : w < 1280
+          ? 768
+          : 832;
+  return { width: w, height: h, left, side, top, bottom: Math.min(h - top, s.bottom), limit };
+}
 
 export interface DockRect {
   readonly x: number;
@@ -52,57 +103,10 @@ export interface MiniPlayerProjection {
   readonly sleepLabel?: string | undefined;
   readonly sleepRemainingMinutes?: number | null | undefined;
   readonly sleepFading: boolean;
+  readonly bufferedMs?: number | undefined;
   readonly positionMs: number;
   readonly durationMs: number;
   readonly coarse: boolean;
-}
-
-export type ReturningSearchMode = 'idle' | 'results';
-
-export interface ReturningSearchHotItem {
-  readonly rank: number;
-  readonly keyword: string;
-  readonly showName?: string | undefined;
-}
-
-export interface ReturningSearchDiscoverySnapshot {
-  readonly history?: readonly string[] | undefined;
-  readonly hot?: readonly ReturningSearchHotItem[] | undefined;
-  readonly suggestions?: readonly string[] | undefined;
-  readonly barWidth?: number | undefined;
-  readonly bodyTop?: number | undefined;
-  readonly bodyLeft?: number | undefined;
-  readonly bodyWidth?: number | undefined;
-}
-
-export interface ReturningSearchResultTabSnapshot {
-  readonly id: string;
-  readonly label: string;
-  readonly active: boolean;
-}
-
-export interface ReturningSearchResultsSummary {
-  readonly activeTab?: string | undefined;
-  readonly tabs?: readonly ReturningSearchResultTabSnapshot[] | undefined;
-  readonly statusText?: string | undefined;
-  readonly total?: number | undefined;
-  readonly barWidth?: number | undefined;
-  readonly bodyTop?: number | undefined;
-  readonly bodyLeft?: number | undefined;
-  readonly bodyWidth?: number | undefined;
-}
-
-export interface ReturningSearchProjection {
-  readonly active: boolean;
-  readonly rect: readonly [number, number, number, number];
-  readonly leavingRect?: readonly [number, number, number, number] | null | undefined;
-  readonly light: boolean;
-  readonly query: string;
-  readonly mode?: ReturningSearchMode | undefined;
-  readonly draft?: string | undefined;
-  readonly placeholder?: string | undefined;
-  readonly leavingDiscovery?: ReturningSearchDiscoverySnapshot | null | undefined;
-  readonly leavingResultsSummary?: ReturningSearchResultsSummary | null | undefined;
 }
 
 export interface ChromeSyncInput {
@@ -123,7 +127,6 @@ export interface ChromeSyncInput {
   readonly unread: number;
   readonly pageScrollable: boolean;
   readonly mini: MiniPlayerProjection | null;
-  readonly returningSearch?: ReturningSearchProjection | null | undefined;
   readonly nowMs: number;
 }
 
@@ -146,6 +149,7 @@ export interface NavGestureState {
 }
 
 export interface ChromeStore {
+  readonly layout: Accessor<ReturnType<typeof chromeLayout>>;
   readonly width: Accessor<number>;
   readonly height: Accessor<number>;
   readonly dpr: Accessor<number>;
@@ -163,7 +167,6 @@ export interface ChromeStore {
   readonly unread: Accessor<number>;
   readonly pageScrollable: Accessor<boolean>;
   readonly mini: Accessor<MiniPlayerProjection | null>;
-  readonly returningSearch: Accessor<ReturningSearchProjection | null>;
   readonly nowMs: Accessor<number>;
   readonly synced: Accessor<boolean>;
   readonly dock: Accessor<DockGeometry>;
@@ -190,8 +193,7 @@ export interface ChromeStore {
     tabIndex: number | null,
     x: number,
     y: number,
-    trackRect: DockRect,
-    phone: boolean,
+    dock: Pick<DockGeometry, 'track' | 'phone' | 'buttons'>,
   ): void;
   moveNavDrag(x: number, y: number): void;
   endNavDrag(x: number, y: number, isTap: boolean): Dest | null;
@@ -301,9 +303,7 @@ export function resolveGlassMode(
   }
 }
 
-interface NavGrab {
-  readonly track: DockRect;
-  readonly phone: boolean;
+interface NavGrab extends Pick<DockGeometry, 'track' | 'phone' | 'buttons'> {
   readonly originX: number;
   readonly originY: number;
   readonly index: number;
@@ -314,10 +314,18 @@ function grabAxis(track: DockRect, phone: boolean, x: number, y: number): number
   return phone ? x - track.x : y - track.y;
 }
 
-function grabPosition(track: DockRect, phone: boolean, x: number, y: number): number {
-  const length = phone ? track.width : track.height;
-  const step = Math.max(1, (length - 2 * TRACK_PAD_DP) / 4);
-  return clamp((grabAxis(track, phone, x, y) - TRACK_PAD_DP) / step - 0.5, 0, 3);
+export function navPosition(
+  dock: Pick<DockGeometry, 'phone' | 'buttons'>,
+  x: number,
+  y: number,
+): number {
+  const [first, second] = dock.buttons;
+  const center = (b: DockRect) => (dock.phone ? b.x + b.width / 2 : b.y + b.height / 2);
+  return clamp(
+    ((dock.phone ? x : y) - center(first)) / Math.max(1, center(second) - center(first)),
+    0,
+    3,
+  );
 }
 
 function grabContains(track: DockRect, phone: boolean, x: number, y: number): boolean {
@@ -371,114 +379,6 @@ function sameMini(a: MiniPlayerProjection | null, b: MiniPlayerProjection | null
   );
 }
 
-function sameRectTuple(
-  a: readonly [number, number, number, number] | null | undefined,
-  b: readonly [number, number, number, number] | null | undefined,
-): boolean {
-  if (a === b) return true;
-  if (a == null || b == null) return false;
-  return a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
-}
-
-function sameStringArray(
-  a: readonly string[] | undefined,
-  b: readonly string[] | undefined,
-): boolean {
-  if (a === b) return true;
-  if (a === undefined || b === undefined || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
-function sameHotList(
-  a: readonly ReturningSearchHotItem[] | undefined,
-  b: readonly ReturningSearchHotItem[] | undefined,
-): boolean {
-  if (a === b) return true;
-  if (a === undefined || b === undefined || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const ai = a[i]!;
-    const bi = b[i]!;
-    if (ai.rank !== bi.rank || ai.keyword !== bi.keyword || ai.showName !== bi.showName) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function sameDiscoverySnapshot(
-  a: ReturningSearchDiscoverySnapshot | null | undefined,
-  b: ReturningSearchDiscoverySnapshot | null | undefined,
-): boolean {
-  if (a === b) return true;
-  if (a == null || b == null) return false;
-  return (
-    a.barWidth === b.barWidth &&
-    a.bodyTop === b.bodyTop &&
-    a.bodyLeft === b.bodyLeft &&
-    a.bodyWidth === b.bodyWidth &&
-    sameStringArray(a.history, b.history) &&
-    sameHotList(a.hot, b.hot) &&
-    sameStringArray(a.suggestions, b.suggestions)
-  );
-}
-
-function sameResultTabs(
-  a: readonly ReturningSearchResultTabSnapshot[] | undefined,
-  b: readonly ReturningSearchResultTabSnapshot[] | undefined,
-): boolean {
-  if (a === b) return true;
-  if (a === undefined || b === undefined || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const ai = a[i]!;
-    const bi = b[i]!;
-    if (ai.id !== bi.id || ai.label !== bi.label || ai.active !== bi.active) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function sameResultsSummary(
-  a: ReturningSearchResultsSummary | null | undefined,
-  b: ReturningSearchResultsSummary | null | undefined,
-): boolean {
-  if (a === b) return true;
-  if (a == null || b == null) return false;
-  return (
-    a.activeTab === b.activeTab &&
-    a.statusText === b.statusText &&
-    a.total === b.total &&
-    a.barWidth === b.barWidth &&
-    a.bodyTop === b.bodyTop &&
-    a.bodyLeft === b.bodyLeft &&
-    a.bodyWidth === b.bodyWidth &&
-    sameResultTabs(a.tabs, b.tabs)
-  );
-}
-
-function sameReturningSearch(
-  a: ReturningSearchProjection | null,
-  b: ReturningSearchProjection | null,
-): boolean {
-  if (a === b) return true;
-  if (a === null || b === null) return false;
-  return (
-    a.active === b.active &&
-    a.light === b.light &&
-    a.query === b.query &&
-    a.mode === b.mode &&
-    a.draft === b.draft &&
-    a.placeholder === b.placeholder &&
-    sameRectTuple(a.rect, b.rect) &&
-    sameRectTuple(a.leavingRect, b.leavingRect) &&
-    sameDiscoverySnapshot(a.leavingDiscovery, b.leavingDiscovery) &&
-    sameResultsSummary(a.leavingResultsSummary, b.leavingResultsSummary)
-  );
-}
-
 function primaryTabIndex(route: string): number {
   for (let i = 0; i < destinations.length; i++) {
     if (destinations[i] === route) return i;
@@ -498,8 +398,11 @@ export function createChromeStore(
     0,
     options?.glassFallbackAutoDismissMs ?? GLASS_FALLBACK_AUTO_DISMISS_MS,
   );
+  const noticeSig = signal<string | null>(null);
+  const listeners = new Set<GlassFallbackNoticeListener>();
+  let warned = false;
   let fallbackShownAtMs: number | null = null;
-  let fallbackShownNotice: string | null = null;
+
   const widthSig = signal(390);
   const heightSig = signal(844);
   const dprSig = signal(1);
@@ -517,7 +420,6 @@ export function createChromeStore(
   const unreadSig = signal(0);
   const pageScrollableSig = signal(true);
   const miniSig = signal<MiniPlayerProjection | null>(null);
-  const returningSearchSig = signal<ReturningSearchProjection | null>(null);
   const nowMsSig = signal(0);
   const syncedSig = signal(false);
 
@@ -555,7 +457,6 @@ export function createChromeStore(
   const unread: Accessor<number> = () => unreadSig();
   const pageScrollable: Accessor<boolean> = () => pageScrollableSig();
   const mini: Accessor<MiniPlayerProjection | null> = () => miniSig();
-  const returningSearch: Accessor<ReturningSearchProjection | null> = () => returningSearchSig();
   const nowMs: Accessor<number> = () => nowMsSig();
   const synced: Accessor<boolean> = () => syncedSig();
   const selectedIndex: Accessor<number> = () => selectedSig();
@@ -575,6 +476,16 @@ export function createChromeStore(
 
   const navEnabled = computed<boolean>(() => isPrimary(routeSig()) && !fullscreenSig());
 
+  const layout = computed(() =>
+    chromeLayout(
+      widthSig(),
+      heightSig(),
+      safeInsets(),
+      navEnabled(),
+      miniSig()?.visible === true,
+      fullscreenSig(),
+    ),
+  );
   const dock = computed<DockGeometry>((prev) => {
     const next = computeDockGeometry(widthSig(), heightSig(), safeInsets(), navEnabled());
     if (prev !== undefined && sameDock(prev, next)) {
@@ -600,26 +511,10 @@ export function createChromeStore(
     return resolveGlassModeForArea(d.track.width, d.track.height);
   });
 
-  const glassFallbackNotice = computed<string | null>(() => {
-    const raw = getGlassFallbackNotice();
-    if (raw === null) {
-      fallbackShownAtMs = null;
-      fallbackShownNotice = null;
-      return null;
-    }
-    const now = nowMsSig();
-    if (untrack(syncedSig)) {
-      if (fallbackShownNotice !== raw || fallbackShownAtMs === null) {
-        fallbackShownNotice = raw;
-        fallbackShownAtMs = now;
-      } else if (now < fallbackShownAtMs) {
-        fallbackShownAtMs = now;
-      } else if (now - fallbackShownAtMs >= autoDismissMs) {
-        return null;
-      }
-    }
-    return raw;
-  });
+  function dismissGlassFallbackNotice(): void {
+    fallbackShownAtMs = null;
+    noticeSig(null);
+  }
 
   const navLight = computed<boolean>(() => {
     if (darkSig()) return false;
@@ -665,18 +560,18 @@ export function createChromeStore(
     tabIndex: number | null,
     x: number,
     y: number,
-    trackRect: DockRect,
-    phone: boolean,
+    dock: Pick<DockGeometry, 'track' | 'phone' | 'buttons'>,
   ): void {
     if (!untrack(navEnabled)) return;
-    const computedIdx = clamp(Math.round(grabPosition(trackRect, phone, x, y)), 0, 3);
+    const computedIdx = clamp(Math.round(navPosition(dock, x, y)), 0, 3);
     const resolvedIdx =
       tabIndex !== null && Number.isInteger(tabIndex) && tabIndex >= 0 && tabIndex <= 3
         ? tabIndex
         : computedIdx;
     grab = {
-      track: trackRect,
-      phone,
+      track: dock.track,
+      phone: dock.phone,
+      buttons: dock.buttons,
       originX: x,
       originY: y,
       index: resolvedIdx,
@@ -714,7 +609,7 @@ export function createChromeStore(
       grab.dragging = true;
     }
     if (grab.dragging) {
-      const pos = grabPosition(grab.track, grab.phone, x, y);
+      const pos = navPosition(grab, x, y);
       publishGesture({
         tracking: true,
         dragging: true,
@@ -742,9 +637,7 @@ export function createChromeStore(
 
     const selected = untrack(selectedSig);
     const enabled = untrack(navEnabled);
-    const targetIdx = isTap
-      ? g.index
-      : clamp(Math.round(grabPosition(g.track, g.phone, x, y)), 0, 3);
+    const targetIdx = isTap ? g.index : clamp(Math.round(navPosition(g, x, y)), 0, 3);
     const inside = grabContains(g.track, g.phone, x, y);
     const valid = enabled && inside && (isTap || (g.dragging && targetIdx !== selected));
 
@@ -789,7 +682,6 @@ export function createChromeStore(
     const nextUnread = Math.max(0, Number.isFinite(input.unread) ? Math.trunc(input.unread) : 0);
     const nextScrollable = Boolean(input.pageScrollable);
     const nextMini = input.mini;
-    const nextReturningSearch = input.returningSearch ?? null;
     const nextNowMs = Number.isFinite(input.nowMs) ? input.nowMs : 0;
 
     const nextEnabled = isPrimary(nextRoute) && !nextFullscreen;
@@ -813,29 +705,10 @@ export function createChromeStore(
       if (untrack(unreadSig) !== nextUnread) unreadSig(nextUnread);
       if (untrack(pageScrollableSig) !== nextScrollable) pageScrollableSig(nextScrollable);
       if (!sameMini(untrack(miniSig), nextMini)) miniSig(nextMini);
-      if (
-        input.returningSearch !== undefined &&
-        !sameReturningSearch(untrack(returningSearchSig), nextReturningSearch)
-      ) {
-        returningSearchSig(nextReturningSearch);
-      }
-      const rawFallback = untrack(getGlassFallbackNotice);
-      if (rawFallback === null) {
-        fallbackShownAtMs = null;
-        fallbackShownNotice = null;
-      } else {
-        const wasSynced = untrack(syncedSig);
-        if (fallbackShownNotice !== rawFallback || fallbackShownAtMs === null) {
-          fallbackShownNotice = rawFallback;
-          fallbackShownAtMs = wasSynced ? untrack(nowMsSig) : nextNowMs;
-        } else if (nextNowMs < fallbackShownAtMs) {
+      if (untrack(noticeSig) !== null) {
+        if (fallbackShownAtMs === null || nextNowMs < fallbackShownAtMs)
           fallbackShownAtMs = nextNowMs;
-        }
-        if (nextNowMs - fallbackShownAtMs >= autoDismissMs) {
-          dismissGlassFallbackNotice();
-          fallbackShownAtMs = null;
-          fallbackShownNotice = null;
-        }
+        if (nextNowMs - fallbackShownAtMs >= autoDismissMs) dismissGlassFallbackNotice();
       }
       if (untrack(nowMsSig) !== nextNowMs) nowMsSig(nextNowMs);
 
@@ -894,6 +767,7 @@ export function createChromeStore(
   }
 
   return {
+    layout,
     width,
     height,
     dpr,
@@ -911,13 +785,12 @@ export function createChromeStore(
     unread,
     pageScrollable,
     mini,
-    returningSearch,
     nowMs,
     synced,
     dock,
     chromeConfig,
     glassMode,
-    glassFallbackNotice,
+    glassFallbackNotice: () => noticeSig(),
     navLight,
     separateSearch,
     navEnabled,
@@ -929,25 +802,27 @@ export function createChromeStore(
     sync,
     resolveGlassModeForArea,
     reportGlassFallback(requested, effective) {
-      const notice = reportGlassFallback(requested, effective);
-      if (notice !== null) {
-        fallbackShownNotice = notice;
-        fallbackShownAtMs = untrack(syncedSig) ? untrack(nowMsSig) : null;
-      }
+      const kind = resolveGlassFallbackKind(requested, effective);
+      if (kind === null || warned) return null;
+      warned = true;
+      const notice =
+        kind === 'liquid-to-blur' ? GLASS_FALLBACK_BLUR_NOTICE : GLASS_FALLBACK_TINT_NOTICE;
+      fallbackShownAtMs = untrack(syncedSig) ? untrack(nowMsSig) : null;
+      noticeSig(notice);
+      for (const listener of listeners) listener(notice, kind);
       return notice;
     },
-    dismissGlassFallbackNotice() {
-      fallbackShownAtMs = null;
-      fallbackShownNotice = null;
-      dismissGlassFallbackNotice();
-    },
+    dismissGlassFallbackNotice,
     consumeGlassFallbackNotice() {
-      fallbackShownAtMs = null;
-      fallbackShownNotice = null;
-      return consumeGlassFallbackNotice();
+      const current = untrack(noticeSig);
+      dismissGlassFallbackNotice();
+      return current;
     },
     onGlassFallbackNotice(listener) {
-      return registerGlassFallbackNoticeListener(listener);
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
     },
     setPageScrollable,
     cancelAllGestures,

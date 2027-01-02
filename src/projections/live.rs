@@ -130,7 +130,6 @@ fn project_room_card(item: &Value, media_images: &mut MediaImageStore) -> Option
         item,
         &["avatarResourceId", "avatarUrl", "faceResourceId", "faceUrl", "face"],
     );
-    let online = num(&item["online"]);
     Some(json!({
         "roomId": room_num.to_string(),
         "title": s(&item["title"]),
@@ -138,11 +137,12 @@ fn project_room_card(item: &Value, media_images: &mut MediaImageStore) -> Option
         "uid": decimal_id(&item["uid"]),
         "coverAsset": media_images.register_asset(cover_raw),
         "faceAsset": media_images.register_asset(face_raw),
-        "areaName": first(item, &["areaName", "cateName"]),
+        "areaName": s(&item["areaName"]),
+        "cateName": s(&item["cateName"]),
         "parentAreaName": s(&item["parentAreaName"]),
-        "online": online,
-        "onlineLabel": online.to_string(),
-        "isLive": num(&item["liveStatus"]) == 1 || item["isLive"] == true,
+        "online": num(&item["online"]),
+        "liveStatus": num(&item["liveStatus"]),
+        "isLive": item["isLive"] == true,
     }))
 }
 
@@ -219,9 +219,10 @@ fn project_room(route: &Route, page: &Page, auth: &Value, pending: bool, media_i
         "uid": decimal_id(&room["uid"]), "uname": s(&room["uname"]),
         "faceAsset": media_images.register_asset(face_raw),
         "title": s(&room["title"]), "description": s(&room["description"]),
-        "areaName": first(room, &["areaName", "cateName"]), "parentAreaName": s(&room["parentAreaName"]),
+        "areaName": s(&room["areaName"]), "cateName": s(&room["cateName"]),
+        "parentAreaName": s(&room["parentAreaName"]),
         "online": num(&room["online"]), "liveStatus": live_status,
-        "isLive": live_status == 1 || room["isLive"] == true,
+        "isLive": room["isLive"] == true,
         "coverAsset": media_images.register_asset(cover_raw),
         "isFollowed": room["following"] == true || room["isFollowing"] == true || room["isFollowed"] == true,
         "followPending": pending || room["followPending"] == true,
@@ -426,7 +427,8 @@ mod tests {
         assert_eq!(proj["directory"]["parentAreas"][0]["children"][0]["id"], "86");
         let card = &proj["directory"]["rooms"][0];
         assert_eq!(card["online"], 12500);
-        assert_eq!(card["onlineLabel"], "12500");
+        assert_eq!(card["liveStatus"], 1);
+        assert!(card.get("onlineLabel").is_none());
         assert!(card["coverAsset"].as_str().unwrap().starts_with("m:"));
         assert!(card["faceAsset"].as_str().unwrap().starts_with("m:"));
         let dumped = proj.to_string();

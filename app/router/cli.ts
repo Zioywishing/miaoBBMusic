@@ -46,29 +46,9 @@ for (const [name, items] of [
   console.log('pub(crate) const ' + name + ':&[&str]=&' + JSON.stringify(items) + ';');
 }
 
-import { chrome, destinations } from '../layouts/Chrome';
+import { destinations } from '../layouts/Chrome';
 if (new Set(destinations).size !== 4) throw new Error('Expected four unique dock targets');
 console.log('pub(crate) const TABS:[&str;4]=' + JSON.stringify(destinations) + ';');
-console.log('pub(crate) const FRAMES:&[(&str,[crate::app::layout_metrics::Frame;2])]=&[');
-for (const name of names) {
-  const pair = [false, true].map((room) => {
-    const f = chrome(name, room);
-    return (
-      'crate::app::layout_metrics::Frame{bar:' +
-      f.bar +
-      ',inset:' +
-      f.inset +
-      ',mini:' +
-      f.mini +
-      ',resume:' +
-      f.resume +
-      '}'
-    );
-  });
-  console.log('(' + JSON.stringify(name) + ',[' + pair.join(',') + ']),');
-}
-console.log('];');
-
 import { sheetRoutes } from './routes';
 console.log('pub(crate) const ROUTE_SHEETS: &[(&str,&str,&[&str])]=&[');
 for (const rule of sheetRoutes) {

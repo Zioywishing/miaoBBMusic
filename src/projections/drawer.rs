@@ -50,12 +50,6 @@ pub(crate) enum DrawerHostCommand {
     None,
 }
 
-/// Pure non-drawing helper checking whether a live drawer section renders as a compact selector.
-#[must_use]
-pub(crate) fn is_live_selector(live: bool, section: &str) -> bool {
-    live && matches!(section, "quality" | "line")
-}
-
 /// Input snapshot for projecting `PlayerDrawerProjection`.
 pub(crate) struct DrawerProjectionInput<'a> {
     pub open: bool,
@@ -127,7 +121,7 @@ fn normalize_aspect(raw: &str) -> &'static str {
     }
 }
 
-fn sanitize_text(raw: &str) -> String {
+pub(super) fn sanitize_text(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -303,27 +297,33 @@ pub(crate) fn drawer_projection(
 ) -> Value {
     let live = input.status.live;
     let section = normalize_section(input.section, live);
-    let vw = if input.viewport_w.is_finite() { input.viewport_w.max(0.0) } else { 0.0 };
-    let _vh = if input.viewport_h.is_finite() { input.viewport_h.max(0.0) } else { 0.0 };
-    let live_popup = is_live_selector(live, section) && vw >= 750.0;
-    let split = input.fullscreen && !live_popup && vw >= 960.0;
-    let embedded = !input.fullscreen && !live_popup && vw > 750.0;
-    let docked_right = !live_popup && (split || embedded || input.fullscreen);
-
+    let vw = if input.viewport_w.is_finite() {
+        input.viewport_w.max(0.0)
+    } else {
+        0.0
+    };
+    let vh = if input.viewport_h.is_finite() {
+        input.viewport_h.max(0.0)
+    } else {
+        0.0
+    };
     let p_ui = &input.route.params["playerUi"];
     let (sup, obs) = (&p_ui["streamInfo"], &input.status.stream_info);
     let vq = stream_u32(sup, obs, "videoQuality").unwrap_or(input.status.quality);
     let aq = stream_u32(sup, obs, "audioQuality").unwrap_or(input.status.audio_quality);
-    let vcodec = stream_codec(sup, obs, "videoCodecLabel", "videoCodec");
-    let acodec = stream_codec(sup, obs, "audioCodecLabel", "audioCodec");
-    let flac_fb = [sup, obs].into_iter().find_map(|v| v["audioFallbackReason"].as_str()) == Some("flac-to-aac");
-    let hires = !flac_fb && (acodec.eq_ignore_ascii_case("Hi-Res FLAC")
-        || (aq == 30251 && (acodec.is_empty() || acodec.eq_ignore_ascii_case("flac"))));
-    let audio_only = input.status.audio_only || sup["audioOnly"] == true || obs["audioOnly"] == true;
-    let audio_focus = p_ui["audioFocusMode"].as_bool().unwrap_or(input.status.audio_only);
+    let vcodec = sanitize_text(stream_codec(sup, obs, "videoCodecLabel", "videoCodec"));
+    let acodec = sanitize_text(stream_codec(sup, obs, "audioCodecLabel", "audioCodec"));
+    let flac_fb = [sup, obs]
+        .into_iter()
+        .find_map(|v| v["audioFallbackReason"].as_str())
+        == Some("flac-to-aac");
+    let audio_only =
+        input.status.audio_only || sup["audioOnly"] == true || obs["audioOnly"] == true;
+    let audio_focus = p_ui["audioFocusMode"]
+        .as_bool()
+        .unwrap_or(input.status.audio_only);
     let offline = input.status.offline || sup["offline"] == true || obs["offline"] == true;
-    let q_label = s(&p_ui["qualityLabel"]);
-    let line_label = input.status.lines.get(input.status.line).map(|v| v.trim()).unwrap_or_default();
+    let q_label = sanitize_text(s(&p_ui["qualityLabel"]));
     let authenticated = input.auth["authenticated"] == true
         || matches!(s(&input.auth["status"]), "authenticated" | "signed_in");
     let qp = input.queue.panel();
@@ -449,7 +449,7 @@ pub(crate) fn drawer_projection(
             } else {
                 ""
             };
-            json!({ "id": q, "label": live_label })
+            json!({ "id": q, "label": sanitize_text(live_label) })
         })
         .collect();
     let a_quals: Vec<Value> = input
@@ -464,8 +464,8 @@ pub(crate) fn drawer_projection(
         "quality": vq, "qualityLabel": q_label, "audioQuality": aq, "audioCodec": acodec,
         "videoCodec": vcodec, "width": stream_u32(sup, obs, "videoWidth").unwrap_or(0),
         "height": stream_u32(sup, obs, "videoHeight").unwrap_or(0),
-        "fps": stream_number(sup, obs, "fps").unwrap_or(0.0), "lineLabel": line_label,
-        "hires": hires, "flacFallback": flac_fb, "activeChainNames": input.active_plugin_names,
+        "fps": stream_number(sup, obs, "fps").unwrap_or(0.0),
+        "flacFallback": flac_fb, "activeChainNames": input.active_plugin_names,
     });
     let queue_json = json!({
         "enabled": q_enabled, "ready": qx["ready"] == true, "updating": qp.updating,
@@ -500,13 +500,11 @@ pub(crate) fn drawer_projection(
     out.insert("fromHub".into(), json!(input.from_hub));
     out.insert("live".into(), json!(live));
     out.insert("fullscreen".into(), json!(input.fullscreen));
-    out.insert("embedded".into(), json!(embedded));
-    out.insert("dockedRight".into(), json!(docked_right));
-    out.insert("split".into(), json!(split));
-    out.insert("livePopup".into(), json!(live_popup));
-    let clean_anchor = input.anchor_rect.filter(|r| {
-        r.iter().all(|v| v.is_finite()) && r[2] >= 0.0 && r[3] >= 0.0
-    });
+    out.insert("viewportWidth".into(), json!(vw));
+    out.insert("viewportHeight".into(), json!(vh));
+    let clean_anchor = input
+        .anchor_rect
+        .filter(|r| r.iter().all(|v| v.is_finite()) && r[2] >= 0.0 && r[3] >= 0.0);
     out.insert("stageRect".into(), json!(input.stage_rect));
     out.insert("anchorRect".into(), json!(clean_anchor));
     out.insert("pending".into(), json!(input.pending));
@@ -520,7 +518,17 @@ pub(crate) fn drawer_projection(
     out.insert("audioQuality".into(), json!(aq));
     out.insert("audioQualities".into(), Value::Array(a_quals));
     out.insert("liveLineIndex".into(), json!(input.status.line));
-    out.insert("liveLines".into(), json!(input.status.lines));
+    out.insert(
+        "liveLines".into(),
+        json!(
+            input
+                .status
+                .lines
+                .iter()
+                .map(|s| sanitize_text(s))
+                .collect::<Vec<_>>()
+        ),
+    );
     out.insert("speed".into(), json!(spd));
     out.insert("volume".into(), json!(vol));
     out.insert("muted".into(), json!(vol <= 0.0));
@@ -910,18 +918,22 @@ mod tests {
         };
 
         let live_pop = make("quality", true, 1280.0, &status, &mut media);
-        assert_eq!((live_pop["livePopup"].clone(), live_pop["split"].clone(), live_pop["embedded"].clone()), (json!(true), json!(false), json!(false)));
+        assert_eq!(live_pop["viewportWidth"], 1280.0);
+        assert!(live_pop.get("split").is_none() && live_pop.get("embedded").is_none());
         status.live = false;
         status.qualities = vec![80, 64];
         let split = make("danmaku", true, 1024.0, &status, &mut media);
-        assert_eq!((split["split"].clone(), split["dockedRight"].clone(), split["livePopup"].clone()), (json!(true), json!(true), json!(false)));
+        assert_eq!(split["viewportWidth"], 1024.0);
+        assert!(split.get("split").is_none() && split.get("embedded").is_none());
         assert!(!split.to_string().contains("127.0.0.1"));
         assert!(split["queue"]["episodes"][0]["coverAsset"].as_str().unwrap().starts_with("m:"));
         assert_eq!(split["plugins"]["scenes"][0]["active"], true);
         let emb = make("queue", false, 900.0, &status, &mut media);
-        assert_eq!((emb["embedded"].clone(), emb["split"].clone()), (json!(true), json!(false)));
+        assert_eq!(emb["viewportWidth"], 900.0);
+        assert!(emb.get("split").is_none() && emb.get("embedded").is_none());
         let sheet = make("hub", false, 600.0, &status, &mut media);
-        assert_eq!((sheet["embedded"].clone(), sheet["dockedRight"].clone()), (json!(false), json!(false)));
+        assert_eq!(sheet["viewportWidth"], 600.0);
+        assert!(sheet.get("split").is_none() && sheet.get("embedded").is_none());
         let tp = tracks_panel_projection(&tracks);
         assert_eq!(tp["hasVideo"], false);
         assert!(tp["choices"].is_array());

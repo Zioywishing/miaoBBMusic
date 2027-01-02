@@ -41,10 +41,27 @@ import {
   type LimChild,
   type Scope,
 } from '@lim/signals-runtime';
-import { useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
+import {
+  A11yAction,
+  A11yRole,
+  useInteractive,
+  type InteractionRegistry,
+  type LimA11yNodeSpec,
+} from '@lim/signals-widgets';
 import { createMatrixTweenController, createScalarTweenController } from '../native/motion';
 import { DURATION } from '../theme/motion';
 import { color4f, type ThemePalette } from '../theme/tokens';
+
+// Native input uses this role description to distinguish the backdrop from dialog controls.
+export function modalBackdropA11y(disabled: boolean): LimA11yNodeSpec {
+  return {
+    role: A11yRole.Button,
+    roleDescription: '模态遮罩',
+    label: '关闭浮层',
+    disabled,
+    actions: disabled ? [] : [A11yAction.Click],
+  };
+}
 
 export type ModalSheetVariant = 'dialog' | 'bottom-sheet' | 'side-sheet' | 'lightbox';
 
@@ -357,6 +374,7 @@ export function ModalSheet(scope: Scope, props: ModalSheetProps): ModalSheetHand
     keyed: true,
     children: (childScope) => {
       const backdropInteractive = useInteractive(childScope, props.interactions, {
+        a11y: () => modalBackdropA11y(closingSig() || !!props.blockDismiss?.() || !props.onDismiss),
         onClick: () => {
           if (untrack(closingSig)) return;
           if (untrack(() => props.blockDismiss?.() ?? false)) return;

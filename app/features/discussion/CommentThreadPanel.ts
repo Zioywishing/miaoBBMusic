@@ -86,7 +86,7 @@ export function CommentThreadPanel(scope: Scope, props: CommentThreadPanelProps)
     if (props.paddingX !== undefined) return props.paddingX();
     return props.width() <= NARROW_BREAKPOINT ? SPACING.lg : SPACING.xxl;
   });
-  const innerWidth = computed(() => Math.max(180, props.width() - horizontalPad() * 2));
+  const innerWidth = computed(() => Math.max(1, props.width() - horizontalPad() * 2));
 
   const replyItems = computed<readonly CommentItemProjection[]>(() => {
     const cur = thread();
@@ -228,7 +228,7 @@ export function CommentThreadPanel(scope: Scope, props: CommentThreadPanelProps)
       primary: props.primary ?? true,
       items: replyItems,
       keyOf: (item) => item.rpid,
-      itemHeightOf: (item) => estimateCommentRowHeight(item, untrack(innerWidth), true),
+      itemHeightOf: (item) => estimateCommentRowHeight(item, innerWidth(), true),
       viewportHeight: listViewportHeight,
       style: fixed({ flexGrow: 1, flexShrink: 1, minSize: { height: t.Dimension.length(0) } }),
       overscan: 5,

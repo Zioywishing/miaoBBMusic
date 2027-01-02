@@ -35,13 +35,14 @@ import {
   type VirtualListController,
 } from '../../components';
 import type { TrackCueLineItem, TracksPanelProjection } from '../../contracts/drawer';
-import { UI_INTENT_LIMITS, emitUiIntent } from '../../native/uiIntents';
-import type { DrawerLyricOpKind, DrawerTrackRetryTarget } from '../../stores/drawer';
+import { UI_INTENT_LIMITS } from '../../native/uiIntents';
+import type { SubtitleActions, DrawerTrackRetryTarget } from '../../stores/drawer';
 import type { TsOverlayStore } from '../../stores/overlay';
 import { HIT_TARGET_MIN, TYPOGRAPHY, color4f, type ThemePalette } from '../../theme/tokens';
 import { formatDurationMs } from '../../utils/format';
 
 export interface SubtitlesSectionProps {
+  readonly actions: SubtitleActions;
   readonly tracks: Accessor<TracksPanelProjection | null>;
   readonly currentPositionMs: Accessor<number>;
   readonly palette: Accessor<ThemePalette>;
@@ -73,24 +74,6 @@ function formatSrtStamp(ms: number): string {
   const m = String(Math.floor((safe % 3_600_000) / 60_000)).padStart(2, '0');
   const s = String(Math.floor((safe % 60_000) / 1000)).padStart(2, '0');
   return `${h}:${m}:${s},${String(safe % 1000).padStart(3, '0')}`;
-}
-
-function emitLyricOp(
-  lyricOp: DrawerLyricOpKind,
-  opts?: {
-    readonly line?: number | undefined;
-    readonly input?: string | undefined;
-    readonly version?: number | undefined;
-  },
-): void {
-  emitUiIntent({
-    kind: 'drawerAction',
-    op: 'tracksLyricOp',
-    lyricOp,
-    ...(opts?.line !== undefined ? { line: opts.line } : {}),
-    ...(opts?.input !== undefined ? { input: opts.input } : {}),
-    ...(opts?.version !== undefined ? { version: opts.version } : {}),
-  });
 }
 
 interface RetryRowSpec {
@@ -273,7 +256,7 @@ function CueRow(
 }
 
 export function SubtitlesSection(scope: Scope, props: SubtitlesSectionProps): LimChild {
-  const { tracks, currentPositionMs, palette, interactions, reduced, overlay } = props;
+  const { actions, tracks, currentPositionMs, palette, interactions, reduced, overlay } = props;
   const searchQuery = signal('');
   const containerWidth = computed<number | '100%'>(() => props.width?.() ?? '100%');
   const fullWidthCard = fixed({ size: { width: taffy().Dimension.percent(1) }, flexShrink: 0 });
@@ -286,11 +269,11 @@ export function SubtitlesSection(scope: Scope, props: SubtitlesSectionProps): Li
   const seekTo = (ms: number): void => {
     const safe = Math.max(0, Math.floor(ms));
     if (props.onSeek !== undefined) props.onSeek(safe);
-    else emitUiIntent({ kind: 'playerAction', op: 'seek', ms: safe });
+    else actions.seekSubtitle(safe);
   };
   const requestLogin = (): void => {
     if (props.onLoginRequest !== undefined) props.onLoginRequest();
-    else emitUiIntent({ kind: 'go', route: 'login' });
+    else actions.goLogin();
   };
   const currentVersion = (): number | undefined => untrack(tracks)?.localLyrics?.version;
 
@@ -299,7 +282,7 @@ export function SubtitlesSection(scope: Scope, props: SubtitlesSectionProps): Li
     const run = (): void => {
       if (op === 'file') {
         // B17: dispatch directly to host so Android triggers SAF pick_document and desktop opens pendingInput.
-        emitLyricOp('file', { version: baseVersion });
+        actions.lyricOp('file', { version: baseVersion });
         return;
       }
       overlay.openInput({
@@ -307,7 +290,7 @@ export function SubtitlesSection(scope: Scope, props: SubtitlesSectionProps): Li
         label: '粘贴 LRC 或 SRT 文本（支持 \\n 换行）',
         placeholder: '[00:01.00] 歌词内容',
         maxLength: UI_INTENT_LIMITS.lyricInput,
-        onSubmit: (value) => emitLyricOp('paste', { input: value, version: baseVersion }),
+        onSubmit: (value) => actions.lyricOp('paste', { input: value, version: baseVersion }),
       });
     };
     if (untrack(tracks)?.localLyrics !== null) {
@@ -322,7 +305,7 @@ export function SubtitlesSection(scope: Scope, props: SubtitlesSectionProps): Li
   const openExportPrompt = (): void => {
     const baseVersion = currentVersion();
     // B17: route export directly through host pick_document / SAF (desktop falls back to pendingInput).
-    emitLyricOp('export', { version: baseVersion });
+    actions.lyricOp('export', { version: baseVersion });
   };
 
   const openRenamePrompt = (): void => {
@@ -332,7 +315,7 @@ export function SubtitlesSection(scope: Scope, props: SubtitlesSectionProps): Li
       label: '输入新的本地歌词名称',
       initialValue: untrack(tracks)?.localLyrics?.label ?? '',
       maxLength: 64,
-      onSubmit: (value) => emitLyricOp('rename', { input: value, version: baseVersion }),
+      onSubmit: (value) => actions.lyricOp('rename', { input: value, version: baseVersion }),
     });
   };
 
@@ -342,7 +325,7 @@ export function SubtitlesSection(scope: Scope, props: SubtitlesSectionProps): Li
       title: '移除本地歌词',
       message: '移除当前分 P 保存的本地歌词和译文？原文件会保留。',
       danger: true,
-      onConfirm: () => emitLyricOp('remove', { version: baseVersion }),
+      onConfirm: () => actions.lyricOp('remove', { version: baseVersion }),
     });
   };
 
@@ -438,8 +421,7 @@ export function SubtitlesSection(scope: Scope, props: SubtitlesSectionProps): Li
               reduced,
               pressInScroll: true,
               a11yLabel: fixed('字幕与歌词开关'),
-              onChange: (enabled) =>
-                emitUiIntent({ kind: 'drawerAction', op: 'tracksSubtitles', enabled }),
+              onChange: (enabled) => actions.setSubtitlesEnabled(enabled),
             }),
           ),
           Divider(s, { palette, inset: fixed(14) }),
@@ -466,8 +448,7 @@ export function SubtitlesSection(scope: Scope, props: SubtitlesSectionProps): Li
               reduced,
               pressInScroll: true,
               a11yLabel: fixed('视频章节开关'),
-              onChange: (enabled) =>
-                emitUiIntent({ kind: 'drawerAction', op: 'tracksChapters', enabled }),
+              onChange: (enabled) => actions.setChaptersEnabled(enabled),
             }),
           ),
         ),
@@ -509,8 +490,7 @@ export function SubtitlesSection(scope: Scope, props: SubtitlesSectionProps): Li
                   palette,
                   interactions,
                   reduced,
-                  onClick: () =>
-                    emitUiIntent({ kind: 'drawerAction', op: 'tracksRetry', target: 'catalog' }),
+                  onClick: () => actions.retryTrack('catalog'),
                 }),
               ),
             ),
@@ -573,8 +553,7 @@ export function SubtitlesSection(scope: Scope, props: SubtitlesSectionProps): Li
                               palette,
                               interactions,
                               reduced,
-                              onClick: () =>
-                                emitUiIntent({ kind: 'drawerAction', op: 'tracksManual' }),
+                              onClick: () => actions.tracksManual(),
                             }),
                         }),
                         Button(is, {
@@ -584,12 +563,7 @@ export function SubtitlesSection(scope: Scope, props: SubtitlesSectionProps): Li
                           palette,
                           interactions,
                           reduced,
-                          onClick: () =>
-                            emitUiIntent({
-                              kind: 'drawerAction',
-                              op: 'tracksRetry',
-                              target: item().target,
-                            }),
+                          onClick: () => actions.retryTrack(item().target),
                         }),
                       ),
                     ),
@@ -626,12 +600,7 @@ export function SubtitlesSection(scope: Scope, props: SubtitlesSectionProps): Li
                         interactions,
                         reduced,
                         pressInScroll: true,
-                        onClick: () =>
-                          emitUiIntent({
-                            kind: 'drawerAction',
-                            op: 'tracksSubtitles',
-                            enabled: false,
-                          }),
+                        onClick: () => actions.setSubtitlesEnabled(false),
                       }),
                       For({
                         each: primaryChoices,
@@ -647,12 +616,7 @@ export function SubtitlesSection(scope: Scope, props: SubtitlesSectionProps): Li
                             interactions,
                             reduced,
                             pressInScroll: true,
-                            onClick: () =>
-                              emitUiIntent({
-                                kind: 'drawerAction',
-                                op: 'tracksPrimary',
-                                track: ch().id,
-                              }),
+                            onClick: () => actions.selectPrimaryTrack(ch().id),
                           }),
                       }),
                     ),
@@ -681,12 +645,7 @@ export function SubtitlesSection(scope: Scope, props: SubtitlesSectionProps): Li
                         interactions,
                         reduced,
                         pressInScroll: true,
-                        onClick: () =>
-                          emitUiIntent({
-                            kind: 'drawerAction',
-                            op: 'tracksSecondary',
-                            track: null,
-                          }),
+                        onClick: () => actions.selectSecondaryTrack(null),
                       }),
                       For({
                         each: secondaryChoices,
@@ -704,12 +663,7 @@ export function SubtitlesSection(scope: Scope, props: SubtitlesSectionProps): Li
                             interactions,
                             reduced,
                             pressInScroll: true,
-                            onClick: () =>
-                              emitUiIntent({
-                                kind: 'drawerAction',
-                                op: 'tracksSecondary',
-                                track: ch().id,
-                              }),
+                            onClick: () => actions.selectSecondaryTrack(ch().id),
                           }),
                       }),
                     ),
@@ -764,7 +718,7 @@ export function SubtitlesSection(scope: Scope, props: SubtitlesSectionProps): Li
                                     -5000,
                                     Math.min(5000, untrack(tData).offsetMs + spec.delta),
                                   );
-                            emitUiIntent({ kind: 'drawerAction', op: 'tracksOffset', ms: next });
+                            actions.setSubtitleOffset(next);
                           },
                         }),
                       ),
@@ -1081,7 +1035,7 @@ export function SubtitlesSection(scope: Scope, props: SubtitlesSectionProps): Li
                             initialValue: c.text,
                             maxLength: 512,
                             onSubmit: (val) =>
-                              emitLyricOp('line', {
+                              actions.lyricOp('line', {
                                 line: c.index,
                                 input: val,
                                 version: baseVersion,
@@ -1097,7 +1051,7 @@ export function SubtitlesSection(scope: Scope, props: SubtitlesSectionProps): Li
                             maxLength: 512,
                             onSubmit: (val) => {
                               const trimmed = val.trim();
-                              emitLyricOp(
+                              actions.lyricOp(
                                 trimmed.length === 0 ? 'clearTranslation' : 'translation',
                                 { line: c.index, input: trimmed, version: baseVersion },
                               );
@@ -1112,7 +1066,7 @@ export function SubtitlesSection(scope: Scope, props: SubtitlesSectionProps): Li
                             initialValue: `${formatSrtStamp(c.fromMs)} --> ${formatSrtStamp(c.toMs)}`,
                             maxLength: 64,
                             onSubmit: (val) =>
-                              emitLyricOp('time', {
+                              actions.lyricOp('time', {
                                 line: c.index,
                                 input: val,
                                 version: baseVersion,

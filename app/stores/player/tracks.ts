@@ -1,5 +1,5 @@
 import type { Status, Choice, Selection, TrackPanel } from '../../contracts/tracks';
-import { trackPanel, retryLyric } from '../../features/playback/trackPanel';
+import { trackPanel, retryLyric } from '../../domain/trackPanel';
 import { signal, batch } from '@lim/signals-runtime';
 import { presets } from './danmaku';
 import type { DanmakuStyle as Style } from '../../contracts/danmaku';
@@ -179,6 +179,9 @@ function sync({ preferences: p, resources: r, selection, chapterResult }: Sync) 
     reuse,
     comments: demand(p.danmaku, r.comments),
     filter: { keepSelf: true, ignoreCase: true },
+    // Refresh at coarse media boundaries, including enough history to allocate
+    // overlapping lanes deterministically even at the slowest playback preset.
+    window: [6000, Math.ceil((2 * 7500) / presets.speed[0]!), 40],
   };
 }
 

@@ -19,6 +19,7 @@
 
 import {
   ClipScope,
+  SlotKind,
   HitMode,
   taffy,
   type Color4f,
@@ -33,13 +34,16 @@ import {
   LimNode,
   Show,
   computed,
+  createSlot,
   fixed,
+  signal,
   readProp,
   readPropOr,
   type LimChild,
   type Prop,
   type Scope,
 } from '@lim/signals-runtime';
+import { observeNodeLayout } from '../native/layoutMeasure';
 import type { CoverOverlayBadgeTone, CoverOverlayDecorSpec } from '../native/mediaImage';
 import { color4f, type ThemePalette } from '../theme/tokens';
 import { clamp01, sanitizeNonNegative } from '../utils/collections';
@@ -47,6 +51,20 @@ import { COVER_BADGE_DARK_BG, CoverOverlayBadge } from './CoverOverlayBadge';
 import { mergeTaffyStyle } from './Flex';
 
 export type { CoverOverlayBadgeTone, CoverOverlayDecorSpec };
+
+/** One clip covers the matte, image, badges and progress bar, including fractional edges. */
+export function createCoverFrame(scope: Scope) {
+  const visibility = createSlot(scope, SlotKind.Scalar, 1);
+  return {
+    visibilitySlot: visibility.handle,
+    visual: {
+      layer: { opacity: visibility.handle },
+      content: [
+        { op: 'shape', geometry: { kind: 'SelfBox' }, paint: { color: color4f('#000000') } },
+      ],
+    } satisfies VisualSpec,
+  };
+}
 
 export interface CoverOverlayDecorProps {
   readonly width: Prop<number>;
@@ -67,7 +85,6 @@ const DEFAULT_BADGE_INSET = 6;
 const DEFAULT_BADGE_RADIUS = 6;
 const DEFAULT_BADGE_FONT_SIZE = 11;
 const PLAY_ICON_SIZE = 12;
-const PLAY_ICON_GAP = 3;
 const MIN_BOTTOM_BADGE_GAP = 6;
 const DEFAULT_PROGRESS_HEIGHT = 3;
 const DEFAULT_PROGRESS_FILL = color4f('#181a1f');
@@ -76,68 +93,18 @@ export function resolveCoverHairlineBorder(palette: ThemePalette): Color4f {
   return palette.dark ? color4f('#ffffff', 20 / 255) : color4f('#0f172a', 20 / 255);
 }
 
-/**
- * Estimates rendered width (dp) of a single cover corner badge so narrow cards
- * can deterministically prioritize bottom-right duration over bottom-left play count.
- */
-export function estimateCoverBadgeWidth(
-  text: string,
-  fontSize = DEFAULT_BADGE_FONT_SIZE,
-  withPlayIcon = false,
-): number {
-  const trimmed = text.trim();
-  if (trimmed.length === 0) return 0;
-  let units = 0;
-  for (let i = 0; i < trimmed.length; i++) {
-    const code = trimmed.charCodeAt(i);
-    if (code > 0x7f) {
-      units += 1.0;
-    } else if (code === 0x3a /* : */ || code === 0x2e /* . */ || code === 0x20 /* space */) {
-      units += 0.38;
-    } else {
-      units += 0.62;
-    }
-  }
-  const padLeft = withPlayIcon ? 5 : 6;
-  const padRight = 6;
-  const iconExtra = withPlayIcon ? PLAY_ICON_SIZE + PLAY_ICON_GAP : 0;
-  return Math.ceil(units * fontSize) + padLeft + padRight + iconExtra;
-}
-
-export interface CoverBadgeFitOptions {
-  readonly badgeInset?: number | undefined;
-  readonly badgeFontSize?: number | undefined;
-  readonly hasLeftIcon?: boolean | undefined;
-}
-
-/**
- * Returns `true` when bottom-left play count badge fits alongside bottom-right
- * duration badge without colliding. When cover width is too narrow, bottom-right
- * duration is preserved and bottom-left play count is hidden.
- */
+// Both static cards and flying overlays compare the complete measured badge
+// boxes, including the play glyph and padding, in the same logical coordinate space.
 export function shouldShowCoverLeftBadge(
   coverWidth: number,
-  leftText: string,
-  rightText: string,
-  opts?: CoverBadgeFitOptions,
+  leftWidth: number,
+  rightWidth: number,
+  inset = DEFAULT_BADGE_INSET,
 ): boolean {
-  const left = leftText.trim();
-  if (left.length === 0) return false;
-  if (!Number.isFinite(coverWidth) || coverWidth <= 0) return false;
-
-  const inset = sanitizeNonNegative(opts?.badgeInset ?? DEFAULT_BADGE_INSET, DEFAULT_BADGE_INSET);
-  const fontSize = Math.max(
-    8,
-    sanitizeNonNegative(opts?.badgeFontSize ?? DEFAULT_BADGE_FONT_SIZE, DEFAULT_BADGE_FONT_SIZE),
+  return (
+    leftWidth > 0 &&
+    coverWidth >= inset * 2 + leftWidth + (rightWidth > 0 ? rightWidth + MIN_BOTTOM_BADGE_GAP : 0)
   );
-  const withIcon = opts?.hasLeftIcon ?? true;
-  const leftW = estimateCoverBadgeWidth(left, fontSize, withIcon);
-  const right = rightText.trim();
-  if (right.length === 0) {
-    return coverWidth >= inset * 2 + leftW;
-  }
-  const rightW = estimateCoverBadgeWidth(right, fontSize, false);
-  return coverWidth >= inset * 2 + leftW + rightW + MIN_BOTTOM_BADGE_GAP;
 }
 
 function asColor4f(
@@ -189,16 +156,11 @@ export function CoverOverlayDecor(scope: Scope, props: CoverOverlayDecorProps): 
 
   const rawLeftText = computed<string>(() => resolvedSpec()?.leftText?.trim() ?? '');
 
-  const visibleLeftText = computed<string | null>(() => {
-    const text = rawLeftText();
-    if (text.length === 0) return null;
-    const fits = shouldShowCoverLeftBadge(width(), text, rightText(), {
-      badgeInset: badgeInset(),
-      badgeFontSize: badgeFontSize(),
-      hasLeftIcon: true,
-    });
-    return fits ? text : null;
-  });
+  const leftWidth = signal(0);
+  const rightWidth = signal(0);
+  // Keep the hidden badge mounted so typography, text and size changes can restore it.
+  const leftFits = () =>
+    shouldShowCoverLeftBadge(width(), leftWidth(), rightText() ? rightWidth() : 0, badgeInset());
 
   const progressRatio = computed<number | null>(() => {
     const raw = resolvedSpec()?.progress;
@@ -259,10 +221,7 @@ export function CoverOverlayDecor(scope: Scope, props: CoverOverlayDecorProps): 
     const h = height();
     const r = Math.min(radius(), w * 0.5, h * 0.5);
     const s = resolvedSpec();
-    const shape: NodeShape =
-      r > 0
-        ? { kind: 'RRect', rect: { x: 0, y: 0, width: w, height: h }, radius: r }
-        : { kind: 'SelfBox' };
+    const shape: NodeShape = r > 0 ? { kind: 'SelfRRect', radius: r } : { kind: 'SelfBox' };
 
     const tint = asColor4f(s?.tintColor);
     const underlay: DrawOp[] =
@@ -399,27 +358,36 @@ export function CoverOverlayDecor(scope: Scope, props: CoverOverlayDecorProps): 
     }),
     // 3. Bottom-left play count (Lucide `play` icon; auto-hidden when narrow card collides with duration)
     Show({
-      when: visibleLeftText,
+      when: () => rawLeftText() || null,
       children: (badgeScope, textAcc) =>
-        CoverOverlayBadge(badgeScope, {
-          text: textAcc,
-          tone: fixed('dark'),
-          shade: badgeShade,
-          icon: fixed('play'),
-          iconSize: fixed(PLAY_ICON_SIZE),
-          fontSize: badgeFontSize,
-          fontWeight: fixed(550),
-          radius: badgeRadius,
-          paddingLeft: fixed(5),
-          paddingX: fixed(6),
-          style: () => ({
-            position: t.Position.Absolute,
-            inset: {
-              left: t.LengthPercentageAuto.length(badgeInset()),
-              bottom: t.LengthPercentageAuto.length(badgeBottomInset()),
-            },
+        LimNode(
+          {
+            attach: (node) => observeNodeLayout(node, (box) => leftWidth(box.width)),
+            visual: () => ({
+              hit: HitMode.IgnoreSubtree,
+              ...(!leftFits() ? { layer: { opacity: 0 } } : {}),
+            }),
+            style: () => ({
+              position: t.Position.Absolute,
+              inset: {
+                left: t.LengthPercentageAuto.length(badgeInset()),
+                bottom: t.LengthPercentageAuto.length(badgeBottomInset()),
+              },
+            }),
+          },
+          CoverOverlayBadge(badgeScope, {
+            text: textAcc,
+            tone: fixed('dark'),
+            shade: badgeShade,
+            icon: fixed('play'),
+            iconSize: fixed(PLAY_ICON_SIZE),
+            fontSize: badgeFontSize,
+            fontWeight: fixed(550),
+            radius: badgeRadius,
+            paddingLeft: fixed(5),
+            paddingX: fixed(6),
           }),
-        }),
+        ),
     }),
     // 4. Bottom-right duration badge (prioritized over play count on narrow cards)
     Show({
@@ -428,21 +396,27 @@ export function CoverOverlayDecor(scope: Scope, props: CoverOverlayDecorProps): 
         return text.length > 0 ? text : null;
       },
       children: (badgeScope, textAcc) =>
-        CoverOverlayBadge(badgeScope, {
-          text: textAcc,
-          tone: fixed('dark'),
-          shade: badgeShade,
-          fontSize: badgeFontSize,
-          fontWeight: fixed(550),
-          radius: badgeRadius,
-          style: () => ({
-            position: t.Position.Absolute,
-            inset: {
-              right: t.LengthPercentageAuto.length(badgeInset()),
-              bottom: t.LengthPercentageAuto.length(badgeBottomInset()),
-            },
+        LimNode(
+          {
+            attach: (node) => observeNodeLayout(node, (box) => rightWidth(box.width)),
+            visual: fixed({ hit: HitMode.IgnoreSubtree }),
+            style: () => ({
+              position: t.Position.Absolute,
+              inset: {
+                right: t.LengthPercentageAuto.length(badgeInset()),
+                bottom: t.LengthPercentageAuto.length(badgeBottomInset()),
+              },
+            }),
+          },
+          CoverOverlayBadge(badgeScope, {
+            text: textAcc,
+            tone: fixed('dark'),
+            shade: badgeShade,
+            fontSize: badgeFontSize,
+            fontWeight: fixed(550),
+            radius: badgeRadius,
           }),
-        }),
+        ),
     }),
   );
 }

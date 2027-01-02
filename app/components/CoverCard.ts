@@ -30,6 +30,7 @@ import { RADIUS, TYPOGRAPHY, color4f, type ThemePalette } from '../theme/tokens'
 import {
   COVER_DECOR_ME_PROGRESS_TRACK,
   CoverOverlayDecor,
+  createCoverFrame,
   resolveCoverHairlineBorder,
 } from './CoverOverlayDecor';
 import { Column, resolveMaybeProp, type MaybeProp } from './Flex';
@@ -87,6 +88,7 @@ export function CoverCard(scope: Scope, props: CoverCardProps): LimChild {
   const resolvedProgressTrackColor = computed<Color4f>(
     () => resolveMaybeProp(props.progressTrackColor) ?? DEFAULT_PROGRESS_TRACK_COLOR,
   );
+  const coverFrame = createCoverFrame(scope);
   const coverDecorSpec = computed<CoverOverlayDecorSpec>(() => {
     const borderColor = resolveCoverHairlineBorder(props.palette());
     const prog = progressRatio();
@@ -202,9 +204,10 @@ export function CoverCard(scope: Scope, props: CoverCardProps): LimChild {
         : { kind: 'SelfBox' };
     return {
       shape,
-      clip: ClipScope.Children,
+      clip: ClipScope.ContentAndChildren,
       hit: HitMode.IgnoreSubtree,
       transform: coverScaleSlot.handle,
+      ...coverFrame.visual,
     };
   });
 
@@ -230,7 +233,7 @@ export function CoverCard(scope: Scope, props: CoverCardProps): LimChild {
         height: coverHeight,
         radius: fixed(radius),
         fit: fixed('cover'),
-        backdrop: () => color4f(props.palette().soft),
+        visibilitySlot: coverFrame.visibilitySlot,
         ...(props.mediaKey !== undefined ? { mediaKey: mediaKeyText } : {}),
         ...(props.mediaKey !== undefined || props.mediaTitle !== undefined
           ? { mediaTitle: mediaTitleText }

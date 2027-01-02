@@ -1,3 +1,4 @@
+import { contentFrame } from '../../components/ContentFrame';
 import type { PageFrame } from '../../contracts/page';
 import type { PageInput } from '../../contracts/sections';
 import {
@@ -55,9 +56,7 @@ export function computeHistoryLayoutMetrics(
   viewportHeight: number,
   maxContentWidth: number,
 ): HistoryLayoutMetrics {
-  const contentWidth = Math.max(1, Math.min(maxContentWidth, frame.width));
-  const leftPad = Math.max(0, frame.x + (frame.width - contentWidth) * 0.5);
-  const rightPad = Math.max(0, width - leftPad - contentWidth);
+  const { contentWidth, leftPad, rightPad } = contentFrame(width, frame, maxContentWidth);
   const bottomPad = frame.bottom + 20;
   const bodyViewportHeight = Math.max(1, viewportHeight - frame.y - HISTORY_TABS_HEIGHT);
   return {

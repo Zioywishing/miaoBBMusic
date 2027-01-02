@@ -68,3 +68,24 @@ export function coverCurve(t: number): number {
   const u = solveCubicX(clamped, 0.22, 0.36, 22);
   return cubicSample(u, 1.0, 1.0);
 }
+
+// The recorded cover path is linear between 32 equal-distance samples
+// and five time samples in the tail. Only the latter use 16 bisections.
+export const COVER_STOPS: readonly (readonly [number, number])[] = [
+  ...Array.from({ length: 32 }, (_, i) => {
+    const p = i / 32;
+    return [cubicSample(1 - Math.cbrt(1 - p), 0.22, 0.36), p] as const;
+  }),
+  ...[0.65, 0.78, 0.88, 0.95].map(
+    (t) => [t, cubicSample(solveCubicX(t, 0.22, 0.36, 16), 1, 1)] as const,
+  ),
+  [1, 1],
+];
+
+export const PAGE_MOTION = {
+  duration: DURATION.standard,
+  micro: DURATION.micro,
+  distance: 18,
+  exitDistance: 12,
+  loadingCycles: 6,
+} as const;

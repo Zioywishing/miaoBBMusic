@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+use super::drawer::sanitize_text;
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -46,12 +47,11 @@ pub(crate) struct PlayerStageInput<'a> {
     pub locked: bool,
     pub controls_visible: bool,
     pub drawer_open: bool,
-    pub drawer_split: bool,
+    pub drawer_section: &'a str,
     pub boost_active: bool,
     pub gestures_enabled: bool,
     pub scrub_ms: Option<u64>,
     pub scrub_thumb_url: &'a str,
-    pub scrub_chapter_title: &'a str,
     pub can_next: bool,
     pub can_prev: bool,
     pub show_danmaku: bool,
@@ -64,7 +64,6 @@ pub(crate) struct PlayerStageInput<'a> {
     pub loop_b: Option<u64>,
     pub loop_count: u64,
     pub chapters: &'a [Value],
-    pub gesture_hud: &'a Value,
     pub auto_next_title: &'a str,
     pub auto_next_seconds: Option<u64>,
     pub live_online: bool,
@@ -87,38 +86,16 @@ fn sanitize_safe(v: f32) -> f32 {
     if v.is_finite() { v.max(0.0) } else { 0.0 }
 }
 
-fn project_chapters(chapters: &[Value]) -> Vec<Value> {
+fn project_chapters(chapters: &[Value], images: &mut MediaImageStore) -> Vec<Value> {
     chapters
         .iter()
         .filter(|ch| ch.is_object())
         .map(|ch| {
             let from_ms = super::num(&ch["fromMs"]).max(super::num(&ch["from_ms"]));
-            json!({ "fromMs": from_ms, "title": super::s(&ch["title"]) })
+            let asset = images.register_asset(super::first(ch, &["imgUrl", "coverResourceId", "coverUrl", "cover"]));
+            json!({ "fromMs": from_ms, "title": sanitize_text(super::s(&ch["title"])), "coverAsset": asset })
         })
         .collect()
-}
-
-fn project_gesture_hud(raw: &Value) -> Value {
-    let mode = match super::s(&raw["mode"]) {
-        "seek" => "seek",
-        "volume" => "volume",
-        "brightness" => "brightness",
-        "doubleTapSeek" => "doubleTapSeek",
-        "doubleTapToggle" => "doubleTapToggle",
-        _ => return Value::Null,
-    };
-    let mut obj = Map::new();
-    obj.insert("mode".to_owned(), json!(mode));
-    if let Some(target) = raw["targetMs"].as_u64() {
-        obj.insert("targetMs".to_owned(), json!(target));
-    }
-    if let Some(delta) = raw["deltaMs"].as_i64() {
-        obj.insert("deltaMs".to_owned(), json!(delta));
-    }
-    if let Some(val) = raw["value"].as_f64().filter(|v| v.is_finite()) {
-        obj.insert("value".to_owned(), json!(val.clamp(0.0, 1.0)));
-    }
-    Value::Object(obj)
 }
 
 fn project_live_qualities(status: &Status) -> Vec<Value> {
@@ -135,7 +112,7 @@ fn project_live_qualities(status: &Status) -> Vec<Value> {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or_default();
-            json!({ "id": id, "label": label })
+            json!({ "id": id, "label": sanitize_text(label) })
         })
         .collect()
 }
@@ -203,21 +180,12 @@ pub(crate) fn player_stage_projection(
     };
 
     let live_quality = if active && is_live { status.quality } else { 0 };
-    let live_quality_label = if active && is_live {
-        let direct = super::first(&status.stream_info, &["liveQualityLabel", "qualityLabel"]);
-        if !direct.is_empty() {
-            direct.to_owned()
+    let quality_field = |key: &str| {
+        if active && is_live {
+            sanitize_text(super::s(&status.stream_info[key]))
         } else {
-            status.stream_info["qualityLabels"]
-                .as_object()
-                .and_then(|map| map.get(&live_quality.to_string()))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or_default()
-                .to_owned()
+            String::new()
         }
-    } else {
-        String::new()
     };
     let live_line_index = if !active || status.lines.is_empty() {
         0
@@ -228,7 +196,7 @@ pub(crate) fn player_stage_projection(
         input
             .auto_next_seconds
             .filter(|&secs| secs > 0 && !is_live && !input.auto_next_title.trim().is_empty())
-            .map(|seconds| json!({ "title": input.auto_next_title.trim(), "seconds": seconds }))
+            .map(|seconds| json!({ "title": sanitize_text(input.auto_next_title), "seconds": seconds }))
             .unwrap_or(Value::Null)
     } else {
         Value::Null
@@ -236,7 +204,7 @@ pub(crate) fn player_stage_projection(
     let live_notice = input
         .live_notice
         .filter(|(text, _)| !text.trim().is_empty())
-        .map(|(text, is_err)| json!({ "text": text.trim(), "error": is_err }))
+        .map(|(text, is_err)| json!({ "text": sanitize_text(text), "error": is_err }))
         .unwrap_or(Value::Null);
     let [safe_top, safe_right, safe_bottom, safe_left] = input.safe;
 
@@ -247,7 +215,17 @@ pub(crate) fn player_stage_projection(
     out.insert("paused".into(), json!(!active || status.paused));
     out.insert("ended".into(), json!(active && status.ended));
     out.insert("loading".into(), json!(active && status.loading));
-    out.insert("error".into(), json!(error));
+    if active
+        && status.loading
+        && let Some(reason) = status.stream_info["waitingReason"].as_str().map(str::trim)
+        && !reason.is_empty()
+        && reason.len() <= 96
+        && !reason.contains(['/', '\\', ':'])
+        && !reason.chars().any(char::is_control)
+    {
+        out.insert("waitingReason".into(), json!(reason));
+    }
+    out.insert("error".into(), json!(error.map(sanitize_text)));
     out.insert("audioOnly".into(), json!(audio_only));
     out.insert("audioFocus".into(), json!(audio_focus));
     out.insert("fullscreen".into(), json!(active && input.fullscreen));
@@ -256,10 +234,16 @@ pub(crate) fn player_stage_projection(
     out.insert("locked".into(), json!(active && input.fullscreen && !input.pip && input.locked));
     out.insert("controlsVisible".into(), json!(if active { input.controls_visible } else { true }));
     out.insert("drawerOpen".into(), json!(input.drawer_open));
-    out.insert("drawerSplit".into(), json!(input.drawer_split));
-    out.insert("boostActive".into(), json!(active && !is_live && input.boost_active));
-    out.insert("gesturesEnabled".into(), json!(active && input.gestures_enabled));
-    out.insert("title".into(), json!(input.title.trim()));
+    out.insert("drawerSection".into(), json!(input.drawer_section));
+    out.insert(
+        "boostActive".into(),
+        json!(active && !is_live && input.boost_active),
+    );
+    out.insert(
+        "gesturesEnabled".into(),
+        json!(active && input.gestures_enabled),
+    );
+    out.insert("title".into(), json!(sanitize_text(input.title)));
     out.insert("posterAsset".into(), json!(poster_asset));
     out.insert("aspectRatio".into(), json!(sanitize_aspect_ratio(input.aspect_ratio)));
     out.insert("mirrorHorizontal".into(), json!(active && input.mirror_horizontal));
@@ -268,7 +252,6 @@ pub(crate) fn player_stage_projection(
     out.insert("bufferedMs".into(), json!(buffered_ms));
     out.insert("scrubMs".into(), json!(scrub_ms));
     out.insert("scrubThumbAsset".into(), json!(scrub_thumb_asset));
-    out.insert("scrubChapterTitle".into(), json!(if active { input.scrub_chapter_title.trim() } else { "" }));
     out.insert("speed".into(), json!(speed));
     out.insert("volume".into(), json!(volume));
     out.insert("muted".into(), json!(volume <= 0.0));
@@ -278,20 +261,63 @@ pub(crate) fn player_stage_projection(
     out.insert("danmakuEnabled".into(), json!(input.danmaku_enabled));
     out.insert("showSubtitles".into(), json!(input.show_subtitles));
     out.insert("subtitlesEnabled".into(), json!(input.subtitles_enabled));
-    out.insert("sleepRemainingMinutes".into(), json!(if active { input.sleep_remaining_minutes } else { None }));
-    out.insert("sleepEndOfTrack".into(), json!(active && input.sleep_end_of_track));
-    out.insert("loopA".into(), json!(if active { input.loop_a } else { None }));
-    out.insert("loopB".into(), json!(if active { input.loop_b } else { None }));
-    out.insert("loopCount".into(), json!(if active { input.loop_count } else { 0 }));
-    out.insert("chapters".into(), Value::Array(project_chapters(input.chapters)));
-    out.insert("gestureHud".into(), if active { project_gesture_hud(input.gesture_hud) } else { Value::Null });
+    out.insert(
+        "sleepRemainingMinutes".into(),
+        json!(if active {
+            input.sleep_remaining_minutes
+        } else {
+            None
+        }),
+    );
+    out.insert(
+        "sleepEndOfTrack".into(),
+        json!(active && input.sleep_end_of_track),
+    );
+    out.insert(
+        "loopA".into(),
+        json!(if active { input.loop_a } else { None }),
+    );
+    out.insert(
+        "loopB".into(),
+        json!(if active { input.loop_b } else { None }),
+    );
+    out.insert(
+        "loopCount".into(),
+        json!(if active { input.loop_count } else { 0 }),
+    );
+    out.insert(
+        "chapters".into(),
+        Value::Array(project_chapters(input.chapters, media_images)),
+    );
     out.insert("autoNext".into(), auto_next);
     out.insert("liveOnline".into(), json!(input.live_online));
     out.insert("liveQuality".into(), json!(live_quality));
-    out.insert("liveQualityLabel".into(), json!(live_quality_label));
-    out.insert("liveQualities".into(), Value::Array(if active && is_live { project_live_qualities(status) } else { Vec::new() }));
+    out.insert(
+        "liveQualityLabel".into(),
+        json!(quality_field("liveQualityLabel")),
+    );
+    out.insert("qualityLabel".into(), json!(quality_field("qualityLabel")));
+    out.insert(
+        "liveQualities".into(),
+        Value::Array(if active && is_live {
+            project_live_qualities(status)
+        } else {
+            Vec::new()
+        }),
+    );
     out.insert("liveLineIndex".into(), json!(live_line_index));
-    out.insert("liveLines".into(), json!(if active && is_live { status.lines.as_slice() } else { &[] }));
+    out.insert(
+        "liveLines".into(),
+        json!(if active && is_live {
+            status
+                .lines
+                .iter()
+                .map(|s| sanitize_text(s))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        }),
+    );
     out.insert("liveNotice".into(), live_notice);
     out.insert("coarse".into(), json!(input.coarse));
     out.insert("reduced".into(), json!(input.reduced));
@@ -427,12 +453,6 @@ mod tests {
             json!({ "fromMs": 0, "title": "Intro" }),
             json!({ "fromMs": 60_000, "title": "Chorus" }),
         ];
-        let gesture = json!({
-            "mode": "seek",
-            "targetMs": 72_000,
-            "deltaMs": 12_000,
-            "thumbUrl": "http://127.0.0.1:9999/secret-ignored",
-        });
         let input = PlayerStageInput {
             active: true,
             is_live_route: false,
@@ -447,12 +467,11 @@ mod tests {
             locked: false,
             controls_visible: true,
             drawer_open: false,
-            drawer_split: true,
+            drawer_section: "hub",
             boost_active: true,
             gestures_enabled: true,
             scrub_ms: Some(999_999),
             scrub_thumb_url: "http://127.0.0.1:8080/media/thumb-1",
-            scrub_chapter_title: "Chorus",
             can_next: true,
             can_prev: false,
             show_danmaku: true,
@@ -465,7 +484,6 @@ mod tests {
             loop_b: Some(30_000),
             loop_count: 2,
             chapters: &chapters,
-            gesture_hud: &gesture,
             auto_next_title: "Next Track",
             auto_next_seconds: Some(5),
             live_online: true,
@@ -492,7 +510,7 @@ mod tests {
         assert_eq!(projected["safeLeft"], 12.0);
         assert_eq!(projected["chapters"][1]["title"], "Chorus");
         assert_eq!(projected["autoNext"]["seconds"], 5);
-        assert_eq!(projected["gestureHud"]["mode"], "seek");
+        assert!(projected.get("gestureHud").is_none());
         assert!(projected["gestureHud"].get("thumbUrl").is_none());
 
         let poster_key = projected["posterAsset"].as_str().unwrap();
@@ -509,6 +527,9 @@ mod tests {
         status.volume = 0.0;
         status.speed = f64::NAN;
         status.line = 99;
+        status.lines[1] = "https://invalid.example/stream?token=abc".into();
+        status.stream_info["liveQualityLabel"] = json!("/home/private/filename");
+        status.stream_info["qualityLabels"]["400"] = json!("authorization: Bearer abc");
         let input = PlayerStageInput {
             active: true,
             is_live_route: true,
@@ -523,12 +544,11 @@ mod tests {
             locked: true,
             controls_visible: false,
             drawer_open: false,
-            drawer_split: false,
+            drawer_section: "",
             boost_active: true,
             gestures_enabled: true,
             scrub_ms: None,
             scrub_thumb_url: "",
-            scrub_chapter_title: "",
             can_next: false,
             can_prev: false,
             show_danmaku: true,
@@ -541,7 +561,6 @@ mod tests {
             loop_b: None,
             loop_count: 0,
             chapters: &[],
-            gesture_hud: &Value::Null,
             auto_next_title: "Ignored",
             auto_next_seconds: Some(3),
             live_online: true,
@@ -560,9 +579,13 @@ mod tests {
         assert_eq!(p["pipSupported"], false);
         assert_eq!(p["locked"], false);
         assert_eq!(p["liveQuality"], 10000);
-        assert_eq!(p["liveQualityLabel"], "4K");
+        assert_eq!(p["qualityLabel"], "4K");
+        assert_eq!(p["liveQualityLabel"], "");
         assert_eq!(p["liveQualities"].as_array().unwrap().len(), 3);
         assert_eq!(p["liveLineIndex"], 2);
+        assert_eq!(p["liveLines"][1], "");
+        assert_eq!(p["liveQualities"][1]["label"], "");
+        assert!(!p.to_string().contains("abc") && !p.to_string().contains("/home/"));
         assert_eq!(p["liveNotice"]["text"], "Switched line");
         assert_eq!(p["autoNext"], Value::Null);
         assert_eq!(p["safeTop"], 0.0);

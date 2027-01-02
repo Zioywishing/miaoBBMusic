@@ -13,7 +13,7 @@ export interface PluginPreviewProjection {
   readonly author: string;
   readonly signed: boolean;
   readonly signerShort: string;
-  readonly sizeLabel: string;
+  readonly sizeBytes: number;
   readonly warning: string;
   readonly replacing: boolean;
   readonly deferred: boolean;
@@ -108,7 +108,8 @@ export interface PluginParamProjection {
   readonly id: string;
   readonly label: string;
   readonly value: number;
-  readonly displayText: string;
+  readonly physicalValue: number | null;
+  readonly unit: string;
   readonly isBoolean: boolean;
   readonly min: number;
   readonly max: number;

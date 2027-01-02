@@ -5,7 +5,7 @@
  * zero `PictureRecorder` overhead and zero per-frame JS re-entry on 120Hz dynamic slots.
  *
  * Optical invariants:
- * - `outside_mask = smoothstep(-0.5, 0.5, d_here)` keeps the interior 100% transparent so glass
+ * - `outside_mask = smoothstep(0.0, 0.5 / dpr, d_here)` keeps the interior 100% transparent so glass
  *   refraction behind `GlassSurface` / `NavigationBar` / `SearchTransitionOverlay` is never tinted.
  * - Dual-layer presets match exact `0.4.0` light/dark elevation tokens:
  *   - `'small'`: light `(8, 24, 0.08) + (2, 6, 0.04)`, dark `(8, 24, 0.44) + (1, 2, 0.28)`
@@ -40,7 +40,7 @@ import { envelopeBounds, shapeOp } from '@lim/signals-widgets';
 import { sanitizeNonNegative } from '../utils/collections';
 import { mergeTaffyStyle } from './Flex';
 
-export type ElevationLevel = 'small' | 'large';
+export type ElevationLevel = 'small' | 'large' | 'thumb';
 
 export interface ElevationShadowLayer {
   readonly offsetY: number;
@@ -73,6 +73,7 @@ export interface ElevationShadowProps {
   readonly opacity?: Prop<number | undefined> | undefined;
   /** Optional 120Hz dynamic opacity scalar slot in `0..1` (sampled inside SkSL, zero SaveLayer). */
   readonly opacitySlot?: SlotHandle<'scalar'> | undefined;
+  readonly dpr?: Prop<number | undefined> | undefined;
   /** Optional coordinate scale factor for `rectSlot`/`radiusSlot` and node `transform` (default `1`). */
   readonly spaceScale?: Prop<number | undefined> | undefined;
   /** Optional static/reactive local transform matrix (ignored when `transformSlot` is set). */
@@ -107,10 +108,17 @@ const LARGE_DARK: ElevationShadowSpec = Object.freeze({
   pad: 72,
 });
 
+const THUMB: ElevationShadowSpec = Object.freeze({
+  ambient: Object.freeze({ offsetY: 1, blur: 4, alpha: 0.48 }),
+  contact: Object.freeze({ offsetY: 0, blur: 0, alpha: 0 }),
+  pad: 6,
+});
+
 export function resolveElevationShadowSpec(
   level: ElevationLevel,
   dark: boolean,
 ): ElevationShadowSpec {
+  if (level === 'thumb') return THUMB;
   if (level === 'large') {
     return dark ? LARGE_DARK : LARGE_LIGHT;
   }
@@ -129,7 +137,7 @@ uniform float4 u_rect;    // (x, y, w, h) in node local coordinates (scaled by u
 uniform float  u_radius;  // corner radius in same coordinate space (< 0.0 => capsule min(w, h) * 0.5)
 uniform float  u_opacity; // overall opacity multiplier in [0, 1]
 uniform float4 u_meta;    // (space_scale, shadow_r, shadow_g, shadow_b)
-uniform float4 u_layer1;  // ambient: (offset_y_dp, blur_dp, alpha, 0)
+uniform float4 u_layer1;  // ambient: (offset_y_dp, blur_dp, alpha, device_pixel_ratio)
 uniform float4 u_layer2;  // contact: (offset_y_dp, blur_dp, alpha, 0)
 
 float quintic(float t) {
@@ -164,13 +172,12 @@ half4 main(float2 coord) {
         : clamp(u_radius / s, 0.0, min(half_dp.x, half_dp.y));
 
     float d_here = sdRoundRect(coord_dp - center_dp, half_dp, r_dp);
-    float outside_mask = smoothstep(-0.5, 0.5, d_here);
-    if (outside_mask <= 0.001) {
-        return half4(0.0);
-    }
+    if (d_here <= 0.0) return half4(0.0);
+    float dpr = u_layer1.w;
+    float outside_mask = smoothstep(0.0, 0.5 / dpr, d_here);
 
     float a1 = clamp(u_layer1.z * shadowLayerCov(coord_dp, center_dp, half_dp, r_dp, u_layer1.x, u_layer1.y), 0.0, 1.0);
-    float a2 = clamp(u_layer2.z * shadowLayerCov(coord_dp, center_dp, half_dp, r_dp, u_layer2.x, u_layer2.y), 0.0, 1.0);
+    float a2 = u_layer2.z <= 0.0 ? 0.0 : clamp(u_layer2.z * shadowLayerCov(coord_dp, center_dp, half_dp, r_dp, u_layer2.x, u_layer2.y), 0.0, 1.0);
     float combined = 1.0 - (1.0 - a1) * (1.0 - a2);
     float alpha = clamp(combined * outside_mask * clamp(u_opacity, 0.0, 1.0), 0.0, 1.0);
     return half4(half3(u_meta.yzw * alpha), half(alpha));
@@ -218,12 +225,13 @@ export function ElevationShadow(scope: Scope, props: ElevationShadowProps): LimC
     }).handle;
 
   const metaSlot = createDerivedSlot(scope, SlotKind.Vec4, (): Vec4 => {
-    const [r, g, b] = darkVal() ? DARK_SHADOW_RGB : LIGHT_SHADOW_RGB;
+    const [r, g, b] = levelVal() === 'thumb' || darkVal() ? DARK_SHADOW_RGB : LIGHT_SHADOW_RGB;
     return [spaceScaleVal(), r, g, b];
   });
   const layer1Slot = createDerivedSlot(scope, SlotKind.Vec4, (): Vec4 => {
     const l = specVal().ambient;
-    return [l.offsetY, l.blur, l.alpha, 0];
+    const dpr = readPropOr(props.dpr, 1);
+    return [l.offsetY, l.blur, l.alpha, Number.isFinite(dpr) && dpr > 0 ? dpr : 1];
   });
   const layer2Slot = createDerivedSlot(scope, SlotKind.Vec4, (): Vec4 => {
     const l = specVal().contact;

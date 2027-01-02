@@ -799,15 +799,6 @@ pub fn cleanup_stale_updates(data_dir: &Path) {
     }
 }
 
-#[must_use]
-pub fn format_bytes(bytes: u64) -> String {
-    if bytes < 1024 * 1024 {
-        format!("{:.0} KB", (bytes as f64 / 1024.0).max(1.0))
-    } else {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -32,6 +32,7 @@ import {
 import {
   COVER_DECOR_DEFAULT_PROGRESS_TRACK,
   CoverOverlayDecor,
+  createCoverFrame,
   resolveCoverHairlineBorder,
   type CoverOverlayDecorSpec,
 } from '../../components/CoverOverlayDecor';
@@ -159,6 +160,7 @@ export function HistoryVideoRowView(
       if (cur.unavailable || cur.isArticle || cur.isLive) return '';
       return cur.durationText.trim();
     });
+    const coverFrame = createCoverFrame(cardScope);
     const coverDecorSpec = computed<CoverOverlayDecorSpec>(() => {
       const cur = item();
       const p = ctx.palette();
@@ -247,15 +249,16 @@ export function HistoryVideoRowView(
 
           return {
             shape,
-            clip: ClipScope.Children,
+            clip: ClipScope.ContentAndChildren,
             hit: HitMode.PassThroughSelf,
             transform: tactileScale.handle,
-            underlay: [
-              {
-                op: 'shape',
-                paint: { color: color4f(p.soft), antiAlias: true },
-              },
-            ],
+            ...(item().unavailable
+              ? {
+                  underlay: [
+                    { op: 'shape' as const, paint: { color: color4f(p.soft), antiAlias: true } },
+                  ],
+                }
+              : coverFrame.visual),
             ...(unavailableOverlay.length > 0 ? { overlay: unavailableOverlay } : {}),
           };
         }),
@@ -282,7 +285,7 @@ export function HistoryVideoRowView(
               height: coverHeight,
               radius: fixed(radius),
               fit: fixed('cover'),
-              backdrop: () => color4f(ctx.palette().soft),
+              visibilitySlot: coverFrame.visibilitySlot,
               mediaKey: () => item().mediaKey,
               mediaTitle: () => item().title,
               mediaInstanceKey: () => {

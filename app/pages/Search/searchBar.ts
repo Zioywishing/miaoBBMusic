@@ -26,6 +26,7 @@ import {
   skia,
   taffy,
   type DrawOp,
+  type NodeHandle,
   type NodeShape,
   type SlotHandle,
   type TaffyStyle,
@@ -50,10 +51,12 @@ import {
 import type { GlassSurfaceDynamicInfo } from '../../components/GlassSurface';
 import {
   SEARCH_MAGNIFIER_BAR_SIZE,
+  SEARCH_MAGNIFIER_NAV_SIZE,
   SEARCH_MAGNIFIER_DARK_INK,
   SEARCH_MAGNIFIER_LIGHT_INK,
   SearchMagnifier,
 } from '../../components/SearchMagnifier';
+import { searchPillMaterial } from '../../features/search/SearchPill';
 import type { WindowChromeConfig } from '../../contracts/window';
 import { computeGlassSpaceMatrix, type GlassBackdropSlots } from '../../native/glass';
 import type { SearchDirectJumpView, SearchStore } from '../../stores/search';
@@ -83,7 +86,7 @@ export const SEARCH_SUGGESTIONS_MAX_HEIGHT = 234;
 export const SEARCH_SUGGESTIONS_MIN_HEIGHT = 58;
 
 /**
- * Computes the resting glass pill input width aligned 1:1 with `src/projections/search.rs::search_bar_rect`
+ * Computes the resting glass pill input width for the initial Taffy constraints
  * across desktop, mobile, and ultra-narrow split-screen viewports.
  */
 export function computeSearchBarPillWidth(barWidth: number, idle: boolean): number {
@@ -97,7 +100,7 @@ export interface SearchBarFlightSlots {
   readonly searchIconShift: SlotHandle<'matrix'>;
   readonly searchTextShift: SlotHandle<'matrix'>;
   readonly searchChromeShift: SlotHandle<'matrix'>;
-  readonly searchChromeAlpha: SlotHandle<'scalar'>;
+  readonly searchTextAlpha: SlotHandle<'scalar'>;
   readonly pillTranslation: SlotHandle<'matrix'>;
   readonly pillShapeRect: SlotHandle<'vec4'>;
   readonly iconScale?: SlotHandle<'matrix'> | undefined;
@@ -117,20 +120,23 @@ export interface SearchBarSectionProps {
   readonly reduced: Accessor<boolean>;
   readonly flightSlots?: SearchBarFlightSlots | undefined;
   readonly pillOrigin?: Accessor<readonly [number, number]> | undefined;
+  readonly onIconSize?: ((size: number) => void) | undefined;
   readonly onPillSlotsChange?:
     | ((slots: GlassBackdropSlots | null, info: GlassSurfaceDynamicInfo) => void)
     | undefined;
-  readonly renderChromeExternally?: boolean | undefined;
+  readonly pillWidth: Accessor<number>;
+  readonly onMountPill: (node: NodeHandle) => void;
   readonly onTextInputController?: ((handle: TextInputInstance) => void) | undefined;
 }
 
 export interface SearchBarChromeLayerProps {
   readonly store: SearchStore;
   readonly width: Accessor<number>;
-  readonly height: Accessor<number>;
-  readonly fieldX: Accessor<number>;
+  readonly leftPad: Accessor<number>;
+  readonly rightPad: Accessor<number>;
+  readonly barWidth: Accessor<number>;
   readonly barY: Accessor<number>;
-  readonly pillWidth: Accessor<number>;
+  readonly closeOrigin: Accessor<readonly [number, number]>;
   readonly dark: Accessor<boolean>;
   readonly dpr: Accessor<number>;
   readonly glassMode?: Accessor<GlassSurfaceMode> | undefined;
@@ -199,58 +205,28 @@ function buildPanelVisual(opts: {
 export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): LimChild {
   const t = taffy();
   const flightSlots = props.flightSlots;
-  const externalChrome = props.renderChromeExternally === true;
   const navLight: Accessor<boolean> = props.navLight ?? (() => !props.dark());
 
   const barHeight = computed(() =>
     props.store.idle() ? SEARCH_BAR_IDLE_HEIGHT : SEARCH_BAR_RESULTS_HEIGHT,
   );
-  const pillWidth = computed(() => computeSearchBarPillWidth(props.barWidth(), props.store.idle()));
+  const pillWidth = props.pillWidth;
   const pillRadius = computed(() => barHeight() * 0.5);
   const pillEnvelopeWidth = computed(() =>
     Math.max(pillWidth(), computeSearchBarPillWidth(props.barWidth(), false)),
   );
   const pillEnvelopeHeight = computed(() => Math.max(barHeight(), 60));
 
+  // Reserve the companion's space in flow. Its full-page transform lives in
+  // SearchBarChromeLayer so the native zoom pivot stays in window coordinates.
+  const reserve = (width: number) =>
+    LimNode({
+      style: fixed({ flexShrink: 0, size: { width: t.Dimension.length(width) } }),
+      visual: fixed({ hit: HitMode.IgnoreSubtree }),
+    });
   const backSlotNode = Show({
     when: () => !props.store.idle(),
-    children: (backScope) => {
-      if (externalChrome) {
-        return LimNode({
-          style: fixed<TaffyStyle>({
-            flexShrink: 0,
-            size: {
-              width: t.Dimension.length(SEARCH_BAR_BACK_WIDTH),
-              height: t.Dimension.length(SEARCH_BAR_RESULTS_HEIGHT),
-            },
-          }),
-          visual: fixed<VisualSpec>({ hit: HitMode.IgnoreSubtree }),
-        });
-      }
-      return IconActionButton(backScope, {
-        icon: fixed('back'),
-        size: fixed(SEARCH_BAR_BACK_WIDTH),
-        visualSize: fixed(HIT_TARGET_MIN),
-        iconSize: fixed(20),
-        tone: fixed('ghost'),
-        label: fixed('返回'),
-        palette: props.palette,
-        reduced: props.reduced,
-        interactions: props.interactions,
-        pressInScroll: false,
-        style: fixed({
-          position: t.Position.Relative,
-          inset: {
-            left: t.LengthPercentageAuto.length(SEARCH_BAR_BACK_OFFSET_X),
-          },
-          size: {
-            width: t.Dimension.length(SEARCH_BAR_BACK_WIDTH),
-            height: t.Dimension.length(SEARCH_BAR_RESULTS_HEIGHT),
-          },
-        }),
-        onClick: () => props.store.cancel(),
-      });
-    },
+    children: () => reserve(SEARCH_BAR_BACK_WIDTH),
   });
 
   const submitButton = Show({
@@ -318,7 +294,14 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
     },
     flightSlots?.toneAlpha !== undefined
       ? SearchMagnifier(scope, {
-          size: fixed(SEARCH_MAGNIFIER_BAR_SIZE),
+          size: fixed(SEARCH_MAGNIFIER_NAV_SIZE),
+          style: fixed({
+            size: {
+              width: t.Dimension.length(SEARCH_MAGNIFIER_BAR_SIZE),
+              height: t.Dimension.length(SEARCH_MAGNIFIER_BAR_SIZE),
+            },
+          }),
+          onSize: props.onIconSize,
           fromColor: () => (navLight() ? SEARCH_MAGNIFIER_LIGHT_INK : SEARCH_MAGNIFIER_DARK_INK),
           toColor: () => color4f(props.palette().ink),
           fromShadow: () => !navLight(),
@@ -328,12 +311,13 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
         })
       : SearchMagnifier(scope, {
           size: fixed(SEARCH_MAGNIFIER_BAR_SIZE),
+          onSize: props.onIconSize,
           color: () => color4f(props.palette().ink),
           ...(flightSlots?.iconScale !== undefined ? { scaleSlot: flightSlots.iconScale } : {}),
         }),
   );
 
-  // Input + clear + submit group driven by `searchTextShift` + `searchChromeAlpha`
+  // Input + clear + submit group driven by `searchTextShift` + `searchTextAlpha`
   // (`6d8dfca:src/ui.rs:1118-1147`), keeping text unstretched during pill expansion.
   const textAndSubmitGroup = Row(
     scope,
@@ -349,7 +333,7 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
         ...(flightSlots !== undefined
           ? {
               transform: flightSlots.searchTextShift,
-              layer: { opacity: flightSlots.searchChromeAlpha },
+              layer: { opacity: flightSlots.searchTextAlpha },
             }
           : {}),
       }),
@@ -378,7 +362,15 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
         flexShrink: 1,
         minSize: { width: t.Dimension.length(0) },
       }),
-      onController: props.onTextInputController,
+      onController: (input) => {
+        scope.onCleanup(
+          props.store.flight.bindEditor(() => ({
+            ...input.readPresentation(),
+            showSubmit: untrack(props.store.showSubmitButton),
+          })),
+        );
+        props.onTextInputController?.(input);
+      },
     }),
     submitButton,
   );
@@ -389,6 +381,7 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
       ...(props.glassMode !== undefined ? { mode: props.glassMode } : {}),
       ...(props.chrome !== undefined ? { chrome: props.chrome } : {}),
       width: pillWidth,
+      onMountNode: props.onMountPill,
       height: barHeight,
       radius: pillRadius,
       light: () => !props.dark(),
@@ -399,11 +392,22 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
       ...(flightSlots !== undefined
         ? {
             dynamic: {
+              rimPlacement: 'inset',
+              uniformOwner: 'external',
+              groupOpacitySlot: null,
               translationSlot: flightSlots.pillTranslation,
               shapeRectSlot: flightSlots.pillShapeRect,
               ...(flightSlots.toneAlpha !== undefined
                 ? {
                     toneAlphaSlot: flightSlots.toneAlpha,
+                    blurToTint: props.glassMode
+                      ? searchPillMaterial(
+                          props.store.flight,
+                          props.glassMode,
+                          props.chrome,
+                          props.dpr,
+                        )
+                      : undefined,
                     fromLight: navLight,
                     toLight: () => !props.dark(),
                   }
@@ -415,7 +419,10 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
           }
         : {}),
       style: fixed({
-        flexShrink: 0,
+        flexGrow: 1,
+        flexShrink: 1,
+        flexBasis: t.Dimension.length(0),
+        minSize: { width: t.Dimension.length(1) },
         alignItems: t.AlignItems.Center,
       }),
     },
@@ -437,65 +444,7 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
 
   const idleCloseSlotNode = Show({
     when: props.store.idle,
-    children: (closeScope) => {
-      if (externalChrome) {
-        return LimNode({
-          style: fixed<TaffyStyle>({
-            flexShrink: 0,
-            size: {
-              width: t.Dimension.length(SEARCH_BAR_IDLE_HEIGHT),
-              height: t.Dimension.length(SEARCH_BAR_IDLE_HEIGHT),
-            },
-          }),
-          visual: fixed<VisualSpec>({ hit: HitMode.IgnoreSubtree }),
-        });
-      }
-      const interactive = useInteractive(closeScope, props.interactions, {
-        onClick: () => props.store.cancel(),
-        trackPress: true,
-        trackHover: true,
-        a11y: { role: A11yRole.Button, label: '取消搜索' },
-      });
-      return GlassSurface(
-        closeScope,
-        {
-          ...(props.glassMode !== undefined ? { mode: props.glassMode } : {}),
-          ...(props.chrome !== undefined ? { chrome: props.chrome } : {}),
-          width: fixed(SEARCH_BAR_IDLE_HEIGHT),
-          height: fixed(SEARCH_BAR_IDLE_HEIGHT),
-          radius: fixed(SEARCH_BAR_IDLE_HEIGHT * 0.5),
-          light: () => !props.dark(),
-          dark: props.dark,
-          shadow: fixed('small'),
-          dpr: props.dpr,
-          style: fixed({ flexShrink: 0 }),
-        },
-        LimNode(
-          {
-            style: fixed<TaffyStyle>({
-              display: t.Display.Flex,
-              alignItems: t.AlignItems.Center,
-              justifyContent: t.JustifyContent.Center,
-              size: {
-                width: t.Dimension.length(SEARCH_BAR_IDLE_HEIGHT),
-                height: t.Dimension.length(SEARCH_BAR_IDLE_HEIGHT),
-              },
-            }),
-            visual: (): VisualSpec => ({
-              shape: { kind: 'SelfRRect', radius: SEARCH_BAR_IDLE_HEIGHT * 0.5 },
-              hit: HitMode.Auto,
-              ...(interactive.pressed() ? { layer: { opacity: 0.72 } } : {}),
-            }),
-            attach: interactive.attach,
-          },
-          Icon(closeScope, {
-            name: fixed('close'),
-            size: fixed(20),
-            color: () => color4f(props.palette().ink),
-          }),
-        ),
-      );
-    },
+    children: () => reserve(SEARCH_BAR_IDLE_HEIGHT),
   });
 
   return Row(
@@ -519,7 +468,7 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
  *
  * Keeps `searchChromeShift` in page-origin coordinates so its pivot scales around each button's
  * exact center (`6d8dfca:src/search_ui.rs:682`), and passes `searchChromeAlpha` into
- * `GlassSurface.dynamic.opacitySlot` so the idle close glass backdrop samples the real blurred
+ * `GlassSurface.dynamic.groupOpacitySlot` so the idle close glass backdrop samples the real blurred
  * background rather than an empty enclosing SaveLayer.
  */
 export function SearchBarChromeLayer(scope: Scope, props: SearchBarChromeLayerProps): LimChild {
@@ -530,17 +479,18 @@ export function SearchBarChromeLayer(scope: Scope, props: SearchBarChromeLayerPr
     children: (backScope) =>
       LimNode(
         {
-          style: computed<TaffyStyle>(() => ({
-            position: t.Position.Absolute,
-            inset: {
-              left: t.LengthPercentageAuto.length(props.fieldX() + SEARCH_BAR_BACK_OFFSET_X),
-              top: t.LengthPercentageAuto.length(props.barY()),
-            },
+          style: fixed<TaffyStyle>({
+            position: t.Position.Relative,
+            inset: { left: t.LengthPercentageAuto.length(SEARCH_BAR_BACK_OFFSET_X) },
+            flexShrink: 0,
+            display: t.Display.Flex,
+            alignItems: t.AlignItems.Center,
+            justifyContent: t.JustifyContent.Center,
             size: {
               width: t.Dimension.length(SEARCH_BAR_BACK_WIDTH),
               height: t.Dimension.length(SEARCH_BAR_RESULTS_HEIGHT),
             },
-          })),
+          }),
           visual: fixed<VisualSpec>({
             hit: HitMode.PassThroughSelf,
             layer: { opacity: props.searchChromeAlpha },
@@ -571,8 +521,8 @@ export function SearchBarChromeLayer(scope: Scope, props: SearchBarChromeLayerPr
   const idleCloseButton = Show({
     when: props.store.idle,
     children: (closeScope) => {
-      const btnX = computed<number>(() => props.fieldX() + props.pillWidth() + SEARCH_BAR_IDLE_GAP);
-      const btnY = computed<number>(() => props.barY());
+      const btnX = () => props.closeOrigin()[0];
+      const btnY = () => props.closeOrigin()[1];
       const closeTranslation = createSlot(closeScope, SlotKind.Matrix, skia().Matrix.identity());
       const closeShapeRect = createSlot(closeScope, SlotKind.Vec4, [
         0,
@@ -614,7 +564,9 @@ export function SearchBarChromeLayer(scope: Scope, props: SearchBarChromeLayerPr
           dynamic: {
             translationSlot: closeTranslation.handle,
             shapeRectSlot: closeShapeRect.handle,
-            opacitySlot: props.searchChromeAlpha,
+            rimPlacement: 'inset',
+            uniformOwner: 'self',
+            groupOpacitySlot: props.searchChromeAlpha,
             envelopeWidth: fixed(SEARCH_BAR_IDLE_HEIGHT),
             envelopeHeight: fixed(SEARCH_BAR_IDLE_HEIGHT),
             onSlotsChange: (_slots, info) => {
@@ -623,13 +575,7 @@ export function SearchBarChromeLayer(scope: Scope, props: SearchBarChromeLayerPr
               }
             },
           },
-          style: computed<TaffyStyle>(() => ({
-            position: t.Position.Absolute,
-            inset: {
-              left: t.LengthPercentageAuto.length(btnX()),
-              top: t.LengthPercentageAuto.length(btnY()),
-            },
-          })),
+          style: fixed({ flexShrink: 0 }),
         },
         LimNode(
           {
@@ -659,26 +605,29 @@ export function SearchBarChromeLayer(scope: Scope, props: SearchBarChromeLayerPr
     },
   });
 
-  return LimNode(
+  return Column(
+    scope,
     {
-      style: computed<TaffyStyle>(() => ({
+      width: props.width,
+      align: 'center',
+      padding: () => ({ left: props.leftPad(), right: props.rightPad(), top: props.barY() }),
+      style: fixed({
         position: t.Position.Absolute,
-        inset: {
-          left: t.LengthPercentageAuto.length(0),
-          top: t.LengthPercentageAuto.length(0),
-        },
-        size: {
-          width: t.Dimension.length(props.width()),
-          height: t.Dimension.length(props.height()),
-        },
-      })),
-      visual: fixed<VisualSpec>({
-        hit: HitMode.PassThroughSelf,
-        transform: props.searchChromeShift,
+        inset: { left: t.LengthPercentageAuto.length(0), top: t.LengthPercentageAuto.length(0) },
       }),
+      visual: fixed({ hit: HitMode.PassThroughSelf, transform: props.searchChromeShift }),
     },
-    backButton,
-    idleCloseButton,
+    Row(
+      scope,
+      {
+        width: props.barWidth,
+        align: 'center',
+        justify: () => (props.store.idle() ? 'end' : 'start'),
+        visual: fixed({ hit: HitMode.PassThroughSelf }),
+      },
+      backButton,
+      idleCloseButton,
+    ),
   );
 }
 

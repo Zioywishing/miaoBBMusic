@@ -281,7 +281,7 @@ function sampleStage(overrides: Partial<PlayerStageProjection> = {}): PlayerStag
     locked: false,
     controlsVisible: true,
     drawerOpen: false,
-    drawerSplit: false,
+    drawerSection: '',
     boostActive: false,
     gesturesEnabled: true,
     title: 'Sample Concert',
@@ -293,7 +293,6 @@ function sampleStage(overrides: Partial<PlayerStageProjection> = {}): PlayerStag
     bufferedMs: 60_000,
     scrubMs: null,
     scrubThumbAsset: '',
-    scrubChapterTitle: '',
     speed: 1,
     volume: 1,
     muted: false,
@@ -309,7 +308,6 @@ function sampleStage(overrides: Partial<PlayerStageProjection> = {}): PlayerStag
     loopB: null,
     loopCount: 0,
     chapters: [],
-    gestureHud: null,
     autoNext: null,
     liveOnline: false,
     liveQuality: 0,
@@ -1074,11 +1072,10 @@ describe('VideoDetail & Player mounted view integration', () => {
       },
       updateStage() {},
       unbindStage() {},
-      bindTimeline() {
-        return { id: 1 };
+      bindDrag() {
+        return 1;
       },
-      updateTimeline() {},
-      unbindTimeline() {},
+      unbindDrag() {},
     };
 
     try {
@@ -1506,17 +1503,16 @@ describe('VideoDetail & Player mounted view integration', () => {
         lastStageWidth = spec.stageRect[2] ?? 0;
       },
       unbindStage() {},
-      bindTimeline() {
-        return { id: 1 };
+      bindDrag() {
+        return 1;
       },
-      updateTimeline() {},
-      unbindTimeline() {},
+      unbindDrag() {},
     };
 
     try {
       const splitFs = sampleWatch({
         fullscreen: true,
-        stage: { ...sampleStage(), fullscreen: true, drawerOpen: true, drawerSplit: true },
+        stage: { ...sampleStage(), fullscreen: true, drawerOpen: true, drawerSection: 'hub' },
       });
       const addr = signal<WatchPageAddress>(makeAddress(splitFs, 1280, 800));
       app = mountLimApp(
@@ -1578,11 +1574,10 @@ describe('VideoDetail & Player mounted view integration', () => {
         unbindCount += 1;
         return true;
       },
-      bindTimeline() {
-        return { id: 1 };
+      bindDrag() {
+        return 1;
       },
-      updateTimeline() {},
-      unbindTimeline() {
+      unbindDrag() {
         return true;
       },
     };
@@ -1710,11 +1705,10 @@ describe('VideoDetail & Player mounted view integration', () => {
         unbindCount += 1;
         return true;
       },
-      bindTimeline() {
-        return { id: 1 };
+      bindDrag() {
+        return 1;
       },
-      updateTimeline() {},
-      unbindTimeline() {
+      unbindDrag() {
         return true;
       },
     };
@@ -1768,7 +1762,7 @@ describe('VideoDetail & Player mounted view integration', () => {
       });
       expect(harness.mock.getNodeVisual(stageWrapper)?.clip).toBe('None');
 
-      // Narrow mode (390x844, safeTop = 44): Stage wrapper STILL after Reading area, Position.Absolute top=44, ClipScope.None, ZERO reparenting
+      // Narrow mode (390x844, safeTop = 44): Stage wrapper STILL after Reading area, Grid rows 44 / stage / reading, ClipScope.None, ZERO reparenting
       const narrowAddr: WatchPageAddress = {
         ...makeAddress(base, 390, 844),
         safeInsets: { top: 44, right: 0, bottom: 34, left: 0 },
@@ -1784,8 +1778,18 @@ describe('VideoDetail & Player mounted view integration', () => {
       expect(narrowStageIdx).toBe(narrowSiblings.length - 1);
       expect(narrowStageIdx).toBeGreaterThan(0);
       const narrowStageStyle = harness.mock.getNodeStyle(stageWrapper)!;
-      expect(narrowStageStyle.position).toBe(t.Position.Absolute);
-      expect(narrowStageStyle.inset?.top).toEqual(t.LengthPercentageAuto.length(44));
+      const grid = harness.mock.getNodeStyle(mainContainer)!;
+      expect(grid.display).toBe(t.Display.Grid);
+      expect(grid.gridTemplateRows).toEqual([
+        t.TrackSizing.length(44),
+        t.TrackSizing.length(219.375),
+        t.TrackSizing.fr(1),
+      ]);
+      expect(narrowStageStyle.position).toBe(t.Position.Relative);
+      expect(narrowStageStyle.gridRow?.start).toEqual(t.GridPlacement.line(2));
+      const lower = harness.mock.getNodeStyle(narrowSiblings[narrowStageIdx - 1]!)!;
+      expect(lower.gridRow?.start).toEqual(t.GridPlacement.line(3));
+      expect(lower.margin?.top).not.toEqual(t.LengthPercentageAuto.length(219.375));
       expect(harness.mock.getNodeVisual(stageWrapper)?.clip).toBe('None');
     } finally {
       gAny.__lim_stage_surface = undefined;
@@ -2610,11 +2614,10 @@ describe('VideoDetail & Player mounted view integration', () => {
         unbindCount += 1;
         return true;
       },
-      bindTimeline() {
-        return { id: 1 };
+      bindDrag() {
+        return 1;
       },
-      updateTimeline() {},
-      unbindTimeline() {
+      unbindDrag() {
         return true;
       },
     };

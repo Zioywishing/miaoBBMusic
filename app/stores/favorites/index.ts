@@ -41,7 +41,7 @@ import {
   confirmLibraryVideoRemove,
   hasLibraryCardMenu,
   openLibraryCardMenu,
-} from '../../features/videoCard/libraryMenu';
+} from '../../domain/libraryMenu';
 import { clamp01, sanitizeCount, sanitizeNonNegative } from '../../utils/collections';
 import {
   formatDurationMs,
@@ -670,6 +670,13 @@ function sameCloudFolder(
   );
 }
 
+function folderPath(local: FavoritesLocalProjection): string {
+  return local.ancestry
+    .map((node) => node.name)
+    .filter(Boolean)
+    .join(' / ');
+}
+
 function sameChildFolderList(
   a: readonly FavoritesChildFolderChip[],
   b: readonly FavoritesChildFolderChip[],
@@ -730,7 +737,7 @@ function sameLocal(
   if (
     a.activeFolderId !== b.activeFolderId ||
     a.hasFolderParam !== b.hasFolderParam ||
-    a.selectedPath !== b.selectedPath ||
+    !sameChildFolderList(a.ancestry, b.ancestry) ||
     a.canCreate !== b.canCreate ||
     a.canCreateChild !== b.canCreateChild ||
     a.canExportJson !== b.canExportJson ||
@@ -1001,7 +1008,7 @@ export function createFavoritesStore(
       folders: raw.folders.map(formatLocalFolderCard),
       activeFolderId: raw.activeFolderId,
       hasFolderParam: raw.hasFolderParam,
-      selectedPath: raw.selectedPath,
+      selectedPath: folderPath(raw),
       canCreate: raw.canCreate,
       canCreateChild: raw.canCreateChild,
       hasDetailMenu,
@@ -1763,7 +1770,7 @@ export function createFavoritesStore(
       openLocalFolderActionMenu(
         {
           id: folderId,
-          title: active?.title ?? (raw.selectedPath || '默认收藏夹'),
+          title: active?.title ?? (folderPath(raw) || '默认收藏夹'),
           canRename: active?.canRename === true,
           canDelete: active?.canDelete === true,
           canCreateChild: active?.canCreateChild === true || raw.canCreateChild,

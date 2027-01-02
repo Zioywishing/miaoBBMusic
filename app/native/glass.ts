@@ -1,3 +1,4 @@
+import type { MotionMappingBuilder, MotionValue } from './motionMapping';
 /**
  * Native liquid-glass wrapper over `globalThis.__lim_liquid_glass` (`lim-liquid-glass-rquickjs`).
  *
@@ -7,6 +8,7 @@
 
 import type {
   Matrix3,
+  NodeShape,
   ReactiveImageFilterHandle,
   ReactivePaintHandle,
   RectTuple,
@@ -133,6 +135,18 @@ export function computeGlassSpaceMatrix(
   return [inv, 0, tx, 0, inv, ty, 0, 0, 1];
 }
 
+// All arguments except scale are already in the local sampling space.
+export function glassRimShape(
+  width: number,
+  height: number,
+  radius: number,
+  scale: number,
+): NodeShape {
+  const inset = scale / 2;
+  const r = Math.max(0, radius - inset);
+  return { kind: 'RRect', rect: [inset, inset, width - inset, height - inset], rx: r, ry: r };
+}
+
 export function computeGlassOptics(
   material: GlassMaterial,
   cornerRadius: number,
@@ -214,4 +228,28 @@ export function createGlassEffects(scope: Scope): GlassEffectsHandle {
   });
 
   return handle;
+}
+
+/** The plate geometry remains in dp, even when its retained filter samples device pixels. */
+export function mapGlassPlate(
+  m: MotionMappingBuilder,
+  slots: GlassBackdropSlots,
+  [x, y, w, h]: readonly [MotionValue, MotionValue, MotionValue, MotionValue],
+  tone: MotionValue,
+  performance: boolean,
+) {
+  const hw = m.max(0.5, m.mul(w, 0.5)),
+    hh = m.max(0.5, m.mul(h, 0.5));
+  const rx = m.max(0.5, m.sub(hw, 0.45)),
+    ry = m.max(0.5, m.sub(hh, 0.45));
+  const { opticsA: a, opticsB: b } = computeGlassOptics(
+    'clear',
+    1,
+    performance ? 'balanced' : 'ultra',
+  );
+  m.write(slots.viewportMeta, x, y, 0, tone);
+  m.write(slots.trackGeom, hw, hh, rx, ry);
+  m.write(slots.pointerLight, m.add(x, 24), m.add(y, 4), 0.36, 0);
+  m.write(slots.opticsA, a[0], a[1], Math.min(a[2], 0.62), m.min(rx, ry));
+  m.write(slots.opticsB, ...b);
 }

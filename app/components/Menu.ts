@@ -30,7 +30,13 @@ import {
   type LimChild,
   type Scope,
 } from '@lim/signals-runtime';
-import { A11yRole, useInteractive, type InteractionRegistry } from '@lim/signals-widgets';
+import {
+  A11yRole,
+  useInteractive,
+  type InteractionRegistry,
+  type LimTextHandle,
+} from '@lim/signals-widgets';
+import { observeNodeLayout } from '../native/layoutMeasure';
 import type { ScrollControllerHandle } from '../native/scroll';
 import { color4f, type ThemePalette } from '../theme/tokens';
 import { clamp } from '../utils/collections';
@@ -221,37 +227,9 @@ function iconMetrics(kind: MenuKind, icon: MenuItemSpec['icon']): readonly [numb
   }
 }
 
-function estimateTextWidth(text: string, fontSize: number, weight: number): number {
-  let units = 0;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (
-      (code >= 0x2e80 && code <= 0x9fff) ||
-      (code >= 0xf900 && code <= 0xfaff) ||
-      (code >= 0xff00 && code <= 0xffef) ||
-      (code >= 0x3000 && code <= 0x303f)
-    ) {
-      units += 1.0;
-    } else if (
-      code === 0x20 ||
-      code === 0x2e ||
-      code === 0x2c ||
-      code === 0x3a ||
-      code === 0x27 ||
-      code === 0x7c ||
-      code === 0x69 ||
-      code === 0x6c ||
-      code === 0x31
-    ) {
-      units += 0.34;
-    } else if (code >= 0x41 && code <= 0x5a) {
-      units += 0.66;
-    } else {
-      units += 0.58;
-    }
-  }
-  const weightScale = weight >= 600 ? 1.04 : 1.0;
-  return Math.ceil(units * fontSize * weightScale * 64) / 64;
+interface LabelMetrics {
+  readonly width: number;
+  readonly height: number;
 }
 
 function kindWidth(kind: MenuKind, vw: number, anchor: RectBox, content: number): number {
@@ -327,7 +305,10 @@ function rowTypography(
   };
 }
 
-function computeMenuLayout(snap: FrozenMenuSnapshot): MenuLayoutPlan {
+function computeMenuLayout(
+  snap: FrozenMenuSnapshot,
+  labels: ReadonlyMap<number, LabelMetrics>,
+): MenuLayoutPlan {
   const { kind, items, anchor, viewport, viewportWidth, viewportHeight, coarse } = snap;
   const title = snap.title !== null && snap.title.length > 0 ? snap.title : null;
   const touch = viewportWidth <= 600 || coarse;
@@ -342,8 +323,7 @@ function computeMenuLayout(snap: FrozenMenuSnapshot): MenuLayoutPlan {
     for (let i = 0; i < items.length; i++) {
       const item = items[i]!;
       const [iconSize, iconGap] = iconMetrics(kind, item.icon);
-      const typo = rowTypography(kind, item);
-      const textW = estimateTextWidth(item.label, typo.fontSize, typo.fontWeight);
+      const textW = labels.get(i)?.width ?? 0;
       const rowIntrinsic =
         item.toggle === true
           ? TOGGLE_PAD_X * 2 + 52 + textW
@@ -354,7 +334,7 @@ function computeMenuLayout(snap: FrozenMenuSnapshot): MenuLayoutPlan {
     }
   }
   if (title !== null) {
-    const titleW = estimateTextWidth(title, 13, 600) + 2 * PAD;
+    const titleW = (labels.get(-1)?.width ?? 0) + 2 * PAD;
     if (titleW > contentWidth) {
       contentWidth = titleW;
     }
@@ -391,10 +371,7 @@ function computeMenuLayout(snap: FrozenMenuSnapshot): MenuLayoutPlan {
     if (item.toggle === true) {
       height = TOGGLE_ROW_HEIGHT;
     } else if (kind === 'select') {
-      const avail = Math.max(1, innerWidth - (padX + iconSize + iconGap) - padX);
-      const estW = estimateTextWidth(item.label, typo.fontSize, typo.fontWeight);
-      const lines = Math.max(1, Math.ceil(estW / avail));
-      height = Math.max(minH, lines * 19.5 + dp(7.2) * 2);
+      height = Math.max(minH, (labels.get(i)?.height ?? typo.lineHeight) + dp(7.2) * 2);
     } else {
       height = minH;
     }
@@ -527,6 +504,8 @@ export function Menu(scope: Scope, props: MenuProps): MenuHandle {
     initialFocusIndex: props.initialFocusIndex?.() ?? null,
   });
 
+  const labels = new Map<number, LabelMetrics>();
+  const revision = signal(0);
   const frozenSnapshot = signal<FrozenMenuSnapshot>(untrack(readSnapshot));
   const focusedIndex = signal<number | null>(null);
   let activeScrollCtrl: ScrollControllerHandle | null = null;
@@ -570,6 +549,7 @@ export function Menu(scope: Scope, props: MenuProps): MenuHandle {
       const wasOpen = prev?.[0] === true;
       const keyChanged = prev !== undefined && !Object.is(prev[1], props.presentationKey());
       if (!wasOpen || keyChanged) {
+        labels.clear();
         focusedIndex(resolveInitialFocus(snap));
       } else {
         // Keep current focus valid if items mutated asynchronously.
@@ -585,7 +565,30 @@ export function Menu(scope: Scope, props: MenuProps): MenuHandle {
     { equals: shallowArrayEqual },
   );
 
-  const layoutPlan = computed<MenuLayoutPlan>(() => computeMenuLayout(frozenSnapshot()));
+  const measureLabel = (owner: Scope, index: Accessor<number>) => (ref: LimTextHandle) => {
+    const stop = observeNodeLayout(ref.node, () => {
+      if (!untrack(props.open)) return;
+      const metrics = ref.measureMetrics();
+      if (
+        !metrics ||
+        !Number.isFinite(metrics.maxIntrinsicWidth) ||
+        !Number.isFinite(metrics.height)
+      )
+        return;
+      const key = untrack(index);
+      const width = Math.ceil(metrics.maxIntrinsicWidth);
+      const height = metrics.height;
+      const old = labels.get(key);
+      if (old?.width === width && old.height === height) return;
+      labels.set(key, { width, height });
+      revision(untrack(revision) + 1);
+    });
+    owner.onCleanup(stop);
+  };
+  const layoutPlan = computed<MenuLayoutPlan>(() => {
+    revision();
+    return computeMenuLayout(frozenSnapshot(), labels);
+  });
 
   const popover = Popover(scope, {
     open: props.open,
@@ -654,6 +657,7 @@ export function Menu(scope: Scope, props: MenuProps): MenuHandle {
                   },
                   Text(titleScope, {
                     text: labelAcc,
+                    onParagraphReady: measureLabel(titleScope, () => -1),
                     fontSize: fixed(13),
                     fontWeight: fixed(600),
                     lineHeight: fixed(13 * 1.5),
@@ -943,6 +947,7 @@ export function Menu(scope: Scope, props: MenuProps): MenuHandle {
                             visual: fixed({ hit: HitMode.IgnoreSubtree }),
                           },
                           Text(toggleScope, {
+                            onParagraphReady: measureLabel(toggleScope, () => rowAcc().index),
                             text: () => rowAcc().item.label,
                             fontSize: fixed(13),
                             fontWeight: fixed(500),
@@ -1015,6 +1020,7 @@ export function Menu(scope: Scope, props: MenuProps): MenuHandle {
                             ),
                         }),
                         Text(normalScope, {
+                          onParagraphReady: measureLabel(normalScope, () => rowAcc().index),
                           text: () => rowAcc().item.label,
                           fontSize: () => rowAcc().fontSize,
                           fontWeight: () => rowAcc().fontWeight,
@@ -1052,6 +1058,10 @@ export function Menu(scope: Scope, props: MenuProps): MenuHandle {
       activeScrollCtrl.scrollTo([0, Math.max(0, row.top + row.height - viewH)]);
     }
   };
+
+  watch(scope, revision, () => {
+    if (untrack(props.open)) scrollFocusedIntoView(untrack(focusedIndex));
+  });
 
   const handleKey = (key: MenuKey): boolean => {
     if (!untrack(props.open) || popover.isClosing()) {

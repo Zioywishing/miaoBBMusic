@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { flushAll, mountLimApp, signal, type MountedLimApp } from '@lim/signals-runtime';
+import { taffy } from '@lim/ui-core';
 import type {
   Dim,
   LimCoreGlobal,
@@ -42,7 +43,7 @@ import {
   type FeedPageAddress,
 } from '../../features/videoFeed/FeedGridView';
 import { PULL_INDICATOR_CONTAINER_SIZE } from '../../features/videoFeed/PullRefreshIndicator';
-import { observedLayoutCount } from '../../native/layoutMeasure';
+import { observedLayoutCount, syncObservedLayouts } from '../../native/layoutMeasure';
 import type { LimMediaImageGlobal, MediaImageBindOptions } from '../../native/mediaImage';
 import { dispatchMotionSettledEvents, type LimMotionGlobal } from '../../native/motion';
 import {
@@ -246,6 +247,9 @@ interface TestHarness {
   readonly pullEnabledState: Map<number, boolean>;
   readonly pullResetCount: Map<number, number>;
   readonly scrollCalls: ScrollCall[];
+  readonly rectTweens: Map<number, SlotHandle<'vec4'>>;
+  readonly rectEvents: { kind: 'snap' | 'target'; x: number }[];
+  readonly fadeEvents: SpringEvent[];
   readonly activeElastics: Set<number>;
   readonly elasticEvents: ElasticEvent[];
   readonly activeSprings: Set<number>;
@@ -266,6 +270,19 @@ interface TestHarness {
     rect: { x: number; y: number; width: number; height: number },
   ): void;
   cleanup(): void;
+}
+
+function expectPillStripLayout(harness: TestHarness, tab: NodeHandle, height: number): void {
+  const { mock } = harness;
+  const engine = mock.core.engine;
+  const tabs = engine.parent(tab)!;
+  const content = engine.parent(tabs)!;
+  const viewport = engine.parent(content)!;
+  const strip = mock.getNodeStyle(engine.parent(viewport)!);
+  expect(dimLength(strip?.size?.height)).toBe(height);
+  expect(strip?.justifyContent).toBe(taffy().JustifyContent.Center);
+  expect(dimLength(mock.getNodeStyle(viewport)?.size?.height)).toBe(44);
+  expect(mock.getNodeStyle(viewport)?.flexShrink).toBe(0);
 }
 
 function setupHarness(width = 1138, height = 711): TestHarness {
@@ -433,7 +450,25 @@ function setupHarness(width = 1138, height = 711): TestHarness {
     },
   };
 
+  const rectTweens = new Map<number, SlotHandle<'vec4'>>();
+  const rectEvents: { kind: 'snap' | 'target'; x: number }[] = [];
+  const fadeEvents: SpringEvent[] = [];
   g.__lim_motion = {
+    createVec4Tween(slot) {
+      const id = nextTweenId++;
+      rectTweens.set(id, slot);
+      return id;
+    },
+    startVec4Tween(id, value) {
+      rectEvents.push({ kind: 'target', x: value[0] });
+      mock.core.engine.setSlot(rectTweens.get(id)!, value);
+      return 1;
+    },
+    snapVec4Tween(id, value) {
+      rectEvents.push({ kind: 'snap', x: value[0] });
+      mock.core.engine.setSlot(rectTweens.get(id)!, value);
+    },
+
     createSpring(slot, params) {
       const id = nextSpringId++;
       activeSprings.add(id);
@@ -503,13 +538,16 @@ function setupHarness(width = 1138, height = 711): TestHarness {
       mock.core.engine.setSlot(slot, params?.initial ?? 0);
       return id;
     },
-    startScalarTween(id, target) {
+    startScalarTween(id, target, options) {
+      if (options?.from !== undefined) fadeEvents.push({ kind: 'snap', value: options.from, id });
+      fadeEvents.push({ kind: 'target', value: target, id });
       runningTweens.add(id);
       const slot = activeScalarTweens.get(id);
       if (slot !== undefined) mock.core.engine.setSlot(slot, target);
       return 1;
     },
     snapScalarTween(id, value) {
+      fadeEvents.push({ kind: 'snap', value, id });
       runningTweens.delete(id);
       const slot = activeScalarTweens.get(id);
       if (slot !== undefined) mock.core.engine.setSlot(slot, value);
@@ -543,6 +581,7 @@ function setupHarness(width = 1138, height = 711): TestHarness {
       runningTweens.delete(id);
     },
     destroyTween(id) {
+      rectTweens.delete(id);
       runningTweens.delete(id);
       activeScalarTweens.delete(id);
       activeMatrixTweens.delete(id);
@@ -632,6 +671,9 @@ function setupHarness(width = 1138, height = 711): TestHarness {
     pullEnabledState,
     pullResetCount,
     scrollCalls,
+    rectTweens,
+    rectEvents,
+    fadeEvents,
     activeElastics,
     elasticEvents,
     activeSprings,
@@ -707,7 +749,9 @@ function assertZeroLeaks(harness: TestHarness): void {
   expect(harness.mock.liveEffectCount()).toBe(0);
   expect(harness.mock.liveReactiveCount()).toBe(0);
   expect(harness.activeScrolls.size).toBe(0);
+  expect(harness.rectTweens.size).toBe(0);
   expect(harness.activeElastics.size).toBe(0);
+  expect(harness.activeScalarTweens.size).toBe(0);
   expect(harness.activeSprings.size).toBe(0);
   expect(harness.activeClocks.size).toBe(0);
   expect(harness.activeMediaBindings.size).toBe(0);
@@ -802,6 +846,51 @@ describe('computeFeedGridMetrics & placeholders', () => {
 // ---------------------------------------------------------------------------
 
 describe('Home FeedGridView & mountHomePage', () => {
+  test('same-video menus isolate authentication, late facts and reset across owners', () => {
+    const createMenu = () => {
+      const overlay = createTsOverlayStore(() => {});
+      const store = createHomeStore(
+        { overlay, emitIntent: () => {} },
+        makeHomeProjection({ cards: [makeCard(0)] }),
+      );
+      const open = () => store.openTileMenu(0, [0, 0, 44, 44]);
+      const keys = () => {
+        const menu = overlay.active();
+        if (menu?.kind !== 'menu') throw new Error('expected active feed menu');
+        return menu.items.map((item) => item.key);
+      };
+      return { overlay, open, keys };
+    };
+    const first = createMenu();
+    const second = createMenu();
+    setFeedMenuAuthenticated(first.overlay, true);
+    first.open();
+    second.open();
+    expect(first.keys()).toContain('add');
+    expect(second.keys()).toContain('loginHint');
+    const facts = {
+      videoId: makeCard(0).mediaKey,
+      aid: 9001,
+      inWatchLater: true,
+      isAuthorBlocked: false,
+    };
+    syncFeedCardMenuFacts(first.overlay, facts);
+    expect(first.keys()).toContain('remove');
+    expect(second.keys()).toContain('loginHint');
+    first.overlay.reset();
+    first.open();
+    expect(first.keys()).toContain('loginHint');
+    setFeedMenuAuthenticated(first.overlay, true);
+    first.open();
+    expect(first.keys()).toContain('add');
+    setFeedMenuAuthenticated(second.overlay, true);
+    syncFeedCardMenuFacts(second.overlay, facts);
+    expect(second.keys()).toContain('remove');
+    expect(first.keys()).toContain('add');
+    first.overlay.reset();
+    second.overlay.reset();
+  });
+
   test('renders category strip toggle, 160ms tab transitions, card/author/menu intents, issues, skeleton & empty states', () => {
     const harness = setupHarness(1138, 711);
     activeHarness = harness;
@@ -849,10 +938,15 @@ describe('Home FeedGridView & mountHomePage', () => {
     const musicTab = harness.findA11yNodes(
       (s) => s.role === A11yRole.Tab && s.label === '音乐',
     )[0]!;
-    expect(dimLength(harness.mock.getNodeStyle(musicTab)?.size?.height)).toBe(
-      HOME_STRIP_DESKTOP_HEIGHT,
-    );
+    expect(dimLength(harness.mock.getNodeStyle(musicTab)?.size?.height)).toBe(44);
+    expect(
+      dimLength(
+        harness.mock.getNodeStyle(harness.mock.core.engine.children(musicTab)[0]!)?.size?.height,
+      ),
+    ).toBe(HOME_STRIP_DESKTOP_HEIGHT);
 
+    expectPillStripLayout(harness, musicTab, HOME_STRIP_DESKTOP_HEIGHT);
+    expect(dimLength(harness.mock.getNodeStyle(musicTab)?.size?.width)).toBeUndefined();
     // Clicking active tab ('推荐') is a no-op; clicking inactive tab ('音乐') emits selectCategory
     const rcmdTab = harness.findA11yNodes((s) => s.role === A11yRole.Tab && s.label === '推荐')[0]!;
     expect(harness.a11yNodes.get(rcmdTab)?.selected).toBeTrue();
@@ -863,8 +957,10 @@ describe('Home FeedGridView & mountHomePage', () => {
     expect(intents).toEqual([{ kind: 'feedAction', op: 'selectCategory', category: 'music' }]);
 
     // Host switches activeCategory -> sliding capsule animates (target) & content fades (0.45 -> 1.0)
-    harness.elasticEvents.length = 0;
-    harness.springEvents.length = 0;
+    harness.rectEvents.length = 0;
+    harness.setMockLayout(musicTab, { x: 90, y: 0, width: 80, height: 44 });
+    syncObservedLayouts(1, true);
+    harness.fadeEvents.length = 0;
     store.sync(
       makeHomeProjection({
         showCategories: true,
@@ -877,9 +973,9 @@ describe('Home FeedGridView & mountHomePage', () => {
     );
     flushAll();
 
-    expect(harness.elasticEvents.some((e) => e.kind === 'target')).toBeTrue();
-    expect(harness.springEvents.some((e) => e.kind === 'snap' && e.value === 0.45)).toBeTrue();
-    expect(harness.springEvents.some((e) => e.kind === 'target' && e.value === 1)).toBeTrue();
+    expect(harness.rectEvents.some((e) => e.kind === 'target')).toBeTrue();
+    expect(harness.fadeEvents.some((e) => e.kind === 'snap' && e.value === 0.45)).toBeTrue();
+    expect(harness.fadeEvents.some((e) => e.kind === 'target' && e.value === 1)).toBeTrue();
 
     // Load issue banner renders with Retry button
     expect(harness.getAllTexts().some((t) => t.includes('推荐流加载失败'))).toBeTrue();
@@ -919,8 +1015,8 @@ describe('Home FeedGridView & mountHomePage', () => {
     });
 
     // A4: async host facts live-update the open TS menu in-place, and selecting block opens confirm.
-    setFeedMenuAuthenticated(true);
-    syncFeedCardMenuFacts({
+    setFeedMenuAuthenticated(overlay, true);
+    syncFeedCardMenuFacts(overlay, {
       videoId: 'BV1TEST00000',
       aid: 9001,
       inWatchLater: true,
@@ -966,7 +1062,7 @@ describe('Home FeedGridView & mountHomePage', () => {
       { kind: 'feedAction', op: 'queryCardFacts', videoId: 'BV1TEST00000' },
     ]);
     overlay.dismiss(true);
-    resetFeedCardMenuSession();
+    resetFeedCardMenuSession(overlay);
     harness.interactions.dispatchHover([]);
     flushAll();
 
@@ -1021,14 +1117,14 @@ describe('Home FeedGridView & mountHomePage', () => {
 
     // reducedMotion snaps indicator & content fade without spring target transitions
     reduced(true);
-    harness.elasticEvents.length = 0;
-    harness.springEvents.length = 0;
+    harness.rectEvents.length = 0;
+    harness.fadeEvents.length = 0;
     store.sync(
       makeHomeProjection({ showCategories: true, activeCategory: 'popular', cards: [makeCard(0)] }),
     );
     flushAll();
-    expect(harness.elasticEvents.every((e) => e.kind === 'snap')).toBeTrue();
-    expect(harness.springEvents.every((e) => e.kind === 'snap')).toBeTrue();
+    expect(harness.rectEvents.every((e) => e.kind === 'snap')).toBeTrue();
+    expect(harness.fadeEvents.every((e) => e.kind === 'snap')).toBeTrue();
   });
 
   test('virtualizes 60 cards, binds mediaKey cover anchors, paginates onEndReached, and handles repeat-tap scroll-to-top without refresh', () => {
@@ -1369,9 +1465,14 @@ describe('Ranking FeedGridView & mountRankingPage', () => {
     const boardTabs = harness.findA11yNodes((s) => s.role === A11yRole.Tab);
     expect(boardTabs).toHaveLength(DEFAULT_RANKING_BOARDS.length);
     expect(boardTabs).toHaveLength(14);
-    expect(dimLength(harness.mock.getNodeStyle(boardTabs[0]!)?.size?.height)).toBe(
-      RANKING_BAR_DESKTOP_HEIGHT,
-    );
+    expect(dimLength(harness.mock.getNodeStyle(boardTabs[0]!)?.size?.height)).toBe(44);
+    expect(
+      dimLength(
+        harness.mock.getNodeStyle(harness.mock.core.engine.children(boardTabs[0]!)[0]!)?.size
+          ?.height,
+      ),
+    ).toBe(RANKING_BAR_DESKTOP_HEIGHT);
+    expectPillStripLayout(harness, boardTabs[0]!, RANKING_BAR_DESKTOP_HEIGHT);
 
     // Non-weekly single-line summary rendered
     expect(harness.getAllTexts()).toContain('全站热门 · 共 4 个视频');
@@ -1393,6 +1494,7 @@ describe('Ranking FeedGridView & mountRankingPage', () => {
       return undefined;
     };
     expect(findTextSpec('01')?.weight).toBe(650);
+    expect(findTextSpec('每周必看')?.weight).toBe(500);
     expect(findTextSpec('01')?.color).toEqual(color4f(LIGHT_PALETTE.ink));
     expect(findTextSpec('03')?.weight).toBe(650);
     expect(findTextSpec('04')?.weight).toBe(500);
@@ -1977,7 +2079,7 @@ describe('Wave 3.1-A: VideoCard context menu isolation, primary scroll, and Feed
       { kind: 'feedAction', op: 'queryCardFacts', videoId: 'BV1TEST00000' },
     ]);
     overlay.dismiss(true);
-    resetFeedCardMenuSession();
+    resetFeedCardMenuSession(overlay);
 
     activeApp.unmount();
     activeApp = null;

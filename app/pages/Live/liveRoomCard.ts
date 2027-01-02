@@ -133,10 +133,7 @@ export function LiveRoomCard(scope: Scope, props: LiveRoomCardProps): LimChild {
   );
 
   const onlineText = computed(() => formatLiveOnline(props.room().online));
-  const areaLabel = computed(() => {
-    const area = props.room().areaName.trim();
-    return area.length > 0 ? area : null;
-  });
+  const areaLabel = computed(() => props.room().areaName || null);
   const metaLine = computed(() => {
     const area = areaLabel();
     return area !== null ? `${onlineText()} · ${area}` : onlineText();

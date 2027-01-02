@@ -5,7 +5,7 @@
  * - Guarantees `>= 44 dp` vertical hit target (`HIT_TARGET_MIN`) while keeping a crisp
  *   4 dp visual rail and 16 dp circular thumb.
  * - Uses `DragAxis.Horizontal` so vertical scrolling inside drawers/pages is never stolen.
- * - Drives active fill width and thumb position via native `Slot<Matrix>` (zero Taffy reflow).
+ * - Drives active fill width and thumb position via a native slot mapping (zero Taffy reflow).
  */
 
 import {
@@ -14,7 +14,6 @@ import {
   skia,
   taffy,
   type Color4f,
-  type Matrix3,
   type TaffyStyle,
   type VisualSpec,
 } from '@lim/ui-core';
@@ -26,7 +25,7 @@ import {
   readProp,
   signal,
   untrack,
-  watch,
+  createDerivedSlot,
   type Accessor,
   type LimChild,
   type Prop,
@@ -38,6 +37,7 @@ import {
   useInteractive,
   type InteractionRegistry,
 } from '@lim/signals-widgets';
+import { bindMotionMapping } from '../native/motionMapping';
 import { observeNodeLayout } from '../native/layoutMeasure';
 import { HIT_TARGET_MIN, color4f, type ThemePalette } from '../theme/tokens';
 
@@ -54,6 +54,8 @@ export interface SliderProps {
   readonly palette: Accessor<ThemePalette>;
   readonly interactions: InteractionRegistry;
   readonly a11yLabel?: Prop<string> | undefined;
+  readonly a11yValue?: Prop<string> | undefined;
+  readonly revertOnCancel?: boolean | undefined;
   readonly onChange: (value: number, commit: boolean) => void;
 }
 
@@ -109,21 +111,15 @@ export function Slider(scope: Scope, props: SliderProps): LimChild {
     return clamp((raw - lo) / (hi - lo), 0, 1);
   });
 
-  const fillMatrixSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const progress = createDerivedSlot(scope, SlotKind.Scalar, ratio);
+  const fillRect = createSlot(scope, SlotKind.Vec4, [0, 0, 0, RAIL_HEIGHT]);
   const thumbMatrixSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
-
-  watch(
-    scope,
-    () => [ratio(), effectiveWidth()] as const,
-    ([r, w]) => {
-      const railW = Math.max(1, w - THUMB_SIZE);
-      const scaleX = Math.max(0.0001, r);
-      const fillMat: Matrix3 = [scaleX, 0, 0, 0, 1, 0, 0, 0, 1];
-      fillMatrixSlot.set(fillMat);
-      thumbMatrixSlot.set(skia().Matrix.translate(railW * r, 0));
-    },
-    { immediate: true },
-  );
+  bindMotionMapping(scope, (m) => {
+    const travel = Math.max(0, effectiveWidth() - THUMB_SIZE);
+    const x = m.mul(travel, m.read(progress.handle));
+    m.write(fillRect.handle, 0, 0, x, RAIL_HEIGHT);
+    m.write(thumbMatrixSlot.handle, 1, 0, x, 0, 1, 0);
+  });
 
   const valueFromLocalX = (localX: number): number => {
     const w = untrack(effectiveWidth);
@@ -174,10 +170,19 @@ export function Slider(scope: Scope, props: SliderProps): LimChild {
       }
       // Cancel: restore pre-drag value without committing.
       draggingVal(null);
-      props.onChange(dragStartValue, false);
+      if (props.revertOnCancel !== false) props.onChange(dragStartValue, false);
     },
     a11y: () => ({
       role: A11yRole.Slider,
+      ...(props.a11yValue !== undefined
+        ? {
+            value: readProp(props.a11yValue),
+            numericValue: clamp(readProp(props.value), minVal(), maxVal()),
+            minNumericValue: minVal(),
+            maxNumericValue: maxVal(),
+            ...(stepVal() > 0 ? { numericValueStep: stepVal() } : {}),
+          }
+        : {}),
       disabled: disabledVal(),
       ...(props.a11yLabel !== undefined ? { label: readProp(props.a11yLabel) } : {}),
     }),
@@ -242,12 +247,10 @@ export function Slider(scope: Scope, props: SliderProps): LimChild {
   const fillVisual = computed<VisualSpec>(() => {
     const p = props.palette();
     const fg = props.fillColor !== undefined ? readProp(props.fillColor) : color4f(p.accent);
-    const active = ratio() > 0.0001;
     return {
       hit: HitMode.IgnoreSubtree,
-      transform: fillMatrixSlot.handle,
-      shape: { kind: 'SelfRRect', radius: RAIL_HEIGHT * 0.5 },
-      ...(active ? { content: [{ op: 'shape', paint: { color: fg, antiAlias: true } }] } : {}),
+      shape: { kind: 'SlotRRect', rect: fillRect.handle, radius: RAIL_HEIGHT * 0.5 },
+      content: [{ op: 'shape', paint: { color: fg, antiAlias: true } }],
     };
   });
 
@@ -274,6 +277,7 @@ export function Slider(scope: Scope, props: SliderProps): LimChild {
       style: containerStyle,
       visual: () => ({
         hit: disabledVal() ? HitMode.IgnoreSubtree : HitMode.SelfOnly,
+        ...(disabledVal() ? { layer: { opacity: 0.45 } } : {}),
       }),
       attach: attachContainer,
     },

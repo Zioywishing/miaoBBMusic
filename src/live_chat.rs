@@ -12,12 +12,7 @@ use miaobb_native_core::domain::catalog::{LiveDanmuHost, LiveDanmuInfo};
 use regex::{RegexSet, RegexSetBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use skia_safe::{
-    self as sk,
-    textlayout::{FontCollection, ParagraphBuilder, ParagraphStyle, TextStyle},
-};
 use std::{
-    cell::RefCell,
     collections::{HashSet, VecDeque},
     io::Read,
     sync::{Arc, Mutex},
@@ -86,7 +81,7 @@ fn name(value: &Value) -> &str {
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= 256)
-        .unwrap_or("观众")
+        .unwrap_or_default()
 }
 fn color(value: &Value) -> String {
     if let Some(num) = value.as_f64().filter(|n| (0.0..=16_777_215.0).contains(n)) {
@@ -222,7 +217,8 @@ struct Session {
     feed: Shared,
     publish_at: Instant,
     enabled: bool,
-    overlay: RefCell<Overlay>,
+    recent: VecDeque<Value>,
+    sequence: u64,
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -265,6 +261,12 @@ enum Intent {
     Error,
 }
 
+fn chat_error(program: &Program, code: &'static str) -> String {
+    program
+        .social(&json!({"type":"liveError","code":code}))
+        .unwrap_or_else(|_| code.to_owned())
+}
+
 fn room_id(n: u64) -> String {
     if n == 0 { String::new() } else { n.to_string() }
 }
@@ -273,7 +275,7 @@ impl Observation {
         program.social(&json!({"type":"liveChat","requested":self.requested,"room":room_id(self.room),
             "active":room_id(self.active),"live":self.live,"fresh":self.fresh,"finished":self.finished,
             "status":self.status,"refresh":self.refresh,"offline":self.offline}))
-            .map_err(|_|"直播弹幕连接状态异常，请重试".to_owned())
+            .map_err(|_| chat_error(program, "connection"))
     }
 }
 
@@ -364,7 +366,8 @@ impl LiveChat {
             feed,
             publish_at: Instant::now(),
             enabled,
-            overlay: RefCell::default(),
+            recent: VecDeque::new(),
+            sequence: 0,
         });
     }
 
@@ -454,25 +457,27 @@ impl LiveChat {
         };
         let now = Instant::now();
         let Ok(mut feed) = active.feed.lock() else {
-            return Err("无法读取直播弹幕".into());
+            return Err(chat_error(program, "read"));
         };
         feed.last_poll = Some(now);
         if !replace && (now < active.publish_at || !feed.dirty) {
             return Ok(false);
         }
         if active.enabled {
-            let overlay = active.overlay.get_mut();
-            let arrived = crate::motion::now();
             for msg in feed
                 .messages
                 .iter()
                 .skip(feed.messages.len() - feed.unpublished)
             {
                 if msg["kind"] == "danmaku" {
-                    if overlay.pending.len() >= MAX_SCROLL {
-                        overlay.pending.pop_front();
+                    if active.recent.len() >= HISTORY {
+                        active.recent.pop_front();
                     }
-                    overlay.pending.push_back((arrived, msg.clone()));
+                    active.sequence += 1;
+                    active.recent.push_back(json!({
+                        "id":active.sequence, "text":msg["text"], "color":msg["color"],
+                        "isSelf":msg["isSelf"] == true
+                    }));
                 }
             }
         }
@@ -498,7 +503,7 @@ impl LiveChat {
                 &json!({"type":"liveEcho","room":room_id(number(&payload["roomId"])),
             "active":room_id(active.room)}),
             )
-            .map_err(|_| "弹幕已发送，本地显示失败")?;
+            .map_err(|_| chat_error(program, "echo"))?;
         if !echo {
             return Ok(());
         }
@@ -509,7 +514,7 @@ impl LiveChat {
             .filter_map(|key| user[key].as_str())
             .map(str::trim)
             .find(|s| !s.is_empty() && s.len() <= 256)
-            .unwrap_or("我");
+            .unwrap_or_default();
         let timestamp = now_ms();
         update(&active.feed, |feed| {
             feed.push(
@@ -544,7 +549,10 @@ pub(crate) struct Post {
 pub(crate) fn prepare(program: &Program, payload: &Value) -> crate::model::Result<Post> {
     let input = json!({"type":"livePost","room":room_id(number(&payload["roomId"])),
         "length":message(payload).chars().count()});
-    match program.social(&input).map_err(|_| "直播弹幕发送请求无效")? {
+    match program
+        .social(&input)
+        .map_err(|_| chat_error(program, "post"))?
+    {
         PostPlan::Invalid { error } => Err(error),
         PostPlan::Send(plan) => Ok(plan),
     }
@@ -994,216 +1002,14 @@ async fn connect(
     }
 }
 
-// The overlay only lives on the UI thread. It never holds the socket lock
-// while measuring text or replaying a picture.
-const MAX_SCROLL: usize = 120;
-const CLEARANCE: f32 = 24.;
-struct Overlay {
-    pending: VecDeque<(std::time::Instant, Value)>,
-    bullets: Vec<Bullet>,
-    last: Option<std::time::Instant>,
-    style: Option<OverlayStyle>,
-    fade: crate::motion::ScalarMotion,
-}
-impl Default for Overlay {
-    fn default() -> Self {
-        Self {
-            pending: VecDeque::new(),
-            bullets: Vec::new(),
-            last: None,
-            style: None,
-            fade: crate::motion::ScalarMotion::at(1.),
-        }
-    }
-}
-struct Bullet {
-    lane: usize,
-    x: f32,
-    width: f32,
-    speed: f32,
-    own: bool,
-    picture: sk::Picture,
-}
-#[derive(Clone, Copy, PartialEq)]
-struct OverlayStyle {
-    w: f32,
-    h: f32,
-    size: f32,
-    line: f32,
-    lanes: usize,
-    speed: f32,
-    opacity: f32,
-    prevent_overlap: bool,
-    block_scroll: bool,
-}
-impl OverlayStyle {
-    fn read(settings: &Value, w: f32, h: f32, reduced: bool) -> Self {
-        let dm = &settings["danmaku"];
-        let num = |key: &str, fallback: f32| dm[key].as_f64().map_or(fallback, |n| n as f32);
-        let base = num("fontSize", 20.).clamp(14., 28.);
-        let size = (base * (base / 25.).clamp(0.75, 1.35))
-            .round()
-            .clamp(12., 36.);
-        let line = (base * 1.38).round();
-        let area = num("area", 0.5).clamp(0.25, 1.);
-        Self {
-            w,
-            h,
-            size,
-            line,
-            lanes: ((h * area / line).floor() as usize).clamp(1, MAX_SCROLL),
-            speed: num("speed", 1.).clamp(0.6, 1.6) * if reduced { 0.65 } else { 1. },
-            opacity: num("opacity", 0.85).clamp(0.2, 1.),
-            prevent_overlap: dm["preventOverlap"] != false,
-            block_scroll: dm["blockScroll"] == true,
-        }
-    }
-}
-impl Overlay {
-    fn lane(&self, style: OverlayStyle, speed: f32, own: bool) -> Option<usize> {
-        let mut best = (0, f32::NEG_INFINITY);
-        for row in 0..style.lanes {
-            let Some(last) = self
-                .bullets
-                .iter()
-                .filter(|b| b.lane == row)
-                .max_by(|a, b| (a.x + a.width).total_cmp(&(b.x + b.width)))
-            else {
-                return Some(row);
-            };
-            let right = last.x + last.width;
-            let gap = style.w - right;
-            if gap >= CLEARANCE
-                && speed * (right / last.speed.max(1.)).max(0.) <= style.w - CLEARANCE
-            {
-                return Some(row);
-            }
-            if gap > best.1 {
-                best = (row, gap);
-            }
-        }
-        (own || !style.prevent_overlap).then_some(best.0)
-    }
-    fn spawn(&mut self, fonts: &FontCollection, style: OverlayStyle, msg: &Value) {
-        let own = msg["isSelf"] == true;
-        if (style.block_scroll && !own) || self.bullets.len() >= MAX_SCROLL {
-            return;
-        }
-        let Some(text) = msg["text"].as_str() else {
-            return;
-        };
-        let text = text.replace(['\r', '\n'], " ");
-        let rgb = msg["color"]
-            .as_str()
-            .and_then(|s| s.strip_prefix('#'))
-            .and_then(|v| u32::from_str_radix(v, 16).ok())
-            .unwrap_or(0xffffff);
-        let alpha = |n: f32| (style.opacity * n).round() as u8;
-        let mut foreground = sk::Paint::default();
-        foreground
-            .set_anti_alias(true)
-            .set_color(sk::Color::from(rgb | 0xff000000).with_a(alpha(255.)));
-        let paragraph = |paint: &sk::Paint| {
-            let mut text_style = TextStyle::new();
-            text_style
-                .set_font_families(crate::bindings::stage_surface::FONT_FAMILIES)
-                .set_font_style(sk::FontStyle::new(
-                    600.into(),
-                    sk::font_style::Width::NORMAL,
-                    sk::font_style::Slant::Upright,
-                ))
-                .set_locale("zh-CN")
-                .set_font_size(style.size)
-                .set_foreground_paint(paint);
-            let mut p = ParagraphStyle::new();
-            p.set_text_style(&text_style)
-                .set_apply_rounding_hack(false)
-                .set_max_lines(1);
-            let mut para = ParagraphBuilder::new(&p, fonts.clone())
-                .add_text(&text)
-                .build();
-            para.layout(16384.);
-            para
-        };
-        let fill = paragraph(&foreground);
-        let width = fill.longest_line().ceil();
-        let speed = (style.w + width) / 7.5 * style.speed;
-        let Some(lane) = self.lane(style, speed, own) else {
-            return;
-        };
-        let mut outline = sk::Paint::default();
-        outline
-            .set_anti_alias(true)
-            .set_stroke(true)
-            .set_stroke_join(sk::PaintJoin::Round)
-            .set_stroke_width((style.size * 0.11).round().max(2.))
-            .set_color(sk::Color::BLACK.with_a(alpha(216.75)));
-        let mut recorder = sk::PictureRecorder::new();
-        let canvas = recorder.begin_recording(
-            sk::Rect::from_xywh(-10., -6., width + 20., style.size + 14.),
-            false,
-        );
-        let point = (0., (style.size - fill.height()) * 0.5);
-        paragraph(&outline).paint(canvas, point);
-        fill.paint(canvas, point);
-        if own {
-            let r = style.size / 2. + 3.;
-            outline
-                .set_stroke_width(1.25)
-                .set_color(sk::Color::from_argb(alpha(224.4), 242, 243, 245));
-            canvas.draw_round_rect(
-                sk::Rect::from_xywh(-8., -3., width + 16., style.size + 6.),
-                r,
-                r,
-                &outline,
-            );
-        }
-        if let Some(picture) = recorder.finish_recording_as_picture(None) {
-            self.bullets.push(Bullet {
-                lane,
-                x: style.w,
-                width,
-                speed,
-                own,
-                picture,
-            });
-        }
-    }
-
-    fn adapt_style(&mut self, old: OverlayStyle, next: OverlayStyle) {
-        if next.block_scroll && !old.block_scroll {
-            self.bullets.retain(|b| b.own);
-        }
-        let width_scale = if old.w > 0. { next.w / old.w } else { 1. };
-        let speed_scale = if old.speed > 0. {
-            next.speed / old.speed
-        } else {
-            1.
-        };
-        let lanes = next.lanes.max(1);
-        for bullet in &mut self.bullets {
-            if (width_scale - 1.).abs() > 1e-3 {
-                bullet.x *= width_scale;
-            }
-            if (speed_scale - 1.).abs() > 1e-3 {
-                bullet.speed *= speed_scale;
-            }
-            if bullet.lane >= lanes {
-                bullet.lane %= lanes;
-            }
-        }
-    }
-}
 impl LiveChat {
-    /// A connected room can be silent for minutes. Never schedule overlay
-    /// frames merely because the session has enabled comments.
-    pub fn moving(&self, settings: &Value) -> bool {
-        self.active.as_ref().is_some_and(|s| {
-            let layer = s.overlay.borrow();
-            if layer.pending.is_empty() && layer.bullets.is_empty() {
-                return false;
-            }
-            (s.enabled && settings["showDanmaku"] == true) || layer.fade.active()
+    pub(crate) fn window(&self, settings: &Value) -> Value {
+        let Some(session) = self.active.as_ref() else {
+            return Value::Null;
+        };
+        json!({
+            "room": room_id(session.room), "comments":session.recent,
+            "style": crate::tracks::DanmakuStyle::read(&settings["danmaku"])
         })
     }
 
@@ -1214,88 +1020,10 @@ impl LiveChat {
         if let Some(active) = self.active.as_mut() {
             active.enabled = program
                 .social(&json!({"type":"liveToggle","room":room_id(active.room)}))
-                .map_err(|_| "弹幕开关操作失败")?;
-            let overlay = active.overlay.get_mut();
-            overlay.pending.clear();
-            overlay.fade.to(if active.enabled { 1. } else { 0. }, false);
+                .map_err(|_| chat_error(program, "toggle"))?;
+            active.recent.clear();
         }
         Ok(())
-    }
-    /// Called with the same clipped, local canvas as the video surface.
-    #[allow(clippy::too_many_arguments)]
-    pub fn paint(
-        &self,
-        canvas: &sk::Canvas,
-        fonts: &FontCollection,
-        w: f32,
-        h: f32,
-        settings: &Value,
-        paused: bool,
-        reduced: bool,
-    ) {
-        let Some(active) = self.active.as_ref() else {
-            return;
-        };
-        let mut overlay = active.overlay.borrow_mut();
-        let visible = active.enabled && settings["showDanmaku"] == true;
-        overlay.fade.to(if visible { 1. } else { 0. }, reduced);
-        let now = crate::motion::now();
-        let alpha = overlay.fade.step(
-            now,
-            crate::motion::MICRO,
-            crate::motion::Curve::Smooth,
-            reduced,
-        );
-        if w <= 0. || h <= 0. || (!visible && alpha <= 1e-3) {
-            overlay.pending.clear();
-            overlay.bullets.clear();
-            overlay.last = None;
-            return;
-        }
-        let style = OverlayStyle::read(settings, w, h, reduced);
-        if let Some(old) = overlay.style
-            && old != style
-        {
-            overlay.adapt_style(old, style);
-        }
-        overlay.style = Some(style);
-        let elapsed = overlay.last.replace(now).map_or(0., |t| {
-            now.saturating_duration_since(t).as_secs_f32().min(0.1)
-        });
-        if paused {
-            overlay.pending.clear();
-        } else {
-            for bullet in &mut overlay.bullets {
-                bullet.x -= elapsed * bullet.speed;
-            }
-            overlay.bullets.retain(|b| b.x + b.width >= -16.);
-            if visible {
-                // Bound shaping and picture recording per frame even in a burst.
-                for _ in 0..8 {
-                    let Some((arrival, msg)) = overlay.pending.pop_front() else {
-                        break;
-                    };
-                    if now.saturating_duration_since(arrival) <= Duration::from_millis(1500) {
-                        overlay.spawn(fonts, style, &msg);
-                    }
-                }
-            }
-        }
-        let fade_paint = (alpha < 0.999).then(|| {
-            let mut paint = sk::Paint::default();
-            paint.set_alpha_f(alpha.clamp(0., 1.));
-            paint
-        });
-        for bullet in &overlay.bullets {
-            canvas.draw_picture(
-                &bullet.picture,
-                Some(&sk::Matrix::translate((
-                    bullet.x,
-                    4. + bullet.lane as f32 * style.line,
-                ))),
-                fade_paint.as_ref(),
-            );
-        }
     }
 }
 
@@ -1339,7 +1067,8 @@ mod tests {
             feed: Shared::default(),
             publish_at: Instant::now(),
             enabled: true,
-            overlay: RefCell::default(),
+            recent: VecDeque::new(),
+            sequence: 0,
         };
         drop(session);
         assert!(
@@ -1410,6 +1139,8 @@ mod tests {
         );
         assert!(!Arc::ptr_eq(&previous, &chat.active.as_ref().unwrap().feed));
         assert_eq!(page.extra["messages"][0]["text"], "测试");
+        assert_eq!(page.extra["messages"][0]["isSelf"], true);
+        assert_eq!(page.extra["messages"][0]["uname"], "");
         std::rc::Rc::make_mut(&mut page).extra["room"]["roomId"] = json!(43);
         let next = Route::new("live", json!({"roomId":43}));
         chat.poll(&owner, &host, &runtime, &next, &mut page)
@@ -1535,7 +1266,7 @@ mod tests {
         assert_eq!(feed.messages.len(), HISTORY);
         assert_eq!(feed.messages[0]["text"], "弹幕消息 36");
         assert_eq!(feed.messages[HISTORY - 1]["text"], "弹幕消息 235");
-        assert_eq!(feed.messages[HISTORY - 1]["uname"], "观众");
+        assert_eq!(feed.messages[HISTORY - 1]["uname"], "");
         assert_eq!(feed.unpublished, HISTORY);
     }
     #[test]
@@ -1602,66 +1333,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn overlay_uses_frame_clock_retains_bullets_on_resize_and_fades_on_toggle() {
-        let mut fonts = FontCollection::new();
-        fonts.set_default_font_manager(sk::FontMgr::new(), None);
-        let mut surface = sk::surfaces::raster_n32_premul((640, 360)).unwrap();
-        let settings = json!({"showDanmaku": true});
-        let t0 = std::time::Instant::now();
-        let task = tokio::spawn(std::future::pending::<()>());
+    async fn published_window_survives_resize_and_is_cleared_on_toggle() {
+        let settings = json!({"showDanmaku":true});
         let mut chat = LiveChat {
             active: Some(Session {
                 room: 99,
-                task,
+                task: tokio::spawn(std::future::pending::<()>()),
                 feed: Shared::default(),
                 publish_at: Instant::now(),
                 enabled: true,
-                overlay: RefCell::new(Overlay::default()),
+                recent: VecDeque::from([json!({"text":"测试弹幕","color":"#ffffff","id":1})]),
+                sequence: 1,
             }),
             ..Default::default()
         };
-        chat.active
-            .as_mut()
-            .unwrap()
-            .overlay
-            .get_mut()
-            .pending
-            .push_back((t0, json!({"text":"测试弹幕","color":"#ffffff"})));
-        {
-            let _f = crate::motion::Frame::at(t0);
-            chat.paint(
-                surface.canvas(),
-                &fonts,
-                640.,
-                360.,
-                &settings,
-                false,
-                false,
-            );
-        }
-        assert_eq!(
-            chat.active.as_ref().unwrap().overlay.borrow().bullets.len(),
-            1
-        );
-        let x0 = chat.active.as_ref().unwrap().overlay.borrow().bullets[0].x;
-        // Advance frame clock by 50 ms and resize viewport: bullet must stay alive and advance.
-        {
-            let _f = crate::motion::Frame::at(t0 + Duration::from_millis(50));
-            chat.paint(
-                surface.canvas(),
-                &fonts,
-                800.,
-                450.,
-                &settings,
-                false,
-                false,
-            );
-        }
-        let bullets_after_resize = chat.active.as_ref().unwrap().overlay.borrow().bullets.len();
-        assert_eq!(bullets_after_resize, 1);
-        let x1 = chat.active.as_ref().unwrap().overlay.borrow().bullets[0].x;
-        assert!(x1 < x0 * (800. / 640.));
-        // Toggle off: smoothly fades out over 120 ms rather than wiping immediately.
+        let first = chat.window(&settings);
+        assert_eq!(first["comments"][0]["text"], "测试弹幕");
+        assert_eq!(first, chat.window(&settings));
         let owner = crate::script::Script::new().unwrap().program();
         let plan: Value = owner
             .social(
@@ -1671,62 +1359,9 @@ mod tests {
             .unwrap();
         assert_eq!(plan["action"], "start");
         chat.toggle(&owner).unwrap();
-        assert!(chat.moving(&settings));
-        {
-            let _f = crate::motion::Frame::at(t0 + Duration::from_millis(60));
-            chat.paint(
-                surface.canvas(),
-                &fonts,
-                800.,
-                450.,
-                &settings,
-                false,
-                false,
-            );
-        }
-        {
-            let _f = crate::motion::Frame::at(t0 + Duration::from_millis(90));
-            chat.paint(
-                surface.canvas(),
-                &fonts,
-                800.,
-                450.,
-                &settings,
-                false,
-                false,
-            );
-        }
-        let mid_alpha = chat.active.as_ref().unwrap().overlay.borrow().fade.value;
-        assert!(
-            mid_alpha > 0. && mid_alpha < 1.,
-            "expected mid-fade alpha, got {mid_alpha}"
-        );
-        assert_eq!(
-            chat.active.as_ref().unwrap().overlay.borrow().bullets.len(),
-            1
-        );
-        // After 120 ms fade-out completes, bullets clear and moving() stops.
-        for step in 1..=6 {
-            let _f = crate::motion::Frame::at(t0 + Duration::from_millis(90 + step * 30));
-            chat.paint(
-                surface.canvas(),
-                &fonts,
-                800.,
-                450.,
-                &settings,
-                false,
-                false,
-            );
-        }
-        assert!(
-            chat.active
-                .as_ref()
-                .unwrap()
-                .overlay
-                .borrow()
-                .bullets
-                .is_empty()
-        );
-        assert!(!chat.moving(&settings));
+        assert!(!chat.enabled());
+        assert_eq!(chat.window(&settings)["comments"], json!([]));
+        // Position continuity, frame-clock sampling and toggle fade are exercised
+        // against the retained TS mapping in danmaku-layout.test.ts.
     }
 }

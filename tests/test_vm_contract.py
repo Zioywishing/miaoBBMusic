@@ -62,7 +62,14 @@ class VMContract(unittest.TestCase):
         self.assertEqual(root.count("createOwners(newCapabilities(takePort()))"), 1)
         self.assertIn("exportconstbridge={...owners,", root)
         self.assertIn("const{selectors,...owners}=", root)
-        self.assertCountEqual(installed, expected + ["present", "update", "unmount"])
+        # The view bridge has a fixed typed protocol outside the serialized domain port.
+        surface = ["present", "update", "unmount", "startTexture", "focusChanged",
+                   "beginViewportChange", "detachStage", "captureEditor",
+                   "fireDeadline", "viewerTransition", "viewerGesture", "inspectPresentation"]
+        self.assertCountEqual(installed, expected + surface)
+        script = source("src/script.rs")
+        for key in surface:
+            self.assertIn(f'"{key}"', script)
         self.assertIn("Rc<LimJsRuntime>", source("src/bindings/mod.rs"))
 
     def test_imports_respect_page_ownership_and_have_no_cycles(self):
@@ -75,8 +82,47 @@ class VMContract(unittest.TestCase):
             const config=ts.parseJsonConfigFileContent(ts.readConfigFile("tsconfig.json", ts.sys.readFile).config,ts.sys,process.cwd());
             const program=ts.createProgram(config.fileNames,config.options);
             const graph={};
+            // Inspect syntax before TS elides unused imports. Only explicit type
+            // edges are exempt, including a list made entirely of type specifiers.
+            function checkRuntimeImports(f,file) {
+              function typeList(list) {
+                return list?.elements?.length && list.elements.every(e=>e.isTypeOnly);
+              }
+              function visit(n) {
+                let target;
+                if(ts.isImportDeclaration(n)) {
+                  const c=n.importClause;
+                  if(c?.isTypeOnly || (!c?.name && typeList(c?.namedBindings)))return;
+                  target=n.moduleSpecifier;
+                } else if(ts.isExportDeclaration(n)) {
+                  if(n.isTypeOnly || typeList(n.exportClause))return;
+                  target=n.moduleSpecifier;
+                } else if(ts.isImportEqualsDeclaration(n) && !n.isTypeOnly &&
+                          ts.isExternalModuleReference(n.moduleReference)) {
+                  target=n.moduleReference.expression;
+                } else if(ts.isCallExpression(n) && (n.expression.kind===ts.SyntaxKind.ImportKeyword ||
+                          (ts.isIdentifier(n.expression) && n.expression.text==='require'))) {
+                  target=n.arguments[0];
+                  if(!target || !ts.isStringLiteralLike(target))
+                    throw new Error(file+' cannot verify dynamic dependency '+n.getText(f));
+                }
+                // Bun provides bun:test at runtime without a file on disk.
+                // Still visit every other dependency in the same test module.
+                if(target && ts.isStringLiteralLike(target) &&
+                   !(file.endsWith('.test.ts') && target.text==='bun:test')) {
+                  const mod=ts.resolveModuleName(target.text,f.fileName,config.options,ts.sys).resolvedModule;
+                  if(!mod)throw new Error(file+' '+target.text);
+                  const dep=path.relative(root,mod.resolvedFileName);
+                  if(/^(components|layouts|features)\//.test(dep))console.log('runtime',file,dep);
+                }
+                ts.forEachChild(n,visit);
+              }
+              visit(f);
+            }
             for(const f of program.getSourceFiles()) {
               const file=path.relative(root,f.fileName)
+              if(file.startsWith('stores/') || (file.startsWith('domain/') && !file.endsWith('.test.ts')))
+                checkRuntimeImports(f,file);
               if(file.startsWith("..")||file.endsWith(".test.ts")) continue;
               const deps=graph[file]=new Set();
               function visit(n) {

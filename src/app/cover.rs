@@ -5,7 +5,6 @@
 //! using `GpuImportContext`, and target page capture uses `Scene::capture_page_offscreen`
 //! (`abort_frame()`) so the primary `FramePump` damage baseline is never corrupted.
 use super::*;
-use crate::script::Motion;
 use lim_ui_core::NativeDraw;
 use std::{cell::RefCell, rc::Rc};
 
@@ -30,7 +29,7 @@ fn alloc_surface(
             None,
         )
     } else {
-        sk::surfaces::raster(info, None, Some(&props))
+        sk::surfaces::raster(info, None, None)
     }
 }
 
@@ -73,18 +72,19 @@ pub(super) struct CompositeFrame {
     pub target: sk::Image,
     pub bg: sk::Color,
     pub dpr: f32,
-    pub motion: Motion,
+    pub clip: [f32; 4],
+    pub opacity: [f32; 2],
 }
 
 /// Deferred offscreen capture queued during `on_frame` and executed in `on_gpu_import`.
 pub(super) struct PendingComposite {
     pub pic: sk::Picture,
-    pub anchor: CoverAnchor,
     pub dpr: f32,
     pub bg: sk::Color,
     pub snapshot: Option<sk::Image>,
     pub physical_size: [u32; 2],
-    pub motion: Motion,
+    pub clip: [f32; 4],
+    pub opacity: [f32; 2],
     pub handle: CompositeDraw,
 }
 
@@ -96,10 +96,11 @@ impl CompositeDraw {
         *self.0.borrow_mut() = frame;
     }
 
-    pub(super) fn update_motion(&self, motion: &Motion) -> bool {
+    pub(super) fn update_layers(&self, clip: [f32; 4], opacity: [f32; 2]) -> bool {
         let mut guard = self.0.borrow_mut();
         if let Some(frame) = guard.as_mut() {
-            frame.motion = motion.clone();
+            frame.clip = clip;
+            frame.opacity = opacity;
             true
         } else {
             false
@@ -121,10 +122,8 @@ impl NativeDraw for CompositeDraw {
         c.draw_image(&frame.target, (0., 0.), None);
         c.restore();
 
-        let Some([x, y, w, h]) = frame.motion.clip else {
-            return;
-        };
-        let (old, bg) = weights(&frame.motion);
+        let [x, y, w, h] = frame.clip;
+        let [old, bg] = frame.opacity;
         c.save();
         c.clip_rect(Rect::from_xywh(x, y, w, h), sk::ClipOp::Intersect, false);
         if bg > 0. {
@@ -144,25 +143,40 @@ impl NativeDraw for CompositeDraw {
     }
 }
 
+fn page_info(size: [u32; 2]) -> Option<sk::ImageInfo> {
+    let [w, h] = size.map(|v| i32::try_from(v).unwrap_or(0));
+    if w <= 0 || h <= 0 || i64::from(w) * i64::from(h) > MAX_PIXELS {
+        return None;
+    }
+    // Match the presentation surface, including text coverage on the CPU path.
+    Some(sk::ImageInfo::new(
+        (w, h),
+        sk::ColorType::RGBA8888,
+        sk::AlphaType::Premul,
+        None,
+    ))
+}
+
+pub(super) fn raster_page(size: [u32; 2]) -> Option<sk::Surface> {
+    alloc_surface(&mut None, &page_info(size)?)
+}
+
 pub(super) fn build_and_capture(
     pending: PendingComposite,
     mut direct_context: Option<&mut sk::gpu::DirectContext>,
     scene: &mut Scene,
     engine: &mut UiEngine,
 ) -> Result<bool> {
-    let w = i32::try_from(pending.physical_size[0]).unwrap_or(0);
-    let h = i32::try_from(pending.physical_size[1]).unwrap_or(0);
-    if w <= 0 || h <= 0 || i64::from(w) * i64::from(h) > MAX_PIXELS {
+    let Some(info) = page_info(pending.physical_size) else {
         return Ok(false);
-    }
-    let info = sk::ImageInfo::new_n32_premul((w, h), None);
+    };
     let Some(mut target) = alloc_surface(&mut direct_context, &info) else {
         return Ok(false);
     };
     let gpu = direct_context.is_some();
     let old = if let Some(img) = pending
         .snapshot
-        .filter(|i| gpu && i.dimensions() == info.dimensions())
+        .filter(|i| (gpu || !i.is_texture_backed()) && i.dimensions() == info.dimensions())
     {
         img
     } else {
@@ -173,7 +187,6 @@ pub(super) fn build_and_capture(
         c.clear(pending.bg);
         c.scale((pending.dpr, pending.dpr));
         c.draw_picture(&pending.pic, None, None);
-        pending.anchor.erase(c, pending.bg, pending.dpr);
         previous.image_snapshot()
     };
 
@@ -185,40 +198,21 @@ pub(super) fn build_and_capture(
         target: target.image_snapshot(),
         bg: pending.bg,
         dpr: pending.dpr,
-        motion: pending.motion,
+        clip: pending.clip,
+        opacity: pending.opacity,
     };
     pending.handle.set_frame(Some(frame));
     Ok(true)
 }
 
-// Flatten the two nested source-over groups to the same three opaque
-// contributions. Paint incoming, then background, then outgoing. Navigation
-// chrome lives outside the clip, and the shared artwork is drawn last.
-fn weights(m: &Motion) -> (f32, f32) {
-    let (old, new) = if m.back {
-        (
-            m.outgoing_alpha * m.outgoing_frame_alpha,
-            m.incoming_alpha * (1. - m.outgoing_frame_alpha),
-        )
-    } else {
-        (
-            m.outgoing_alpha * (1. - m.incoming_frame_alpha),
-            m.incoming_alpha * m.incoming_frame_alpha,
-        )
-    };
-    let old = old.clamp(0., 1.);
-    (
-        old,
-        if old == 1. {
-            0.
-        } else {
-            (1. - new / (1. - old)).clamp(0., 1.)
-        },
-    )
+#[derive(Clone, Copy, serde::Deserialize)]
+pub(crate) struct Filter {
+    pub blur: f32,
+    pub alpha: f32,
+    pub flat: u8,
 }
 
-/// Retain a softened search backdrop (70% visible, 4 dp blur radius, or flat
-/// themed veil in `tint` mode). Quality mode samples at device pixels.
+/// Render a flat or filtered backdrop at the requested sampling scale.
 pub(crate) fn soften_with_context(
     mut direct_context: Option<&mut sk::gpu::DirectContext>,
     source: &sk::Picture,
@@ -227,7 +221,10 @@ pub(crate) fn soften_with_context(
     bg: sk::Color,
     flat: bool,
     scale: f32,
+    filter: Filter,
 ) -> Option<sk::Picture> {
+    #[cfg(test)]
+    crate::bindings::RECORDINGS.set(crate::bindings::RECORDINGS.get() + 1);
     let mut recorder = sk::PictureRecorder::new();
     let dest = recorder.begin_recording(Rect::from_wh(w, h), false);
     if flat {
@@ -235,7 +232,7 @@ pub(crate) fn soften_with_context(
         base.set_color(bg);
         dest.draw_rect(Rect::from_wh(w, h), &base);
         let mut paint = sk::Paint::default();
-        paint.set_alpha(50);
+        paint.set_alpha(filter.flat);
         dest.draw_picture(source, None, Some(&paint));
     } else {
         let dim = (
@@ -248,7 +245,13 @@ pub(crate) fn soften_with_context(
         c.clear(sk::Color::TRANSPARENT);
         c.scale((scale, scale));
         c.draw_picture(source, None, None);
-        return soften_image_with_context(direct_context, small.image_snapshot(), bg, scale);
+        return soften_image_with_context(
+            direct_context,
+            small.image_snapshot(),
+            bg,
+            scale,
+            filter,
+        );
     }
     recorder.finish_recording_as_picture(None)
 }
@@ -258,6 +261,7 @@ pub(crate) fn soften_image_with_context(
     source: sk::Image,
     bg: sk::Color,
     scale: f32,
+    filter: Filter,
 ) -> Option<sk::Picture> {
     let dim = (source.width(), source.height());
     let info = sk::ImageInfo::new_n32_premul(dim, None);
@@ -266,13 +270,15 @@ pub(crate) fn soften_image_with_context(
     f.clear(sk::Color::TRANSPARENT);
     let mut paint = sk::Paint::default();
     paint.set_image_filter(sk::image_filters::blur(
-        (4. * scale, 4. * scale),
+        (filter.blur * scale, filter.blur * scale),
         sk::TileMode::Clamp,
         None,
         None,
     )?);
     f.draw_image(source, (0., 0.), Some(&paint));
     let bounds = Rect::from_wh(dim.0 as f32 / scale, dim.1 as f32 / scale);
+    #[cfg(test)]
+    crate::bindings::RECORDINGS.set(crate::bindings::RECORDINGS.get() + 1);
     let mut recorder = sk::PictureRecorder::new();
     let dest = recorder.begin_recording(bounds, false);
     let mut base = sk::Paint::default();
@@ -280,7 +286,7 @@ pub(crate) fn soften_image_with_context(
     dest.draw_rect(bounds, &base);
     dest.scale((1. / scale, 1. / scale));
     let mut overlay = sk::Paint::default();
-    overlay.set_alpha_f(0.70);
+    overlay.set_alpha_f(filter.alpha);
     dest.draw_image_with_sampling_options(
         filtered.image_snapshot(),
         (0., 0.),

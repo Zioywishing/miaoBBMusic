@@ -1,3 +1,4 @@
+import { contentFrame } from '../../components/ContentFrame';
 import {
   LimNode,
   Show,
@@ -99,9 +100,11 @@ export function computeDownloadsContentGeometry(
   width: number,
   frame: PageFrame,
 ): DownloadsContentGeometry {
-  const contentWidth = Math.max(1, Math.min(frame.width, DOWNLOADS_MAX_WIDTH));
-  const paddingLeft = Math.max(0, frame.x + (frame.width - contentWidth) * 0.5);
-  const paddingRight = Math.max(0, width - paddingLeft - contentWidth);
+  const {
+    contentWidth,
+    leftPad: paddingLeft,
+    rightPad: paddingRight,
+  } = contentFrame(width, frame, DOWNLOADS_MAX_WIDTH);
   return {
     contentWidth,
     paddingLeft,
@@ -187,6 +190,7 @@ export function DownloadsView(scope: Scope, props: DownloadsViewProps): LimChild
   }
 
   return VirtualList(scope, {
+    contentWidth,
     items: listItems,
     keyOf: (item) => item.id,
     itemHeight: (item) => computeDownloadItemHeight(props.width(), props.store.coarse(), item),

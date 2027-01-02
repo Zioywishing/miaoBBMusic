@@ -50,7 +50,8 @@ export interface MessageControlView extends MessageControlProjection {
   readonly icon: IconName;
 }
 
-export interface MessageItemView extends Omit<MessageItemProjection, 'controls'> {
+export interface MessageItemView extends Omit<MessageItemProjection, 'controls' | 'actorName'> {
+  readonly avatarFallback: string;
   readonly timeText: string;
   readonly canOpenBody: boolean;
   readonly controls: readonly MessageControlView[];
@@ -125,7 +126,7 @@ function sameItemProjection(a: MessageItemProjection, b: MessageItemProjection):
     a.title !== b.title ||
     a.summary !== b.summary ||
     a.avatarAsset !== b.avatarAsset ||
-    a.avatarFallback !== b.avatarFallback ||
+    a.actorName !== b.actorName ||
     a.thumbAsset !== b.thumbAsset ||
     a.timeMs !== b.timeMs ||
     a.content !== b.content ||
@@ -183,15 +184,15 @@ function deriveItemViews(
     index: item.index,
     id: item.id,
     system: item.system,
-    title: item.title,
-    summary: item.summary,
+    title: item.system ? item.title.trim() || channel('system').label : item.actorName.trim(),
+    summary: item.system ? '' : item.summary,
     avatarAsset: item.avatarAsset,
-    avatarFallback: item.avatarFallback,
+    avatarFallback: Array.from(item.actorName.trim())[0]?.toUpperCase() || 'B',
     thumbAsset: item.thumbAsset,
     timeMs: item.timeMs,
     timeText: formatRelativeTime(item.timeMs),
     content: item.content,
-    quote: item.quote,
+    quote: item.system ? '' : item.quote,
     canOpenActor: item.canOpenActor,
     bodyAction: item.bodyAction,
     canOpenBody: item.bodyAction !== 'none',

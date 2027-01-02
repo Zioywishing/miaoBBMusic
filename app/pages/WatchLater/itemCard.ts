@@ -28,6 +28,7 @@ import { Column, Grid, IconActionButton, Image, Row, Skeleton, Text } from '../.
 import {
   COVER_DECOR_DEFAULT_PROGRESS_TRACK,
   CoverOverlayDecor,
+  createCoverFrame,
   resolveCoverHairlineBorder,
   type CoverOverlayDecorSpec,
 } from '../../components/CoverOverlayDecor';
@@ -174,6 +175,7 @@ export function WatchLaterCard(scope: Scope, props: WatchLaterCardProps): LimChi
   const durationText = computed(() =>
     props.item().unavailable ? '' : props.item().durationText.trim(),
   );
+  const coverFrame = createCoverFrame(scope);
   const coverDecorSpec = computed<CoverOverlayDecorSpec>(() => {
     const cur = props.item();
     const p = props.palette();
@@ -385,10 +387,9 @@ export function WatchLaterCard(scope: Scope, props: WatchLaterCardProps): LimChi
 
     return {
       shape,
-      clip: ClipScope.Children,
+      clip: ClipScope.ContentAndChildren,
       hit: HitMode.IgnoreSubtree,
-      ...(unavailable ? {} : { transform: tactileScale.handle }),
-      underlay,
+      ...(unavailable ? { underlay } : { transform: tactileScale.handle, ...coverFrame.visual }),
       ...(unavailableOverlay.length > 0 ? { overlay: unavailableOverlay } : {}),
     };
   });
@@ -408,7 +409,7 @@ export function WatchLaterCard(scope: Scope, props: WatchLaterCardProps): LimChi
           height: props.coverHeight,
           radius: coverRadius,
           fit: fixed('cover'),
-          backdrop: () => color4f(props.palette().soft),
+          visibilitySlot: coverFrame.visibilitySlot,
           mediaKey: () => props.item().mediaKey,
           mediaTitle: titleText,
           mediaInstanceKey: () => {

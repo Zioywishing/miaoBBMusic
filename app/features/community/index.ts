@@ -1,15 +1,19 @@
+import { linkLabel, type LinkLabel } from '../../domain/presentation';
 import { liveEvent, type LiveEvent } from './live';
 import { catalogEvent, type CatalogEvent } from './catalog';
 import { discussionEvent, type DiscussionEvent } from '../discussion/requests';
 
 export function socialEvent(input: unknown) {
   if (!input || typeof input !== 'object') throw new Error('社交事件无效');
-  const event = input as CatalogEvent | DiscussionEvent | LiveEvent;
+  const event = input as CatalogEvent | DiscussionEvent | LiveEvent | LinkLabel;
   switch (event.type) {
+    case 'linkLabel':
+      return linkLabel(event);
     case 'liveList':
     case 'liveRoom':
     case 'liveRows':
     case 'liveChat':
+    case 'liveError':
     case 'livePost':
     case 'liveEcho':
     case 'liveToggle':

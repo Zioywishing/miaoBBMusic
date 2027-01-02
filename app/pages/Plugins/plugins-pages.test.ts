@@ -137,7 +137,7 @@ function samplePreview(overrides: Partial<PluginPreviewProjection> = {}): Plugin
     author: 'MiaoLab',
     signed: true,
     signerShort: 'ab12cd34ef56',
-    sizeLabel: '1.4 MiB',
+    sizeBytes: 1468006,
     warning: '将替换当前版本并保留参数设置。',
     replacing: false,
     deferred: false,
@@ -200,7 +200,8 @@ function sampleDetailItem(
         id: 'bypass',
         label: '启用增强',
         value: 1,
-        displayText: '开',
+        physicalValue: 1,
+        unit: '',
         isBoolean: true,
         min: 0,
         max: 1,
@@ -211,7 +212,8 @@ function sampleDetailItem(
         id: 'gain',
         label: '主增益',
         value: 0.5,
-        displayText: '0 dB',
+        physicalValue: 0,
+        unit: ' dB',
         isBoolean: false,
         min: -12,
         max: 12,
@@ -1384,14 +1386,21 @@ describe('PluginsView & mountPluginsPage', () => {
     );
     flushAll();
 
-    // Verify centered 640dp padding inside 768dp tablet frame:
-    // frame.x = 185, available = 768, colW = 640 -> leftPad = 185 + 64 = 249, topPad = 56 + 8 = 64
+    // Center the 640dp column in the 768dp frame, keeping the scroll surface full width.
     const outerScroll = harness.mock.core.engine.children(harness.root)[0]!;
     const outerStyle = harness.mock.getNodeStyle(outerScroll);
     expect(outerStyle?.position).toBe(harness.mock.core.taffy.Position.Absolute);
     const contentNode = harness.mock.core.engine.children(outerScroll)[0]!;
     const contentStyle = harness.mock.getNodeStyle(contentNode);
-    expect((contentStyle?.padding?.left as unknown as DimLike)?.value).toBeCloseTo(249, 2);
+    const left = (contentStyle?.padding?.left as unknown as DimLike | undefined)?.value;
+    const right = (contentStyle?.padding?.right as unknown as DimLike | undefined)?.value;
+    expect(left).toBe(185);
+    expect(right).toBe(185);
+    expect(contentStyle?.alignItems).toBe(harness.mock.core.taffy.AlignItems.Center);
+    const column = harness.mock.core.engine.children(contentNode)[0]!;
+    const colWidth = dimLength(harness.mock.getNodeStyle(column)?.size?.width);
+    expect(colWidth).toBe(640);
+    expect(left! + (width() - left! - right! - colWidth!) / 2).toBeCloseTo(249, 2);
     expect((contentStyle?.padding?.top as unknown as DimLike)?.value).toBe(64);
     expect((contentStyle?.padding?.bottom as unknown as DimLike)?.value).toBe(edgeMargin(1138));
 
@@ -2205,7 +2214,8 @@ describe('PluginDetailView & mountPluginDetailPage', () => {
             id: 'bypass',
             label: '启用增强',
             value: 0,
-            displayText: '关',
+            physicalValue: 0,
+            unit: '',
             isBoolean: true,
             min: 0,
             max: 1,
@@ -2216,7 +2226,8 @@ describe('PluginDetailView & mountPluginDetailPage', () => {
             id: 'gain',
             label: '主增益',
             value: 0.75,
-            displayText: '+6 dB',
+            physicalValue: 6,
+            unit: ' dB',
             isBoolean: false,
             min: -12,
             max: 12,

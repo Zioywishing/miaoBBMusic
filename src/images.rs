@@ -1810,7 +1810,7 @@ mod tests {
         let slot = engine.create_slot(Some(preview.image));
         let alpha = engine.create_slot(1.0_f32);
         let underlay = engine.create_slot(None::<sk::Image>);
-        let mut fade = crate::image_view::ImageFade::default();
+        let mut fade = crate::image_view::ImageFade::for_test();
         fade.underlay = Some(underlay);
 
         // Retrying and delivering Original upgrades the slot and starts a crossfade from preview.

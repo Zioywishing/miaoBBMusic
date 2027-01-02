@@ -23,7 +23,6 @@ mod gesture;
 mod ime;
 mod inbox;
 mod input;
-pub(crate) mod layout_metrics;
 mod media;
 mod navigation;
 mod overlays;
@@ -34,7 +33,6 @@ mod render;
 mod router;
 pub(crate) mod session;
 pub(crate) mod shortcuts;
-pub(crate) mod transition_motion;
 mod update;
 mod writes;
 
@@ -65,21 +63,6 @@ use miaobb_native_host::HostConfig;
 use miaobb_native_host::NativeHost;
 use navigation::{Event, Screen};
 
-pub(super) fn canvas_bg(dark: bool) -> sk::Color {
-    if dark {
-        sk::Color::from_rgb(0x12, 0x14, 0x17)
-    } else {
-        sk::Color::from_rgb(0xF0, 0xF0, 0xE7)
-    }
-}
-
-pub(super) fn focus_ring_color(dark: bool) -> sk::Color {
-    if dark {
-        sk::Color::from_rgb(0xFF, 0x7A, 0xA8)
-    } else {
-        sk::Color::from_rgb(0xFB, 0x72, 0x99)
-    }
-}
 use serde_json::{Value, json};
 pub use shortcuts::vendor_keys;
 use skia_safe::{self as sk, Rect};
@@ -109,7 +92,7 @@ impl UiSender {
 struct Notice {
     ticket: u64,
     text: String,
-    label: &'static str,
+    label: String,
     action: Action,
     expires: Instant,
 }
@@ -425,6 +408,8 @@ impl HostApp for MiaoBiliHostApp {
                 EventResult::HANDLED
             }
             HostEvent::Focused(false) | HostEvent::Occluded(true) => {
+                app.foreground = false;
+                app.invalidate();
                 let mut shortcuts = std::mem::take(&mut app.shortcuts);
                 shortcuts.release_right(app);
                 app.shortcuts = shortcuts;
@@ -437,6 +422,8 @@ impl HostApp for MiaoBiliHostApp {
                 }
             }
             HostEvent::Focused(true) | HostEvent::Occluded(false) => {
+                app.foreground = true;
+                app.invalidate();
                 app.dirty = true;
                 EventResult::REDRAW
             }
@@ -631,8 +618,6 @@ pub struct App {
     leaving_search_bg: Option<(sk::Picture, bool)>,
     leaving_search_overlay: Option<render::LeavingSearchOverlay>,
     last_search_snapshot_id: Option<u32>,
-    interrupted_search_rect: Option<Rect>,
-    last_search_alphas: [f32; 3],
     search_bg_draw: render::PictureHandle,
     search_bg_node: Option<NodeId>,
     pending_search_soften: Option<render::PendingSearchSoften>,
@@ -642,8 +627,14 @@ pub struct App {
     pending_composite: Option<cover::PendingComposite>,
     composite_failed: bool,
     pending_external_video: Option<sk::Image>,
-    search_flight: Option<render::SearchFlight>,
+    search_resources: bool,
+    search_presented: Option<u64>,
+    backdrop_filter: Option<cover::Filter>,
+    viewer_anchored: bool,
+    viewer_contacts: input::Contacts,
+    scroll_bounds: Option<Rect>,
     last_leave: Option<Instant>,
+    opening_search: bool,
     fills: u8,
     tab_cache: router::Resources,
     need_snapshot: bool,
@@ -675,7 +666,6 @@ pub struct App {
     pending_input: Option<(u64, String, String, Action)>,
     selected_queue_row: Option<usize>,
     downloads_snapshot: Option<Value>,
-    last_mini_progress_ratio: f32,
     palette_open_seq: u64,
     pending_ts_overlay_dismiss: bool,
     build_info: crate::updater::BuildInfo,
@@ -700,6 +690,7 @@ pub struct App {
     renderer_is_gpu: bool,
     override_dark: bool,
     system_dark: bool,
+    foreground: bool,
     reduced: bool,
     coarse: bool,
     animation: Option<render::Animation>,
@@ -859,8 +850,6 @@ impl App {
             leaving_search_bg: None,
             leaving_search_overlay: None,
             last_search_snapshot_id: None,
-            interrupted_search_rect: None,
-            last_search_alphas: [1.0, 1.0, 1.0],
             search_bg_draw: render::PictureHandle::default(),
             search_bg_node: None,
             pending_search_soften: None,
@@ -870,8 +859,14 @@ impl App {
             pending_composite: None,
             composite_failed: false,
             pending_external_video: None,
-            search_flight: None,
+            search_resources: false,
+            search_presented: None,
+            backdrop_filter: None,
+            viewer_anchored: false,
+            viewer_contacts: Default::default(),
+            scroll_bounds: None,
             last_leave: None,
+            opening_search: false,
             fills: 0,
             tab_cache,
             need_snapshot: false,
@@ -903,7 +898,6 @@ impl App {
             pending_input: None,
             selected_queue_row: None,
             downloads_snapshot: None,
-            last_mini_progress_ratio: -1.0,
             palette_open_seq: 0,
             pending_ts_overlay_dismiss: false,
             build_info: options.build_info,
@@ -926,6 +920,7 @@ impl App {
             renderer_is_gpu: options.renderer_is_gpu,
             override_dark: options.force_dark,
             system_dark: false,
+            foreground: true,
             reduced: options.reduced_motion,
             coarse: options.coarse,
             retained: None,
@@ -1140,7 +1135,7 @@ impl App {
 
     pub(crate) fn background_color(&self) -> sk::Color4f {
         self.retained
-            .map_or_else(|| canvas_bg(self.override_dark || self.system_dark), |v| v.0)
+            .map_or_else(|| self.scene.script.canvas, |v| v.0)
             .into()
     }
 
@@ -1418,7 +1413,7 @@ impl App {
     fn offer(
         &mut self,
         text: impl Into<String>,
-        label: &'static str,
+        label: impl Into<String>,
         action: Action,
         lifetime: u64,
     ) {
@@ -1431,10 +1426,24 @@ impl App {
         self.notice = Some(Notice {
             ticket,
             text: text.into(),
-            label,
+            label: label.into(),
             action,
             expires: crate::motion::now() + Duration::from_millis(lifetime),
         });
+        self.invalidate()
+    }
+    fn notify_event(&mut self, code: &str, detail: &str) {
+        self.dismiss_notice();
+        let Some(overlays::EventMessage {
+            ticket,
+            lifetime,
+            text,
+        }) = self.overlay(json!({"op":"notify","event":{"code":code,"detail":detail}}))
+        else {
+            return;
+        };
+        self.toast_ticket = ticket;
+        self.toast = Some((text, crate::motion::now() + Duration::from_millis(lifetime)));
         self.invalidate()
     }
     fn notify(&mut self, text: impl Into<String>) {
@@ -1464,13 +1473,7 @@ impl App {
         if (self.w, self.h, self.dpr) == (w, h, dpr) {
             return;
         }
-        let keyboard_resize = self.w == w
-            && self.dpr == dpr
-            && self.previous.as_ref().is_some_and(|(from, _)| {
-                (self.screen.route.name == "search"
-                    && (from.name == "search" || layout_metrics::primary(from)))
-                    || (from.name == "search" && layout_metrics::primary(&self.screen.route))
-            });
+        let keyboard_resize = self.search_resources && self.w == w && self.dpr == dpr;
         if self.w != w || self.dpr != dpr {
             self.search_background = None;
             self.leaving_search_bg = None;
@@ -1497,18 +1500,7 @@ impl App {
         self.leaving_dialog = None;
         // Preserve in-flight fullscreen transitions across OS fullscreen /
         // orientation resizes instead of abruptly aborting them.
-        if let Some(media::Transition::Full { from, .. }) = &mut self.media.transition {
-            if let Some(rect) = self.animation.as_ref().and_then(|a| a.motion.rect) {
-                *from = rect;
-            }
-            if !self.media.fullscreen {
-                *from = [0., 0., w, h];
-            } else {
-                from[0] = from[0].clamp(0., (w - 1.).max(0.));
-                from[1] = from[1].clamp(0., (h - 1.).max(0.));
-                from[2] = from[2].clamp(1., (w - from[0]).max(1.));
-                from[3] = from[3].clamp(1., (h - from[1]).max(1.));
-            }
+        if matches!(self.media.transition, Some(media::Transition::Full { .. })) {
             self.animation = None;
         } else {
             self.animation = None;
@@ -1541,8 +1533,7 @@ impl App {
         }
     }
     pub fn settled(&self) -> bool {
-        !self.scene.ui_motions_active()
-            && !(self.screen.route.name == "following" && self.following.loading)
+        !(self.screen.route.name == "following" && self.following.loading)
             && self.discussion.thread.as_ref().is_none_or(|v| !v.loading)
             && self.discussion.focused.as_ref().is_none_or(|v| !v.loading)
             && !self.discussion.sending
@@ -1627,8 +1618,7 @@ impl App {
             || !self.retained_pages.is_empty()
     }
     pub(crate) fn animated(&self) -> bool {
-        let fast = self.scene.ui_motions_active()
-            || self.scene.script.overlay_active()
+        let fast = self.scene.script.overlay_active()
             || self.scene.script.animating()
             || self.ts_scroll_animating
             || self.scene.script.motion_store().borrow().wants_next_frame()
@@ -1652,9 +1642,6 @@ impl App {
         let status = &self.player.status;
         let playing_non_continuous =
             self.media.playing() && !status.paused && !status.ended && !continuous;
-        let hide = self.can_auto_hide_controls().then(|| {
-            self.media.last + Duration::from_millis(if status.live { 2500 } else { 2400 })
-        });
         let refresh = (!self.fetching && self.mutation.is_none() && !self.has_active_modal())
             .then_some(self.refresh)
             .flatten();
@@ -1675,7 +1662,7 @@ impl App {
             self.notice.as_ref().map(|n| n.expires),
             self.toast.as_ref().map(|t| t.1),
             self.pointer_hold_deadline(),
-            hide,
+            self.scene.script.deadlines.next(),
             self.media.timer,
             self.controllers.next_due(self.current_instant()),
             ext_stats,
@@ -1803,23 +1790,47 @@ impl App {
     /// Per-frame visual transition and scroll physics tick invoked in `HostApp::on_frame`.
     pub(crate) fn tick_frame(&mut self, engine: &mut UiEngine, sample: Instant) -> bool {
         let sample = sample.max(self.last_tick);
+        if self.media.transition.is_none()
+            && let Some(a) = &self.animation
+            && let Some(slots) = self.scene.script.presentation
+        {
+            let elapsed = sample.saturating_duration_since(a.start).as_secs_f64() * 1000.;
+            if let Err(e) = engine.set_slot(slots.elapsed, [elapsed as f32; 2]) {
+                self.scene.error = Some(e.into());
+            }
+        }
+        self.tick_async(engine, sample);
+        // Notify the mounted graph once, before its first tick in the new
+        // viewport. In-flight controls can retarget from their displayed slots.
+        if self.animation.is_none()
+            && matches!(self.media.transition, Some(media::Transition::Full { .. }))
+            && let Err(error) = self.scene.script.begin_viewport_change(engine)
+        {
+            self.scene.error = Some(error);
+        }
+        self.advance_presentation(engine, sample)
+    }
+    /// Sample native animations and dispatch discrete completions, independently of IO polling.
+    fn advance_presentation(&mut self, engine: &mut UiEngine, sample: Instant) -> bool {
         let dt = sample
             .saturating_duration_since(self.last_tick)
             .as_secs_f32()
             .min(0.1);
-        self.last_tick = sample;
-        self.tick_async(engine, sample);
-        if self.scene.finish_ui_motions() {
-            self.invalidate()
-        } else if self.scene.ui_motions_active() {
-            self.dirty = true;
+        self.last_tick = sample.max(self.last_tick);
+        match self.scene.script.run_deadlines(engine, sample) {
+            Ok(true) => {
+                self.flush_ts_intents(engine);
+                self.dirty = true;
+            }
+            Err(err) => self.scene.error = Some(err),
+            Ok(false) => {}
         }
         let motion_step = self
             .scene
             .script
             .motion_store()
             .borrow_mut()
-            .step_all_detailed(engine, dt);
+            .step_all_at(engine, sample, dt);
         let has_settled = match motion_step {
             Ok(report) => {
                 if report.changed || report.wants_next_frame() {
@@ -1892,42 +1903,40 @@ impl App {
             Ok(false) => {}
             Err(e) => self.scene.error = Some(e),
         }
-        if !self.scene.script.gallery_surface().borrow().is_empty() {
-            match self
-                .scene
-                .script
-                .gallery_surface()
-                .borrow_mut()
-                .sync_viewer(engine, &self.scene.viewer)
-            {
-                Ok(true) => self.dirty = true,
-                Ok(false) => {}
-                Err(e) => self.scene.error = Some(e),
-            }
-        }
         if self.scene.script.animating() {
             self.dirty = true
         }
-        if let Some((_, at)) = &self.previous {
-            let gallery = router::is_gallery(&self.screen.route)
-                || self
+        if self.previous.is_some() && self.media.transition.is_none() {
+            let finished = if self.viewer_anchored {
+                let closing = self
                     .leaving_dialog
                     .as_ref()
                     .is_some_and(|v| router::is_gallery(&v.route));
-            let done = if gallery && self.scene.viewer.anchored() {
-                !self.scene.viewer.transitioning()
-            } else if let Some(flight) = &self.search_flight {
-                flight.finished() || crate::motion::elapsed(at) > Duration::from_millis(700)
+                self.scene
+                    .script
+                    .gallery_surface()
+                    .borrow()
+                    .alpha(engine)
+                    .is_some_and(|a| a == if closing { 0. } else { 1. })
             } else {
-                crate::motion::elapsed(at).as_millis()
-                    >= if self.media.transition.is_some() {
-                        320
+                self.scene.script.presentation.is_some_and(|s| {
+                    if self.search_resources {
+                        self.search_presented.is_some_and(|n| {
+                            engine
+                                .committed_frames(self.scene.viewport)
+                                .is_ok_and(|now| n != now)
+                        })
                     } else {
-                        160
+                        engine.get_slot(s.page).is_ok_and(|v| *v == 1.)
+                            && engine.get_slot(s.sheet).is_ok_and(|v| *v == 1.)
                     }
+                })
             };
-            if self.reduced || done {
-                self.search_flight = None;
+            if self.reduced || (!self.rebuild && finished) {
+                self.search_resources = false;
+                if !router::is_gallery(&self.screen.route) {
+                    self.viewer_anchored = false;
+                }
                 self.previous = None;
                 self.leaving_dialog = None;
                 self.leaving_search_bg = None;
@@ -1959,7 +1968,10 @@ impl App {
                 .scroll_store()
                 .borrow()
                 .get(sid)
-                .is_some_and(|b| b.state.max_offset()[1] - b.state.offset()[1] < 420.)
+                .is_some_and(|b| {
+                    b.state.max_offset()[1] - b.state.offset()[1]
+                        < self.scene.script.preload_distance
+                })
         });
         if near_end {
             self.fills += 1;

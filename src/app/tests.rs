@@ -4,6 +4,8 @@ use lim_ui_core::ViewportId;
 use skia_safe::surfaces;
 use std::{thread, time::Instant};
 
+mod input_lifecycle;
+mod transition_boundaries;
 const VP: ViewportId = ViewportId(0);
 
 struct Bench {
@@ -13,7 +15,81 @@ struct Bench {
     host: HeadlessHost,
 }
 
+#[derive(Debug, PartialEq)]
+struct DockSample {
+    track: Rect,
+    search: Rect,
+    buttons: [Rect; 4],
+}
+impl DockSample {
+    fn button(&self, index: usize) -> Rect {
+        self.buttons[index]
+    }
+}
+struct SearchSample {
+    current: Rect,
+    active: bool,
+    value: f32,
+}
+impl SearchSample {
+    fn progress(&self) -> f32 {
+        self.value
+    }
+    fn finished(&self) -> bool {
+        !self.active
+    }
+}
 impl Bench {
+    fn inspect(&mut self) -> Value {
+        self.app.scene.script.inspect_presentation(&mut self.engine)
+    }
+    fn dock(&mut self) -> DockSample {
+        let d = self.inspect();
+        let rect = |v: &Value| {
+            let f = |name: &str| v[name].as_f64().unwrap() as f32;
+            Rect::from_xywh(f("x"), f("y"), f("width"), f("height"))
+        };
+        DockSample {
+            track: rect(&d["track"]),
+            search: rect(&d["search"]),
+            buttons: std::array::from_fn(|i| rect(&d["buttons"][i])),
+        }
+    }
+    fn slot_view(&self) -> crate::script::PresentationSlots {
+        self.app.scene.script.presentation.unwrap()
+    }
+    fn search_box(&self, slot: lim_ui_core::Slot<[f32; 4]>) -> Rect {
+        let [x, y, w, h] = *self.engine.get_slot(slot).unwrap();
+        Rect::from_xywh(x, y, w, h)
+    }
+    fn flight(&self) -> Option<SearchSample> {
+        if !self.app.search_resources {
+            return None;
+        }
+        Some(self.search_sample())
+    }
+    fn search_sample(&self) -> SearchSample {
+        let s = self.slot_view();
+        SearchSample {
+            current: self.search_box(s.search_rect),
+            active: self.engine.get_slot(s.search_visual).unwrap()[2] > 0.,
+            value: *self.engine.get_slot(s.search_progress).unwrap(),
+        }
+    }
+    fn badge_count(&self) -> usize {
+        w6_collect_tree_with_parents(&self.engine, self.app.scene.root)
+            .0
+            .into_iter()
+            .filter(|&n| {
+                self.engine.visual(n).ok().is_some_and(|v| {
+                    v.layer.as_ref().is_some_and(|l| {
+                        l.backdrop.is_some() && matches!(l.opacity, lim_ui_core::Prop::Slot(_))
+                    }) && matches!(v.shape, lim_ui_core::Reactive::Dynamic { .. })
+                })
+            })
+            .count()
+    }
+
     fn new() -> Self {
         Self::with_dir(tempfile::tempdir().unwrap())
     }
@@ -90,7 +166,12 @@ impl Bench {
                 "timeout on {}: nav={} ui={} fol_load={} thr={} send={} inbox={} prev={} pop={} fetch={} app={} ext={} script={} media={} img={} reb={} dirty={} gen={} sup={} supp={} err={:?}",
                 self.app.screen.route.name,
                 self.app.scene.script.nav_active(),
-                self.app.scene.ui_motions_active(),
+                self.app
+                    .scene
+                    .script
+                    .motion_store()
+                    .borrow()
+                    .wants_next_frame(),
                 self.app.screen.route.name == "following" && self.app.following.loading,
                 self.app
                     .discussion
@@ -795,7 +876,7 @@ fn tablet_tab_ticks_retain_content_and_hit_the_destination() {
     b.app.set_coarse(true);
     b.settled();
     // Use the mounted TS NavigationBar search button, as the real Android tap does.
-    let search = crate::app::layout_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true).search;
+    let search = b.dock().search;
     b.tap(search.center_x(), search.center_y());
     assert_eq!(b.app.screen.route.name, "search");
     // Keep I/O and actual user input out of the clock-only portion.
@@ -813,9 +894,7 @@ fn tablet_tab_ticks_retain_content_and_hit_the_destination() {
         assert_eq!(b.app.scene.layers, nodes);
         assert!(b.app.wants_text());
         let current_pill = b
-            .app
-            .search_flight
-            .as_ref()
+            .flight()
             .map(|f| f.current)
             .unwrap_or_else(|| b.app.scene.search_rect.unwrap());
         assert!(
@@ -1055,7 +1134,7 @@ fn navigation_interrupts_rapid_switches_and_never_animates_a_filter_pop() {
     b.app.navigate(&mut b.engine, Route::root("search"), false);
     assert!(b.app.previous.is_some());
     b.draw();
-    assert!(b.app.search_flight.is_some());
+    assert!(b.flight().is_some());
     assert_eq!(b.app.animation.as_ref().unwrap().motion.kind, "none");
     b.app.navigate(&mut b.engine, Route::root("history"), false);
     b.draw();
@@ -1240,9 +1319,7 @@ fn glass_mounts_remain_bounded_and_search_returns_to_the_same_feed() {
         assert!(b.ts_page_scroll_jump(y));
         b.draw();
         assert_eq!(b.app.scene.layers, frames);
-        let point = crate::app::layout_metrics::Dock::at(390., 844., [0.; 4], true)
-            .search
-            .center();
+        let point = b.dock().search.center();
         let hits = b.engine.spatial_snapshot(VP).unwrap().hit_test(point);
         assert!(hits.iter().any(|h| {
             b.app
@@ -1545,7 +1622,7 @@ fn navigation_keeps_the_same_nodes_and_drag_through_page_rebuilds() {
     for (w, h) in [(390., 844.), (1138., 711.)] {
         b.resize(w, h, 1.);
         b.settled();
-        let dock = crate::app::layout_metrics::Dock::at(w, h, b.app.safe, true);
+        let dock = b.dock();
         let pts: [sk::Point; 4] = std::array::from_fn(|i| dock.button(i).center());
         let ids = |b: &mut Bench| {
             pts.map(|p| {
@@ -1593,7 +1670,7 @@ fn navigation_keeps_the_same_nodes_and_drag_through_page_rebuilds() {
         for i in [2, 3, 0] {
             b.tap(pts[i].x, pts[i].y);
             b.settled();
-            assert_eq!(b.app.screen.route.name, crate::app::layout_metrics::TABS[i]);
+            assert_eq!(b.app.screen.route.name, crate::bindings::routes::TABS[i]);
             assert_eq!(ids(&mut b), initial);
             assert_eq!(b.app.scene.script.nav_inspect().position, i as f32);
         }
@@ -1609,7 +1686,7 @@ fn navigation_ignores_search_crossings_cancels_and_returning_to_the_origin() {
     assert!(b.ts_page_scroll_jump(150.));
     b.draw();
     b.settled();
-    let dock = crate::app::layout_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true);
+    let dock = b.dock();
     let home = dock.button(0).center();
     let me = dock.button(3).center();
     let old = b.ts_page_scroll_offset();
@@ -1625,66 +1702,123 @@ fn navigation_ignores_search_crossings_cancels_and_returning_to_the_origin() {
         }
         b.settled();
         assert_eq!(b.app.screen.route.name, "home");
-        assert!(!b.app.scene.script.nav_inspect().tracking);
-        assert_eq!(b.app.scene.script.nav_inspect().position, 0.);
+        assert!(
+            !b.app
+                .scene
+                .script
+                .read_live_nav_inspect(&mut b.engine)
+                .tracking
+        );
+        assert_eq!(
+            b.app
+                .scene
+                .script
+                .read_live_nav_inspect(&mut b.engine)
+                .position,
+            0.
+        );
         assert_eq!(b.ts_page_scroll_offset(), old);
     }
     b.tap(me.x, me.y);
     b.settled();
     assert_eq!(b.app.screen.route.name, "me");
-    assert_eq!(
-        crate::app::layout_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true),
-        dock
-    );
+    assert_eq!(b.dock(), dock);
     assert!(b.app.back(&mut b.engine));
     b.settled();
-    assert_eq!(
-        crate::app::layout_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true),
-        dock
-    );
+    assert_eq!(b.dock(), dock);
     assert_eq!(b.ts_page_scroll_offset(), old);
     b.app.pointer_down(&mut b.engine, home.x, home.y);
     b.app.pointer_move(&mut b.engine, me.x, me.y);
     b.resize(1024., 720., 1.);
     b.app.pointer_up(&mut b.engine, me.x, me.y);
     assert_eq!(b.app.screen.route.name, "home");
-    assert!(!b.app.scene.script.nav_inspect().tracking);
+    assert!(
+        !b.app
+            .scene
+            .script
+            .read_live_nav_inspect(&mut b.engine)
+            .tracking
+    );
+}
+
+// The last flight frame reaches its destination before ownership changes.
+fn assert_search_terminal(b: &Bench) {
+    let flight = b.flight().expect("search resources on the 280ms frame");
+    assert!(!flight.finished());
+    assert_eq!(flight.progress(), 1.);
+    let slots = b.slot_view();
+    assert_eq!(*b.engine.get_slot(slots.search_clock).unwrap(), 1.);
+    assert_eq!(b.engine.get_slot(slots.search_visual).unwrap()[2], 1.);
+    let serial = b
+        .app
+        .search_presented
+        .expect("terminal search frame prepared");
+    assert_eq!(b.engine.committed_frames(VP).unwrap(), serial + 1);
+}
+
+fn assert_search_released(b: &Bench) {
+    assert!(b.flight().is_none());
+    assert!(b.search_sample().finished());
+    assert_eq!(
+        b.engine.get_slot(b.slot_view().search_visual).unwrap()[2],
+        0.
+    );
+    assert!(b.app.leaving_search_overlay.is_none());
 }
 
 #[test]
 fn keyboard_retargets_search_from_the_displayed_position() {
-    let from = Rect::from_xywh(24., 440., 60., 60.);
-    let field = Rect::from_xywh(248., 170., 576., 52.);
-    let raised = field.with_offset((0., -154.));
-    let mut flight = render::SearchFlight::new(from);
-    let start = Instant::now();
-    let sample = |flight: &mut render::SearchFlight, dest: Rect, ms| {
-        let (origin, t) = flight.sample(dest, start + Duration::from_millis(ms));
-        crate::motion::transform(origin, dest, t).map_rect(dest).0
-    };
-    let close = |a: Rect, b: Rect| {
-        assert!((a.center_x() - b.center_x()).abs() < 0.01);
-        assert!((a.center_y() - b.center_y()).abs() < 0.01);
-        assert!((a.width() - b.width()).abs() < 0.01);
-    };
-    close(sample(&mut flight, field, 0), from);
-    assert_eq!(flight.text_alpha(), 0.);
+    let mut b = Bench::new();
+    b.resize(1138., 711., 1.);
+    b.settled();
+    let from = b.dock().search;
+    let start = Instant::now().max(b.app.last_tick);
+    let slots = b.app.scene.script.presentation.unwrap();
     let mut last = from;
-    for ms in [24, 48, 72, 96, 120] {
-        let next = sample(&mut flight, field, ms);
-        assert!(next.width() > last.width() && next.top < last.top);
-        last = next;
+    let mut alpha = 0.;
+    for ms in [
+        0, 24, 48, 72, 96, 120, 140, 160, 180, 200, 220, 240, 260, 280,
+    ] {
+        let time = start + Duration::from_millis(ms);
+        let _f = crate::motion::Frame::at(time);
+        if ms == 0 {
+            b.app.navigate(&mut b.engine, Route::root("search"), false);
+        }
+        if ms == 140 {
+            b.app.keyboard.update(308., 711., false);
+            b.app.invalidate();
+        }
+        b.app.tick_frame(&mut b.engine, time);
+        b.draw_at(time);
+        let rect = b.flight().unwrap().current;
+        let a = *b.engine.get_slot(slots.text_alpha).unwrap();
+        assert!(a >= alpha && a <= 1.);
+        alpha = a;
+        if ms == 0 {
+            assert_eq!(a, 0.);
+            assert_eq!(rect, from);
+        }
+        if ms > 0 && ms <= 140 {
+            assert!(
+                rect.width() > last.width() && rect.top < last.top,
+                "{ms} {rect:?} {last:?}"
+            );
+        }
+        if ms == 140 {
+            assert!(rect.top > b.app.scene.search_rect.unwrap().top && a > 0.);
+        }
+        last = rect;
     }
-    let raised_sample = sample(&mut flight, raised, 140);
-    assert!(raised_sample.top < last.top && raised_sample.top > raised.top);
-    assert!(raised_sample.width() > last.width());
-    assert!(flight.text_alpha() > 0. && flight.text_alpha() <= 1.);
-    for ms in (160..=360).step_by(20) {
-        last = sample(&mut flight, raised, ms);
-    }
-    close(last, raised);
-    assert!(flight.finished());
-    assert_eq!(flight.text_alpha(), 1.);
+    let dest = b.app.scene.search_rect.unwrap();
+    assert!(
+        (last.center_x() - dest.center_x()).abs() < 0.01
+            && (last.center_y() - dest.center_y()).abs() < 0.01
+            && (last.width() - dest.width()).abs() < 0.01
+    );
+    assert_search_terminal(&b);
+    assert_eq!(alpha, 1.);
+    w7_step_draw(&mut b, start + Duration::from_millis(289));
+    assert_search_released(&b);
 }
 
 #[test]
@@ -1915,7 +2049,7 @@ fn keyboard_only_shortens_the_owning_lane_even_when_cancel_precedes_ime_hide() {
     b.resize(390., 844., 1.);
     b.app.set_safe_area(&mut b.engine, 38., 0., 28., 0.);
     b.settled();
-    let dock = crate::app::layout_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true);
+    let dock = b.dock();
     b.app.navigate(&mut b.engine, Route::root("search"), false);
     b.settled();
     let y = b.app.scene.search_rect.unwrap().top;
@@ -1931,10 +2065,7 @@ fn keyboard_only_shortens_the_owning_lane_even_when_cancel_precedes_ime_hide() {
     b.settled();
     assert_eq!(b.app.screen.route.name, "home");
     assert_eq!(b.ts_page_scroll_viewport_height(), 844.);
-    assert_eq!(
-        crate::app::layout_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true),
-        dock
-    );
+    assert_eq!(b.dock(), dock);
 }
 
 #[test]
@@ -1983,10 +2114,9 @@ fn next_deadline_never_busy_spins_across_all_four_p0_1_paths() {
     b.app.player.status.video_ready = false;
     b.app.player.status.audio_only = true;
     b.app.media.visible = true;
-    b.app.media.last = now - Duration::from_secs(10);
     b.app.dirty = false;
     b.app.rebuild = false;
-    assert!(!b.app.can_auto_hide_controls());
+    assert!(!b.app.scene.script.deadlines.next().is_some());
 
     // Advance by 300ms via tick_async only (no tick_frame): must advance audio_progress_at
     // strictly into the future and never emit delay == 0.
@@ -2006,7 +2136,7 @@ fn next_deadline_never_busy_spins_across_all_four_p0_1_paths() {
     // Path A variant 2: fullscreen buffering (`loading == true`) with stale `media.last`.
     b.app.media.fullscreen = true;
     b.app.player.status.loading = true;
-    assert!(!b.app.can_auto_hide_controls());
+    assert!(!b.app.scene.script.deadlines.next().is_some());
     now_ns += 300_000_000;
     let t2 = b.app.instant_for_ns(now_ns);
     b.app.tick_async(&mut b.engine, t2);
@@ -2062,6 +2192,13 @@ fn paused_stage_picture_skips_redundant_recording_on_unrelated_slot_sync() {
         .borrow()
         .picture_record_count();
 
+    let glyphs = b
+        .app
+        .scene
+        .script
+        .stage_surface()
+        .borrow()
+        .glyph_shape_count();
     // Trigger an unrelated redraw (pointer move / slot sync) while video is paused.
     b.app.dirty = true;
     b.draw();
@@ -2076,6 +2213,15 @@ fn paused_stage_picture_skips_redundant_recording_on_unrelated_slot_sync() {
     assert_eq!(
         pic_count_1, pic_count_2,
         "paused stage surface must record 0 new pictures when inputs are unchanged"
+    );
+    assert_eq!(
+        b.app
+            .scene
+            .script
+            .stage_surface()
+            .borrow()
+            .glyph_shape_count(),
+        glyphs
     );
 }
 
@@ -2093,14 +2239,14 @@ fn search_flight_fades_backdrop_chrome_body_and_uses_pure_text_translation() {
         b.app.prepare_scene(&mut b.engine, true).unwrap();
     }
     assert!(b.app.search_background.is_some());
-    assert!(b.app.search_flight.is_some());
-    assert_eq!(*b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap(), 0.);
+    assert!(b.flight().is_some());
+    assert_eq!(*b.engine.get_slot(b.slot_view().background).unwrap(), 0.);
     assert_eq!(
-        *b.engine.get_slot(b.app.scene.search_chrome_alpha).unwrap(),
+        b.engine.get_slot(b.slot_view().search_alpha).unwrap()[2],
         0.
     );
     assert_eq!(
-        *b.engine.get_slot(b.app.scene.search_body_alpha).unwrap(),
+        b.engine.get_slot(b.slot_view().search_alpha).unwrap()[1],
         0.
     );
 
@@ -2112,10 +2258,10 @@ fn search_flight_fades_backdrop_chrome_body_and_uses_pure_text_translation() {
         b.app.tick_frame(&mut b.engine, t);
         b.app.prepare_scene(&mut b.engine, true).unwrap();
     }
-    let mid_bg = *b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap();
-    let mid_chrome = *b.engine.get_slot(b.app.scene.search_chrome_alpha).unwrap();
-    let mid_body = *b.engine.get_slot(b.app.scene.search_body_alpha).unwrap();
-    let text_mat = *b.engine.get_slot(b.app.scene.search_text_shift).unwrap();
+    let mid_bg = *b.engine.get_slot(b.slot_view().background).unwrap();
+    let mid_chrome = b.engine.get_slot(b.slot_view().search_alpha).unwrap()[2];
+    let mid_body = b.engine.get_slot(b.slot_view().search_alpha).unwrap()[1];
+    let text_mat = *b.engine.get_slot(b.slot_view().search_text_shift).unwrap();
     assert!(mid_bg > 0. && mid_bg < 1., "mid search_bg_alpha={mid_bg}");
     assert!(
         mid_chrome > 0. && mid_chrome < 1.,
@@ -2132,13 +2278,13 @@ fn search_flight_fades_backdrop_chrome_body_and_uses_pure_text_translation() {
 
     // Settle on idle search: backdrop must reach full contrast (alpha == 1.0).
     b.settled();
-    assert_eq!(*b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap(), 1.);
+    assert_eq!(*b.engine.get_slot(b.slot_view().background).unwrap(), 1.);
     assert_eq!(
-        *b.engine.get_slot(b.app.scene.search_chrome_alpha).unwrap(),
+        b.engine.get_slot(b.slot_view().search_alpha).unwrap()[2],
         1.
     );
     assert_eq!(
-        *b.engine.get_slot(b.app.scene.search_body_alpha).unwrap(),
+        b.engine.get_slot(b.slot_view().search_alpha).unwrap()[1],
         1.
     );
     assert!(b.app.search_background.is_some());
@@ -2154,28 +2300,28 @@ fn search_flight_fades_backdrop_chrome_body_and_uses_pure_text_translation() {
     assert_eq!(b.app.screen.route.name, "home");
     assert!(b.app.search_background.is_none());
     assert!(b.app.leaving_search_bg.is_some());
-    assert_eq!(*b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap(), 1.);
+    assert_eq!(*b.engine.get_slot(b.slot_view().background).unwrap(), 1.);
     for step in 1..=4 {
         let t = exit_base + Duration::from_millis(step * 30);
         let _f = crate::motion::Frame::at(t);
         b.app.tick_frame(&mut b.engine, t);
         b.app.prepare_scene(&mut b.engine, true).unwrap();
     }
-    let exit_mid = *b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap();
+    let exit_mid = *b.engine.get_slot(b.slot_view().background).unwrap();
     assert!(
         exit_mid > 0. && exit_mid < 1.,
         "exiting search_bg_alpha={exit_mid}"
     );
     b.settled();
     assert!(b.app.leaving_search_bg.is_none());
-    assert_eq!(*b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap(), 0.);
+    assert_eq!(*b.engine.get_slot(b.slot_view().background).unwrap(), 0.);
 
     // Submit idle search -> results: blurred backdrop fades smoothly 1.0 -> 0.0.
     b.app.last_leave = None;
     b.app.navigate(&mut b.engine, Route::root("search"), false);
     b.settled();
     assert!(b.app.search_background.is_some());
-    assert_eq!(*b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap(), 1.);
+    assert_eq!(*b.engine.get_slot(b.slot_view().background).unwrap(), 1.);
     b.app.last_leave = None;
     b.app.replace_text("现场");
     let sub_base = Instant::now().max(b.app.last_tick);
@@ -2192,14 +2338,14 @@ fn search_flight_fades_backdrop_chrome_body_and_uses_pure_text_translation() {
         b.app.tick_frame(&mut b.engine, t);
         b.app.prepare_scene(&mut b.engine, true).unwrap();
     }
-    let sub_mid = *b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap();
+    let sub_mid = *b.engine.get_slot(b.slot_view().background).unwrap();
     assert!(
         sub_mid > 0. && sub_mid < 1.,
         "submit search_bg_alpha={sub_mid}"
     );
     b.settled();
     assert!(b.app.leaving_search_bg.is_none());
-    assert_eq!(*b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap(), 0.);
+    assert_eq!(*b.engine.get_slot(b.slot_view().background).unwrap(), 0.);
 }
 
 #[test]
@@ -2218,9 +2364,12 @@ fn search_open_keeps_sharp_outgoing_and_close_animates_leaving_overlay_symmetric
     }
     assert!(b.app.outgoing.is_some());
     assert!(b.app.search_background.is_some());
-    assert_eq!(*b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap(), 0.);
+    assert_eq!(*b.engine.get_slot(b.slot_view().background).unwrap(), 0.);
     // Close plate `×` follows the flying pill horizontally instead of floating alone.
-    let open_chrome_mat = *b.engine.get_slot(b.app.scene.search_chrome_shift).unwrap();
+    let open_chrome_mat = *b
+        .engine
+        .get_slot(b.slot_view().search_chrome_shift)
+        .unwrap();
     assert!(
         open_chrome_mat.translate_x().abs() > 10.,
         "opening search_chrome_shift should couple to flying pill edge, got {open_chrome_mat:?}"
@@ -2242,13 +2391,13 @@ fn search_open_keeps_sharp_outgoing_and_close_animates_leaving_overlay_symmetric
     assert_eq!(b.app.screen.route.name, "home");
     assert!(b.app.leaving_search_bg.is_some());
     assert!(b.app.leaving_search_overlay.is_some());
-    assert_eq!(*b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap(), 1.);
+    assert_eq!(*b.engine.get_slot(b.slot_view().background).unwrap(), 1.);
     assert_eq!(
-        *b.engine.get_slot(b.app.scene.search_chrome_alpha).unwrap(),
+        b.engine.get_slot(b.slot_view().search_alpha).unwrap()[2],
         1.
     );
     assert_eq!(
-        *b.engine.get_slot(b.app.scene.search_body_alpha).unwrap(),
+        b.engine.get_slot(b.slot_view().search_alpha).unwrap()[1],
         1.
     );
 
@@ -2258,9 +2407,9 @@ fn search_open_keeps_sharp_outgoing_and_close_animates_leaving_overlay_symmetric
         b.app.tick_frame(&mut b.engine, t);
         b.app.prepare_scene(&mut b.engine, true).unwrap();
     }
-    let exit_bg = *b.engine.get_slot(b.app.scene.search_bg_alpha).unwrap();
-    let exit_chrome = *b.engine.get_slot(b.app.scene.search_chrome_alpha).unwrap();
-    let exit_body = *b.engine.get_slot(b.app.scene.search_body_alpha).unwrap();
+    let exit_bg = *b.engine.get_slot(b.slot_view().background).unwrap();
+    let exit_chrome = b.engine.get_slot(b.slot_view().search_alpha).unwrap()[2];
+    let exit_body = b.engine.get_slot(b.slot_view().search_alpha).unwrap()[1];
     assert!(exit_bg > 0. && exit_bg < 1., "exit_bg={exit_bg}");
     assert!(
         exit_chrome > 0. && exit_chrome < 1.,
@@ -2574,7 +2723,14 @@ fn mini_shift_syncs_continuously_with_phone_navigation_bar_visibility() {
     b.app.set_coarse(true);
     b.resize(390., 844., 1.);
     b.settled();
-    assert_eq!(b.app.scene.script.nav_inspect().shown, 1.);
+    assert_eq!(
+        b.app
+            .scene
+            .script
+            .read_live_nav_inspect(&mut b.engine)
+            .shown,
+        1.
+    );
     let mini_shift_slot = b.app.scene.script.mini_shift_slot().unwrap();
     assert_eq!(
         *b.engine.get_slot(mini_shift_slot).unwrap(),
@@ -2591,10 +2747,7 @@ fn mini_shift_syncs_continuously_with_phone_navigation_bar_visibility() {
             .navigate(&mut b.engine, Route::root("settings"), false);
         b.app.prepare_scene(&mut b.engine, true).unwrap();
     }
-    let lift = crate::app::layout_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true)
-        .track
-        .height()
-        + 12.;
+    let lift = b.dock().track.height() + 12.;
     let mut saw_intermediate = false;
     for step in 1..=8 {
         let t = start + Duration::from_millis(step * 24);
@@ -2622,7 +2775,14 @@ fn mini_shift_syncs_continuously_with_phone_navigation_bar_visibility() {
         "mini_shift must interpolate continuously with phone nav visibility"
     );
     b.settled();
-    assert_eq!(b.app.scene.script.nav_inspect().shown, 0.);
+    assert_eq!(
+        b.app
+            .scene
+            .script
+            .read_live_nav_inspect(&mut b.engine)
+            .shown,
+        0.
+    );
     assert_eq!(
         *b.engine.get_slot(mini_shift_slot).unwrap(),
         sk::Matrix::new_identity()
@@ -2840,12 +3000,14 @@ fn inline_video_hides_controls_by_default_auto_hides_and_guards_vertical_gesture
     b.app.dispatch(&mut b.engine, run("player.controls"));
     b.draw();
     assert!(b.app.media.visible);
-    assert!(b.app.can_auto_hide_controls());
+    assert!(b.app.scene.script.deadlines.next().is_some());
     assert!(find_ts_clickable_by_label(&mut b, "暂停").is_some());
 
     // After 2.5 s of playback, poll_media auto-hides the non-fullscreen controls.
-    let later = b.app.media.last + Duration::from_millis(2500);
-    b.app.poll_media(&mut b.engine, later);
+    let later = b.app.scene.script.deadlines.next().unwrap();
+    let _f = crate::motion::Frame::at(later);
+    b.app.tick_frame(&mut b.engine, later);
+    drop(_f);
     assert!(!b.app.media.visible);
 
     // Vertical drag on non-fullscreen video must never silently mutate volume or brightness.
@@ -2902,7 +3064,7 @@ fn fullscreen_screen_lock_blocks_gestures_and_back_until_unlocked() {
     b.draw();
     assert!(b.app.media.locked);
     assert!(b.app.toast.is_none());
-    assert!(b.app.can_auto_hide_controls());
+    assert!(b.app.scene.script.deadlines.next().is_some());
     assert!(find_ts_clickable_by_label(&mut b, "播放").is_none());
 
     // Back stays in fullscreen while locked and silently reveals the unlock control.
@@ -4310,7 +4472,7 @@ fn m1_phone_home_light_dock_uses_dark_glass_over_scrollable_feed() {
     b.resize(390., 844., 1.);
     b.settled();
     let max_y = b.ts_page_scroll_max_offset()[1];
-    let dock = crate::app::layout_metrics::Dock::at(390., 844., [0.; 4], true);
+    let dock = b.dock();
     let home = dock.button(0).center();
     let rgba = b.host.read_presented_rgba().unwrap();
     let sample = |x: i32, y: i32| {
@@ -5988,7 +6150,7 @@ fn w31b_shell_overlay_animations_zero_js_update_zero_picture_rerecord_zero_plan_
     );
 
     // 2. NavigationBar drag + release spring/tween animation: 0 JS update, 0 SkPicture re-records, 0 plan compiles.
-    let dock = crate::app::layout_metrics::Dock::at(b.app.w, b.app.h, b.app.safe, true);
+    let dock = b.dock();
     let home_pt = dock.button(0).center();
     let msg_pt = dock.button(2).center();
     let nav_updates0 = b.app.scene.script.update_calls();
@@ -8344,7 +8506,7 @@ fn w4_image_viewer_anchored_spatial_multi_touch_from_ts_and_m6_detail() {
 
     assert_eq!(b.app.screen.route.name, "image");
     assert!(
-        b.app.scene.viewer.anchored(),
+        b.app.viewer_anchored,
         "opening image from pure-TS thumbnail must anchor Scene.viewer via MediaImageStore::thumbnail_bounds"
     );
     assert_eq!(b.app.scene.script.gallery_surface().borrow().len(), 1);
@@ -8378,7 +8540,7 @@ fn w4_image_viewer_anchored_spatial_multi_touch_from_ts_and_m6_detail() {
         lim_input::PointerPhase::Move,
         [640., 480.],
     );
-    assert!(b.app.scene.viewer.tracking());
+    assert!(b.app.viewer_contacts.tracking());
     b.touch(
         &mut events,
         60_000_000,
@@ -8386,7 +8548,7 @@ fn w4_image_viewer_anchored_spatial_multi_touch_from_ts_and_m6_detail() {
         lim_input::PointerPhase::Up,
         [640., 480.],
     );
-    assert!(!b.app.scene.viewer.tracking());
+    assert!(!b.app.viewer_contacts.tracking());
 }
 
 #[test]
@@ -8776,19 +8938,9 @@ fn w4fix_a01_gallery_surface_320ms_animation_records_zero_pictures() {
     let pics_before = b.app.scene.script.resource_stats().pictures;
     for step in 0..20 {
         let _ = step;
-        std::thread::sleep(std::time::Duration::from_millis(16));
-        b.app
-            .scene
-            .viewer
-            .sample(&mut b.engine, false)
-            .expect("viewer sample");
-        let _ = b
-            .app
-            .scene
-            .script
-            .gallery_surface()
-            .borrow_mut()
-            .sync_viewer(&mut b.engine, &b.app.scene.viewer);
+        let time = b.app.last_tick + Duration::from_millis(16);
+        let _f = crate::motion::Frame::at(time);
+        b.app.tick_frame(&mut b.engine, time);
         b.draw();
     }
     let records_after = b
@@ -8947,7 +9099,7 @@ fn w5_all_24_pages_multi_cycle_full_resource_stability() {
             stats.runtime_effects,
             b.app.scene.script.scroll_store().borrow().len(),
             b.app.scene.script.stage_surface().borrow().len(),
-            b.app.scene.script.stage_surface().borrow().timeline_len(),
+            b.app.scene.script.stage_surface().borrow().playback_len(),
             b.app.scene.script.gallery_surface().borrow().len(),
             b.app.scene.script.text_input_store().borrow().len(),
         );
@@ -9038,7 +9190,10 @@ fn w5_a1_fullscreen_transition_records_zero_pictures() {
     b.app.invalidate();
     b.settled();
     assert!(
-        !b.app.tracks.danmaku(5_250).is_empty(),
+        !b.app
+            .tracks
+            .visible_danmaku(&b.app.scene.script.stage_surface().borrow())
+            .is_empty(),
         "A04: danmaku must be active at 5_250ms before fullscreen test"
     );
     assert!(
@@ -9161,7 +9316,7 @@ fn w5_timeline_playback_ticks_zero_js_update_zero_layout_zero_compile() {
     b.settled();
 
     assert!(
-        b.app.scene.script.stage_surface().borrow().timeline_len() >= 1,
+        b.app.scene.script.stage_surface().borrow().playback_len() >= 1,
         "PlayerTimeline must register native slot bindings when controls are visible"
     );
 
@@ -10339,7 +10494,7 @@ fn wave6_p01_unified_window_view_contract_and_safe_insets() {
     assert!((b.app.dpr - 2.25).abs() < 1e-4);
     assert!(b.app.coarse);
     assert_eq!(b.app.settings["glassMode"], "liquidPerformance");
-    let dock = layout_metrics::Dock::at(390., 844., b.app.safe, true);
+    let dock = b.dock();
     assert!(
         844.0 - dock.track.top > b.app.safe[2],
         "composite bottom chrome ({}) must stay distinct from raw safeBottom ({})",
@@ -10471,7 +10626,7 @@ fn wave6_p02_search_bidirectional_glass_flight_visible_nodes_and_keyframes() {
         w6_set_glass_mode(&mut b, "liquid");
         b.settled();
 
-        let dock_search = layout_metrics::Dock::at(w, h, b.app.safe, true).search;
+        let dock_search = b.dock().search;
 
         // ------------------------------------------------------------------
         // Phase A: Open Search from Home — sample 0, 40, 80, 120, 160, 220, 280 ms
@@ -10480,10 +10635,10 @@ fn wave6_p02_search_bidirectional_glass_flight_visible_nodes_and_keyframes() {
         {
             let _f = crate::motion::Frame::at(open_base);
             b.app.navigate(&mut b.engine, Route::root("search"), false);
-            b.app.prepare_scene(&mut b.engine, true).unwrap();
+            b.draw_at(open_base);
         }
         assert!(
-            b.app.search_flight.is_some(),
+            b.flight().is_some(),
             "P02({w}x{h}): opening Search from Home must start search_flight"
         );
         let search_dest = b
@@ -10506,7 +10661,7 @@ fn wave6_p02_search_bidirectional_glass_flight_visible_nodes_and_keyframes() {
                 let t = open_base + Duration::from_millis(step_ms);
                 let _f = crate::motion::Frame::at(t);
                 b.app.tick_frame(&mut b.engine, t);
-                b.app.prepare_scene(&mut b.engine, true).unwrap();
+                b.draw_at(t);
             }
             if !matches!(step_ms, 0 | 40 | 80 | 120 | 160 | 220 | 280) {
                 continue;
@@ -10530,9 +10685,7 @@ fn wave6_p02_search_bidirectional_glass_flight_visible_nodes_and_keyframes() {
 
             // 2. Monotonic flight progression from `dock.search` to `search_rect`.
             let flight = b
-                .app
-                .search_flight
-                .as_ref()
+                .flight()
                 .expect("P02: search_flight active through 280ms keyframe");
             let cur = flight.current;
             let dist = (cur.left - search_dest.left).abs()
@@ -10559,9 +10712,9 @@ fn wave6_p02_search_bidirectional_glass_flight_visible_nodes_and_keyframes() {
             prev_progress = flight.progress();
             if step_ms == 280 {
                 assert!(
-                    flight.finished() && dist <= 1.5,
-                    "P02({w}x{h}): t=280ms flight must finish at search_rect (finished={}, dist={dist})",
-                    flight.finished()
+                    flight.progress() == 1. && dist <= 1.5,
+                    "P02({w}x{h}): t=280ms flight must finish at search_rect (progress={}, dist={dist})",
+                    flight.progress()
                 );
             }
 
@@ -10636,9 +10789,13 @@ fn wave6_p02_search_bidirectional_glass_flight_visible_nodes_and_keyframes() {
             "P02({w}x{h}): search body opacity slot must rise across flight (40ms={body_alphas_40:?}, 160ms={body_alphas_160:?})"
         );
 
+        assert_search_terminal(&b);
+        w7_step_draw(&mut b, open_base + Duration::from_millis(289));
+        assert_search_released(&b);
+
         // Settle idle Search cleanly before closing back to Home.
         b.settled();
-        assert!(b.app.search_flight.is_none());
+        assert!(b.flight().is_none());
         assert!(b.app.leaving_search_overlay.is_none());
 
         // ------------------------------------------------------------------
@@ -10649,10 +10806,10 @@ fn wave6_p02_search_bidirectional_glass_flight_visible_nodes_and_keyframes() {
         {
             let _f = crate::motion::Frame::at(close_base);
             b.app.dispatch(&mut b.engine, run("ui.cancelSearch"));
-            b.app.prepare_scene(&mut b.engine, true).unwrap();
+            b.draw_at(close_base);
         }
         assert_eq!(b.app.screen.route.name, "home");
-        assert!(b.app.search_flight.is_some());
+        assert!(b.flight().is_some());
         assert!(b.app.leaving_search_overlay.is_some());
 
         let mut overlay_hide_slot: Option<lim_ui_core::Slot<sk::Matrix>> = None;
@@ -10662,7 +10819,7 @@ fn wave6_p02_search_bidirectional_glass_flight_visible_nodes_and_keyframes() {
             let t = close_base + Duration::from_millis(step_ms);
             let _f = crate::motion::Frame::at(t);
             b.app.tick_frame(&mut b.engine, t);
-            b.app.prepare_scene(&mut b.engine, true).unwrap();
+            b.draw_at(t);
 
             if !matches!(step_ms, 40 | 120 | 220 | 280) {
                 continue;
@@ -10768,32 +10925,30 @@ fn wave6_p02_search_bidirectional_glass_flight_visible_nodes_and_keyframes() {
 
             let ov_slot = overlay_hide_slot.expect("overlayHide slot captured at 40ms");
             let nav_slot = nav_search_hide_slot.expect("navSearchHide slot captured at 40ms");
-            if step_ms < 280 {
-                assert_eq!(
-                    *b.engine.get_slot(ov_slot).unwrap(),
-                    sk::Matrix::new_identity(),
-                    "P02({w}x{h} @{step_ms}ms): overlayHide must stay onscreen during flight"
-                );
-                assert_eq!(
-                    *b.engine.get_slot(nav_slot).unwrap(),
-                    crate::scene::hidden_shift(),
-                    "P02({w}x{h} @{step_ms}ms): navSearchHide must stay offscreen during flight"
-                );
-            } else {
-                // Atomic single-frame flip on flight.finished() (280ms): zero double-button overlap!
-                assert!(
-                    b.app.search_flight.as_ref().is_some_and(|f| f.finished()),
-                    "P02({w}x{h}): return search_flight must be finished at 280ms"
-                );
+            assert_eq!(
+                *b.engine.get_slot(ov_slot).unwrap(),
+                sk::Matrix::new_identity(),
+                "P02({w}x{h} @{step_ms}ms): overlayHide must stay onscreen during flight"
+            );
+            assert_eq!(
+                *b.engine.get_slot(nav_slot).unwrap(),
+                crate::scene::hidden_shift(),
+                "P02({w}x{h} @{step_ms}ms): navSearchHide must stay offscreen during flight"
+            );
+            if step_ms == 280 {
+                assert_search_terminal(&b);
+                assert!(b.app.leaving_search_overlay.is_some());
+                w7_step_draw(&mut b, close_base + Duration::from_millis(289));
+                assert_search_released(&b);
                 assert_eq!(
                     *b.engine.get_slot(ov_slot).unwrap(),
                     crate::scene::hidden_shift(),
-                    "P02({w}x{h} @280ms): overlayHide must flip to hidden_shift() on completion frame"
+                    "P02({w}x{h} @289ms): overlayHide must flip to hidden_shift() after terminal commit"
                 );
                 assert_eq!(
                     *b.engine.get_slot(nav_slot).unwrap(),
                     sk::Matrix::new_identity(),
-                    "P02({w}x{h} @280ms): navSearchHide must flip to identity atomically in same frame"
+                    "P02({w}x{h} @289ms): navSearchHide must flip to identity atomically in same frame"
                 );
             }
         }
@@ -10917,7 +11072,7 @@ fn wave6_p03_pause_center_badge_universal_glass_backdrop_and_spring() {
             "P03: PauseCenterBadge GlassSurface outer wrapper must bind SlotRRect + Prop::Slot transform"
         );
         assert_eq!(
-            b.app.scene.script.glass_motion().borrow().lens_len(),
+            b.badge_count(),
             1,
             "P03: PauseCenterBadge must register exactly 1 GlassLensBinding"
         );
@@ -10974,13 +11129,18 @@ fn wave6_p03_pause_center_badge_universal_glass_backdrop_and_spring() {
     }
 
     // 2. Bidirectional 320ms spring (`0.26 -> ~1.07 -> 1.0 -> 0.26`) & smooth mid-flight reversal.
-    assert!((crate::motion::back(0.0) - 0.26).abs() < 1e-4);
+    // Golden test oracle, independent of the presentation graph.
+    let reference_back = |progress: f32| {
+        let u = progress - 1.;
+        1. + 0.74 * (2.65 * u * u * u + 1.65 * u * u)
+    };
+    assert!((reference_back(0.0) - 0.26).abs() < 1e-4);
     assert!(
-        crate::motion::back(0.585) > 1.06 && crate::motion::back(0.585) < 1.08,
+        reference_back(0.585) > 1.06 && reference_back(0.585) < 1.08,
         "back curve overshoot peak must be ~1.07, got {}",
-        crate::motion::back(0.585)
+        reference_back(0.585)
     );
-    assert!((crate::motion::back(1.0) - 1.0).abs() < 1e-4);
+    assert!((reference_back(1.0) - 1.0).abs() < 1e-4);
 
     let mut b = Bench::new();
     b.resize(1138., 711., 2.25);
@@ -11011,7 +11171,7 @@ fn wave6_p03_pause_center_badge_universal_glass_backdrop_and_spring() {
     b.app.player.status.audio_only = false;
     b.app.invalidate();
     b.settled();
-    assert_eq!(b.app.scene.script.glass_motion().borrow().lens_len(), 0);
+    assert_eq!(b.badge_count(), 0);
 
     // Pause -> starts 320ms enter spring at t0.
     let t0 = Instant::now().max(b.app.last_tick) + Duration::from_millis(20);
@@ -11090,7 +11250,13 @@ fn wave6_p03_pause_center_badge_universal_glass_backdrop_and_spring() {
     assert!(
         (0.99..=1.01).contains(&s_end)
             && a_end >= 0.99
-            && !b.app.scene.script.glass_motion().borrow().has_active_animations(),
+            && !b
+                .app
+                .scene
+                .script
+                .motion_store()
+                .borrow()
+                .wants_next_frame(),
         "P03 spring t=320ms: expected settled scale in [0.99, 1.01] & alpha >=0.99, got scale={s_end}, alpha={a_end}"
     );
 
@@ -11147,7 +11313,7 @@ fn wave6_p03_pause_center_badge_universal_glass_backdrop_and_spring() {
     }
     let s_exit = b.engine.get_slot(icon_slot).unwrap().scale_x();
     let a_exit = *b.engine.get_slot(opacity_slot).unwrap();
-    let expected_exit_s = crate::motion::back(5.0 / 320.0);
+    let expected_exit_s = reference_back(5.0 / 320.0);
     assert!(
         a_exit <= 0.10 && s_exit <= 0.35 && (s_exit - expected_exit_s).abs() <= 0.03,
         "P03 spring exit at 315ms must retract cleanly along back(a) toward 0.26 (scale={s_exit}, expected={expected_exit_s}, alpha={a_exit})"
@@ -11160,7 +11326,7 @@ fn wave6_p03_pause_center_badge_universal_glass_backdrop_and_spring() {
         b.draw_at(t_step);
     }
     assert_eq!(
-        b.app.scene.script.glass_motion().borrow().lens_len(),
+        b.badge_count(),
         0,
         "P03 spring exit must unmount PauseCenterBadge cleanly after 320ms with zero leaked lenses"
     );
@@ -11740,8 +11906,17 @@ fn wave6_p05_stage_local_safe_area_wide_layout_and_a1_zero_picture_record() {
     b.app.invalidate();
     b.settled();
 
-    assert!(!b.app.tracks.danmaku(5_250).is_empty(), "P05: active danmaku required");
-    assert!(!b.app.tracks.subtitle(5_250).is_empty(), "P05: active subtitle cue required");
+    assert!(
+        !b.app
+            .tracks
+            .visible_danmaku(&b.app.scene.script.stage_surface().borrow())
+            .is_empty(),
+        "P05: active danmaku required"
+    );
+    assert!(
+        !b.app.tracks.subtitle(5_250).is_empty(),
+        "P05: active subtitle cue required"
+    );
     assert_eq!(b.app.scene.script.stage_surface().borrow().len(), 1);
     let stable_gesture_node = b
         .app
@@ -11998,12 +12173,11 @@ fn wave6_p06_real_host_projection_contract_roundtrip() {
             locked: false,
             controls_visible: true,
             drawer_open: true,
-            drawer_split: false,
+            drawer_section: "",
             boost_active: false,
             gestures_enabled: true,
             scrub_ms: None,
             scrub_thumb_url: "",
-            scrub_chapter_title: "",
             can_next: false,
             can_prev: false,
             show_danmaku: true,
@@ -12016,7 +12190,6 @@ fn wave6_p06_real_host_projection_contract_roundtrip() {
             loop_b: None,
             loop_count: 0,
             chapters: &[],
-            gesture_hud: &Value::Null,
             auto_next_title: "",
             auto_next_seconds: None,
             live_online: false,
@@ -12379,6 +12552,8 @@ fn w6fix_c203_fullscreen_flight_companion_controls_and_mobile_roundtrip() {
         {
             let _f = crate::motion::Frame::at(in_start);
             b.app.set_fullscreen(true);
+            // Keep the toolbar interactive throughout this hit-test probe.
+            b.app.media.visible = true;
             b.draw_at(in_start);
         }
 
@@ -12484,25 +12659,9 @@ fn w6fix_c203_fullscreen_flight_companion_controls_and_mobile_roundtrip() {
                 "C203(@{ms}ms): buffering spinner must track flight_rect center_x={expected_cx}, got {spinner_rect:?} (flight={flight:?})"
             );
 
-            // 3) Timeline hit bounds must match scaled visual track during fullscreen flight.
-            let (timeline_node, timeline_hit_rect) =
-                find_ts_clickable_by_label(&mut b, "播放进度").expect("C203: timeline slider node");
-            let track_child = b
-                .engine
-                .children(timeline_node)
-                .ok()
-                .and_then(|c| c.first().copied())
-                .expect("C203: timeline visual track child");
-            let scaled_track_rect = b
-                .app
-                .scene
-                .bounds(&mut b.engine, track_child)
-                .expect("C203: scaled track bounds");
-            assert!(
-                (timeline_hit_rect.width() - scaled_track_rect.width()).abs() <= 4.0
-                    && timeline_hit_rect.right <= flight[0] + flight[2] + 1.0,
-                "C203(@{ms}ms): timeline hit rect {timeline_hit_rect:?} must match scaled track {scaled_track_rect:?} inside flight {flight:?}"
-            );
+            // The Taffy allocation stays fixed. Probe both edges of the actual hit shape
+            // and rasterized rail instead of assuming an affine transform of the layout box.
+            player_layout::assert_track_edges(&mut b, flight, 1280, 1.0);
         }
         b.app.teardown(&mut b.engine);
     }
@@ -12568,7 +12727,12 @@ fn w6fix_c203_fullscreen_flight_companion_controls_and_mobile_roundtrip() {
         b.app.invalidate();
         b.settled();
 
-        assert!(!b.app.tracks.danmaku(5_250).is_empty());
+        assert!(
+            !b.app
+                .tracks
+                .visible_danmaku(&b.app.scene.script.stage_surface().borrow())
+                .is_empty()
+        );
         assert!(!b.app.tracks.subtitle(5_250).is_empty());
         assert_eq!(b.app.scene.script.stage_surface().borrow().len(), 1);
         let stable_gesture = b
@@ -12681,23 +12845,16 @@ fn w6fix_c204_search_results_return_text_anchor_and_midflight_cancel() {
         b.draw_at(ret_base);
     }
     assert_eq!(b.app.screen.route.name, "home");
-    let leaving = b
-        .app
-        .leaving_search_overlay
-        .as_ref()
-        .expect("C204(a): returning from search results must populate leaving_search_overlay");
+    assert!(b.app.leaving_search_overlay.is_some());
+    let rect = b.search_box(b.slot_view().search_initial);
     assert!(
-        (leaving.rect.left - results_rect.left).abs() <= 2.0
-            && (leaving.rect.top - results_rect.top).abs() <= 2.0
-            && (leaving.rect.width() - results_rect.width()).abs() <= 2.0,
-        "C204(a): leaving_search_overlay rect {:?} must match results search_rect {:?}",
-        leaving.rect,
-        results_rect
+        (rect.left - results_rect.left).abs() <= 2.
+            && (rect.top - results_rect.top).abs() <= 2.
+            && (rect.width() - results_rect.width()).abs() <= 2.,
+        "{rect:?} {results_rect:?}"
     );
     let ret_flight = b
-        .app
-        .search_flight
-        .as_ref()
+        .flight()
         .expect("C204(a): returning from search results must start search_flight");
     assert!(
         (ret_flight.current.left - results_rect.left).abs() <= 2.0
@@ -12735,7 +12892,7 @@ fn w6fix_c204_search_results_return_text_anchor_and_midflight_cancel() {
     // (b) Home -> open Search -> at 80ms mid-flight, cancel back to Home:
     //     search_flight must reverse smoothly from the 80ms in-flight rect (<= 4dp delta, NOT snapped/dropped)
     //     and maintain atomic single-button handoff (zero double search circles).
-    let dock_search = layout_metrics::Dock::at(1138., 711., b.app.safe, true).search;
+    let dock_search = b.dock().search;
     b.app.last_leave = None;
     let open_base = Instant::now().max(b.app.last_tick) + Duration::from_millis(20);
     {
@@ -12743,7 +12900,7 @@ fn w6fix_c204_search_results_return_text_anchor_and_midflight_cancel() {
         b.app.navigate(&mut b.engine, Route::root("search"), false);
         b.draw_at(open_base);
     }
-    assert!(b.app.search_flight.is_some());
+    assert!(b.flight().is_some());
     let dest_rect = b
         .app
         .scene
@@ -12756,9 +12913,7 @@ fn w6fix_c204_search_results_return_text_anchor_and_midflight_cancel() {
         b.draw_at(t);
     }
     let in_flight_rect = b
-        .app
-        .search_flight
-        .as_ref()
+        .flight()
         .expect("C204(b): search_flight still active at 80ms")
         .current;
     assert!(
@@ -12774,11 +12929,9 @@ fn w6fix_c204_search_results_return_text_anchor_and_midflight_cancel() {
         b.draw_at(cancel_t);
     }
     assert_eq!(b.app.screen.route.name, "home");
-    let rev_flight = b
-        .app
-        .search_flight
-        .as_ref()
-        .expect("C204(b): mid-flight cancel at 80ms must reverse search_flight instead of dropping it");
+    let rev_flight = b.flight().expect(
+        "C204(b): mid-flight cancel at 80ms must reverse search_flight instead of dropping it",
+    );
     let rev_rect = rev_flight.current;
     assert!(
         (rev_rect.left - in_flight_rect.left).abs() <= 4.0
@@ -13065,7 +13218,7 @@ fn w6fix_c207_short_following_list_uses_light_nav_glass() {
     b.settled();
 
     // Measure real rendered NavigationBar glass track luminance (single-pass SkSL tone mix).
-    let dock = layout_metrics::Dock::at(390., 844., b.app.safe, true);
+    let dock = b.dock();
     let sample_nav_luma = |bench: &mut Bench| -> f32 {
         bench.draw();
         let rgba = bench.host.read_presented_rgba().unwrap();
@@ -13872,6 +14025,16 @@ fn wave7_p110_pull_to_refresh_home_and_following_pixel_gate() {
     }
 }
 
+// Keep the original 272ms/336ms region comparisons, and also test the
+// precise handoff between them with all channels of every pixel.
+fn check_search_handoff(b: &mut Bench, at_272: Instant, name: &str) {
+    let last = w7_step_draw(b, at_272 + Duration::from_millis(8));
+    assert_search_terminal(b);
+    let after = w7_step_draw(b, at_272 + Duration::from_millis(17));
+    assert_search_released(b);
+    transition_boundaries::exact(name, &last, &after);
+}
+
 #[test]
 fn wave7_p110_search_zero_pixel_boundary_gate() {
     let cases = [
@@ -13893,7 +14056,7 @@ fn wave7_p110_search_zero_pixel_boundary_gate() {
 
         let pw = (w * dpr).round() as usize;
         let ph = (h * dpr).round() as usize;
-        let dock = layout_metrics::Dock::at(w, h, b.app.safe, true);
+        let dock = b.dock();
         let search_btn_rect = [
             dock.search.left,
             dock.search.top,
@@ -13943,12 +14106,16 @@ fn wave7_p110_search_zero_pixel_boundary_gate() {
         for _ in 1..=17 {
             t += Duration::from_millis(16);
             let frame = w7_step_draw(&mut b, t);
-            if b.app.search_flight.as_ref().is_some_and(|f| !f.finished()) {
+            if b.flight().is_some_and(|f| !f.finished()) {
                 last_active_open = frame;
                 saw_active_open = true;
             }
         }
-        assert!(saw_active_open, "P1-10 Search open must have active flight frames");
+        assert!(
+            saw_active_open,
+            "P1-10 Search open must have active flight frames"
+        );
+        check_search_handoff(&mut b, t, "search open handoff");
         t += Duration::from_millis(64);
         let after_open = w7_step_draw(&mut b, t);
         let sr = b.app.scene.search_rect.expect("Search bar rect on idle");
@@ -14039,12 +14206,16 @@ fn wave7_p110_search_zero_pixel_boundary_gate() {
         for _ in 1..=17 {
             t += Duration::from_millis(16);
             let frame = w7_step_draw(&mut b, t);
-            if b.app.search_flight.as_ref().is_some_and(|f| !f.finished()) {
+            if b.flight().is_some_and(|f| !f.finished()) {
                 last_close_idle = frame;
                 saw_active_close = true;
             }
         }
-        assert!(saw_active_close, "P1-10 Search idle close must have active flight frames");
+        assert!(
+            saw_active_close,
+            "P1-10 Search idle close must have active flight frames"
+        );
+        check_search_handoff(&mut b, t, "search close_idle handoff");
         t += Duration::from_millis(64);
         let after_close_idle = w7_step_draw(&mut b, t);
         let close_idle_end_diff = w7_diff_rgba_region(
@@ -14088,10 +14259,7 @@ fn wave7_p110_search_zero_pixel_boundary_gate() {
         let draft_close_t0 = w7_step_draw(&mut b, t);
         assert_eq!(b.app.screen.route.name, "home");
         assert_eq!(
-            b.app
-                .leaving_search_overlay
-                .as_ref()
-                .map(|l| l.draft.as_str()),
+            b.inspect()["leaving"]["draft"].as_str(),
             Some("rust 实测草稿"),
             "P1-10 C2-11({w}x{h} dpr={dpr} dark={dark}): CancelSearch must preserve non-empty draft in leaving_search_overlay"
         );
@@ -14122,7 +14290,7 @@ fn wave7_p110_search_zero_pixel_boundary_gate() {
         // C. C2-12: Mid-flight interrupt (`Active -> Returning` at 80ms AND `Returning -> Active` at 80ms)
         //    preserves continuous magnifier size & glass tone with zero pop!
         b.app.last_leave = None;
-        t += Duration::from_millis(16);
+        t = t.max(b.app.last_tick) + Duration::from_millis(16);
         {
             let _f = crate::motion::Frame::at(t);
             b.tap(dock.search.center_x(), dock.search.center_y());
@@ -14133,10 +14301,10 @@ fn wave7_p110_search_zero_pixel_boundary_gate() {
             mid_open_frame = w7_step_draw(&mut b, t);
         }
         assert!(
-            b.app.search_flight.as_ref().is_some_and(|f| !f.finished()),
+            b.flight().is_some_and(|f| !f.finished()),
             "P1-10 C2-12: open search flight must still be active at 80ms"
         );
-        let mid_rect = b.app.search_flight.as_ref().unwrap().current;
+        let mid_rect = b.flight().unwrap().current;
         {
             let _f = crate::motion::Frame::at(t);
             assert!(b.app.back(&mut b.engine));
@@ -14162,9 +14330,7 @@ fn wave7_p110_search_zero_pixel_boundary_gate() {
             mid_ret_frame = w7_step_draw(&mut b, t);
         }
         let ret_mid_rect = b
-            .app
-            .search_flight
-            .as_ref()
+            .flight()
             .expect("returning search flight active at 80ms")
             .current;
         {
@@ -14174,7 +14340,7 @@ fn wave7_p110_search_zero_pixel_boundary_gate() {
         let interrupt_reopen_t0 = w7_step_draw(&mut b, t);
         assert_eq!(b.app.screen.route.name, "search");
         assert!(
-            b.app.search_flight.is_some(),
+            b.flight().is_some(),
             "P1-10 C2-12: interrupting returning flight back to Search must keep continuous flight"
         );
         let ret_mid_roi = [
@@ -14243,7 +14409,7 @@ fn wave7_p110_search_zero_pixel_boundary_gate() {
         let results_back_t0 = w7_step_draw(&mut b, t);
         assert_eq!(b.app.screen.route.name, "home");
         assert_eq!(
-            b.app.leaving_search_overlay.as_ref().map(|l| l.mode),
+            b.inspect()["leaving"]["mode"].as_str(),
             Some("results"),
             "P1-10 Search results back must tag leaving overlay mode='results'"
         );
@@ -14322,10 +14488,11 @@ fn wave7_p110_search_zero_pixel_boundary_gate() {
         for _ in 1..=17 {
             t += Duration::from_millis(16);
             let frame = w7_step_draw(&mut b, t);
-            if b.app.search_flight.as_ref().is_some_and(|f| !f.finished()) {
+            if b.flight().is_some_and(|f| !f.finished()) {
                 last_res_back = frame;
             }
         }
+        check_search_handoff(&mut b, t, "search res_back handoff");
         t += Duration::from_millis(64);
         let after_res_back = w7_step_draw(&mut b, t);
         let end_orb_diff = w7_diff_rgba_region(
@@ -14945,6 +15112,7 @@ fn wave7_p110_cover_fly_in_and_out_zero_pixel_gate() {
             b.tap(hit.anchor.rect.center_x(), hit.anchor.rect.center_y());
         }
         let at0 = w7_step_draw(&mut b, t);
+        transition_boundaries::exact(&format!("cover {route_name} start"), &before, &at0);
         let diff = w7_diff_rgba_region(
             &before,
             &at0,
@@ -15004,6 +15172,7 @@ fn wave7_p110_cover_fly_in_and_out_zero_pixel_gate() {
             b.tap(hit.anchor.rect.center_x(), hit.anchor.rect.center_y());
         }
         let at0 = w7_step_draw(&mut b, t);
+        transition_boundaries::exact("cover related start", &before, &at0);
         let diff = w7_diff_rgba_region(
             &before,
             &at0,
@@ -15091,6 +15260,11 @@ fn wave7_p110_fullscreen_zero_seam_gate() {
             b.app.set_fullscreen(true);
         }
         let enter_t0 = w7_step_draw(&mut b, t);
+        transition_boundaries::exact(
+            &format!("fullscreen source live={live_state}"),
+            &before_enter,
+            &enter_t0,
+        );
         let m0 = b
             .app
             .animation
@@ -16004,7 +16178,7 @@ fn wave7_p110_eight_overlays_zero_frame_cancel_gate() {
     b.app.notice = Some(Notice {
         ticket: 1,
         text: "0帧横幅测试".into(),
-        label: "重试",
+        label: "重试".into(),
         action: Action::Refresh,
         expires: crate::motion::now() + Duration::from_secs(5),
     });
@@ -16184,3 +16358,6 @@ fn wave7_p110_eight_overlays_zero_frame_cancel_gate() {
     );
     b.app.teardown(&mut b.engine);
 }
+
+mod glass;
+mod player_layout;

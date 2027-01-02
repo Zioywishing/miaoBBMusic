@@ -1,3 +1,4 @@
+import { contentFrame } from '../../components/ContentFrame';
 import {
   For,
   Show,
@@ -127,9 +128,7 @@ export function WatchLaterView(scope: Scope, props: WatchLaterViewProps): LimChi
     const vpH = props.viewportHeight();
     const mobile = w <= WATCH_LATER_MOBILE_BREAKPOINT;
     const small = w <= WATCH_LATER_SMALL_BREAKPOINT;
-    const contentWidth = Math.max(1, Math.min(WATCH_LATER_MAX_WIDTH, f.width));
-    const leftPad = f.x + Math.max(0, f.width - contentWidth) * 0.5;
-    const rightPad = Math.max(0, w - leftPad - contentWidth);
+    const { contentWidth, leftPad, rightPad } = contentFrame(w, f, WATCH_LATER_MAX_WIDTH);
     const bottomPad = f.bottom + edgeMargin(w);
     const columns = computeWatchLaterColumns(w, contentWidth);
     const coverWidth = resolveWatchLaterCoverWidth(w, contentWidth, columns);
@@ -398,6 +397,7 @@ export function WatchLaterView(scope: Scope, props: WatchLaterViewProps): LimChi
           }),
         },
         VirtualList(authScope, {
+          contentWidth,
           items: virtualRows,
           keyOf: (row) => `${isMobile() ? 'm' : 'd'}:${row.key}`,
           fixedItemHeight: () => rowHeight(),
@@ -583,9 +583,8 @@ export function readWatchLaterFrame(address: WatchLaterPageAddress): PageFrame {
   const margin = edgeMargin(address.w);
   const left = margin + (address.safeLeft ?? 0);
   const right = margin + (address.safeRight ?? 0);
-  const available = Math.max(1, address.w - left - right);
-  const width = Math.min(available, WATCH_LATER_MAX_WIDTH);
-  const x = left + (available - width) * 0.5;
+  const width = Math.max(1, address.w - left - right);
+  const x = left;
   const y = address.top + margin;
   return {
     x,

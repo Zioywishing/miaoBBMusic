@@ -1,3 +1,4 @@
+import { stageHasSplitDrawer } from '../../features/playback/stageSafeArea';
 /**
  * Pure TS Signals Live room view (`LiveRoomView`).
  *
@@ -31,14 +32,22 @@ import {
   type TextInputInstance,
   type VirtualListController,
 } from '../../components';
-import type { DrawerSectionId } from '../../contracts/drawer';
 import type { LiveRoomDetailProjection } from '../../contracts/live';
 import type { LoadFailure } from '../../contracts/loadFailure';
 import type { PlayerStageProjection } from '../../contracts/player';
 import type { WindowSafeInsets } from '../../contracts/window';
 import { PlayerStageView } from '../../features/playback/PlayerStageView';
-import { computeLocalStageSafeArea, type StageRect } from '../../features/playback/stageSafeArea';
-import { emitUiIntent, type PlayerActionIntent } from '../../native/uiIntents';
+import {
+  computeLocalStageSafeArea,
+  narrowStageGrid,
+  narrowStageHeight,
+  splitDrawerReserve,
+  readingRailWidth,
+  LIVE_COLUMN_GAP,
+  observePlayerRect,
+  stageGridRow,
+  type StageRect,
+} from '../../features/playback/stageSafeArea';
 import type { LiveStore } from '../../stores/live';
 import type { TsOverlayStore } from '../../stores/overlay';
 import type { PlayerControlsStore } from '../../stores/player/controls';
@@ -46,7 +55,6 @@ import {
   HIT_TARGET_MIN,
   NARROW_BREAKPOINT,
   RADIUS,
-  WIDE_BREAKPOINT,
   color4f,
   type ThemePalette,
 } from '../../theme/tokens';
@@ -64,9 +72,6 @@ export interface LiveRoomLayout {
   readonly chatHeight: number;
 }
 
-const LIVE_SPLIT_DRAWER_WIDTH = 360;
-const LIVE_SPLIT_MIN_VIEWPORT = 960;
-
 export function computeLiveRoomLayout(
   width: number,
   height: number,
@@ -80,8 +85,7 @@ export function computeLiveRoomLayout(
   const wide = safeW > NARROW_BREAKPOINT;
 
   if (fullscreen) {
-    const splitReserve =
-      drawerSplit && safeW >= LIVE_SPLIT_MIN_VIEWPORT ? LIVE_SPLIT_DRAWER_WIDTH : 0;
+    const splitReserve = splitDrawerReserve(safeW, drawerSplit);
     const stageWidth = Math.max(240, safeW - splitReserve);
     return {
       mode: 'fullscreen',
@@ -96,8 +100,8 @@ export function computeLiveRoomLayout(
   }
   const availableH = Math.max(1, safeH - topInset);
   if (wide) {
-    const chatWidth = safeW >= WIDE_BREAKPOINT ? 416 : 368;
-    const stageWidth = Math.max(1, safeW - chatWidth - 1);
+    const chatWidth = readingRailWidth(safeW);
+    const stageWidth = Math.max(1, safeW - chatWidth - LIVE_COLUMN_GAP);
     return {
       mode: 'wide',
       wide: true,
@@ -109,7 +113,7 @@ export function computeLiveRoomLayout(
       chatHeight: availableH,
     };
   }
-  const stageHeight = Math.max(1, Math.min((safeW * 9) / 16, availableH * 0.52));
+  const stageHeight = narrowStageHeight(safeW, availableH);
   return {
     mode: 'narrow',
     wide: false,
@@ -170,7 +174,7 @@ const DEFAULT_STAGE_BASE: Omit<
   locked: false,
   controlsVisible: true,
   drawerOpen: false,
-  drawerSplit: false,
+  drawerSection: '',
   boostActive: false,
   gesturesEnabled: false,
   aspectRatio: 'fit',
@@ -180,7 +184,6 @@ const DEFAULT_STAGE_BASE: Omit<
   bufferedMs: 0,
   scrubMs: null,
   scrubThumbAsset: '',
-  scrubChapterTitle: '',
   speed: 1,
   volume: 1,
   muted: false,
@@ -196,7 +199,6 @@ const DEFAULT_STAGE_BASE: Omit<
   loopB: null,
   loopCount: 0,
   chapters: [],
-  gestureHud: null,
   autoNext: null,
   liveQuality: 0,
   liveQualityLabel: '',
@@ -286,7 +288,7 @@ export function LiveRoomView(scope: Scope, props: LiveRoomViewProps): LimChild {
       props.height(),
       rawSafeInsets().top,
       props.store.fullscreen(),
-      props.store.stage()?.drawerSplit === true,
+      stageHasSplitDrawer(props.store.stage()),
     ),
   );
   const isFullscreen = computed(() => layout().mode === 'fullscreen');
@@ -336,40 +338,10 @@ export function LiveRoomView(scope: Scope, props: LiveRoomViewProps): LimChild {
     };
   });
 
-  const handleOpenDrawer = (
-    section: DrawerSectionId,
-    anchor?: readonly [number, number, number, number] | null,
-  ): void => {
-    emitUiIntent({
-      kind: 'playerAction',
-      op: 'openDrawer',
-      section,
-      ...(anchor !== undefined ? { anchor } : {}),
-    });
-  };
   const handleAuthorClick = (): void => {
     const uid = untrack(room)?.uid.trim() ?? '';
     if (uid.length > 0 && uid !== '0') props.store.openAuthor(uid);
   };
-  const handleStageAction = (intent: PlayerActionIntent): void => {
-    switch (intent.op) {
-      case 'setQuality':
-        props.store.selectQuality(intent.quality);
-        return;
-      case 'setLine':
-        props.store.selectLine(intent.index);
-        return;
-      case 'toggleDanmaku':
-        props.store.toggleDanmaku();
-        return;
-      case 'retry':
-        props.store.refresh();
-        return;
-      default:
-        emitUiIntent(intent);
-    }
-  };
-
   // UNIQUE STABLE PlayerStageView mounted ONCE — NEVER destroyed/recreated on fullscreen or breakpoint changes!
   const stageNode = PlayerStageView(scope, {
     stage: stageProjection,
@@ -386,10 +358,10 @@ export function LiveRoomView(scope: Scope, props: LiveRoomViewProps): LimChild {
     radius: fixed(0),
     mediaKey: () => room()?.roomId ?? '',
     onBack: () => props.store.back(),
-    onOpenDrawer: handleOpenDrawer,
+    onOpenDrawer: props.store.openDrawer,
     onRetry: () => props.store.refresh(),
     onAuthorClick: handleAuthorClick,
-    onAction: handleStageAction,
+    onAction: props.store.playerAction,
   });
 
   const renderChat = (chatScope: Scope, roomAcc: Accessor<LiveRoomDetailProjection>): LimChild =>
@@ -433,7 +405,7 @@ export function LiveRoomView(scope: Scope, props: LiveRoomViewProps): LimChild {
         ],
       }),
     },
-    // Main layout container: Taffy Grid in wide non-fullscreen (`w > 750`), Flex Column in narrow/fullscreen.
+    // Main layout container: Taffy Grid in wide non-fullscreen (`w > 750`), three Grid rows in narrow.
     // DOM order places Chat rail FIRST and Stage SECOND (`ClipScope.None`) so the flying stage always paints
     // ABOVE the chat area during fullscreen enter/exit with ZERO reparenting.
     LimNode(
@@ -446,7 +418,7 @@ export function LiveRoomView(scope: Scope, props: LiveRoomViewProps): LimChild {
               display: t.Display.Grid,
               gridTemplateColumns: [t.TrackSizing.fr(1), t.TrackSizing.length(cur.chatWidth)],
               gridTemplateRows: [t.TrackSizing.fr(1)],
-              gap: { width: t.LengthPercentage.length(1) },
+              gap: { width: t.LengthPercentage.length(LIVE_COLUMN_GAP) },
               padding: { top: t.LengthPercentage.length(cur.safeTopFill) },
               size: {
                 width: t.Dimension.length(props.width()),
@@ -456,8 +428,9 @@ export function LiveRoomView(scope: Scope, props: LiveRoomViewProps): LimChild {
           }
           return {
             position: t.Position.Relative,
-            display: t.Display.Flex,
-            flexDirection: t.FlexDirection.Column,
+            ...(!isFullscreen()
+              ? narrowStageGrid(cur.safeTopFill, cur.stageHeight)
+              : { display: t.Display.Flex, flexDirection: t.FlexDirection.Column }),
             size: {
               width: t.Dimension.length(props.width()),
               height: t.Dimension.length(props.height()),
@@ -472,7 +445,7 @@ export function LiveRoomView(scope: Scope, props: LiveRoomViewProps): LimChild {
         children: () =>
           LimNode({
             style: computed<TaffyStyle>(() => ({
-              flexShrink: 0,
+              ...stageGridRow(1),
               size: {
                 width: t.Dimension.percent(1),
                 height: t.Dimension.length(layout().safeTopFill),
@@ -484,12 +457,13 @@ export function LiveRoomView(scope: Scope, props: LiveRoomViewProps): LimChild {
             }),
           }),
       }),
-      // Chat rail FIRST in DOM order (Grid col 2 in wide; offset by stageHeight in narrow)
+      // Chat rail FIRST in DOM order (Grid col 2 in wide; Grid row 3 in narrow)
       Show({
         when: () => !isFullscreen(),
         children: () =>
           LimNode(
             {
+              ...observePlayerRect(props.controls, 'reading'),
               style: computed<TaffyStyle>(() => {
                 const cur = layout();
                 return {
@@ -508,9 +482,7 @@ export function LiveRoomView(scope: Scope, props: LiveRoomViewProps): LimChild {
                           end: t.GridPlacement.auto(),
                         },
                       }
-                    : {
-                        margin: { top: t.LengthPercentageAuto.length(cur.stageHeight) },
-                      }),
+                    : stageGridRow(3)),
                   size: {
                     width: t.Dimension.length(cur.chatWidth),
                     height: t.Dimension.length(cur.chatHeight),
@@ -528,7 +500,12 @@ export function LiveRoomView(scope: Scope, props: LiveRoomViewProps): LimChild {
                             op: 'shape',
                             geometry: {
                               kind: 'Rect',
-                              rect: { x: -1, y: 0, width: 1, height: chatHeight() },
+                              rect: {
+                                x: -LIVE_COLUMN_GAP,
+                                y: 0,
+                                width: LIVE_COLUMN_GAP,
+                                height: chatHeight(),
+                              },
                             },
                             paint: { color: color4f(props.palette().line) },
                           },
@@ -583,11 +560,8 @@ export function LiveRoomView(scope: Scope, props: LiveRoomViewProps): LimChild {
               };
             }
             return {
-              position: t.Position.Absolute,
-              inset: {
-                left: t.LengthPercentageAuto.length(0),
-                top: t.LengthPercentageAuto.length(cur.safeTopFill),
-              },
+              position: t.Position.Relative,
+              ...stageGridRow(2),
               size: {
                 width: t.Dimension.length(cur.stageWidth),
                 height: t.Dimension.length(cur.stageHeight),

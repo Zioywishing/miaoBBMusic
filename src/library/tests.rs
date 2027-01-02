@@ -271,7 +271,10 @@ fn mounted_downloads(page: &Page) -> Vec<Action> {
         let status = s(&item["status"]);
         if status == "completed" {
             actions.push(resolve_download_action(
-                &DownloadActionOp::Play { id: id.clone() },
+                &DownloadActionOp::Play {
+                    id: id.clone(),
+                    title: s(&item["title"]).to_owned(),
+                },
                 page,
             ));
         }

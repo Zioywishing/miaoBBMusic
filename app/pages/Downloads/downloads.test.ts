@@ -264,6 +264,9 @@ interface TestHarness {
   readonly a11yNodes: Map<NodeHandle, LimA11yNodeSpec>;
   readonly activeScrolls: Set<number>;
   readonly activeSprings: Set<number>;
+  readonly rectTweens: Map<number, SlotHandle<'vec4'>>;
+  readonly scalarTweens: Map<number, SlotHandle<'scalar'>>;
+  readonly fadeEvents: SpringEvent[];
   readonly activeElastics: Set<number>;
   readonly activeMediaBindings: Map<number, MediaBindRecord>;
   readonly activeCapabilities: Map<NodeHandle, number>;
@@ -365,7 +368,43 @@ function setupHarness(width = 1280, height = 800): TestHarness {
     mock.core.engine.setSlot(rec.slot, mat);
   }
 
+  const rectTweens = new Map<number, SlotHandle<'vec4'>>();
+  let nextTweenId = 1;
+  const scalarTweens = new Map<number, SlotHandle<'scalar'>>();
+  const fadeEvents: SpringEvent[] = [];
   g.__lim_motion = {
+    createVec4Tween(slot) {
+      const id = nextTweenId++;
+      rectTweens.set(id, slot);
+      return id;
+    },
+    startVec4Tween(id, value) {
+      mock.core.engine.setSlot(rectTweens.get(id)!, value);
+      return 1;
+    },
+    snapVec4Tween(id, value) {
+      mock.core.engine.setSlot(rectTweens.get(id)!, value);
+    },
+    cancelTween() {},
+    destroyTween(id) {
+      rectTweens.delete(id);
+      scalarTweens.delete(id);
+    },
+    createScalarTween(slot) {
+      const id = nextTweenId++;
+      scalarTweens.set(id, slot);
+      return id;
+    },
+    startScalarTween(id, value, options) {
+      if (options?.from !== undefined) fadeEvents.push({ id, value: options.from, snapped: true });
+      fadeEvents.push({ id, value, snapped: false });
+      mock.core.engine.setSlot(scalarTweens.get(id)!, value);
+      return 1;
+    },
+    snapScalarTween(id, value) {
+      fadeEvents.push({ id, value, snapped: true });
+      mock.core.engine.setSlot(scalarTweens.get(id)!, value);
+    },
     createSpring(slot, params) {
       const id = nextSpringId++;
       activeSprings.add(id);
@@ -519,6 +558,9 @@ function setupHarness(width = 1280, height = 800): TestHarness {
     a11yNodes,
     activeScrolls,
     activeSprings,
+    rectTweens,
+    scalarTweens,
+    fadeEvents,
     activeElastics,
     activeMediaBindings,
     activeCapabilities,
@@ -548,6 +590,38 @@ afterEach(() => {
 });
 
 describe('DownloadsPageStore domain logic, batch state, quota presets & intents', () => {
+  test('single and queue actions use the same composed label, bounded by Unicode code points', () => {
+    const intents: UiIntent[] = [];
+    const items = [
+      { ...sampleItems()[0]!, title: '演唱会', partTitle: '返场' },
+      { ...sampleItems()[1]!, title: '专辑 · 序曲', partTitle: '序曲' },
+      { ...sampleItems()[1]!, id: 'empty-title', title: '', partTitle: '尾声' },
+      { ...sampleItems()[1]!, id: 'long-title', title: '\0' + '🐱'.repeat(513), partTitle: '' },
+    ];
+    const store = createDownloadsPageStore(
+      { emitIntent: (i) => intents.push(i), queueVisible: () => true },
+      makeProjection({ items }),
+    );
+    store.openItem(items[0]!);
+    store.playAll();
+    expect(intents).toEqual([
+      { kind: 'downloadAction', op: 'play', id: 'dl-done-1', title: '演唱会 · 返场' },
+      {
+        kind: 'downloadAction',
+        op: 'playAll',
+        titles: [
+          ['dl-done-1', '演唱会 · 返场'],
+          ['dl-done-2', '专辑 · 序曲'],
+          ['empty-title', '尾声'],
+          ['long-title', '🐱'.repeat(512)],
+        ],
+      },
+    ]);
+    store.sync(makeProjection({ items: [] }));
+    store.openItem(items[0]!);
+    expect(intents).toHaveLength(2);
+  });
+
   test('normalizes tabs, resolves quota presets, derives warning/playAll/empty copy', () => {
     expect(normalizeDownloadTab('completed')).toBe('completed');
     expect(normalizeDownloadTab('active')).toBe('active');
@@ -713,8 +787,15 @@ describe('DownloadsPageStore domain logic, batch state, quota presets & intents'
     expect(intents).toEqual([
       { kind: 'downloadAction', op: 'setQuota', quotaGb: 10 },
       { kind: 'downloadAction', op: 'clearAll' },
-      { kind: 'downloadAction', op: 'playAll' },
-      { kind: 'downloadAction', op: 'play', id: 'dl-done-1' },
+      {
+        kind: 'downloadAction',
+        op: 'playAll',
+        titles: [
+          ['dl-done-1', '已完成视频一 · 高清缓存'],
+          ['dl-done-2', '已完成音频二 · 仅音频'],
+        ],
+      },
+      { kind: 'downloadAction', op: 'play', id: 'dl-done-1', title: '已完成视频一 · 高清缓存' },
       { kind: 'downloadAction', op: 'detail', id: 'dl-active-3' },
       { kind: 'downloadAction', op: 'pause', id: 'dl-active-3' },
       { kind: 'downloadAction', op: 'resume', id: 'dl-paused-4' },
@@ -796,7 +877,17 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
     // Content max width 768dp centered inside 832dp desktop frame
     const geom = computeDownloadsContentGeometry(1360, frame());
     expect(geom.contentWidth).toBe(DOWNLOADS_MAX_WIDTH);
-    expect(geom.paddingLeft).toBeCloseTo(frame().x + (frame().width - DOWNLOADS_MAX_WIDTH) / 2, 4);
+    expect(geom.paddingLeft).toBe(frame().x);
+    expect(geom.paddingRight).toBe(1360 - frame().x - frame().width);
+    expect(
+      harness.walkSubtree(harness.root).some((node) => {
+        const style = harness.mock.getNodeStyle(node);
+        return (
+          style?.alignSelf === harness.mock.core.taffy.AlignItems.Center &&
+          dimLength(style?.size?.width) === DOWNLOADS_MAX_WIDTH
+        );
+      }),
+    ).toBeTrue();
 
     // Desktop heading, usage summary, and 90% danger warning
     expect(harness.hasText('离线缓存')).toBeTrue();
@@ -917,16 +1008,24 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
     ]);
     expect(harness.a11yNodes.get(allTabs[0]!)?.selected).toBeTrue();
 
-    // Verify completed play badge (22dp circle, Position.Absolute) and hover scale to 26dp
+    // The full-size overlay centers the 22dp play badge and preserves its 26dp hover state.
     const completedBody = harness.findButton('已完成视频一 · 高清缓存');
     const findPlayBadges = (size: number) =>
       harness.walkSubtree(completedBody).filter((n) => {
         const st = harness.mock.getNodeStyle(n);
         const vis = harness.mock.getNodeVisual(n);
         return (
-          st?.position === harness.mock.core.taffy.Position.Absolute &&
-          dimLength(st.size?.width) === size &&
-          dimLength(st.size?.height) === size &&
+          harness.walkSubtree(completedBody).some((parent) => {
+            const style = harness.mock.getNodeStyle(parent);
+            return (
+              style?.position === harness.mock.core.taffy.Position.Absolute &&
+              style.justifyContent === harness.mock.core.taffy.JustifyContent.Center &&
+              style.alignItems === harness.mock.core.taffy.AlignItems.Center &&
+              harness.mock.core.engine.children(parent).includes(n)
+            );
+          }) &&
+          dimLength(st?.size?.width) === size &&
+          dimLength(st?.size?.height) === size &&
           vis?.shape?.kind === 'SelfRRect'
         );
       });
@@ -947,6 +1046,10 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
       return dimLength(st?.size?.height) === 3 && harness.mock.core.engine.children(n).length === 1;
     });
     expect(itemProgressBars).toHaveLength(3);
+    for (const bar of itemProgressBars)
+      expect(harness.mock.getNodeStyle(bar)?.size?.width).toEqual(
+        harness.mock.core.taffy.Dimension.percent(1),
+      );
 
     // Verify 1dp Divider primitives on sliced rows (5 dividers across 6 rows, inset 16dp)
     const rowDividers = harness.walkSubtree(harness.root).filter((n) => {
@@ -977,7 +1080,7 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
     harness.clickButton('删除 失败任务六 · 网络中断');
 
     // Switch tab to 'completed' and sync -> verifies replace intent + 160ms content fade dip/target
-    harness.springEvents.length = 0;
+    harness.fadeEvents.length = 0;
     expect(harness.interactions.dispatchClick(allTabs[1]!)).toBeTrue();
     flushAll();
     store.sync(
@@ -989,15 +1092,13 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
     flushAll();
 
     // createTabContentFade snapped to 0.45 and set target to 1.0 when !reduced
-    expect(
-      harness.springEvents.some((e) => e.snapped && Math.abs(e.value - 0.45) < 0.01),
-    ).toBeTrue();
-    expect(harness.springEvents.some((e) => !e.snapped && e.value === 1.0)).toBeTrue();
+    expect(harness.fadeEvents.some((e) => e.snapped && Math.abs(e.value - 0.45) < 0.01)).toBeTrue();
+    expect(harness.fadeEvents.some((e) => !e.snapped && e.value === 1.0)).toBeTrue();
 
     // Switch to 'active' under reducedMotion -> hides '全部连播' and snaps fade straight to 1.0
     reduced(true);
     flushAll();
-    harness.springEvents.length = 0;
+    harness.fadeEvents.length = 0;
     expect(harness.interactions.dispatchClick(allTabs[2]!)).toBeTrue();
     flushAll();
     store.sync(
@@ -1011,15 +1112,22 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
     expect(
       harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === '全部连播'),
     ).toHaveLength(0);
-    expect(harness.springEvents.every((e) => e.snapped && e.value === 1.0)).toBeTrue();
+    expect(harness.fadeEvents.every((e) => e.snapped && e.value === 1.0)).toBeTrue();
 
     // Switch back to 'all'
     expect(harness.interactions.dispatchClick(allTabs[0]!)).toBeTrue();
     flushAll();
 
     expect(intents).toEqual([
-      { kind: 'downloadAction', op: 'playAll' },
-      { kind: 'downloadAction', op: 'play', id: 'dl-done-1' },
+      {
+        kind: 'downloadAction',
+        op: 'playAll',
+        titles: [
+          ['dl-done-1', '已完成视频一 · 高清缓存'],
+          ['dl-done-2', '已完成音频二 · 仅音频'],
+        ],
+      },
+      { kind: 'downloadAction', op: 'play', id: 'dl-done-1', title: '已完成视频一 · 高清缓存' },
       { kind: 'downloadAction', op: 'remove', id: 'dl-done-1' },
       { kind: 'downloadAction', op: 'detail', id: 'dl-active-3' },
       { kind: 'downloadAction', op: 'pause', id: 'dl-active-3' },
@@ -1338,13 +1446,15 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
 
     // Click an item via mounted page -> hits global test intent sink
     const staleBtn = harness.clickButton('已完成视频一 · 高清缓存');
-    expect(intents).toEqual([{ kind: 'downloadAction', op: 'play', id: 'dl-done-1' }]);
+    expect(intents).toEqual([
+      { kind: 'downloadAction', op: 'play', id: 'dl-done-1', title: '已完成视频一 · 高清缓存' },
+    ]);
 
     // Expand quota presets and enter batch mode before unmounting to stress-test full cleanup
     harness.clickButton('上限 2 GB');
     harness.clickButton('批量管理');
-    expect(harness.activeSprings.size).toBeGreaterThan(0);
-    expect(harness.activeElastics.size).toBeGreaterThan(0);
+    expect(harness.scalarTweens.size).toBeGreaterThan(0);
+    expect(harness.rectTweens.size).toBeGreaterThan(0);
 
     // Unmount entire Scope -> ZERO leaks across every engine/motion/scroll/media/a11y resource!
     activeApp.unmount();
@@ -1357,6 +1467,8 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
     expect(harness.mock.liveEffectCount()).toBe(0);
     expect(harness.mock.liveReactiveCount()).toBe(0);
     expect(harness.activeScrolls.size).toBe(0);
+    expect(harness.rectTweens.size).toBe(0);
+    expect(harness.scalarTweens.size).toBe(0);
     expect(harness.activeSprings.size).toBe(0);
     expect(harness.activeElastics.size).toBe(0);
     expect(harness.activeMediaBindings.size).toBe(0);

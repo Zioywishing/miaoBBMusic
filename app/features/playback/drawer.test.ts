@@ -1,3 +1,6 @@
+import { createDrawerStore } from '../../stores/drawer';
+import type { DrawerFacts } from '../../contracts/drawer';
+import { drawerLayout } from './stageSafeArea';
 import { expect, test } from 'bun:test';
 import { danmakuControls, drawerEvent } from './drawer';
 test('弹幕发送、选项、样式和显示值取自同一个媒体快照', () => {
@@ -246,4 +249,67 @@ test('字幕抽屉在十五句开启搜索，切换字幕后按新面板复位',
     toggle: false,
     total: '',
   });
+});
+
+test('drawer layout derives dock, panel and selectors at exact window boundaries', () => {
+  for (const width of [750, 751, 959, 960, 1280]) {
+    expect(drawerLayout(false, 'quality', false, width)).toEqual({
+      embedded: width > 750,
+      dockedRight: width > 750,
+      split: false,
+      livePopup: false,
+    });
+    expect(drawerLayout(false, 'quality', true, width)).toEqual({
+      embedded: false,
+      dockedRight: true,
+      split: width >= 960,
+      livePopup: false,
+    });
+    expect(drawerLayout(true, 'danmaku', true, width).split).toBe(width >= 960);
+    for (const section of ['quality', 'line']) {
+      expect(drawerLayout(true, section, true, width, [0, 1, 22, 32])).toEqual({
+        embedded: false,
+        dockedRight: false,
+        split: false,
+        livePopup: true,
+      });
+      for (const anchor of [null, [0, 1, 0, 32], [0, NaN, 22, 32]])
+        expect(drawerLayout(true, section, false, width, anchor).livePopup).toBe(false);
+    }
+  }
+});
+
+test('drawer store derives layout and stream labels when created or synchronized from native facts', () => {
+  const facts = {
+    open: true,
+    section: 'quality',
+    fullscreen: true,
+    viewportWidth: 1080,
+    live: true,
+    liveLineIndex: 1,
+    liveLines: ['A', ' B '],
+    anchorRect: [100, 200, 44, 44],
+    mediaInfo: { audioCodec: 'FLAC', audioQuality: 30251, flacFallback: false },
+    download: { candidates: [] },
+    queue: { items: [] },
+  } as unknown as DrawerFacts;
+  const store = createDrawerStore({}, facts);
+  expect(store.projection()).toMatchObject({
+    split: false,
+    livePopup: true,
+    mediaInfo: { lineLabel: 'B', hires: true },
+  });
+  store.sync({
+    ...facts,
+    section: 'audio',
+    live: false,
+    mediaInfo: { ...facts.mediaInfo, flacFallback: true },
+  });
+  expect(store.projection()).toMatchObject({
+    split: true,
+    livePopup: false,
+    dockedRight: true,
+    mediaInfo: { hires: false },
+  });
+  store.reset();
 });

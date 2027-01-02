@@ -24,7 +24,7 @@ import {
   type LoadFailurePhase,
 } from '../../contracts/loadFailure';
 import type { LoadIssue, PageFrame } from '../../contracts/page';
-import { openFeedCardMenu, setFeedMenuAuthenticated } from '../../features/videoCard/feedMenu';
+import { openFeedCardMenu, setFeedMenuAuthenticated } from '../../domain/feedMenu';
 import type { AnchorBoxTuple, UiIntent } from '../../native/uiIntents';
 import { sanitizeCount, sanitizeNonNegative } from '../../utils/collections';
 import type { TsOverlayStore } from '../overlay';
@@ -211,7 +211,7 @@ export function createFollowingStore(deps: FollowingStoreDeps): FollowingStore {
     const normalizedFailure = normalizeLoadFailure(nextFailure);
     loadMoreInFlight = false;
     if (normalizedNext !== null) {
-      setFeedMenuAuthenticated(normalizedNext.authenticated);
+      setFeedMenuAuthenticated(deps.overlay, normalizedNext.authenticated);
     }
     batch(() => {
       if (untrack(dataSig) !== normalizedNext) {
@@ -256,7 +256,7 @@ export function createFollowingStore(deps: FollowingStoreDeps): FollowingStore {
   function openCardMenu(card: FeedCardProjection, anchor?: AnchorBoxTuple): void {
     const videoId = card.mediaKey.trim();
     if (videoId.length === 0 || card.canOpenMenu === false) return;
-    setFeedMenuAuthenticated(untrack(authenticated));
+    setFeedMenuAuthenticated(deps.overlay, untrack(authenticated));
     openFeedCardMenu({
       overlay: deps.overlay,
       target: {

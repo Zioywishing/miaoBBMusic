@@ -4,10 +4,8 @@
 //! and zero-JS-reentry transition/timeline slots directly into `UiEngine`.
 
 use super::*;
-use crate::{
-    app::layout_metrics as chrome,
-    bindings::{glass_motion::SearchFlightSample, stage_surface::StageSyncInput},
-};
+use crate::bindings::stage_surface::StageSyncInput;
+use anyhow::Context;
 use lim_host::GpuImportContext;
 use lim_ui_core::{
     BoundsPolicy, DrawOp, HitMode, NativeDraw, Prop, Reactive, SaveLayerSpec, UiEngine, VisualSpec,
@@ -76,171 +74,111 @@ pub(super) struct PendingSearchSoften {
 }
 
 pub(super) struct LeavingSearchOverlay {
-    pub rect: Rect,
-    pub mode: &'static str,
-    pub draft: String,
+    pub idle: bool,
     pub snapshot: Option<sk::Image>,
-    pub bg_alpha_start: f32,
-    pub body_alpha_start: f32,
-    pub chrome_alpha_start: f32,
 }
 
-/// Stable transition playback between structural changes. Intermediate frames
-/// sample motion and drive LIM `Slot`s directly in Rust without re-entering
-/// QuickJS or reserializing shell state JSON.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Viewport {
+    bar: bool,
+    resume: bool,
+    mini: bool,
+    narrow: bool,
+    top: f32,
+    padding: f32,
+    sample_scale: f32,
+    flat_backdrop: bool,
+    extension_panel_width: f32,
+    focus_bounds: [f32; 2],
+    preload_distance: f32,
+    ime: f32,
+    light_canvas: u32,
+    dark_canvas: u32,
+    filter: super::cover::Filter,
+}
+
+/// Discrete inputs to the mounted stage. Position and decoded frame identity
+/// are deliberately excluded because they travel through native slots.
+#[derive(PartialEq)]
+struct StageProjectionKey {
+    attached: bool,
+    visible: bool,
+    paused: bool,
+    loading: bool,
+    video_ready: bool,
+    audio_only: bool,
+    epoch: u64,
+}
+
+/// A lease on source textures and the last values published by the retained graph.
 pub(super) struct Animation {
-    playback: super::transition_motion::TransitionPlayback,
+    pub(super) presented_at: Option<u64>,
     start_image: Option<sk::Image>,
     cover_image: Option<sk::Image>,
+    live_texture: bool,
+    decoded_video: bool,
+    stage_key: StageProjectionKey,
     pub(super) cover_image_is_fallback: bool,
     pub(super) cover_url: Option<String>,
-    card_size: Option<[f32; 2]>,
-    last_cover_sample: Option<super::transition_motion::CoverOverlaySample>,
     composite: Option<super::cover::CompositeDraw>,
     pub(super) start: Instant,
     pub(super) motion: crate::script::Motion,
 }
 impl Animation {
-    /// Save the last presented sample, then unmask the detail page before
-    /// freeze_page without JSON serialization. Never bake the flying poster
-    /// or blended feed into a pop.
     pub(super) fn interrupt_cover(
         &mut self,
         engine: &mut UiEngine,
         scene: &mut Scene,
-        live_frame: Option<&sk::Image>,
-    ) -> Option<super::transition_motion::CoverResume> {
-        let resume = self
-            .last_cover_sample
-            .as_ref()
-            .and_then(|sample| {
-                let start_img = if sample.live_handed_off {
-                    live_frame.cloned().or_else(|| self.start_image.clone())
-                } else {
-                    self.start_image.clone()
-                };
-                super::transition_motion::CoverResume::from_motion_with_overlay_and_images(
-                    &self.motion,
-                    sample,
-                    start_img,
-                    self.cover_image.clone(),
-                    sample.live_handed_off,
-                )
-            })
-            .or_else(|| super::transition_motion::CoverResume::from_motion(&self.motion))?;
+    ) -> Option<media::CoverResume> {
+        let slots = scene.script.cover_overlay_slots()?;
+        let m = &self.motion;
+        let values = json!({"rect":m.rect?,"image":m.image?,"clip":m.clip,"radius":m.radius,"alpha":m.alpha,
+ "decorAlpha":m.decor_alpha,"decorScale":m.decor_scale,"back":m.back,
+ "incomingAlpha":m.incoming_alpha,"outgoingAlpha":m.outgoing_alpha,"incomingFrameAlpha":m.incoming_frame_alpha,
+ "outgoingFrameAlpha":m.outgoing_frame_alpha,"liveHandedOff":self.live_texture,
+ "startAlpha":*engine.get_slot(slots.start_alpha).ok()?,"coverAlpha":*engine.get_slot(slots.cover_alpha).ok()?});
+        let start_image = self.start_image.clone();
+        let cover_image = self.cover_image.clone();
         scene.script.clear_transition_mask(engine).ok()?;
-        if let Some(composite) = &self.composite {
-            composite.set_frame(None);
-        }
-        Some(resume)
-    }
 
-    #[allow(clippy::too_many_arguments)]
-    fn apply_overlay(
-        &mut self,
-        engine: &mut UiEngine,
-        scene: &Scene,
-        elapsed_ms: f64,
-        hidden: bool,
-        live_frame: Option<&sk::Image>,
-        stage_aspect: &str,
-        stage_mirror: bool,
-    ) -> Result<()> {
+        Some(media::CoverResume {
+            values,
+            start_image,
+            cover_image,
+        })
+    }
+    fn sync_images(&self, engine: &mut UiEngine, scene: &Scene) -> Result<()> {
         let Some(slots) = scene.script.cover_overlay_slots() else {
             return Ok(());
         };
-        if hidden {
-            super::transition_motion::TransitionPlayback::clear_cover_overlay_slots(
-                engine, &slots,
-            )?;
-            self.last_cover_sample = None;
-            return Ok(());
-        }
-        if matches!(self.motion.kind.as_str(), "cover-in" | "cover-out") {
-            let start_img = if self.motion.kind == "cover-in" && self.motion.alpha < 1.0 {
-                live_frame.or(self.start_image.as_ref())
-            } else {
-                self.start_image.as_ref()
-            };
-            let input = super::transition_motion::CoverOverlayFrameInput {
-                start_image: start_img,
-                cover_image: self.cover_image.as_ref(),
-                card_size: self.card_size,
-                stage_aspect,
-                stage_mirror,
-            };
-            let sample = self.playback.apply_cover_overlay_slots(
-                engine,
-                &self.motion,
-                &slots,
-                elapsed_ms,
-                input,
-            )?;
-            self.last_cover_sample = Some(sample);
-        } else if matches!(
-            self.motion.kind.as_str(),
-            "fullscreen-in" | "fullscreen-out"
-        ) {
-            super::transition_motion::TransitionPlayback::clear_cover_overlay_slots(
-                engine, &slots,
-            )?;
-            super::transition_motion::TransitionPlayback::apply_reading_alpha_slot(
-                engine,
-                &self.motion,
-                slots.reading_alpha,
-            )?;
-            self.last_cover_sample = None;
+        let (start, cover) = if self.live_texture {
+            (self.cover_image.as_ref(), self.start_image.as_ref())
         } else {
-            super::transition_motion::TransitionPlayback::clear_cover_overlay_slots(
-                engine, &slots,
-            )?;
-            self.last_cover_sample = None;
-        }
-        Ok(())
-    }
-
-    fn advance(&mut self, engine: &mut UiEngine, scene: &mut Scene) -> Result<()> {
-        let elapsed_ms = crate::motion::elapsed(&self.start).as_secs_f64() * 1000.;
-        self.motion = self.playback.sample(elapsed_ms);
-        if let (Some(page_slots), Some(sheet_slots)) = (
-            scene.script.page_transition_slots(),
-            scene.script.sheet_slots(),
-        ) {
-            self.playback.apply_slots(
-                engine,
-                &self.motion,
-                &page_slots,
-                &sheet_slots,
-                elapsed_ms,
-            )?;
+            (self.start_image.as_ref(), self.cover_image.as_ref())
+        };
+        for (slot, img) in [(slots.start_image, start), (slots.cover_image, cover)] {
+            if engine.get_slot(slot)?.as_ref().map(sk::Image::unique_id)
+                != img.map(sk::Image::unique_id)
+            {
+                engine.set_slot(slot, img.cloned())?;
+            }
         }
         Ok(())
     }
 }
-pub(super) use crate::motion::RectFlight as SearchFlight;
-
 impl App {
     pub(super) fn page_viewport(&self) -> Rect {
-        let (bar_h, bottom) = chrome::metrics(self.w, self.h, &self.screen.route, &self.settings);
-        let top = if bar_h > 0. {
-            bar_h + self.safe[0]
-        } else if self.screen.route.name == "following" && self.auth["status"] == "authenticated" {
-            let mobile = self.w <= chrome::NARROW;
-            let side = if mobile { 44. } else { 48. };
-            let gap = if mobile { 16. } else { 18.390625 };
-            let up_h = 8.78125 + side + 6.390625 + 24.;
-            self.safe[0] + chrome::edge(self.w) + up_h + gap + 44.
-        } else {
-            0.
-        };
-        Rect::new(0., top, self.w, self.h - bottom)
+        self.scroll_bounds
+            .unwrap_or_else(|| Rect::from_wh(self.w, self.h))
     }
-
     pub(super) fn freeze_page(&mut self, engine: &mut UiEngine) {
         self.outgoing = None;
         if self.scene.layers.is_empty() || self.w <= 1. || self.fullscreen() || self.pip {
             return;
         }
+        #[cfg(test)]
+        crate::bindings::RECORDINGS.set(crate::bindings::RECORDINGS.get() + 1);
         let mut recorder = sk::PictureRecorder::new();
         let c = recorder.begin_recording(Rect::from_wh(self.w, self.h), false);
         c.save();
@@ -249,12 +187,21 @@ impl App {
             c.draw_image(page.image_snapshot(), (0., 0.), None);
             Ok(())
         } else {
-            self.scene.capture_page_offscreen(
+            let slot = self.scene.backdrop_capture_hide;
+            let before = engine.get_slot(slot).copied().ok();
+            if self.opening_search {
+                let _ = engine.set_slot(slot, crate::scene::hidden_shift());
+            }
+            let result = self.scene.capture_page_offscreen(
                 engine,
                 c,
                 self.retained
-                    .map_or_else(|| canvas_bg(self.system_dark), |(bg, _, _)| bg),
-            )
+                    .map_or_else(|| self.scene.script.canvas, |(bg, _, _)| bg),
+            );
+            if let Some(matrix) = before {
+                let _ = engine.set_slot(slot, matrix);
+            }
+            result
         };
         c.restore();
         if result.is_ok() {
@@ -276,8 +223,6 @@ impl App {
         route: &Route,
         page: &Page,
         in_stage: bool,
-        full: bool,
-        w: f32,
         media_images: &mut crate::bindings::media_image::MediaImageStore,
     ) -> Value {
         let player_ui = self.queue.player_ui();
@@ -308,9 +253,6 @@ impl App {
                 .or_else(|| page.poster.as_ref().map(|c| c.cover.as_str()))
                 .unwrap_or_default()
         };
-        let drawer_split = self.active_drawer.as_deref().is_some_and(|sec| {
-            full && w >= 960. && !crate::projections::drawer::is_live_selector(self.player.status.live, sec)
-        });
         let sleep_remaining_minutes = self.sleep_remaining_minutes();
         let chapters_from_tracks: Vec<Value> = self
             .tracks
@@ -332,42 +274,7 @@ impl App {
                 .as_array()
                 .map_or(&[][..], Vec::as_slice)
         };
-        let matched_scrub_chapter = self.media.scrub.and_then(|ms| {
-            let mut matched: Option<&Value> = None;
-            for ch in chapters {
-                let from_ms = ch["fromMs"]
-                    .as_u64()
-                    .or_else(|| ch["from_ms"].as_u64())
-                    .unwrap_or(0);
-                if from_ms <= ms {
-                    matched = Some(ch);
-                } else {
-                    break;
-                }
-            }
-            matched
-        });
-        let scrub_chapter_title = matched_scrub_chapter
-            .and_then(|ch| ch["title"].as_str())
-            .unwrap_or_default();
-        let scrub_thumb_url = if self.media.scrub.is_some() {
-            self.media.gesture["thumbUrl"]
-                .as_str()
-                .filter(|v| !v.is_empty())
-                .or_else(|| {
-                    matched_scrub_chapter.and_then(|ch| {
-                        ch["imgUrl"]
-                            .as_str()
-                            .or_else(|| ch["coverResourceId"].as_str())
-                            .or_else(|| ch["coverUrl"].as_str())
-                            .or_else(|| ch["cover"].as_str())
-                            .filter(|v| !v.is_empty())
-                    })
-                })
-                .unwrap_or_default()
-        } else {
-            ""
-        };
+        let scrub_thumb_url = s(&self.media.gesture["thumbUrl"]);
         let auto_next_title = s(&player_ui["autoNextTarget"]["title"]);
         let auto_next_seconds = player_ui["autoNextSeconds"].as_u64().filter(|&v| v > 0);
         let live_online = if is_live_route {
@@ -387,14 +294,13 @@ impl App {
             pip: self.pip,
             pip_supported: self.platform.supports_pip() && !self.player.status.live && !is_live_route,
             locked: self.media.locked,
-            controls_visible: self.media.visible || self.keep_video_controls(),
+            controls_visible: self.media.visible,
             drawer_open: self.active_drawer.is_some(),
-            drawer_split,
+            drawer_section: self.active_drawer.as_deref().unwrap_or_default(),
             boost_active: self.media.boost,
             gestures_enabled: self.settings["enablePlayerGestures"] != false,
             scrub_ms: self.media.scrub,
             scrub_thumb_url,
-            scrub_chapter_title,
             can_next: self.queue.can_next(),
             can_prev: self.queue.can_prev(),
             show_danmaku: self.scene.preferences.comments,
@@ -411,7 +317,6 @@ impl App {
             loop_b: player_ui["loopB"].as_u64(),
             loop_count: player_ui["loopCount"].as_u64().unwrap_or(0),
             chapters,
-            gesture_hud: &self.media.gesture,
             auto_next_title,
             auto_next_seconds,
             live_online,
@@ -421,6 +326,15 @@ impl App {
             safe: self.safe,
         };
         let mut stage = crate::projections::player::player_stage_projection(&input, media_images);
+        let pos = self.player.status.position_ms;
+        let surface = self.scene.script.stage_surface().borrow();
+        stage["tracksWindow"] = self.tracks.window(pos, &surface);
+        stage["liveWindow"] = self.live_chat.window(&self.settings);
+        stage["controllerOverlays"] =
+            json!(self.controllers.overlays(self.media.controller_epoch, pos));
+        stage["gestureKind"] = json!(surface.gesture_kind());
+        stage["foreground"] = json!(self.foreground);
+        stage["controlsEpoch"] = json!(self.media.controls_epoch);
         let media_key = if is_live_route {
             String::new()
         } else {
@@ -443,43 +357,67 @@ impl App {
         _check_bounds: bool,
     ) -> Result<()> {
         let _scope = lim_ui_core::profile::scope("PrepareScene");
+        self.prepare_layers(engine)?;
+        // The endpoint belongs to the mounted graph. Release resources only
+        // after this sample has been presented successfully.
+        if self.media.transition.is_some()
+            && let Some(animation) = &mut self.animation
+            && let Some(slots) = self.scene.script.presentation
+            && *engine.get_slot(slots.page)? == 1.
+        {
+            animation
+                .presented_at
+                .get_or_insert(engine.committed_frames(self.scene.viewport)?);
+        }
+        Ok(())
+    }
+
+    fn stage_key(&self, attached: bool) -> StageProjectionKey {
+        let status = &self.player.status;
+        StageProjectionKey {
+            attached,
+            visible: self.media.visible,
+            paused: status.paused,
+            loading: status.loading,
+            video_ready: status.video_ready,
+            audio_only: status.audio_only,
+            epoch: self.media.controller_epoch,
+        }
+    }
+
+    fn prepare_layers(&mut self, engine: &mut UiEngine) -> Result<()> {
         if self.pending_ts_overlay_dismiss {
             self.dismiss_ts_overlay(engine, true);
         }
         let keep_cover = matches!((&self.media.transition, &self.animation),
-            (Some(Transition::Cover { start, .. }), Some(a)) if a.start == *start && a.motion.image.is_some())
+            (Some(Transition::Cover { start, .. }), Some(a)) if a.start == *start
+                    && a.motion.image.is_some() && a.stage_key == self.stage_key(self.in_stage()))
             && self.pointer.is_none()
             && !self.has_active_modal()
             && !self.reduced
             && self.offsets.is_none();
         if keep_cover && self.in_stage() {
             self.media.rect = self.media.stage;
-            if let Some(a) = &mut self.animation
-                && a.motion.kind == "cover-in"
-            {
-                a.playback.set_to_live(
-                    self.player.status.video_ready
-                        && !self.player.status.paused
-                        && self.media.frame.is_some(),
-                );
-            }
         }
+        // Queue or subtitle invalidations can wait for the end of a flight.
+        // A changed stage attachment must still publish its new layout.
         if (!self.rebuild || keep_cover)
             && let Some((bg, dark, top)) = self.retained
         {
-            if let Some(animation) = &mut self.animation {
-                animation.advance(engine, &mut self.scene)?;
-                if let Some(frame) = animation.motion.fullscreen_frame() {
-                    self.media.rect = Some(frame.rect);
-                }
+            if self.animation.is_some() {
                 return self.sync_slots(engine, bg, dark, top);
             }
             if !self.scene.script.animating()
-                && (self.previous.is_none() || self.search_flight.is_some())
+                && (self.previous.is_none() || self.search_resources)
                 && self.media.transition.is_none()
             {
                 return self.sync_slots(engine, bg, dark, top);
             }
+        }
+        if let Some((slot, opacity)) = self.scene.hidden_target.take()
+            && engine.get_slot(slot).is_ok()
+        {
+            engine.set_slot(slot, opacity)?;
         }
         let (w, h) = (self.w, self.h);
         let physical_size = self.physical_size();
@@ -490,24 +428,10 @@ impl App {
             settings["themeMode"] = json!("dark");
         }
         let [st, sr, sb, sl] = self.safe;
-        let search_ime_height = if self.has_active_modal() {
-            0.
-        } else if self.platform.uses_native_editor()
-            && self.screen.route.name == "search"
-            && s(&self.screen.route.params["query"]).is_empty()
-            && self.wants_text()
-            && self.search_flight.is_some()
-            && self.keyboard.last > 0.
-        {
-            self.keyboard.height.max(self.keyboard.last)
-        } else {
-            self.keyboard.height
-        };
         merge(
             &mut settings,
             json!({
                 "imeHeight": self.keyboard.height,
-                "searchImeHeight": search_ime_height,
                 "lastImeHeight": self.keyboard.last,
                 "immersive": full,
                 "coarsePointer": self.coarse,
@@ -546,7 +470,17 @@ impl App {
         }
         let in_stage = self.stage_matches(current);
         let playing = self.media.playing();
-        let frame = chrome::frame(&route);
+        let frame:Viewport=self.scene.script.program().viewport(&json!({
+ "route":route.name,"room":!route.params["roomId"].is_null(),"safe":self.safe,"width":w,"height":h,"dpr":self.dpr,
+ "gpu":self.renderer_is_gpu,"glass":settings["glassMode"],"immersive":settings["immersive"]==true,"fullscreen":full,
+ "session":playing,"dormant":!playing&&!self.media.dormant_dismissed&&self.playback_policy.mini&&self.queue.dormant_item().is_some(),
+ "ime":self.keyboard.height,"lastIme":self.keyboard.last,"nativeEditing": self.platform.uses_native_editor() && self.wants_text(),
+ "modal":self.has_active_modal(),"results":!s(&route.params["query"]).is_empty(),"inFlight":self.search_resources,
+ "mini":!in_stage&&self.playback_policy.mini
+ }))?;
+        self.scene.script.narrow = frame.narrow;
+        self.scene.script.focus_bounds = frame.focus_bounds;
+        self.scene.script.preload_distance = frame.preload_distance;
         let dormant = if !playing
             && !self.media.dormant_dismissed
             && frame.resume
@@ -589,20 +523,9 @@ impl App {
             }
             route.params["playerUi"] = data;
         }
-        let (mut top, bottom) = chrome::metrics(w, h, &route, &settings);
-        if !full && frame.inset {
-            top += st;
-        }
-        let mini = (playing || dormant.is_some())
-            && !in_stage
-            && frame.mini
-            && self.playback_policy.mini
-            && !full;
-        let primary = chrome::primary(&route);
-        let dock = chrome::Dock::at(w, h, self.safe, primary);
-        let reserve = if primary && dock.phone { 92. } else { 0. };
-        let mini_h = if mini { 84. } else { 0. };
-
+        let top = frame.top;
+        let bottom = 0.;
+        let mini = frame.mini;
         let update_modal_payload = self
             .updater_modal
             .as_ref()
@@ -645,21 +568,20 @@ impl App {
                 self.extensions
                     .catalog_projection(playing && !self.player.status.ended)
             });
-            let extension_detail_json =
-                if section == "extension" && !selected_ext_id.is_empty() {
-                    let mut panel_host = self.scene.script.extension_panel_host().borrow_mut();
-                    let panel_w = (w - 32.).clamp(280., 360.);
-                    Some(self.extensions.detail_projection(
-                        &selected_ext_id,
-                        panel_w,
-                        self.dpr,
-                        dark_resolved,
-                        playing && !self.player.status.paused && !self.player.status.ended,
-                        &mut panel_host,
-                    ))
-                } else {
-                    None
-                };
+            let extension_detail_json = if section == "extension" && !selected_ext_id.is_empty() {
+                let mut panel_host = self.scene.script.extension_panel_host().borrow_mut();
+                let panel_w = frame.extension_panel_width;
+                Some(self.extensions.detail_projection(
+                    &selected_ext_id,
+                    panel_w,
+                    self.dpr,
+                    dark_resolved,
+                    playing && !self.player.status.paused && !self.player.status.ended,
+                    &mut panel_host,
+                ))
+            } else {
+                None
+            };
             let sleep_remaining_minutes = self.sleep_remaining_minutes();
             let sleep_mode = self
                 .media
@@ -687,7 +609,7 @@ impl App {
                     fullscreen: full,
                     viewport_w: w,
                     viewport_h: h,
-                    stage_rect: self.media.rect.unwrap_or([0., 0., w, h]),
+                    stage_rect: self.media.rect.unwrap_or([0.; 4]),
                     anchor_rect: self.drawer_anchor,
                     pending: self.mutation.is_some() && self.optimistic.is_none(),
                     coarse: self.coarse,
@@ -819,15 +741,8 @@ impl App {
             .previous
             .as_ref()
             .map(|(_, at)| crate::motion::elapsed(at).as_secs_f64() * 1000.);
-        let viewer_anchored = self.scene.viewer.anchored();
+        let viewer_anchored = self.viewer_anchored;
         let mut sheets = Vec::new();
-        let gallery_stage = {
-            let top_in = st.max(14.0);
-            let bottom_in = sb.max(16.0);
-            let toolbar = top_in + 44.0 + 8.0;
-            Rect::from_xywh(0.0, toolbar, w.max(1.0), (h - toolbar - bottom_in).max(1.0))
-        };
-        let mut active_gallery_mount: Option<(usize, usize)> = None;
         self.scene
             .script
             .media_images()
@@ -868,11 +783,6 @@ impl App {
                 let orig_failed = mount_info
                     .as_ref()
                     .is_some_and(|(_, _, url)| self.images.original_failed(url));
-                if let Some((idx, cnt, _)) = &mount_info
-                    && matches!(phase, "current" | "enter")
-                {
-                    active_gallery_mount = Some((*idx, *cnt));
-                }
                 let mut store = self.scene.script.media_images().borrow_mut();
                 entry["imageViewerData"] =
                     crate::projections::image_viewer::image_viewer_projection(
@@ -911,49 +821,11 @@ impl App {
             .media_images()
             .borrow_mut()
             .end_lease_scope();
-        if let Some((idx, cnt)) = active_gallery_mount {
-            self.scene
-                .viewer
-                .mount(gallery_stage, idx, cnt, self.reduced);
-        }
-        let returning_search = primary
-            && !full
-            && self
-                .previous
-                .as_ref()
-                .is_some_and(|(from, _)| from.name == "search");
-        let returning_search_payload = {
-            let button = dock.search;
-            let light = !dark_resolved && (!dock.phone || !page_scrollable);
-            let query = if returning_search {
-                self.previous
-                    .as_ref()
-                    .map(|(from, _)| s(&from.params["query"]))
-                    .unwrap_or_default()
-            } else {
-                ""
-            };
-            let leaving = returning_search
-                .then_some(self.leaving_search_overlay.as_ref())
-                .flatten();
-            let leaving_rect =
-                leaving.map(|l| [l.rect.left, l.rect.top, l.rect.width(), l.rect.height()]);
-            json!({
-                "active": returning_search,
-                "rect": [button.left, button.top, button.width(), button.height()],
-                "leavingRect": leaving_rect,
-                "light": light,
-                "query": query,
-                "mode": leaving.map(|l| l.mode),
-                "draft": leaving.map(|l| l.draft.as_str()),
-            })
-        };
         let mut state = json!({
             "sheets": sheets,
             "sheetElapsedMs": sheet_elapsed_ms,
             "viewerAnchored": viewer_anchored,
             "chrome": chrome_payload,
-            "returningSearch": returning_search_payload,
             "updateModal": update_modal_payload,
             "actionBanner": action_banner_payload,
             "retryConfirm": retry_confirm_payload,
@@ -979,7 +851,7 @@ impl App {
                 None
             },
             "w": w, "h": h, "dpr": self.dpr, "top": top, "bottom": bottom,
-            "mini": mini_h + reserve + sb, "safeLeft": sl, "safeRight": sr, "route": route.name,
+            "mini": frame.padding, "safeLeft": sl, "safeRight": sr, "route": route.name,
             "params": {
                 "folder": !route.params["folderId"].is_null(),
                 "section": route.params["section"],
@@ -993,6 +865,8 @@ impl App {
                 "id": route.params["id"]
             },
             "settings": {"themeMode": settings["themeMode"], "followSystem": settings["followSystem"]},
+            "surfaceCovered":matches!(self.media.transition,Some(Transition::Cover{source:CoverSource::Card{..},..})),
+            "searchCommitted": !self.search_resources && self.search_presented.is_some(),
             "systemDark": self.system_dark, "fullscreen": full, "reduced": self.reduced,
             "loading": self.loading || self.appending || (self.mutation.is_some() && self.optimistic.is_none()),
             "coarse": self.coarse, "toast": self.toast.as_ref().map(|t| &t.0)
@@ -1010,7 +884,7 @@ impl App {
             let crossfade = self.media.transition.is_none()
                 && self.outgoing.is_some()
                 && !drawer_route
-                && self.search_flight.is_none();
+                && !self.search_resources;
             state["transition"] = json!({
                 "kind": if crossfade { "page" } else { "none" },
                 "elapsedMs": crate::motion::elapsed(start).as_secs_f64() * 1000.
@@ -1018,6 +892,7 @@ impl App {
         } else {
             state["transition"] = json!({"kind": "none", "elapsedMs": 0})
         }
+        state["measuringDestination"] = json!(transition.is_some());
         let pre_rebuild_offsets = if self.rebuild {
             Some(
                 self.offsets
@@ -1045,8 +920,8 @@ impl App {
             self.pending_search_soften = None;
             self.pending_freeze_outgoing = None;
             self.pending_composite = None;
-            self.search_bg_draw.set(None);
-            self.outgoing_draw.set(None);
+            self.search_bg_draw = PictureHandle::default();
+            self.outgoing_draw = OutgoingDraw::default();
             self.scene.reduced = self.reduced;
             Some(offsets)
         } else {
@@ -1058,7 +933,16 @@ impl App {
             .script
             .update(engine, self.scene.viewport, self.scene.root, &state)?;
         let has_active_modal = self.has_active_modal();
-        let bg = canvas_bg(layout.dark);
+        let bg = sk::Color::from(
+            0xff000000
+                | if layout.dark {
+                    frame.dark_canvas
+                } else {
+                    frame.light_canvas
+                },
+        );
+        self.scene.script.canvas = bg;
+        self.backdrop_filter = Some(frame.filter);
         let dark = layout.dark;
 
         if let Some(offsets) = offsets {
@@ -1066,7 +950,7 @@ impl App {
             let ui_pending = self.mutation.is_some() && self.optimistic.is_none();
             let ui_appending = self.appending;
             let mut page = std::borrow::Cow::Borrowed(current.page.as_ref());
-            let ime = settings["searchImeHeight"].as_f64().unwrap_or_default() as f32;
+            let ime = frame.ime;
             let initial_scroll_y = offsets.get("page").map_or(0.0, |o| o[1]);
             let tile_menu_facts = self
                 .tile_menu_facts
@@ -1079,7 +963,7 @@ impl App {
                 "width": layout.w,
                 "height": layout.h,
                 "top": st,
-                "bottom": bottom + mini_h + reserve + sb
+                "bottom": bottom + frame.padding
             });
 
             self.scene
@@ -1172,7 +1056,7 @@ impl App {
                 });
             let plugin_detail_data = if route.name == "plugin" && has_plugin_id {
                 let mut panel_host = self.scene.script.extension_panel_host().borrow_mut();
-                let panel_width = layout.w.min(640.0);
+                let panel_width = layout.panel_width;
                 Some(self.extensions.detail_projection(
                     s(&route.params["id"]),
                     panel_width,
@@ -1402,11 +1286,6 @@ impl App {
                 let orig_failed = mount_info
                     .as_ref()
                     .is_some_and(|(_, _, url)| self.images.original_failed(url));
-                if let Some((idx, cnt, _)) = &mount_info {
-                    self.scene
-                        .viewer
-                        .mount(gallery_stage, *idx, *cnt, self.reduced);
-                }
                 let mut store = self.scene.script.media_images().borrow_mut();
                 crate::projections::image_viewer::image_viewer_projection(
                     &route,
@@ -1420,8 +1299,7 @@ impl App {
                 matches!(self.media.transition, Some(Transition::Full { .. }));
             let watch_data = matches!(route.name, "detail" | "player").then(|| {
                 let mut store = self.scene.script.media_images().borrow_mut();
-                let stage_json =
-                    self.build_stage_projection(&route, &page, in_stage, full, w, &mut store);
+                let stage_json = self.build_stage_projection(&route, &page, in_stage, &mut store);
                 let keep_reading = !full || fullscreen_transitioning;
                 let disc_json = keep_reading.then(|| {
                     let disc_input = self.discussion.ts_snapshot_input();
@@ -1469,7 +1347,7 @@ impl App {
                     || page.extra["room"].is_object();
                 let mut store = self.scene.script.media_images().borrow_mut();
                 let stage_json = room_mode
-                    .then(|| self.build_stage_projection(&route, &page, in_stage, full, w, &mut store));
+                    .then(|| self.build_stage_projection(&route, &page, in_stage, &mut store));
                 let mut proj = crate::projections::live::live_projection(
                     &route,
                     &page,
@@ -1494,7 +1372,7 @@ impl App {
                 .end_lease_scope();
 
             let mut snapshot = json!({
-                "bar": chrome::metrics(w, h, &route, &settings).0 > 0.,
+                "bar": frame.bar,
                 "frame": frame_json,
                 "authenticated": self.auth["status"] == "authenticated",
                 "tileMenuFacts": tile_menu_facts,
@@ -1560,7 +1438,7 @@ impl App {
                 "generation": self.generation.to_string(),
                 "failed": self.error.is_some() && self.retry.is_some(),
                 "loadFailure": &load_failure,
-                "viewportHeight": if route.name == "search" && ime > 0. { (h - ime.max(sb)).max(1.) } else { h },
+                "viewportHeight": h,
                 "h": h,
                 "route": route.name,
                 "params": {
@@ -1624,8 +1502,11 @@ impl App {
                         Rect::from_wh(w, h),
                         VisualSpec {
                             hit: HitMode::IgnoreSubtree,
+                            transform: Prop::Slot(scene.backdrop_capture_hide),
                             layer: Some(SaveLayerSpec {
-                                opacity: Prop::Slot(scene.search_bg_alpha),
+                                opacity: Prop::Slot(
+                                    scene.script.presentation.expect("mounted shell").background,
+                                ),
                                 ..Default::default()
                             }),
                             content: vec![DrawOp::Custom {
@@ -1639,24 +1520,13 @@ impl App {
                     if ready {
                         search_bg_draw.set(Some(background.clone()));
                     } else {
-                        let scale = if matches!(
-                            crate::glass::mode(
-                                settings["glassMode"].as_str(),
-                                self.renderer_is_gpu,
-                                w * h * self.dpr * self.dpr,
-                            ),
-                            crate::glass::Mode::Liquid
-                        ) {
-                            self.dpr
-                        } else {
-                            0.2
-                        };
+                        let scale = frame.sample_scale;
                         *pending_search_soften = Some(PendingSearchSoften {
                             source: background.clone(),
                             w,
                             h,
                             bg,
-                            flat: settings["glassMode"] == "tint",
+                            flat: frame.flat_backdrop,
                             scale,
                         });
                     }
@@ -1664,7 +1534,7 @@ impl App {
             let opening_idle_search = route.name == "search"
                 && s(&route.params["query"]).is_empty()
                 && self.previous.is_some()
-                && self.search_flight.is_some();
+                && self.search_resources;
             if opening_idle_search && let Some(sharp) = &self.outgoing {
                 self.scene.add(
                     engine,
@@ -1711,15 +1581,10 @@ impl App {
                     &mut self.pending_search_soften,
                 );
             }
-            if route.name == "search" {
-                let idle = s(&route.params["query"]).is_empty()
-                    || (route.params["literal"] != true && page.extra["link"] == true);
-                let base = crate::projections::search::search_bar_rect(
-                    layout.x, layout.y, layout.w, h, ime, sb, idle,
-                );
-                self.scene.search_rect = Some(base);
-            }
-
+            self.scroll_bounds = self
+                .primary_ts_scroll_id(engine)
+                .and_then(|id| self.scene.script.scroll_store().borrow().get(id)?.node)
+                .and_then(|node| self.scene.bounds(engine, node));
             let stage = if full {
                 Some([0., 0., w, h])
             } else {
@@ -1739,21 +1604,10 @@ impl App {
             let mut cover_card_size: Option<[f32; 2]> = None;
             let mut cover_overlay_keys: Option<Vec<String>> = None;
             let mut cover_overlay_fallback: Option<[f32; 3]> = None;
-            let mut pending_composite: Option<(sk::Picture, CoverAnchor, Option<sk::Image>)> = None;
+            let mut pending_composite: Option<(sk::Picture, Option<sk::Image>)> = None;
             let mut fallback = false;
             let mut live_source = None;
-            let mut cover_params: Option<(
-                bool,
-                [f32; 4],
-                [f32; 4],
-                [f32; 2],
-                f32,
-                f32,
-                f32,
-                bool,
-                bool,
-                Option<super::transition_motion::CoverResume>,
-            )> = None;
+            let mut live_texture = false;
             if let Some(transition) = transition {
                 clock = Some(match transition {
                     Transition::Full { start, .. } | Transition::Cover { start, .. } => *start,
@@ -1815,7 +1669,7 @@ impl App {
                                 (1., None, *live, resume.clone())
                             }
                         };
-                        let bar_h = chrome::metrics(w, h, &route, &settings).0;
+                        let has_bar = frame.bar;
                         let to = if reverse {
                             if !self.scene.script.scroll_store().borrow().is_empty() {
                                 let _ = engine.spatial_snapshot(self.scene.viewport)?;
@@ -1843,11 +1697,16 @@ impl App {
                                 .visible_media_with_instance(
                                     engine,
                                     key,
-                                    Rect::new(0., if bar_h > 0. { top } else { 0. }, w, h - bottom),
+                                    Rect::new(0., if has_bar { top } else { 0. }, w, h - bottom),
                                     None,
                                     self.media.clicked_media_instance.as_deref(),
                                 )
                                 .map(|hit| {
+                                    if let Some(slot) = hit.visibility
+                                        && let Ok(&opacity) = engine.get_slot(slot)
+                                    {
+                                        self.scene.hidden_target = Some((slot, opacity));
+                                    }
                                     let real_target_cover = hit.image.clone().or_else(|| {
                                         (!hit.card.cover.is_empty())
                                             .then(|| self.images.request(&hit.card.cover, false))
@@ -1910,12 +1769,10 @@ impl App {
                             )?;
                             let ret_img = cache.image.clone();
                             let ret_dpr = self.dpr;
-                            let clip_rect = Rect::new(
-                                0.,
-                                if bar_h > 0. { top } else { 0. },
-                                w,
-                                h - bottom,
-                            );
+                            let clip_rect =
+                                Rect::new(0., if has_bar { top } else { 0. }, w, h - bottom);
+                            #[cfg(test)]
+                            crate::bindings::RECORDINGS.set(crate::bindings::RECORDINGS.get() + 1);
                             let mut rec = sk::PictureRecorder::new();
                             let c = rec.begin_recording(Rect::from_wh(w, h), false);
                             c.clip_rect(clip_rect, sk::ClipOp::Intersect, false);
@@ -1953,7 +1810,7 @@ impl App {
                             && !from_live
                             && !mini
                             && !self.scene.script.mini_visible()
-                            && w > 750.
+                            && !frame.narrow
                             && !has_active_modal
                             && self.active_drawer.is_none()
                             && !drawer_route
@@ -1962,7 +1819,7 @@ impl App {
                             && let Some(pic) = self.outgoing.as_ref()
                         {
                             composite_handle = Some(super::cover::CompositeDraw::default());
-                            pending_composite = Some((pic.clone(), *from, snapshot));
+                            pending_composite = Some((pic.clone(), snapshot));
                             state["compositeCover"] = true.into();
                         }
                         if fallback {
@@ -1973,26 +1830,20 @@ impl App {
                             })
                         } else {
                             let to_anchor = to.expect("checked non-fallback");
-                            let from_player = self
-                                .previous
-                                .as_ref()
-                                .map_or(reverse && route.name == "player", |(prev, _)| {
-                                    prev.name == "player"
-                                });
-                            let to_player = !reverse && route.name == "player";
+                            if live_target {
+                                cover_start_image = self.media.frame.clone();
+                            }
+                            if let Some(r) = &resume
+                                && let Some(image) = &r.cover_image
+                            {
+                                cover_target_image = Some(image.clone());
+                            }
+                            live_texture = (live_target && cover_start_image.is_some())
+                                || resume
+                                    .as_ref()
+                                    .is_some_and(|r| r.values["liveHandedOff"] == true);
+                            let dimensions = |image: &sk::Image| [image.width(), image.height()];
                             let cover_dim_img = cover_target_image.as_ref().unwrap_or(img);
-                            cover_params = Some((
-                                reverse,
-                                xywh(from.rect),
-                                xywh(to_anchor.rect),
-                                [cover_dim_img.width() as f32, cover_dim_img.height() as f32],
-                                scale,
-                                from.radius,
-                                to_anchor.radius,
-                                from_player || from_live,
-                                to_player || live_target,
-                                resume.clone(),
-                            ));
                             json!({
                                 "kind": if reverse { "cover-out" } else { "cover-in" },
                                 "key": key,
@@ -2004,12 +1855,27 @@ impl App {
                                 "fromRadius": from.radius,
                                 "to": xywh(to_anchor.rect),
                                 "toRadius": to_anchor.radius,
-                                "resume": resume.as_ref().map(super::transition_motion::CoverResume::to_json),
+                                "resume": resume.as_ref().map(|r| &r.values),
+                                "rasterDpr": self.dpr,
+                                "startImageSize": cover_start_image.as_ref().map(dimensions),
+                                "coverImageSize": cover_target_image.as_ref().map(dimensions),
+                                "cardSize": cover_card_size,
+                                "stageAspect": s(&self.tray_view["aspectRatio"]),
+                                "stageMirror": self.tray_view["mirrorHorizontal"] == true,
                                 "image": [cover_dim_img.width(), cover_dim_img.height()]
                             })
                         }
                     }
                 };
+                // Resolve cache hits requested by the new tree before the same
+                // update consumes their revision and fixes the incoming layout.
+                // A deferred rebuild would otherwise move inline glyphs at handoff.
+                {
+                    let mut images = self.scene.script.media_images().borrow_mut();
+                    images.sync_watched_statuses(&mut self.images);
+                    let _ = images.take_status_invalidation();
+                }
+                state["measuringDestination"] = false.into();
                 state["transition"] = event;
                 motion = self
                     .scene
@@ -2026,107 +1892,51 @@ impl App {
                 pending_composite = None;
             }
             let flat = composite_handle.is_some();
-            if let (Some(handle), Some((pic, anchor, snapshot))) =
+            if let (Some(handle), Some((pic, snapshot))) =
                 (composite_handle.as_ref(), pending_composite)
             {
                 self.pending_composite = Some(super::cover::PendingComposite {
                     pic,
-                    anchor,
                     dpr: self.dpr,
                     bg,
                     snapshot,
                     physical_size,
-                    motion: motion.clone(),
+                    clip: motion.clip.unwrap_or_default(),
+                    opacity: motion.composite,
                     handle: handle.clone(),
                 });
             }
-            let transition_spec = match motion.kind.as_str() {
-                "fullscreen-in" => match self.media.transition.as_ref() {
-                    Some(Transition::Full { from, .. }) => {
-                        super::transition_motion::TransitionKindSpec::fullscreen(
-                            false,
-                            *from,
-                            [0., 0., w, h],
-                            w,
-                            h,
-                        )
-                    }
-                    _ => super::transition_motion::TransitionKindSpec::None,
-                },
-                "fullscreen-out" => match (self.media.transition.as_ref(), stage) {
-                    (Some(Transition::Full { from, .. }), Some(to)) => {
-                        super::transition_motion::TransitionKindSpec::fullscreen(
-                            true, *from, to, w, h,
-                        )
-                    }
-                    _ => super::transition_motion::TransitionKindSpec::None,
-                },
-                "cover-in" | "cover-out" => match cover_params {
-                    Some((
-                        reverse,
-                        from,
-                        to,
-                        image,
-                        from_scale,
-                        from_radius,
-                        to_radius,
-                        from_live,
-                        to_live,
-                        resume,
-                    )) => super::transition_motion::TransitionKindSpec::Cover {
-                        reverse,
-                        back: motion.back,
-                        from,
-                        to,
-                        image,
-                        from_scale,
-                        from_radius,
-                        to_radius,
-                        from_live,
-                        to_live,
-                        clip_top: self.scene.script.transition_clip_top(),
-                        w,
-                        h,
-                        resume,
-                    },
-                    None => super::transition_motion::TransitionKindSpec::None,
-                },
-                "page" => super::transition_motion::TransitionKindSpec::Page {
-                    back: motion.back,
-                    direction: self.scene.script.transition_direction(),
-                },
-                _ => super::transition_motion::TransitionKindSpec::None,
-            };
-            let sheet_meta = self
-                .scene
-                .script
-                .sheet_motion_meta()
-                .filter(|s| s.has_enter || s.has_leave);
-            let playback = super::transition_motion::TransitionPlayback {
-                spec: transition_spec,
-                composite_cover: flat,
-                sheets: sheet_meta,
-            };
             if motion.kind == "cover-out"
                 && let Some(keys) = &cover_overlay_keys
             {
                 let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
-                let _ = self.scene.script.set_cover_overlay_payload(
+                self.scene.script.set_cover_overlay_payload(
                     engine,
                     Some(&key_refs),
                     cover_overlay_fallback,
-                );
+                )?;
             } else if motion.kind != "cover-in" {
-                let _ = self.scene.script.set_cover_overlay_payload(engine, None, None);
+                let _ = self
+                    .scene
+                    .script
+                    .set_cover_overlay_payload(engine, None, None);
+            }
+            if motion.kind == "cover-out"
+                && let Some((slot, _)) = self.scene.hidden_target
+            {
+                engine.set_slot(slot, 0.)?;
             }
             self.animation = clock.map(|start| Animation {
-                playback,
+                presented_at: None,
+                live_texture,
+                stage_key: self.stage_key(in_stage),
+                decoded_video: live_texture
+                    && self.player.status.video_ready
+                    && !self.player.status.audio_only,
                 start_image: cover_start_image,
                 cover_image: cover_target_image,
                 cover_image_is_fallback,
                 cover_url: cover_target_url,
-                card_size: cover_card_size,
-                last_cover_sample: None,
                 start,
                 motion: motion.clone(),
                 composite: composite_handle.clone(),
@@ -2164,10 +1974,6 @@ impl App {
             self.media.stage = stage;
             self.media.rect = live_source.or(stage);
 
-            if returning_search {
-                self.scene.search_rect = Some(dock.search);
-            }
-
             self.scene.mount_overlays(
                 engine,
                 crate::scene::OverlayMount {
@@ -2180,7 +1986,6 @@ impl App {
             );
             self.rebuild = false;
             self.scan = true;
-            self.last_mini_progress_ratio = -1.0;
             self.scene.script.refresh_shell_motion_state(engine);
         }
         self.retained = Some((bg, dark, top));
@@ -2247,21 +2052,17 @@ impl App {
                 .borrow_mut()
                 .set_resolved_poster(&asset_key, resolved_img);
         }
-        let overlays = self.controllers.overlays(self.media.controller_epoch, pos);
         let mut store = stage_store.borrow_mut();
         store.sync_stage(
             engine,
             self.scene.viewport,
             StageSyncInput {
-                fonts: &self.scene.fonts,
-                settings: &self.settings,
+                duration_ms: status.duration_ms,
+                buffered_ms,
                 stage_active,
                 video_ready: status.video_ready,
-                live: status.live,
-                paused: status.paused,
                 audio_only: status.audio_only,
                 position_ms: pos,
-                reduced: self.reduced,
                 frame: self.media.frame.as_ref(),
                 poster: self.media.poster.as_ref(),
                 aspect: s(&self.tray_view["aspectRatio"]),
@@ -2269,16 +2070,46 @@ impl App {
                 brightness: self.media.brightness,
                 color_matrix: self.media.color_matrix,
                 flight_rect: flight.map(|f| f.rect),
-                flight_radius: flight.map(|f| f.radius),
-                flight_progress: flight.map(|f| f.progress),
-                tracks: &self.tracks,
-                live_chat: &self.live_chat,
-                controller_overlays: overlays,
-                show_live_danmaku: self.scene.preferences.comments,
             },
         )?;
-        if stage_active {
-            store.sync_timeline(engine, pos, status.duration_ms, buffered_ms)?;
+        // A poster and the first decoder frame may have equal dimensions. Publish
+        // a new source descriptor only when the sampling geometry can change.
+        if let Some(a) = self.animation.as_mut()
+            && a.motion.kind == "cover-in"
+            && let Some(img) = (stage_active && status.video_ready && !status.audio_only)
+                .then(|| self.media.frame.clone())
+                .flatten()
+                .or_else(|| store.active_texture(engine))
+        {
+            drop(store);
+            let decoded = status.video_ready
+                && !status.audio_only
+                && self
+                    .media
+                    .frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.unique_id() == img.unique_id());
+            if !a.live_texture
+                || a.decoded_video != decoded
+                || a.start_image
+                    .as_ref()
+                    .is_none_or(|old| old.dimensions() != img.dimensions())
+            {
+                self.scene.script.start_texture(
+                    engine,
+                    &img,
+                    if decoded {
+                        s(&self.tray_view["aspectRatio"])
+                    } else {
+                        "fit"
+                    },
+                    decoded && self.tray_view["mirrorHorizontal"] == true,
+                    !decoded,
+                )?;
+                a.live_texture = true;
+                a.decoded_video = decoded;
+            }
+            a.start_image = Some(img);
         }
         Ok(())
     }
@@ -2287,168 +2118,50 @@ impl App {
         &mut self,
         engine: &mut UiEngine,
         _bg: sk::Color,
-        dark: bool,
+        _dark: bool,
         _top: f32,
     ) -> Result<()> {
         let _scope = lim_ui_core::profile::scope("SyncSlots");
         let (w, h) = (self.w, self.h);
-        self.scene.sample_ui_motions(engine, self.reduced)?;
-        if !self.scene.script.gallery_surface().borrow().is_empty() {
-            let _ = self
-                .scene
-                .script
-                .gallery_surface()
-                .borrow_mut()
-                .sync_viewer(engine, &self.scene.viewer);
+        // Bind the selected texture before reading the transition mapping and
+        // scanning the image nodes it may attach. Both belong to this commit.
+        let attach_surface = self.pending_external_video.is_none()
+            && self
+                .animation
+                .as_ref()
+                .is_some_and(|a| a.motion.kind == "cover-in");
+        if attach_surface {
+            self.sync_stage_surface(engine)?;
         }
-        let mut icon_motion = sk::Matrix::new_identity();
-        let mut body_motion = sk::Matrix::new_identity();
-        let mut text_motion = sk::Matrix::new_identity();
-        let mut search_chrome_alpha = 1.;
-        let mut search_chrome_shift = sk::Matrix::new_identity();
-        let mut search_body_alpha = 1.;
-        let idle_search =
-            self.screen.route.name == "search" && s(&self.screen.route.params["query"]).is_empty();
-        let mut search_bg_alpha = if idle_search { 1. } else { 0. };
-        let mut flight_field = self.scene.search_rect.unwrap_or_else(Rect::new_empty);
-        let mut flight_dest = flight_field;
-        let mut flight_active = false;
-        let mut flight_finished = true;
-        let field_motion = if let (Some((_, _start)), Some(flight), Some(dest)) = (
-            &self.previous,
-            &mut self.search_flight,
-            self.scene.search_rect,
-        ) {
-            let (origin, t) = flight.sample(dest, crate::motion::now());
-            flight_field = flight.current;
-            flight_dest = dest;
-            flight_active = true;
-            flight_finished = flight.finished();
-            let p = flight.progress();
-            let tp = flight.time_progress();
-            if chrome::primary(&self.screen.route) {
-                icon_motion = sk::Matrix::translate((
-                    flight.current.left - dest.left + (26. - dest.width() * 0.5) * (1. - p),
-                    flight.current.center_y() - dest.center_y(),
-                ));
-                text_motion = sk::Matrix::translate((
-                    flight.current.left - dest.left,
-                    flight.current.center_y() - dest.center_y(),
-                ));
-                let has_leaving_results_bg = self
-                    .leaving_search_overlay
-                    .as_ref()
-                    .is_some_and(|l| l.mode == "results" && l.snapshot.is_some());
-                let (bg_start, body_start, chrome_start) = self
-                    .leaving_search_overlay
-                    .as_ref()
-                    .map_or((1.0, 1.0, 1.0), |l| {
-                        (l.bg_alpha_start, l.body_alpha_start, l.chrome_alpha_start)
-                    });
-                search_bg_alpha = if self.leaving_search_bg.is_some() || has_leaving_results_bg {
-                    bg_start * crate::motion::smooth(1. - tp)
-                } else {
-                    0.
-                };
-                search_chrome_alpha =
-                    chrome_start * crate::motion::smooth((1. - tp / 0.70).clamp(0., 1.));
-                search_body_alpha =
-                    body_start * crate::motion::smooth((1. - tp / 0.60).clamp(0., 1.));
-                body_motion = sk::Matrix::translate((0., 16. * p));
-                if let Some(leaving) = &self.leaving_search_overlay {
-                    let lr = leaving.rect;
-                    let (pivot_x, dx) = if leaving.mode == "results" {
-                        (lr.left - 28., (flight.current.left - lr.left).clamp(-14., 14.))
-                    } else {
-                        (
-                            lr.right + 12. + lr.height() * 0.5,
-                            (flight.current.right - lr.right).clamp(-14., 14.),
-                        )
-                    };
-                    let pivot_y = lr.center_y();
-                    let dy = (flight.current.center_y() - lr.center_y()).clamp(-14., 14.);
-                    let s = 0.82 + 0.18 * search_chrome_alpha;
-                    search_chrome_shift.set_scale_translate(
-                        (s, s),
-                        (pivot_x * (1. - s) + dx, pivot_y * (1. - s) + dy),
-                    );
-                }
+        if let Some(slots) = self.scene.script.presentation {
+            let elapsed = |t: &Instant| crate::motion::elapsed(t).as_secs_f64() as f32 * 1000.;
+            if let Some(a) = &self.animation {
+                engine.set_slot(
+                    slots.elapsed,
+                    [
+                        elapsed(&a.start),
+                        self.previous.as_ref().map_or(0., |(_, at)| elapsed(at)),
+                    ],
+                )?;
             }
-            let (origin, dest) = if self.screen.route.name == "search" {
-                let field = flight.current;
-                let inset = if flight.initial.width() <= 60. {
-                    flight.initial.width() * 0.5 - 26.
-                } else {
-                    0.
-                };
-                icon_motion = sk::Matrix::translate((
-                    field.left - dest.left + inset * (1. - p),
-                    field.center_y() - dest.center_y(),
-                ));
-                text_motion = sk::Matrix::translate((
-                    field.left - dest.left,
-                    field.center_y() - dest.center_y(),
-                ));
-                body_motion = crate::motion::body_transform(flight.initial, field, dest, p);
-                search_bg_alpha = if self.leaving_search_bg.is_some() {
-                    crate::motion::smooth(1. - tp)
-                } else if idle_search {
-                    crate::motion::smooth(tp)
-                } else {
-                    0.
-                };
-                search_chrome_alpha = crate::motion::smooth(((tp - 0.18) / 0.82).clamp(0., 1.));
-                search_body_alpha = if flight.initial.width() <= 60. {
-                    crate::motion::smooth(((tp - 0.12) / 0.88).clamp(0., 1.))
-                } else {
-                    crate::motion::smooth(tp)
-                };
-                let (pivot_x, dx) = if idle_search {
-                    (
-                        dest.right + 12. + dest.height() * 0.5,
-                        (field.right - dest.right).clamp(-14., 14.),
-                    )
-                } else {
-                    (dest.left - 28., (field.left - dest.left).clamp(-14., 14.))
-                };
-                let pivot_y = dest.center_y();
-                let dy = (field.center_y() - dest.center_y()).clamp(-14., 14.);
-                let s = 0.82 + 0.18 * search_chrome_alpha;
-                search_chrome_shift.set_scale_translate(
-                    (s, s),
-                    (pivot_x * (1. - s) + dx, pivot_y * (1. - s) + dy),
-                );
-                (origin, dest)
+            self.scene
+                .script
+                .motion_store()
+                .borrow_mut()
+                .sync_mappings(engine)?;
+            if let Some(a) = &mut self.animation {
+                self.scene.script.sample(engine, &mut a.motion)?;
+            }
+            let [x, y, rw, rh] = *engine.get_slot(slots.search_dest)?;
+            self.scene.search_rect = (rw > 0. && rh > 0.).then(|| Rect::from_xywh(x, y, rw, rh));
+            let visual = *engine.get_slot(slots.search_visual)?;
+            if self.search_resources && *engine.get_slot(slots.search_clock)? == 1. {
+                self.search_presented
+                    .get_or_insert(engine.committed_frames(self.scene.viewport)?);
             } else {
-                (origin, dest)
-            };
-            crate::motion::transform(origin, dest, t)
-        } else {
-            if let Some((_, start)) = &self.previous
-                && self.leaving_search_bg.is_some()
-            {
-                let t = (crate::motion::elapsed(start).as_secs_f32() / crate::motion::STANDARD)
-                    .clamp(0., 1.);
-                search_bg_alpha = crate::motion::smooth(1. - t);
+                self.search_presented = None;
             }
-            sk::Matrix::new_identity()
-        };
-        engine.set_slot(self.scene.search_shift, field_motion)?;
-        engine.set_slot(self.scene.search_icon_shift, icon_motion)?;
-        engine.set_slot(self.scene.search_text_shift, text_motion)?;
-        engine.set_slot(self.scene.search_body_shift, body_motion)?;
-        engine.set_slot(self.scene.search_bg_alpha, search_bg_alpha)?;
-        engine.set_slot(self.scene.search_chrome_alpha, search_chrome_alpha)?;
-        engine.set_slot(self.scene.search_chrome_shift, search_chrome_shift)?;
-        engine.set_slot(self.scene.search_body_alpha, search_body_alpha)?;
-        self.last_search_alphas = [search_bg_alpha, search_body_alpha, search_chrome_alpha];
-        {
-            let returning = chrome::primary(&self.screen.route)
-                && self
-                    .previous
-                    .as_ref()
-                    .is_some_and(|(from, _)| from.name == "search")
-                && flight_active;
+            let returning = visual[3] > 0.;
             if let Some(slot) = self.scene.script.search_leaving_snapshot_slot() {
                 let desired = if returning {
                     self.leaving_search_overlay
@@ -2463,27 +2176,6 @@ impl App {
                     self.last_search_snapshot_id = desired_id;
                 }
             }
-            let active = self.screen.route.name == "search" && flight_active;
-            let search_sample = SearchFlightSample {
-                active,
-                returning,
-                finished: flight_finished,
-                field: flight_field,
-                dest: flight_dest,
-                field_motion,
-                icon_motion,
-                text_motion,
-                body_motion,
-                search_body_alpha,
-                search_bg_alpha,
-                search_chrome_shift,
-                search_chrome_alpha,
-            };
-            self.scene
-                .script
-                .glass_motion()
-                .borrow_mut()
-                .sync_search_flight(engine, &search_sample)?;
         }
         if !self.scene.script.scroll_store().borrow().is_empty() {
             let _ = engine.spatial_snapshot(self.scene.viewport)?;
@@ -2500,7 +2192,7 @@ impl App {
             }
             self.flush_ts_scroll_events(engine);
         }
-        if chrome::primary(&self.screen.route) && !self.fullscreen() {
+        if crate::bindings::routes::TABS.contains(&self.screen.route.name) && !self.fullscreen() {
             let actual_scrollable = self.primary_ts_scroll_id(engine).is_some_and(|id| {
                 self.scene
                     .script
@@ -2544,7 +2236,6 @@ impl App {
                         engine,
                         &media_images,
                         &mut self.images,
-                        &mut self.scene.viewer,
                         self.dpr,
                         self.reduced,
                     )
@@ -2557,58 +2248,53 @@ impl App {
         if self.media.transition.is_none() {
             self.composite_failed = false;
         }
-        if self.pending_external_video.is_none() {
+        if self.pending_external_video.is_none() && !attach_surface {
             self.sync_stage_surface(engine)?;
         }
-        {
-            let stage_origin = self
-                .media
-                .stage
-                .map_or((0.0, 0.0), |[sx, sy, _, _]| (sx, sy));
-            let flight = self
-                .animation
-                .as_ref()
-                .and_then(|a| a.motion.fullscreen_frame());
-            self.scene.script.glass_motion().borrow_mut().sync_lenses(
-                engine,
-                crate::motion::now(),
-                stage_origin,
-                flight,
-            )?;
-        }
         if self.scene.script.mini_visible()
-            && self.media.playing()
             && !self.in_stage()
-            && let Some(slot) = self.scene.script.mini_progress_slot()
+            && let Some(slot) = self.scene.script.mini_playback_slot()
         {
-            let dur = self.player.status.duration_ms;
-            let ratio = if dur > 0 {
-                (self.player.status.position_ms as f64 / dur as f64).clamp(0.0, 1.0) as f32
+            // A dormant queue entry has no live position. Never carry a previous
+            // session's fraction across the persistent chrome binding.
+            let playback = if self.media.playing() {
+                let status = &self.player.status;
+                let buffered = status.stream_info["bufferedMs"]
+                    .as_u64()
+                    .or_else(|| status.stream_info["buffered_ms"].as_u64())
+                    .unwrap_or(0);
+                [
+                    status.position_ms as f32,
+                    status.duration_ms as f32,
+                    buffered as f32,
+                    1.,
+                ]
             } else {
-                0.0
+                [0.; 4]
             };
-            if (self.last_mini_progress_ratio - ratio).abs() > 1e-5 {
-                self.last_mini_progress_ratio = ratio;
-                engine.set_slot(slot, sk::Matrix::scale((ratio.max(0.0001), 1.0)))?;
-            }
+            engine.set_slot(slot, playback)?;
         }
+        self.scene
+            .script
+            .motion_store()
+            .borrow_mut()
+            .sync_mappings(engine)?;
         let is_composite = self
             .animation
             .as_ref()
             .is_some_and(|a| a.composite.is_some());
         if let Some(a) = &self.animation
             && let Some(composite) = &a.composite
-            && composite.update_motion(&a.motion)
+            && composite.update_layers(a.motion.clip.unwrap_or_default(), a.motion.composite)
             && let Some(node) = self.scene.composite_node
         {
             engine.invalidate_node_visual(node, false)?;
         }
-        let has_modal = self.has_active_modal();
-        let live_frame = (self.player.status.video_ready && !self.player.status.audio_only)
-            .then_some(self.media.frame.as_ref())
-            .flatten();
-        let stage_aspect = s(&self.tray_view["aspectRatio"]).to_owned();
-        let stage_mirror = self.tray_view["mirrorHorizontal"] == true;
+        self.scene
+            .script
+            .stage_surface()
+            .borrow_mut()
+            .capture_positions(engine);
         if let Some(a) = self.animation.as_mut() {
             if (a.cover_image.is_none() || a.cover_image_is_fallback)
                 && let Some(url) = a.cover_url.as_deref()
@@ -2617,20 +2303,13 @@ impl App {
                 a.cover_image = Some(img);
                 a.cover_image_is_fallback = false;
             }
-            let elapsed_ms = crate::motion::elapsed(&a.start).as_secs_f64() * 1000.;
-            a.apply_overlay(
-                engine,
-                &self.scene,
-                elapsed_ms,
-                has_modal,
-                live_frame,
-                &stage_aspect,
-                stage_mirror,
-            )?;
+            a.sync_images(engine, &self.scene)?;
         } else if let Some(slots) = self.scene.script.cover_overlay_slots() {
-            super::transition_motion::TransitionPlayback::clear_cover_overlay_slots(
-                engine, &slots,
-            )?;
+            for slot in [slots.start_image, slots.cover_image] {
+                if engine.get_slot(slot)?.is_some() {
+                    engine.set_slot(slot, None)?;
+                }
+            }
         }
         let focus_id = if !is_composite {
             self.focus
@@ -2638,14 +2317,13 @@ impl App {
         } else {
             None
         };
-        let focus = if let Some(id) = focus_id
-            && let Some(rect) = self.scene.bounds(engine, id)
-        {
-            Some((rect, focus_ring_color(dark)))
-        } else {
-            None
-        };
-        self.scene.update_overlays(engine, focus)?;
+        let focus = focus_id.and_then(|id| self.scene.bounds(engine, id).map(|r| (id, r)));
+        self.scene.script.sync_focus(engine, focus)?;
+        self.scene
+            .script
+            .motion_store()
+            .borrow_mut()
+            .sync_mappings(engine)?;
         self.dirty = false;
         if self
             .scene
@@ -2676,31 +2354,18 @@ impl App {
         if let Some(frame) = self.pending_external_video.take() {
             self.media.frame = Some(frame);
             self.sync_stage_surface(engine)?;
-            if matches!(self.media.transition, Some(Transition::Cover { .. })) {
-                let has_modal = self.has_active_modal();
-                let live_frame = (self.player.status.video_ready && !self.player.status.audio_only)
-                    .then_some(self.media.frame.as_ref())
-                    .flatten();
-                if let Some(a) = self.animation.as_mut() {
-                    if a.motion.kind == "cover-in"
-                        && self.player.status.video_ready
-                        && !self.player.status.paused
-                    {
-                        a.playback.set_to_live(true);
-                    }
-                    let elapsed_ms = crate::motion::elapsed(&a.start).as_secs_f64() * 1000.;
-                    let stage_aspect = s(&self.tray_view["aspectRatio"]).to_owned();
-                    let stage_mirror = self.tray_view["mirrorHorizontal"] == true;
-                    a.apply_overlay(
-                        engine,
-                        &self.scene,
-                        elapsed_ms,
-                        has_modal,
-                        live_frame,
-                        &stage_aspect,
-                        stage_mirror,
-                    )?;
-                }
+            self.scene
+                .script
+                .motion_store()
+                .borrow_mut()
+                .sync_mappings(engine)?;
+            self.scene
+                .script
+                .stage_surface()
+                .borrow_mut()
+                .capture_positions(engine);
+            if let Some(a) = &self.animation {
+                a.sync_images(engine, &self.scene)?;
             }
         }
         #[cfg(target_os = "android")]
@@ -2714,6 +2379,7 @@ impl App {
                 req.bg,
                 req.flat,
                 req.scale,
+                self.backdrop_filter.context("missing filter")?,
             ) {
                 Some(pic) => (pic, true),
                 None => (req.source, false),
@@ -2756,7 +2422,6 @@ impl App {
                 self.composite_failed = true;
                 if let Some(anim) = self.animation.as_mut() {
                     anim.composite = None;
-                    anim.playback.composite_cover = false;
                 }
                 self.invalidate();
             }
@@ -2773,19 +2438,19 @@ impl App {
             return;
         };
         let Some(frame) = &self.media.frame else {
-            self.notify("当前没有可截取的视频画面");
+            self.notify_event("noVideoFrame", "");
             return;
         };
         let (w, h) = (frame.width(), frame.height());
         if w <= 0 || h <= 0 {
-            self.notify("当前没有可截取的视频画面");
+            self.notify_event("noVideoFrame", "");
             return;
         }
         let info = sk::ImageInfo::new((w, h), sk::ColorType::RGBA8888, sk::AlphaType::Premul, None);
         let row_bytes = info.min_row_bytes();
         let total = info.compute_byte_size(row_bytes);
         if total == 0 || total > 128 * 1024 * 1024 {
-            self.notify("截图所需内存不足");
+            self.notify_event("screenshotMemory", "");
             return;
         }
         let mut pixels = vec![0u8; total];
@@ -2797,12 +2462,12 @@ impl App {
             (0, 0),
             sk::image::CachingHint::Disallow,
         ) {
-            self.notify("无法读取视频画面，请重试");
+            self.notify_event("screenshotRead", "");
             return;
         }
         let tx = self.tx.clone();
         self.runtime.spawn_blocking(move || {
-            let outcome = (|| -> crate::model::Result<()> {
+            let outcome = (|| -> Result<(), &'static str> {
                 let info = sk::ImageInfo::new(
                     (w, h),
                     sk::ColorType::RGBA8888,
@@ -2811,16 +2476,15 @@ impl App {
                 );
                 let img =
                     sk::images::raster_from_data(&info, sk::Data::new_copy(&pixels), row_bytes)
-                        .ok_or_else(|| "无法读取视频画面，请重试".to_owned())?;
+                        .ok_or("screenshotRead")?;
                 let png = img
                     .encode(None, sk::EncodedImageFormat::PNG, 100)
-                    .ok_or_else(|| "截图编码失败，请重试".to_owned())?;
+                    .ok_or("screenshotEncode")?;
                 let tmp = path.with_extension("png.tmp");
-                std::fs::write(&tmp, png.as_bytes())
-                    .map_err(|_| "无法保存截图，请检查剩余空间后重试".to_owned())?;
+                std::fs::write(&tmp, png.as_bytes()).map_err(|_| "screenshotSave")?;
                 if std::fs::rename(&tmp, &path).is_err() {
                     let _ = std::fs::remove_file(&tmp);
-                    return Err("无法保存截图，请检查剩余空间后重试".into());
+                    return Err("screenshotSave");
                 }
                 Ok(())
             })();
@@ -2840,7 +2504,7 @@ impl App {
         self.leaving_search_bg = None;
         self.leaving_search_overlay = None;
         self.last_search_snapshot_id = None;
-        self.interrupted_search_rect = None;
+        self.search_resources = false;
         self.previous = None;
         self.leaving_dialog = None;
         self.pending_search_soften = None;

@@ -636,6 +636,7 @@ export function CloudMobileFoldersBranch(
       contentStyle: () => {
         const g = props.geometry();
         return {
+          alignItems: t.AlignItems.Center,
           padding: {
             top: t.LengthPercentage.length(g.paddingTop),
             right: t.LengthPercentage.length(g.paddingRight),
@@ -1072,6 +1073,7 @@ export function CloudWideSplitBranch(
     {
       width: props.width,
       height: props.viewportHeight,
+      align: 'center',
       padding: () => ({
         top: props.geometry().paddingTop,
         left: props.geometry().paddingLeft,

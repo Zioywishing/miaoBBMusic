@@ -1,3 +1,5 @@
+import { createSearchFlight } from '../../domain/searchFlight';
+import type { SlotHandle } from '@lim/ui-core';
 import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
 import {
   normalizeLoadFailure,
@@ -31,7 +33,7 @@ import {
   type AnchorBoxTuple,
   type UiIntentEmitter,
 } from '../../native/uiIntents';
-import { openFeedCardMenu } from '../../features/videoCard/feedMenu';
+import { openFeedCardMenu } from '../../domain/feedMenu';
 import { DURATION } from '../../theme/motion';
 import type { TsOverlayStore } from '../overlay';
 import {
@@ -204,6 +206,10 @@ export const DEFAULT_SEARCH_PROJECTION: SearchProjection = Object.freeze({
 });
 
 export interface SearchStore {
+  readonly flight: ReturnType<typeof createSearchFlight>;
+  syncRoute(route: string, reduced: boolean, results: boolean): void;
+  readonly headerHideSlot: Accessor<SlotHandle<'matrix'> | null>;
+  bindHeaderHideSlot(slot: SlotHandle<'matrix'>): () => void;
   readonly idle: Accessor<boolean>;
   readonly linkPage: Accessor<boolean>;
   readonly fallback: Accessor<boolean>;
@@ -734,6 +740,8 @@ export function createSearchStore(
   const overlay = resolved.overlay;
   const readQueueVisible = resolved.queueVisible;
 
+  const flight = createSearchFlight();
+  const headerHideSlot = signal<SlotHandle<'matrix'> | null>(null);
   const rawLiteral = signal<boolean>(DEFAULT_SEARCH_PROJECTION.literal);
   const rawLinkFlag = signal<boolean>(DEFAULT_SEARCH_PROJECTION.linkFlag);
   const rawResultTab = signal<SearchTabId | ''>(
@@ -1514,6 +1522,24 @@ export function createSearchStore(
   }
 
   return {
+    flight,
+    syncRoute(route, reduced, results) {
+      flight.syncRoute(
+        route,
+        reduced,
+        results,
+        untrack(query),
+        untrack(draft),
+        untrack(showSubmitButton),
+      );
+    },
+    headerHideSlot: () => headerHideSlot(),
+    bindHeaderHideSlot(slot) {
+      headerHideSlot(slot);
+      return () => {
+        if (untrack(headerHideSlot) === slot) headerHideSlot(null);
+      };
+    },
     idle,
     linkPage,
     fallback,

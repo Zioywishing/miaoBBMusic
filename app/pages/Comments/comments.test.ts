@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { flushAll, mountLimApp, signal, type MountedLimApp } from '@lim/signals-runtime';
+import { VirtualList, type VirtualListController } from '../../components/VirtualList';
+import { syncObservedLayouts } from '../../native/layoutMeasure';
+import { LimNode, flushAll, mountLimApp, signal, type MountedLimApp } from '@lim/signals-runtime';
 import type { LimCoreGlobal, NodeHandle, ReactivePictureHandle } from '@lim/ui-core';
 import {
   A11yRole,
@@ -1234,7 +1236,7 @@ describe('Comments page, CommentListPanel, CommentThreadPanel & CommentComposer 
     activeApp = null;
   });
 
-  test('w4fix_b14: estimateCommentRowHeight accounts for hard newlines so multi-newline comments stay mounted', () => {
+  test('w4fix_b14: visible measurement keeps a tall multi-newline comment mounted past its seed', () => {
     const { estimateCommentRowHeight } =
       require('../../features/discussion/CommentRow') as typeof import('../../features/discussion/CommentRow');
     const multiLine = makeComment({
@@ -1245,9 +1247,38 @@ describe('Comments page, CommentListPanel, CommentThreadPanel & CommentComposer 
       replyCount: 0,
       repliesPreview: [],
     });
-    const estimated = estimateCommentRowHeight(multiLine, 380);
-    // 12 hard lines * 22px lineHeight = 264px body alone + 98px chrome >= 360px!
-    expect(estimated).toBeGreaterThanOrEqual(360);
+    const h = setupHarness(380, 640);
+    activeHarness = h;
+    const rows = [
+      multiLine,
+      ...Array.from({ length: 12 }, (_, i) => makeComment({ rpid: String(i + 1) })),
+    ];
+    let controller!: VirtualListController;
+    h.mock.core.engine.layout = () => ({ x: 0, y: 0, width: 380, height: 362 });
+    activeApp = mountLimApp(
+      (scope) =>
+        VirtualList(scope, {
+          items: () => rows,
+          keyOf: (item) => item.rpid,
+          itemHeightOf: (item) => estimateCommentRowHeight(item, 380),
+          viewportHeight: () => 160,
+          overscan: 0,
+          renderItem: () => LimNode({}),
+          onController: (c) => {
+            controller = c;
+          },
+        }),
+      { viewport: 1, root: h.root },
+    );
+    syncObservedLayouts(1, true);
+    expect(controller.window().totalHeight).toBeGreaterThanOrEqual(
+      360 + 12 * estimateCommentRowHeight(multiLine, 380),
+    );
+    controller.scrollToOffset(300);
+    flushAll();
+    expect(controller.window().startIndex).toBe(0);
+    activeApp.unmount();
+    activeApp = null;
   });
 
   test('stage2d: restores UP, plain-text 置顶 (no pin icon), LV badges, 2dp vertical-line reply preview, inner-pill smile button, hideHeader, and 1138 3-thumbnail single row', () => {
@@ -1473,6 +1504,19 @@ describe('Comments page, CommentListPanel, CommentThreadPanel & CommentComposer 
     expect(frame.bottom).toBe(20);
     // 900 - 44 - 44 = 812, clamped to COMMENTS_MAX_RAIL_WIDTH (780)
     expect(frame.width).toBe(780);
+    const inset = makeProjection({
+      frame: { x: 52, y: 24, width: 640, height: 456, top: 24, bottom: 20 },
+    });
+    expect(
+      resolveCommentsFrame(
+        makeAddress(inset, {
+          w: 740,
+          h: 500,
+          viewportHeight: 500,
+          safeInsets: { left: 44, right: 42, top: 24, bottom: 20 },
+        }),
+      ).width,
+    ).toBe(640);
   });
 
   test('c2_10: CommentRow and CommentThreadPanel fall back to raw [doge] text on failed/pending emote status and swap to emote image on ready + bumpMediaImageStatusRevision', () => {

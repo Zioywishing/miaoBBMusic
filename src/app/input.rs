@@ -36,7 +36,35 @@ pub enum Key {
     SelectAll,
 }
 
-const VIDEO_GESTURE_SLOP: f32 = 12.;
+#[derive(Default)]
+pub(super) struct Contacts {
+    points: std::collections::BTreeMap<u64, [f32; 2]>,
+    origin: [f32; 2],
+    dragged: bool,
+    edge: bool,
+}
+impl Contacts {
+    #[cfg(test)]
+    pub(super) fn tracking(&self) -> bool {
+        !self.points.is_empty()
+    }
+    fn sample(&self, fallback: [f32; 2]) -> [f32; 4] {
+        if self.points.is_empty() {
+            return [fallback[0], fallback[1], 0., 0.];
+        }
+        let n = self.points.len() as f32;
+        let x = self.points.values().map(|v| v[0]).sum::<f32>() / n;
+        let y = self.points.values().map(|v| v[1]).sum::<f32>() / n;
+        let span = self
+            .points
+            .values()
+            .map(|p| (x - p[0]).hypot(y - p[1]))
+            .sum::<f32>()
+            * 2.
+            / n;
+        [x, y, span, 0.]
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 struct EdgeZone {
@@ -119,6 +147,28 @@ pub(super) struct Pointer {
     mutated_brightness: bool,
 }
 
+fn focus_scroll_delta(rect: Rect, viewport: Rect, [top, bottom]: [f32; 2]) -> f32 {
+    let top = top.max(viewport.top);
+    let bottom = bottom.min(viewport.bottom);
+    if bottom <= top || (rect.top <= top && rect.bottom >= bottom) {
+        return 0.;
+    }
+    if rect.height() > bottom - top {
+        return if rect.top > top {
+            rect.top - top
+        } else {
+            rect.bottom - bottom
+        };
+    }
+    if rect.top < top {
+        rect.top - top
+    } else if rect.bottom > bottom {
+        rect.bottom - bottom
+    } else {
+        0.
+    }
+}
+
 impl App {
     pub(super) fn reset_input(&mut self, engine: &mut UiEngine) {
         self.search_focus_pending = false;
@@ -182,24 +232,6 @@ impl App {
     pub fn input_text(&self) -> Option<&str> {
         self.active_ts_text_target()
             .map(|_| self.ts_input_text_cache.as_deref().unwrap_or(""))
-    }
-
-    pub fn ime_position(&self) -> (f32, f32) {
-        if !self.has_active_modal()
-            && self.screen.route.name == "search"
-            && let Some(r) = self.scene.search_rect
-        {
-            return (r.left + 44., r.bottom.min(self.h - 10.));
-        }
-        let mut y = if self.has_active_modal() {
-            self.h / 2.
-        } else if self.screen.route.params["query"].is_null() {
-            self.h * 0.22 + 120.
-        } else {
-            116.
-        };
-        y = y.min(self.h - 10.);
-        ((self.w / 2. - 260.).max(26.), y)
     }
 
     pub fn pointer_active(&self) -> bool {
@@ -995,29 +1027,14 @@ impl App {
             .map(|p| [p.x, p.y])
     }
 
-    fn is_modal_backdrop(&self, engine: &UiEngine, node: NodeId) -> bool {
-        let Ok(layout) = engine.layout(node) else {
-            return false;
-        };
-        let full_vp = layout.location.x.abs() < 1.
-            && layout.location.y.abs() < 1.
-            && (layout.size.width - self.w).abs() < 2.
-            && (layout.size.height - self.h).abs() < 2.;
-        full_vp
-            && self
-                .scene
-                .script
-                .interaction_registry()
-                .borrow()
-                .node_capabilities(node)
-                .contains(NodeInteractionCapabilities::CLICK)
+    fn is_modal_backdrop(spec: Option<&lim_a11y::SemanticNode>) -> bool {
+        spec.is_some_and(|spec| {
+            spec.role == lim_a11y::accesskit::Role::Button
+                && spec.role_description.as_deref() == Some("模态遮罩")
+        })
     }
 
-    fn ts_scroll_candidates(
-        &self,
-        engine: &UiEngine,
-        hits: &[NodeId],
-    ) -> (Option<u32>, Option<u32>) {
+    fn ts_scroll_candidates(&self, hits: &[NodeId]) -> (Option<u32>, Option<u32>) {
         let ts_modal_open = self.scene.script.ts_overlay_open();
         let scoped_hits = if ts_modal_open {
             let Some(root) = self.scene.script.ts_overlay_modal_root() else {
@@ -1034,7 +1051,9 @@ impl App {
         if !allow_ts {
             return (None, None);
         }
-        let modal_open = self.has_active_modal();
+        let a11y = self
+            .has_active_modal()
+            .then(|| self.scene.script.a11y_store().borrow());
         let store = self.scene.script.scroll_store().borrow();
         if store.is_empty() {
             return (None, None);
@@ -1042,7 +1061,7 @@ impl App {
         let mut vert = None;
         let mut horiz = None;
         for &nid in scoped_hits {
-            if modal_open && self.is_modal_backdrop(engine, nid) {
+            if Self::is_modal_backdrop(a11y.as_ref().and_then(|a| a.tree().get_node(nid))) {
                 break;
             }
             if let Some(sid) = store.find_by_node(nid)
@@ -1248,7 +1267,7 @@ impl App {
             if !self.is_subtree_visible_for_focus(engine, a11y, node) {
                 continue;
             }
-            if self.is_modal_backdrop(engine, node) {
+            if Self::is_modal_backdrop(a11y.tree().get_node(node)) {
                 return true;
             }
             if let Ok(children) = engine.children(node) {
@@ -1311,11 +1330,30 @@ impl App {
     }
 
     fn reveal_node_into_view(&mut self, engine: &mut UiEngine, id: NodeId) {
-        if let Some(rect) = self.scene.bounds(engine, id) {
-            let y = rect.center_y();
-            if y < 62. || y > self.h - 60. {
-                self.wheel(engine, y - self.h / 2.);
-            }
+        let path = self.ts_visual_path_for_node(engine, id);
+        let (Some(sid), _) = self.ts_scroll_candidates(&path) else {
+            return;
+        };
+        let Some(rect) = self.scene.bounds(engine, id) else {
+            return;
+        };
+        // A nested list or dialog owns its viewport independently of the page behind it.
+        let viewport = if self.primary_ts_scroll_id(engine) == Some(sid) {
+            self.page_viewport()
+        } else {
+            let store = self.scene.script.scroll_store().borrow();
+            let Some(bounds) = store
+                .get(sid)
+                .and_then(|binding| binding.node)
+                .and_then(|node| self.scene.bounds(engine, node))
+            else {
+                return;
+            };
+            bounds
+        };
+        let dy = focus_scroll_delta(rect, viewport, self.scene.script.focus_bounds);
+        if dy != 0. {
+            self.apply_scroll_deltas(engine, [sid], 0., dy);
         }
     }
 
@@ -1365,7 +1403,7 @@ impl App {
                     && (clickable || sem_focusable)
                     && let Ok(layout) = engine.layout(node)
                 {
-                    let is_backdrop = modal_root.is_some() && self.is_modal_backdrop(engine, node);
+                    let is_backdrop = modal_root.is_some() && Self::is_modal_backdrop(sem);
                     candidates.push((node, is_backdrop, [layout.size.width, layout.size.height]));
                 }
                 if let Ok(children) = engine.children(node) {
@@ -1859,10 +1897,13 @@ impl App {
             };
             let allow_ts =
                 ts_modal_open || self.updater_modal.is_some() || self.screen.route.name != "image";
-            let modal_open = self.has_active_modal();
+            let a11y = self
+                .has_active_modal()
+                .then(|| self.scene.script.a11y_store().borrow());
             if allow_ts {
                 for &node in scoped_hits {
-                    if modal_open && self.is_modal_backdrop(engine, node) {
+                    if Self::is_modal_backdrop(a11y.as_ref().and_then(|a| a.tree().get_node(node)))
+                    {
                         break;
                     }
                     if let Some(sid) = store.find_by_node(node)
@@ -1873,6 +1914,16 @@ impl App {
                 }
             }
         }
+        self.apply_scroll_deltas(engine, targets, dx, dy);
+    }
+
+    fn apply_scroll_deltas(
+        &mut self,
+        engine: &mut UiEngine,
+        targets: impl IntoIterator<Item = u32>,
+        dx: f32,
+        dy: f32,
+    ) {
         let mut rem_x = dx;
         let mut rem_y = dy;
         for sid in targets {
@@ -1945,82 +1996,93 @@ impl App {
     }
 
     fn gallery_pointer(&mut self, engine: &mut UiEngine, ev: &PointerEvent) -> bool {
-        use crate::gallery::{Frame, Intent};
-        use lim_gestures::{PointerEventKind as Kind, PointerId, PointerSample};
         if self.screen.route.name != "image"
             || self.has_active_modal()
             || self.active_contact.is_some()
         {
             return false;
         }
-        let kind = match ev.phase {
-            PointerPhase::Down
-                if ev.kind != PointerKind::Mouse || ev.buttons & pointer_buttons::PRIMARY != 0 =>
+        let [x, y] = ev.position.map(|v| v as f32);
+        let id = ev.pointer as u64;
+        let store = self.scene.script.gallery_surface().clone();
+        if self.viewer_contacts.points.is_empty() {
+            if ev.phase != PointerPhase::Down
+                || ev.kind == PointerKind::Mouse && ev.buttons & pointer_buttons::PRIMARY == 0
             {
-                Kind::Down
+                return false;
             }
-            PointerPhase::Move => Kind::Move,
-            PointerPhase::Up => Kind::Up,
-            PointerPhase::Cancel => Kind::Cancel,
+            let path = self.ts_visual_path_at(engine, x, y);
+            if self
+                .resolve_ts_target(&path, NodeInteractionCapabilities::CLICK)
+                .is_some()
+                || store.borrow().active_stage_node(engine).is_none()
+                || store.borrow().stage(engine).is_none_or(|s| y < s.top)
+            {
+                return false;
+            }
+            self.viewer_contacts.edge =
+                x < self.gesture_insets[3] || x > self.w - self.gesture_insets[1];
+        } else if ev.phase != PointerPhase::Down && !self.viewer_contacts.points.contains_key(&id) {
+            return false;
+        }
+        self.mouse = (x, y);
+        let contacts = &mut self.viewer_contacts;
+        let kind = match ev.phase {
+            PointerPhase::Down => {
+                contacts.points.insert(id, [x, y]);
+                contacts.origin = [x, y];
+                contacts.dragged = false;
+                Some("down")
+            }
+            PointerPhase::Move => {
+                contacts.points.insert(id, [x, y]);
+                if !contacts.dragged && (x - contacts.origin[0]).hypot(y - contacts.origin[1]) >= 6.
+                {
+                    contacts.dragged = true;
+                    Some("drag")
+                } else {
+                    None
+                }
+            }
+            PointerPhase::Up => {
+                contacts.points.remove(&id);
+                Some("up")
+            }
+            PointerPhase::Cancel => {
+                contacts.points.clear();
+                Some("cancel")
+            }
             _ => return false,
         };
-        let [x, y] = ev.position.map(|v| v as f32);
-        let stage = self.scene.viewer.stage;
-        let active_img = self
-            .scene
-            .script
-            .gallery_surface()
-            .borrow()
-            .active_image(engine);
-        let base = Frame {
-            stage,
-            intrinsic: [0., 0.],
-        }
-        .bounds(active_img.as_ref());
-        let mut backdrop = false;
-        if !self.scene.viewer.tracking() {
-            if kind != Kind::Down {
-                return false;
-            }
-            let visual_path = self.ts_visual_path_at(engine, x, y);
-            if self
-                .resolve_ts_target(&visual_path, NodeInteractionCapabilities::CLICK)
-                .is_some()
-            {
-                return false;
-            }
-            let has_ts_stage = self
-                .scene
-                .script
-                .gallery_surface()
-                .borrow()
-                .active_stage_node(engine)
-                .is_some();
-            if !has_ts_stage || y < stage.top {
-                return false;
-            }
-            backdrop = !base.contains(sk::Point::new(x, y));
-        }
-        let edge =
-            x < self.gesture_insets[3].max(28.) || x > self.w - self.gesture_insets[1].max(28.);
-        let sample = PointerSample {
-            pointer: PointerId(ev.pointer as u32),
-            kind,
-            position: [x, y],
-            timestamp_ns: ev.timestamp_ns,
-        };
-        self.mouse = (x, y);
-        match self
-            .scene
-            .viewer
-            .input(sample, base, backdrop, edge, self.reduced)
-        {
-            Intent::Step(delta) => self.dispatch(
+        let input = contacts.sample([x, y]);
+        let count = contacts.points.len();
+        let edge = contacts.edge;
+        if let Some(kind) = kind
+            && let Err(e) = self.scene.script.viewer_gesture(
                 engine,
-                crate::projections::image_viewer::image_step(&self.screen.route, delta as i32),
-            ),
-            Intent::Dismiss => self.dispatch(engine, Action::Back),
-            Intent::None => {}
+                kind,
+                input,
+                count,
+                ev.timestamp_ns as f64 / 1e6,
+                edge,
+            )
+        {
+            self.scene.error = Some(e);
+        }
+        if count > 0
+            && let Err(e) = store.borrow().set_input(engine, input).and_then(|_| {
+                self.scene
+                    .script
+                    .motion_store()
+                    .borrow_mut()
+                    .sync_mappings(engine)?;
+                Ok(())
+            })
+        {
+            self.scene.error = Some(e);
+        }
+        if kind.is_some() {
+            self.flush_ts_intents(engine);
         }
         self.dirty = true;
         true
@@ -2232,7 +2294,7 @@ impl App {
         } else {
             None
         };
-        let (ts_vertical, ts_horizontal) = self.ts_scroll_candidates(engine, &visual_path);
+        let (ts_vertical, ts_horizontal) = self.ts_scroll_candidates(&visual_path);
         let [g_top, g_right, g_bottom, g_left] = self.gesture_insets;
         let edge = if self.coarse {
             EdgeZone {
@@ -2486,14 +2548,22 @@ impl App {
                     shift: false,
                     secondary: false,
                 };
-                self.dispatch_ts_interaction(
-                    engine,
-                    &InteractionIntent::Drag {
-                        target: drag_tid,
-                        phase: DragPhase::Move,
-                        pointer: detail,
-                    },
-                );
+                if !detail.local_pos.is_some_and(|local| {
+                    self.scene
+                        .script
+                        .stage_surface()
+                        .borrow()
+                        .write_drag(engine, drag_tid, local[0])
+                }) {
+                    self.dispatch_ts_interaction(
+                        engine,
+                        &InteractionIntent::Drag {
+                            target: drag_tid,
+                            phase: DragPhase::Move,
+                            pointer: detail,
+                        },
+                    );
+                }
             }
             self.dirty = true;
             p.last = (x, y);
@@ -2572,14 +2642,22 @@ impl App {
                         shift: false,
                         secondary: false,
                     };
-                    self.dispatch_ts_interaction(
-                        engine,
-                        &InteractionIntent::Drag {
-                            target: drag_tid,
-                            phase: DragPhase::Move,
-                            pointer: move_detail,
-                        },
-                    );
+                    if !move_detail.local_pos.is_some_and(|local| {
+                        self.scene
+                            .script
+                            .stage_surface()
+                            .borrow()
+                            .write_drag(engine, drag_tid, local[0])
+                    }) {
+                        self.dispatch_ts_interaction(
+                            engine,
+                            &InteractionIntent::Drag {
+                                target: drag_tid,
+                                phase: DragPhase::Move,
+                                pointer: move_detail,
+                            },
+                        );
+                    }
                     self.dirty = true;
                     p.last = (x, y);
                     p.at = now;
@@ -2638,44 +2716,64 @@ impl App {
             && p.video
             && !self.media.locked
         {
-            let threshold = if self.coarse { VIDEO_GESTURE_SLOP } else { 0. };
-            if !p.video_active && dx.hypot(dy) >= threshold {
-                p.video_active = true;
-            }
-            if p.video_active {
+            let store = self.scene.script.stage_surface().clone();
+            let policy = store.borrow().gesture_policy();
+            if let Some(policy) = policy
+                && (p.video_active || dx.hypot(dy) >= policy.slop)
+            {
                 let [left, _, width, height] = self.media.rect.unwrap_or([0., 0., self.w, self.h]);
-                if axis == gesture::Axis::Horizontal {
-                    if !self.player.status.live {
-                        let ms = (p.time as f64 + dx as f64 / width.max(1.) as f64 * 120000.)
-                            .clamp(0., self.player.status.duration_ms as f64)
-                            as u64;
-                        self.media.scrub = Some(ms);
-                        self.scene
-                            .script
-                            .stage_surface()
-                            .borrow_mut()
-                            .set_scrub_override(Some(ms));
-                        self.media.gesture = json!({
-                            "mode": "seek",
-                            "targetMs": ms,
-                            "deltaMs": ms as i64 - p.time as i64
-                        });
-                        self.invalidate();
-                    }
-                } else if self.fullscreen() {
-                    if p.start.0 > left + width * 0.5 {
-                        let v = (p.volume - dy / height.max(1.)).clamp(0., 1.);
-                        self.player.set_volume(v);
-                        p.mutated_volume = true;
-                        self.media.gesture = json!({"mode":"volume","value":v});
+                let contact = [
+                    (p.start.0 - left) / width.max(1.),
+                    dx / width.max(1.),
+                    dy / height.max(1.),
+                    if axis == gesture::Axis::Horizontal {
+                        1.
                     } else {
-                        self.media.brightness =
-                            (p.start_brightness - dy / height.max(1.)).clamp(0.1, 1.);
-                        p.mutated_brightness = true;
-                        self.media.gesture =
-                            json!({"mode":"brightness","value":self.media.brightness});
+                        0.
+                    },
+                ];
+                let initial = [
+                    p.time as f32,
+                    self.player.status.duration_ms as f32,
+                    p.volume,
+                    p.start_brightness,
+                ];
+                let request = store.borrow().write_contact(engine, contact, initial);
+                if let Some(request) = request
+                    && self
+                        .scene
+                        .script
+                        .motion_store()
+                        .borrow_mut()
+                        .sync_mappings(engine)
+                        .is_ok()
+                    && let Ok(&v) = engine.get_slot(request)
+                    && v.iter().all(|value| value.is_finite())
+                    && matches!(v[0], 1. | 2. | 3.)
+                {
+                    match v[0] {
+                        1. => {
+                            let ms = (v[1] as u64).min(self.player.status.duration_ms);
+                            self.media.scrub = Some(ms);
+                            store.borrow_mut().set_scrub_override(Some(ms));
+                        }
+                        2. => {
+                            self.player.set_volume(v[1].clamp(0., 1.));
+                            p.mutated_volume = true;
+                        }
+                        3. => {
+                            self.media.brightness = v[1].clamp(0., 1.);
+                            p.mutated_brightness = true;
+                        }
+                        _ => unreachable!(),
                     }
-                    self.invalidate();
+                    store.borrow_mut().set_gesture(Some(v));
+                    if !p.video_active {
+                        p.video_active = true;
+                        self.invalidate();
+                    } else {
+                        self.dirty = true;
+                    }
                 }
             }
         } else if let Some(sid) = p.ts_scroll_id {
@@ -2886,7 +2984,11 @@ impl App {
                 self.player.seek(ms);
             }
             if p.video {
-                self.media.gesture = Value::Null;
+                self.scene
+                    .script
+                    .stage_surface()
+                    .borrow_mut()
+                    .set_gesture(None);
                 self.invalidate()
             }
             return;
@@ -2934,8 +3036,19 @@ impl App {
     }
 
     fn pointer_cancel_at(&mut self, engine: &mut UiEngine, ts_ns: u64) {
-        if self.scene.viewer.tracking() {
-            self.scene.viewer.cancel(self.reduced);
+        if !self.viewer_contacts.points.is_empty() {
+            self.viewer_contacts = Default::default();
+            if let Err(err) = self.scene.script.viewer_gesture(
+                engine,
+                "cancel",
+                [0.; 4],
+                0,
+                ts_ns as f64 / 1e6,
+                false,
+            ) {
+                self.scene.error = Some(err);
+            }
+            self.flush_ts_intents(engine);
         }
         if let Some(mut p) = self.pointer.take() {
             p.last_ts_ns = p.last_ts_ns.max(ts_ns);
@@ -2995,15 +3108,26 @@ impl App {
                 || p.mutated_brightness
                 || self.media.boost
                 || self.media.scrub.is_some()
-                || !self.media.gesture.is_null();
-            if p.mutated_volume {
+                || self.scene.script.stage_surface().borrow().gesture_kind() != 0;
+            let restore = self
+                .scene
+                .script
+                .stage_surface()
+                .borrow()
+                .gesture_policy()
+                .is_none_or(|v| v.rollback);
+            if p.mutated_volume && restore {
                 self.player.set_volume(p.volume);
             }
-            if p.mutated_brightness {
+            if p.mutated_brightness && restore {
                 self.media.brightness = p.start_brightness;
             }
             self.media.boost = false;
-            self.media.gesture = Value::Null;
+            self.scene
+                .script
+                .stage_surface()
+                .borrow_mut()
+                .set_gesture(None);
             self.media.scrub = None;
             self.scene
                 .script
@@ -3028,8 +3152,13 @@ impl App {
             && !p.edge.any()
             && !p.edge_blocked
             && p.boost.is_none()
-            && !self.player.status.live
-            && !self.player.status.paused
+            && self
+                .scene
+                .script
+                .stage_surface()
+                .borrow()
+                .gesture_policy()
+                .is_some_and(|v| v.boost_speed > 0.)
             && p.gesture.axis().is_none()
         {
             p.gesture.hold_deadline()
@@ -3125,12 +3254,12 @@ impl App {
             && !p.edge.any()
             && !p.edge_blocked
             && p.boost.is_none()
-            && !self.player.status.live
-            && !self.player.status.paused
+            && let Some(policy) = { self.scene.script.stage_surface().borrow().gesture_policy() }
+            && policy.boost_speed > 0.
             && p.gesture.tick(now)
         {
             p.boost = Some(self.player.status.speed);
-            self.player.set_speed(2.);
+            self.player.set_speed(policy.boost_speed);
             self.media.boost = true;
             self.invalidate()
         }
@@ -3142,5 +3271,41 @@ impl App {
             self.program_event(json!({"type":"due","page":self.generation,"text":text,
                 "focused":self.wants_text() && !self.has_active_modal() && !self.is_composing()}));
         }
+    }
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+
+    #[test]
+    fn backdrop_requires_explicit_semantics_even_when_dismissal_is_blocked() {
+        use lim_a11y::{SemanticNode, accesskit::Role};
+
+        let mut button = SemanticNode::new(Role::Button);
+        assert!(!App::is_modal_backdrop(None));
+        assert!(!App::is_modal_backdrop(Some(&button)));
+        button.role_description = Some("模态遮罩".into());
+        button.disabled = true;
+        assert!(App::is_modal_backdrop(Some(&button)));
+        button.role = Role::Dialog;
+        assert!(!App::is_modal_backdrop(Some(&button)));
+    }
+
+    #[test]
+    fn focus_reveals_partial_edges_inside_both_scroll_and_content_bounds() {
+        let viewport = Rect::new(0., 80., 360., 640.);
+        let delta = |top, bottom, bounds| {
+            focus_scroll_delta(Rect::new(0., top, 100., bottom), viewport, bounds)
+        };
+        assert_eq!(delta(90., 130., [100., 600.]), -10.);
+        assert_eq!(delta(570., 610., [100., 600.]), 10.);
+        assert_eq!(delta(70., 110., [0., 800.]), -10.);
+        assert_eq!(delta(610., 650., [0., 800.]), 10.);
+        assert_eq!(delta(80., 640., [0., 800.]), 0.);
+        assert_eq!(delta(50., 720., [0., 800.]), 0.);
+        assert_eq!(delta(90., 720., [0., 800.]), 10.);
+        assert_eq!(delta(10., 630., [0., 800.]), -10.);
+        assert_eq!(delta(90., 130., [650., 800.]), 0.);
     }
 }

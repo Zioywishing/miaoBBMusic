@@ -5,7 +5,25 @@
  */
 
 import { signal, untrack, watch, type Accessor, type Scope } from '@lim/signals-runtime';
-import type { NodeHandle, ReactivePictureHandle, SlotHandle } from '@lim/ui-core';
+import type {
+  NodeHandle,
+  ReactivePaintHandle,
+  ReactivePictureHandle,
+  SlotHandle,
+} from '@lim/ui-core';
+
+import { DURATION } from '../theme/motion';
+
+export interface ImageRevealSpec {
+  readonly durationMs: number;
+  readonly curve: readonly [number, number, number, number];
+}
+
+// Quadratic ease-out in cubic Bezier form, preserving the preview's luminance curve.
+export const imageReveal: ImageRevealSpec = {
+  durationMs: DURATION.standard,
+  curve: [1 / 3, 2 / 3, 2 / 3, 1],
+};
 
 export type MediaImageRole =
   | 'cover'
@@ -66,6 +84,8 @@ export interface RegisteredCoverDecorEntry {
 }
 
 export interface MediaImageBindOptions {
+  readonly reveal?: ImageRevealSpec;
+  readonly visibilitySlot?: SlotHandle<'scalar'> | undefined;
   readonly fit?: MediaImageFit | undefined;
   readonly width?: number | undefined;
   readonly height?: number | undefined;
@@ -80,6 +100,7 @@ export interface MediaImageBindOptions {
 export interface MediaImageBindResult {
   readonly id: number;
   readonly picture: ReactivePictureHandle;
+  readonly paint?: ReactivePaintHandle;
 }
 
 export interface LimMediaImageGlobal {

@@ -64,6 +64,7 @@ pub struct Tracks {
     lyrics: Load<Option<Lyrics>>,
     editor: lyrics::Editor,
     comments: Load<Stream>,
+    window_request: [u64; 3],
     primary: Option<Choice>,
     secondary: Option<Choice>,
     offset_ms: i64,
@@ -88,6 +89,7 @@ impl Tracks {
             lyrics: Load::Idle,
             editor: lyrics::Editor::default(),
             comments: Load::Idle,
+            window_request: [0; 3],
             primary: None,
             secondary: None,
             offset_ms: 0,
@@ -229,13 +231,6 @@ impl Tracks {
         self.settings.get().is_some_and(|prefs| prefs.danmaku)
     }
 
-    /// Logical pixels for the canvas. Lane spacing uses the same size.
-    pub fn danmaku_font_size(&self) -> f32 {
-        self.settings
-            .get()
-            .map_or(danmaku::DEFAULT_FONT_SIZE, |prefs| prefs.style.font_size)
-    }
-
     /// Positive offset delays captions. Before delayed time zero there is no
     /// active cue, even for tracks whose first line starts at zero.
     pub fn subtitle(&self, position_ms: u64) -> String {
@@ -256,16 +251,74 @@ impl Tracks {
         }
     }
 
-    /// (text, center x, center y, ARGB). Coordinates are normalized to the
-    /// video rectangle. The canvas clips the glyphs at the edges.
-    pub fn danmaku(&self, position_ms: u64) -> Vec<(String, f32, f32, u32)> {
-        if self.danmaku_enabled()
-            && let Some(comments) = self.comments.get()
-        {
-            comments.at(position_ms)
-        } else {
-            Vec::new()
+    pub(crate) fn window(
+        &self,
+        pos: u64,
+        _surface: &crate::bindings::stage_surface::StageSurfaceStore,
+    ) -> Value {
+        let [span, history, limit] = self.window_request;
+        if span == 0 || (!self.danmaku_enabled() && !self.subtitles_enabled()) {
+            return Value::Null;
         }
+        let span = span.min(60_000);
+        let from = pos / span * span;
+        let to = from.saturating_add(span);
+        let mut comments = Vec::new();
+        if self.danmaku_enabled()
+            && let Some(stream) = self.comments.get()
+        {
+            let start = from.saturating_sub(history.min(60_000));
+            // Partition the limit by time so one burst cannot starve later records.
+            for t in (start..to).step_by(1000) {
+                comments.extend(stream.range(
+                    t,
+                    t.saturating_add(1000).min(to),
+                    limit.min(512) as usize,
+                ));
+            }
+        }
+        let cues = |choice| {
+            let mut result = Vec::new();
+            if self.subtitles_enabled()
+                && let Some(track) = self.cues(choice)
+            {
+                let end = track
+                    .lines
+                    .partition_point(|c| c.from_ms.saturating_add_signed(self.offset_ms) < to);
+                for line in track.lines[..end].iter().rev() {
+                    let until = line.to_ms.saturating_add_signed(self.offset_ms);
+                    if until > from {
+                        result.push(json!({
+                            "from": line.from_ms.saturating_add_signed(self.offset_ms),
+                            "to": until, "text": line.text.trim()
+                        }));
+                        if result.len() >= 256 {
+                            break;
+                        }
+                    }
+                }
+            }
+            result.reverse();
+            result
+        };
+        json!({"from":from, "to":to, "style":self.danmaku_style(),
+               "comments":comments, "primary":cues(self.primary), "secondary":cues(self.secondary)})
+    }
+
+    pub(crate) fn visible_danmaku(
+        &self,
+        surface: &crate::bindings::stage_surface::StageSurfaceStore,
+    ) -> Vec<(String, f32, f32, u32)> {
+        if self.danmaku_enabled()
+            && let Some(stream) = self.comments.get()
+        {
+            return surface
+                .positions()
+                .filter_map(|v| stream.visible(v))
+                .take(32)
+                .collect();
+        }
+        Vec::new()
     }
 
     pub(crate) fn chapters_list(&self) -> &[VideoChapter] {

@@ -1,3 +1,5 @@
+import { COVER_ASPECT_RATIO, computeVideoCardHeight } from '../domain/videoCardHeight';
+export { computeVideoCardHeight, type VideoCardHeightOptions } from '../domain/videoCardHeight';
 /**
  * Pure UI video card component (`VideoCard`) aligned with `docs/ui-guidelines.md`,
  * `docs/motion-guidelines.md`, and `src/tiles.rs`.
@@ -55,6 +57,7 @@ import {
   COVER_DECOR_DEFAULT_BADGE_SHADE,
   COVER_DECOR_DEFAULT_PROGRESS_TRACK,
   CoverOverlayDecor,
+  createCoverFrame,
   resolveCoverHairlineBorder,
 } from './CoverOverlayDecor';
 import { Column, Row, type MaybeProp } from './Flex';
@@ -97,15 +100,6 @@ export interface VideoCardProps {
   readonly style?: MaybeProp<TaffyStyle | undefined> | undefined;
 }
 
-export interface VideoCardHeightOptions {
-  readonly hasEditorialNote?: boolean | undefined;
-  readonly mobile?: boolean | undefined;
-}
-
-const COVER_ASPECT_RATIO = 9 / 16;
-/** Compact 0.4.0 caption block estimate (8dp top gap + 13.44*1.42 title + 4dp gap + 16.8dp meta row). */
-const VIDEO_CARD_CAPTION_HEIGHT = 50;
-const VIDEO_CARD_EDITORIAL_NOTE_EXTRA_HEIGHT = 32;
 const VIDEO_CARD_TITLE_FONT_SIZE = 13.44;
 const VIDEO_CARD_TITLE_LINE_HEIGHT_RATIO = 1.42;
 const VIDEO_CARD_META_FONT_SIZE = 11.5;
@@ -143,15 +137,6 @@ export function formatPublishDate(
     return formatPublishDateUtil(timestampSec, refDate);
   }
   return formatPublishDateUtil(timestampSec);
-}
-
-export function computeVideoCardHeight(
-  cardWidth: number,
-  options?: VideoCardHeightOptions,
-): number {
-  const safeWidth = Number.isFinite(cardWidth) ? Math.max(0, cardWidth) : 0;
-  const extra = options?.hasEditorialNote === true ? VIDEO_CARD_EDITORIAL_NOTE_EXTRA_HEIGHT : 0;
-  return safeWidth * COVER_ASPECT_RATIO + VIDEO_CARD_CAPTION_HEIGHT + extra;
 }
 
 export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
@@ -219,6 +204,7 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
   });
 
   const coverBorderColor = computed(() => resolveCoverHairlineBorder(props.palette()));
+  const coverFrame = createCoverFrame(scope);
   const coverDecorSpec = computed<CoverOverlayDecorSpec>(() => {
     const leftText = playCountText();
     const rightText = durationText();
@@ -380,9 +366,10 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
 
     return {
       shape,
-      clip: ClipScope.Children,
+      clip: ClipScope.ContentAndChildren,
       hit: HitMode.PassThroughSelf,
       transform: coverScaleSlot.handle,
+      ...coverFrame.visual,
     };
   });
 
@@ -476,7 +463,7 @@ export function VideoCard(scope: Scope, props: VideoCardProps): LimChild {
         height: coverHeight,
         radius: fixed(RADIUS.cover),
         fit: fixed('cover'),
-        backdrop: () => color4f(props.palette().soft),
+        visibilitySlot: coverFrame.visibilitySlot,
         mediaKey: mediaKeyText,
         mediaTitle: props.title,
         ...(props.mediaInstanceKey !== undefined ? { mediaInstanceKey: mediaInstanceKeyText } : {}),

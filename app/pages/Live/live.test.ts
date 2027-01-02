@@ -32,6 +32,7 @@ import type {
 } from '../../contracts/live';
 import type { LoadFailure } from '../../contracts/loadFailure';
 import type { PageFrame } from '../../contracts/page';
+import { syncObservedLayouts } from '../../native/layoutMeasure';
 import type { LimMediaImageGlobal } from '../../native/mediaImage';
 import { resetMockTweens, type LimMotionGlobal } from '../../native/motion';
 import {
@@ -90,9 +91,10 @@ function makeRoomCard(index: number, overrides: Partial<LiveRoomCardItem> = {}):
     coverAsset: `m:cover-${index}`,
     faceAsset: `m:face-${index}`,
     areaName: '电台',
+    cateName: '',
     parentAreaName: '音乐',
     online: 12500 + index * 100,
-    onlineLabel: String(12500 + index * 100),
+    liveStatus: 1,
     isLive: true,
     ...overrides,
   };
@@ -153,6 +155,7 @@ function makeRoomDetail(
     title: '不插电现场 Live',
     description: '每周五晚八点不插电翻唱',
     areaName: '唱见电台',
+    cateName: '',
     parentAreaName: '音乐',
     online: 24800,
     liveStatus: 1,
@@ -422,6 +425,27 @@ afterEach(() => {
 });
 
 describe('LiveStore', () => {
+  test('raw status and live flags both activate the card and chat', () => {
+    const store = createLiveStore();
+    store.sync(
+      makeProjection({
+        mode: 'directory',
+        directory: makeDirectory({
+          rooms: [
+            makeRoomCard(0, { liveStatus: 1, isLive: false, areaName: '', cateName: '电台' }),
+            makeRoomCard(1, { liveStatus: 0, isLive: true }),
+            makeRoomCard(2, { liveStatus: 2, isLive: false }),
+          ],
+        }),
+      }),
+    );
+    expect(store.directory()?.rooms[0]?.areaName).toBe('电台');
+    expect(store.directory()?.rooms.map((r) => r.isLive)).toEqual([true, true, false]);
+    store.sync(
+      makeProjection({ mode: 'room', room: makeRoomDetail({ liveStatus: 1, isLive: false }) }),
+    );
+    expect(store.room()?.isLive).toBeTrue();
+  });
   test('enforces 1-40 Unicode danmaku limit, handles TOO_LONG, and resets atomically', () => {
     const intents: UiIntent[] = [];
     let forceTooLong = false;
@@ -522,7 +546,9 @@ describe('LiveStore', () => {
       { kind: 'liveAction', op: 'toggleDanmaku' },
     ]);
 
-    store.sync(makeProjection({ mode: 'room', room: makeRoomDetail({ isLive: false }) }));
+    store.sync(
+      makeProjection({ mode: 'room', room: makeRoomDetail({ isLive: false, liveStatus: 0 }) }),
+    );
     expect(store.sendDanmaku('hello')).toEqual({ ok: false, code: 'OFFLINE' });
     store.sync(makeProjection({ mode: 'room', room: makeRoomDetail({ sending: true }) }));
     expect(store.sendDanmaku('hello')).toEqual({ ok: false, code: 'SENDING' });
@@ -801,7 +827,9 @@ describe('Live room & real-time chat panel', () => {
       follow: false,
     });
 
-    store.sync(makeProjection({ mode: 'room', room: makeRoomDetail({ isLive: false }) }));
+    store.sync(
+      makeProjection({ mode: 'room', room: makeRoomDetail({ isLive: false, liveStatus: 0 }) }),
+    );
     flushAll();
     const authorBtns = h.findA11y((s) => s.role === A11yRole.Button && s.label === '前往主播空间');
     expect(authorBtns.length).toBe(1);
@@ -895,11 +923,10 @@ describe('Live room & real-time chat panel', () => {
         lastStageWidth = spec.stageRect[2] ?? 0;
       },
       unbindStage() {},
-      bindTimeline() {
-        return { id: 1 };
+      bindDrag() {
+        return 1;
       },
-      updateTimeline() {},
-      unbindTimeline() {},
+      unbindDrag() {},
     };
 
     try {
@@ -924,7 +951,7 @@ describe('Live room & real-time chat panel', () => {
             locked: false,
             controlsVisible: true,
             drawerOpen: true,
-            drawerSplit: true,
+            drawerSection: 'hub',
             boostActive: false,
             gesturesEnabled: true,
             title: 'Live',
@@ -936,7 +963,6 @@ describe('Live room & real-time chat panel', () => {
             bufferedMs: 0,
             scrubMs: null,
             scrubThumbAsset: '',
-            scrubChapterTitle: '',
             speed: 1,
             volume: 1,
             muted: false,
@@ -952,7 +978,6 @@ describe('Live room & real-time chat panel', () => {
             loopB: null,
             loopCount: 0,
             chapters: [],
-            gestureHud: null,
             autoNext: null,
             liveOnline: true,
             liveQuality: 10000,
@@ -1088,11 +1113,10 @@ describe('Live room & real-time chat panel', () => {
       unbindStage() {
         unbindCount++;
       },
-      bindTimeline() {
-        return { id: 1 };
+      bindDrag() {
+        return 1;
       },
-      updateTimeline() {},
-      unbindTimeline() {},
+      unbindDrag() {},
     };
 
     const makeLiveStage = (fullscreen: boolean, coarse: boolean) => ({
@@ -1111,7 +1135,7 @@ describe('Live room & real-time chat panel', () => {
       locked: false,
       controlsVisible: true,
       drawerOpen: false,
-      drawerSplit: false,
+      drawerSection: '',
       boostActive: false,
       gesturesEnabled: true,
       title: '不插电现场 Live',
@@ -1123,7 +1147,6 @@ describe('Live room & real-time chat panel', () => {
       bufferedMs: 0,
       scrubMs: null,
       scrubThumbAsset: '',
-      scrubChapterTitle: '',
       speed: 1,
       volume: 1,
       muted: false,
@@ -1139,7 +1162,6 @@ describe('Live room & real-time chat panel', () => {
       loopB: null,
       loopCount: 0,
       chapters: [],
-      gestureHud: null,
       autoNext: null,
       liveOnline: true,
       liveQuality: 10000,
@@ -1273,11 +1295,24 @@ describe('Live room & real-time chat panel', () => {
         (s) => s.role === A11yRole.Button && s.label === '切换直播画质',
       );
       expect(qualityBtns.length).toBe(1);
+      const eng = h.mock.core.engine;
+      const spatial = eng.withSpatial.bind(eng);
+      eng.withSpatial = (vp, cb) =>
+        spatial(vp, (snap) =>
+          cb({
+            ...snap,
+            worldRect: (node) =>
+              node === qualityBtns[0]
+                ? { x: 212.25, y: 202, width: 68, height: 44 }
+                : { x: 140, y: 202, width: 70, height: 44 },
+          }),
+        );
+      syncObservedLayouts(1, true);
       h.clickNode(qualityBtns[0]!);
       const qualityIntent = intents.find(
         (i) => i.kind === 'playerAction' && i.op === 'openDrawer' && i.section === 'quality',
       );
-      expect(qualityIntent).toBeDefined();
+      expect(qualityIntent).toMatchObject({ anchor: [212.25, 202, 68, 44] });
       expect(
         qualityIntent &&
           qualityIntent.kind === 'playerAction' &&
@@ -1292,7 +1327,7 @@ describe('Live room & real-time chat panel', () => {
       const lineIntent = intents.find(
         (i) => i.kind === 'playerAction' && i.op === 'openDrawer' && i.section === 'line',
       );
-      expect(lineIntent).toBeDefined();
+      expect(lineIntent).toMatchObject({ anchor: [140, 202, 70, 44] });
       expect(
         lineIntent &&
           lineIntent.kind === 'playerAction' &&
@@ -1341,11 +1376,10 @@ describe('Live room & real-time chat panel', () => {
         unbindCount += 1;
         return true;
       },
-      bindTimeline() {
-        return { id: 1 };
+      bindDrag() {
+        return 1;
       },
-      updateTimeline() {},
-      unbindTimeline() {
+      unbindDrag() {
         return true;
       },
     };
@@ -1403,7 +1437,7 @@ describe('Live room & real-time chat panel', () => {
       });
       expect(h.mock.getNodeVisual(stageWrapper)?.clip).toBe('None');
 
-      // Narrow mode (390x844, safeTop = 44): Stage wrapper STILL after Chat rail, Position.Absolute top=44, ClipScope.None, ZERO reparenting
+      // Narrow mode (390x844, safeTop = 44): Stage wrapper STILL after Chat rail, Grid rows 44 / stage / reading, ClipScope.None, ZERO reparenting
       const narrowAddr: LivePageAddress = {
         ...makeAddress(roomProj, 390, 844),
         safeInsets: { top: 44, right: 0, bottom: 34, left: 0 },
@@ -1419,8 +1453,18 @@ describe('Live room & real-time chat panel', () => {
       expect(narrowStageIdx).toBe(narrowSiblings.length - 1);
       expect(narrowStageIdx).toBeGreaterThan(0);
       const narrowStageStyle = h.mock.getNodeStyle(stageWrapper)!;
-      expect(narrowStageStyle.position).toBe(t.Position.Absolute);
-      expect(narrowStageStyle.inset?.top).toEqual(t.LengthPercentageAuto.length(44));
+      const grid = h.mock.getNodeStyle(mainContainer)!;
+      expect(grid.display).toBe(t.Display.Grid);
+      expect(grid.gridTemplateRows).toEqual([
+        t.TrackSizing.length(44),
+        t.TrackSizing.length(219.375),
+        t.TrackSizing.fr(1),
+      ]);
+      expect(narrowStageStyle.position).toBe(t.Position.Relative);
+      expect(narrowStageStyle.gridRow?.start).toEqual(t.GridPlacement.line(2));
+      const lower = h.mock.getNodeStyle(narrowSiblings[narrowStageIdx - 1]!)!;
+      expect(lower.gridRow?.start).toEqual(t.GridPlacement.line(3));
+      expect(lower.margin?.top).not.toEqual(t.LengthPercentageAuto.length(219.375));
       expect(h.mock.getNodeVisual(stageWrapper)?.clip).toBe('None');
     } finally {
       gAny.__lim_stage_surface = undefined;

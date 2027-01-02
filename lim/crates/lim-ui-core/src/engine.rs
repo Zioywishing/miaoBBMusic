@@ -37,6 +37,7 @@ pub(crate) struct ViewportState {
     pub dpr: f32,
     pub round_pixels: bool,
     pub dirty: EngineDirtyFlags,
+    commits: u64,
     pub full_repaint_needed: bool,
     pub spatial_state_dirty: bool,
     pub spatial_version: u64,
@@ -75,6 +76,7 @@ pub struct UiEngine {
 
     // Typed reactive slots & persistent resolved object cache
     slots: SlotStore,
+    slot_revision: (usize, u64),
     viewports: HashMap<ViewportId, ViewportState>,
     calc_resolver: Option<Box<dyn CalcResolver>>,
     gpu_generation: u64,
@@ -89,6 +91,8 @@ impl Default for UiEngine {
 
 impl UiEngine {
     pub fn new() -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_STORE: AtomicUsize = AtomicUsize::new(1);
         Self {
             tree: SlotMap::with_key(),
             styles: SecondaryMap::new(),
@@ -102,6 +106,7 @@ impl UiEngine {
             node_bindings: SecondaryMap::new(),
             bounds: SecondaryMap::new(),
             slots: SlotStore::new(),
+            slot_revision: (NEXT_STORE.fetch_add(1, Ordering::Relaxed), 0),
             viewports: HashMap::new(),
             calc_resolver: None,
             gpu_generation: 0,
@@ -147,6 +152,15 @@ impl UiEngine {
     // Viewport Lifecycle
     // ========================================================================
 
+    /// Presentation serial. An aborted replay does not advance it.
+    pub fn committed_frames(&self, id: ViewportId) -> Result<u64, EngineError> {
+        Ok(self
+            .viewports
+            .get(&id)
+            .ok_or(EngineError::InvalidViewport(id))?
+            .commits)
+    }
+
     pub fn create_viewport(
         &mut self,
         id: ViewportId,
@@ -170,6 +184,7 @@ impl UiEngine {
                 dirty: EngineDirtyFlags::LAYOUT
                     | EngineDirtyFlags::RENDER_PLAN
                     | EngineDirtyFlags::PAINT,
+                commits: 0,
                 full_repaint_needed: true,
                 spatial_state_dirty: true,
                 spatial_version: 1,
@@ -784,6 +799,7 @@ impl UiEngine {
     // ========================================================================
 
     pub fn create_slot<T: SlotType>(&mut self, value: T) -> Slot<T> {
+        self.slot_revision.1 = self.slot_revision.1.wrapping_add(1);
         self.slots.create_slot(value)
     }
 
@@ -798,6 +814,7 @@ impl UiEngine {
             affected.push((node, effects));
         })?;
         if changed {
+            self.slot_revision.1 = self.slot_revision.1.wrapping_add(1);
             for (node, effects) in affected {
                 self.record_node_slot_effect(node, effects);
             }
@@ -806,7 +823,16 @@ impl UiEngine {
     }
 
     pub fn destroy_slot<T: SlotType>(&mut self, slot: Slot<T>) -> Result<(), EngineError> {
-        self.slots.destroy_slot(slot)
+        self.slots.destroy_slot(slot)?;
+        self.slot_revision.1 = self.slot_revision.1.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Store identity and change counter for retained numeric graphs. Compare
+    /// for equality only. Allocation, removal and changed values invalidate it.
+    #[must_use]
+    pub fn slot_revision(&self) -> (usize, u64) {
+        self.slot_revision
     }
 
     pub fn slot_count(&self) -> usize {
@@ -1394,6 +1420,7 @@ impl<'a> PreparedFrame<'a> {
             .viewports
             .get_mut(&self.viewport)
             .expect("viewport alive while PreparedFrame borrows engine");
+        vp.commits = vp.commits.wrapping_add(1);
         vp.committed_world_output
             .clone_from(&vp.spatial_state.world_output);
         vp.committed_subtree_output

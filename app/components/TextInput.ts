@@ -11,6 +11,7 @@
 
 import {
   ClipScope,
+  engine,
   HitMode,
   SlotKind,
   skia,
@@ -22,6 +23,7 @@ import {
   type TaffyStyle,
   type TaffyStyleFull,
   type VisualSpec,
+  type Vec4,
 } from '@lim/ui-core';
 import {
   LimNode,
@@ -108,7 +110,17 @@ export interface TextInputProps {
   readonly onController?: ((handle: TextInputInstance) => void) | undefined;
 }
 
+export interface TextInputPresentation {
+  readonly text: string;
+  readonly scrollX: number;
+  readonly nativeOverlay: boolean;
+  readonly caret: Vec4;
+  readonly caretOpacity: number;
+}
+
 export interface TextInputInstance {
+  /** Read once before detaching the editor. No slot can outlive its owner. */
+  readonly readPresentation: () => TextInputPresentation;
   readonly controller: TextInputControllerHandle;
   readonly snapshot: Accessor<TextEditingSnapshot>;
   readonly applyIme: (
@@ -131,7 +143,6 @@ const DEFAULT_RADIUS = 10;
 const CARET_WIDTH = 1.5;
 const COMPOSING_UNDERLINE_HEIGHT = 1.5;
 const BULLET_CHAR = '•';
-const FALLBACK_VIEWPORT_WIDTH = 200;
 
 const READ_ONLY_ALLOWED_ACTIONS: ReadonlySet<TextEditActionName> = new Set<TextEditActionName>([
   'moveLeft',
@@ -154,201 +165,31 @@ interface MeasureRect {
   readonly height: number;
 }
 
-function maskText(raw: string): string {
-  let out = '';
-  let i = 0;
-  while (i < raw.length) {
-    const cp = raw.codePointAt(i) ?? 0;
-    const step = cp > 0xffff ? 2 : 1;
-    out += cp === 0x0a ? '\n' : BULLET_CHAR;
-    i += step;
-  }
-  return out;
-}
-
-function charAdvance(cp: number, fontSize: number): number {
-  if (cp === 0x2022) return fontSize * 0.56; // bullet '•'
-  if (cp === 0x09) return fontSize * 1.6;
-  if (
-    cp === 0x20 ||
-    cp === 0x21 ||
-    cp === 0x27 ||
-    cp === 0x2c ||
-    cp === 0x2e ||
-    cp === 0x3a ||
-    cp === 0x3b ||
-    cp === 0x49 ||
-    cp === 0x69 ||
-    cp === 0x6c ||
-    cp === 0x7c
-  ) {
-    return fontSize * 0.34;
-  }
-  if (cp < 0x80) return fontSize * 0.58;
-  if (cp >= 0x2e80 || cp > 0xffff) return fontSize * 1.0;
-  return fontSize * 0.62;
-}
-
-function measureSliceWidth(
-  raw: string,
-  startUtf16: number,
-  endUtf16: number,
-  fontSize: number,
-  obscure: boolean,
-): number {
-  const from = Math.max(0, Math.min(raw.length, Math.trunc(startUtf16)));
-  const to = Math.max(from, Math.min(raw.length, Math.trunc(endUtf16)));
-  let width = 0;
-  let i = from;
-  while (i < to) {
-    const cp = raw.codePointAt(i) ?? 0;
-    const step = cp > 0xffff ? 2 : 1;
-    if (cp !== 0x0a && cp !== 0x0d) {
-      width += charAdvance(obscure ? 0x2022 : cp, fontSize);
-    }
-    i += step;
-  }
-  return width;
-}
-
-interface LineSpan {
-  readonly index: number;
-  readonly start: number;
-  readonly end: number;
-}
-
-function splitLinesUtf16(raw: string): LineSpan[] {
-  const lines: LineSpan[] = [];
-  let lineStart = 0;
-  let index = 0;
-  for (let i = 0; i < raw.length; i++) {
-    if (raw.charCodeAt(i) === 0x0a) {
-      lines.push({ index, start: lineStart, end: i });
-      lineStart = i + 1;
-      index++;
-    }
-  }
-  lines.push({ index, start: lineStart, end: raw.length });
-  return lines;
-}
-
-function caretCoordsForUtf16(
-  raw: string,
-  utf16Offset: number,
-  fontSize: number,
-  lineHeight: number,
-  topOffsetY: number,
-  obscure: boolean,
-  multiline: boolean,
-): { readonly x: number; readonly y: number } {
-  const clamped = Math.max(0, Math.min(raw.length, Math.trunc(utf16Offset)));
-  if (!multiline) {
-    return {
-      x: measureSliceWidth(raw, 0, clamped, fontSize, obscure),
-      y: topOffsetY,
-    };
-  }
-  let lineIdx = 0;
-  let lineStart = 0;
-  for (let i = 0; i < clamped; i++) {
-    if (raw.charCodeAt(i) === 0x0a) {
-      lineIdx++;
-      lineStart = i + 1;
-    }
+// Paragraph offsets count UTF-16 units of the displayed string. A masked scalar
+// occupies one bullet even when its source occupies a surrogate pair.
+function paragraphText(raw: string, obscure: boolean) {
+  if (!obscure)
+    return { text: raw, source: (offset: number) => offset, display: (offset: number) => offset };
+  const boundaries = [0];
+  const inverse: number[] = [0];
+  let text = '';
+  let offset = 0;
+  for (const scalar of raw) {
+    if (scalar.length === 2) inverse.push(text.length);
+    text += scalar === '\n' ? scalar : BULLET_CHAR;
+    offset += scalar.length;
+    boundaries.push(offset);
+    inverse.push(text.length);
   }
   return {
-    x: measureSliceWidth(raw, lineStart, clamped, fontSize, obscure),
-    y: topOffsetY + lineIdx * lineHeight,
+    text,
+    source: (index: number) => boundaries[index] ?? raw.length,
+    display: (index: number) => inverse[index] ?? text.length,
   };
-}
-
-function rangeRectsForUtf16(
-  raw: string,
-  startUtf16: number,
-  endUtf16: number,
-  fontSize: number,
-  lineHeight: number,
-  topOffsetY: number,
-  obscure: boolean,
-  multiline: boolean,
-): MeasureRect[] {
-  const lo = Math.max(0, Math.min(raw.length, Math.trunc(Math.min(startUtf16, endUtf16))));
-  const hi = Math.max(lo, Math.min(raw.length, Math.trunc(Math.max(startUtf16, endUtf16))));
-  if (lo >= hi) return [];
-
-  if (!multiline) {
-    const x0 = measureSliceWidth(raw, 0, lo, fontSize, obscure);
-    const x1 = measureSliceWidth(raw, 0, hi, fontSize, obscure);
-    return [
-      {
-        x: x0,
-        y: topOffsetY,
-        width: Math.max(2, x1 - x0),
-        height: lineHeight,
-      },
-    ];
-  }
-
-  const lines = splitLinesUtf16(raw);
-  const rects: MeasureRect[] = [];
-  for (const line of lines) {
-    if (hi <= line.start || lo > line.end) continue;
-    const segStart = Math.max(lo, line.start);
-    const segEnd = Math.min(hi, line.end);
-    const x0 = measureSliceWidth(raw, line.start, segStart, fontSize, obscure);
-    const x1 = measureSliceWidth(raw, line.start, segEnd, fontSize, obscure);
-    const extraLineBreakWidth = hi > line.end ? fontSize * 0.35 : 0;
-    rects.push({
-      x: x0,
-      y: topOffsetY + line.index * lineHeight,
-      width: Math.max(2, x1 - x0 + extraLineBreakWidth),
-      height: lineHeight,
-    });
-  }
-  return rects;
 }
 
 function toWidgetAffinity(affinity: TextAffinity): WidgetTextAffinity {
   return affinity === 'upstream' ? WidgetTextAffinity.Upstream : WidgetTextAffinity.Downstream;
-}
-
-function estimateOffsetForPoint(
-  raw: string,
-  paraX: number,
-  paraY: number,
-  fontSize: number,
-  lineHeight: number,
-  obscure: boolean,
-  multiline: boolean,
-): { readonly offset: number; readonly affinity: TextAffinity } {
-  const clampedX = Math.max(0, paraX);
-  let start = 0;
-  let end = raw.length;
-  if (multiline) {
-    const lines = splitLinesUtf16(raw);
-    const lineIdx = Math.max(
-      0,
-      Math.min(lines.length - 1, Math.floor(Math.max(0, paraY) / Math.max(1, lineHeight))),
-    );
-    const line = lines[lineIdx];
-    if (line !== undefined) {
-      start = line.start;
-      end = line.end;
-    }
-  }
-  let x = 0;
-  let i = start;
-  while (i < end) {
-    const cp = raw.codePointAt(i) ?? 0;
-    const step = cp > 0xffff ? 2 : 1;
-    const advance = cp === 0x0a || cp === 0x0d ? 0 : charAdvance(obscure ? 0x2022 : cp, fontSize);
-    if (clampedX < x + advance * 0.5) {
-      return { offset: i, affinity: 'downstream' };
-    }
-    x += advance;
-    i += step;
-  }
-  return { offset: end, affinity: 'downstream' };
 }
 
 function buildAbsFillStyle(): TaffyStyleFull {
@@ -439,6 +280,8 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
   const caretBlinkVisible = signal(true);
   const viewportBox = signal<{ readonly width: number; readonly height: number } | null>(null);
 
+  const caretSlot = createSlot(scope, SlotKind.Vec4, [0, 0, 0, 0]);
+  const scrollOffset = signal<readonly [number, number]>([0, 0]);
   const scrollMatrixSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
   const caretOpacitySlot = createSlot(scope, SlotKind.Scalar, 0);
 
@@ -465,22 +308,16 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
       (multiline ? DEFAULT_MULTILINE_HEIGHT : DEFAULT_SINGLE_LINE_HEIGHT),
   );
 
-  const effectiveViewportWidth = (): number => {
-    const measured = viewportBox();
-    if (measured !== null && measured.width > 0) return measured.width;
-    const explicitW = resolveMaybeProp(props.width);
-    if (typeof explicitW === 'number' && explicitW > 0) {
-      return Math.max(24, explicitW - (variant === 'ghost' ? 8 : 24));
-    }
-    return FALLBACK_VIEWPORT_WIDTH;
-  };
+  const effectiveViewportWidth = () => viewportBox()?.width ?? 0;
 
   const textTopOffsetY = (): number => {
     if (multiline) return 0;
     const measured = viewportBox();
     const vpH =
       measured !== null && measured.height > 0 ? measured.height : resolvedContainerHeight();
-    return Math.max(0, (vpH - resolvedLineHeight()) * 0.5);
+    paragraphRevision();
+    const textHeight = textHandleSig()?.measureMetrics()?.height ?? resolvedLineHeight();
+    return Math.max(0, (vpH - textHeight) * 0.5);
   };
 
   const syncScrollMatrix = (scrollX: number, scrollY = 0): void => {
@@ -488,6 +325,8 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
       scrollX > 0 || scrollY > 0
         ? skia().Matrix.translate(-scrollX, -scrollY)
         : skia().Matrix.identity();
+    const old = untrack(scrollOffset);
+    if (old[0] !== scrollX || old[1] !== scrollY) scrollOffset([scrollX, scrollY]);
     scrollMatrixSlot.set(nextMatrix);
   };
 
@@ -503,98 +342,55 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
   let lastHostFocusOpts: TextInputHostFocusOptions | null = null;
   let unregisterHostListener: (() => void) | undefined;
 
-  const computeMultilineScrollY = (cur: TextEditingSnapshot): number => {
-    const measured = untrack(viewportBox);
-    const vpH =
-      measured !== null && measured.height > 0 ? measured.height : untrack(resolvedContainerHeight);
-    if (vpH <= 0 || cur.text.length === 0) {
+  const sourceText = computed(() => snapshot().text);
+  const paragraph = computed(() => paragraphText(sourceText(), obscure));
+  const displayText = computed(() => paragraph().text);
+  const syncParagraphScroll = (): void => {
+    const cur = untrack(snapshot);
+    const ref = textHandle;
+    if (cur.text.length === 0) {
       multilineScrollY = 0;
-      return 0;
+      if (controller.clampViewportScroll(effectiveViewportWidth(), 0, 0, CARET_WIDTH).changed)
+        snapshot(controller.value());
+      syncScrollMatrix(0, 0);
+      return;
     }
-    const fSize = untrack(resolvedFontSize);
-    const lineH = untrack(resolvedLineHeight);
-    let caretTop: number;
-    let caretBottom: number;
-    if (textHandle !== null && !obscure) {
-      const cRect = textHandle.caretRect(cur.selectionExtent, toWidgetAffinity(cur.affinity));
-      if (cRect !== null && Number.isFinite(cRect[1])) {
-        caretTop = cRect[1];
-        caretBottom = cRect[1] + (Number.isFinite(cRect[3]) && cRect[3] > 0 ? cRect[3] : lineH);
-      } else {
-        const pos = caretCoordsForUtf16(
-          cur.text,
-          cur.selectionExtent,
-          fSize,
-          lineH,
-          0,
-          obscure,
-          true,
-        );
-        caretTop = pos.y;
-        caretBottom = pos.y + lineH;
-      }
-    } else {
-      const pos = caretCoordsForUtf16(
-        cur.text,
-        cur.selectionExtent,
-        fSize,
-        lineH,
+    if (!ref || !untrack(viewportBox) || untrack(nativeOverlayOwnsText)) return;
+    const caret = ref.caretRect(
+      untrack(paragraph).display(cur.selectionExtent),
+      toWidgetAffinity(cur.affinity),
+    );
+    if (!caret) return;
+    const metrics = ref.measureMetrics();
+    if (multiline) {
+      const height = untrack(viewportBox)?.height ?? untrack(resolvedContainerHeight);
+      const top = caret[1],
+        bottom = caret[3];
+      const maxY = Math.max(0, (metrics?.height ?? bottom) + 2 - height);
+      multilineScrollY = Math.max(
         0,
-        obscure,
-        true,
+        Math.min(maxY, top, Math.max(multilineScrollY, bottom + 2 - height)),
       );
-      caretTop = pos.y;
-      caretBottom = pos.y + lineH;
-    }
-    let nextY = multilineScrollY;
-    if (caretBottom + 2 > nextY + vpH) {
-      nextY = caretBottom + 2 - vpH;
-    } else if (caretTop < nextY) {
-      nextY = caretTop;
-    }
-    multilineScrollY = Math.max(0, nextY);
-    return multilineScrollY;
-  };
-
-  const refreshSnapshotAndScroll = (clampCaret: boolean): TextEditingSnapshot => {
-    let cur = controller.value();
-    const prevText = untrack(snapshot).text;
-    if (clampCaret && !multiline) {
-      const fSize = untrack(resolvedFontSize);
-      let contentW: number;
-      let caretX: number;
-      if (textHandle !== null && !obscure && cur.text === prevText && cur.text.length > 0) {
-        const metrics = textHandle.measureMetrics();
-        const cRect = textHandle.caretRect(cur.selectionExtent, toWidgetAffinity(cur.affinity));
-        contentW =
-          metrics !== null && Number.isFinite(metrics.width)
-            ? metrics.width
-            : measureSliceWidth(cur.text, 0, cur.text.length, fSize, obscure);
-        caretX =
-          cRect !== null && Number.isFinite(cRect[0])
-            ? cRect[0]
-            : measureSliceWidth(cur.text, 0, cur.selectionExtent, fSize, obscure);
-      } else {
-        contentW = measureSliceWidth(cur.text, 0, cur.text.length, fSize, obscure);
-        caretX = measureSliceWidth(cur.text, 0, cur.selectionExtent, fSize, obscure);
-      }
-      const res = controller.clampViewportScroll(
+      syncScrollMatrix(0, multilineScrollY);
+    } else if (metrics) {
+      const contentWidth = Math.max(metrics.maxIntrinsicWidth, caret[0] + CARET_WIDTH);
+      const result = controller.clampViewportScroll(
         effectiveViewportWidth(),
-        contentW,
-        caretX,
+        contentWidth,
+        caret[0],
         CARET_WIDTH,
       );
-      if (res.changed) {
-        cur = controller.value();
-      }
-      syncScrollMatrix(cur.scrollX, 0);
-    } else if (multiline) {
-      syncScrollMatrix(0, computeMultilineScrollY(cur));
-    } else {
-      syncScrollMatrix(cur.scrollX, 0);
+      if (result.changed) snapshot(controller.value());
+      syncScrollMatrix(result.scrollX);
     }
+  };
+  const refreshSnapshotAndScroll = (): TextEditingSnapshot => {
+    const cur = controller.value();
+    const sameText = cur.text === untrack(snapshot).text;
     snapshot(cur);
-    return cur;
+    // Changed text is measured only once LimText updates its paragraph.
+    if (sameText || !cur.text) untrack(syncParagraphScroll);
+    return untrack(snapshot);
   };
 
   const syncCaretOpacity = (): void => {
@@ -631,7 +427,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     hostDetached = false;
     hostFocused = true;
     lastHostFocusOpts = opts;
-    controller.focusHost(viewportHandle, opts);
+    controller.focusHost(viewportHandle, { ...opts, caretSlot: caretSlot.handle });
   };
 
   const blurHostNow = (): void => {
@@ -663,7 +459,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
             syncSource = 'programmatic';
             try {
               controller.setText(expected);
-              refreshSnapshotAndScroll(true);
+              refreshSnapshotAndScroll();
               if (hostFocused) {
                 controller.notifyProgrammaticSync();
               }
@@ -677,7 +473,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
         syncSource = 'host';
         try {
           const prevText = untrack(snapshot).text;
-          const next = refreshSnapshotAndScroll(true);
+          const next = refreshSnapshotAndScroll();
           if (next.text !== prevText) {
             props.onChange(next.text, 'host');
           }
@@ -785,7 +581,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
         cur.selectionBase !== liveSnap.selectionBase ||
         cur.selectionExtent !== liveSnap.selectionExtent
       ) {
-        refreshSnapshotAndScroll(true);
+        refreshSnapshotAndScroll();
       }
       return;
     }
@@ -795,7 +591,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     }
     try {
       controller.setText(nextValue);
-      refreshSnapshotAndScroll(true);
+      refreshSnapshotAndScroll();
       if (prevSource !== 'host' && hostFocused) {
         controller.notifyProgrammaticSync();
       }
@@ -855,7 +651,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
       return EMPTY_TEXT_EDIT_EFFECTS;
     }
     const fx = controller.applyImeValue(text, base, extent, affinity, composingStart, composingEnd);
-    const next = refreshSnapshotAndScroll(true);
+    const next = refreshSnapshotAndScroll();
     if (fx.textChanged) {
       const prevSource = syncSource;
       syncSource = 'host';
@@ -888,7 +684,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     }
     const prev = untrack(snapshot).text;
     const fx = controller.applyAction(action, payload);
-    const next = refreshSnapshotAndScroll(true);
+    const next = refreshSnapshotAndScroll();
     const changed = fx.textChanged || next.text !== prev || (!locked && fx.syncToIme);
     if (!locked && changed && hostFocused && syncSource !== 'host') {
       const prevSource = syncSource;
@@ -914,7 +710,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     if (isEditLocked()) return;
     const prev = untrack(snapshot).text;
     const fx = controller.setText('');
-    const next = refreshSnapshotAndScroll(true);
+    const next = refreshSnapshotAndScroll();
     const changed =
       fx.textChanged || fx.selectionChanged || fx.composingChanged || next.text !== prev;
     if (changed && hostFocused && syncSource !== 'host') {
@@ -934,6 +730,13 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
   };
 
   const instance: TextInputInstance = {
+    readPresentation: () => ({
+      text: untrack(displayText),
+      scrollX: untrack(scrollOffset)[0],
+      nativeOverlay: untrack(nativeOverlayOwnsText),
+      caret: caretSlot.get(),
+      caretOpacity: caretOpacitySlot.get(),
+    }),
     controller,
     snapshot,
     applyIme,
@@ -965,35 +768,26 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
         });
         paraX = Math.max(0, vpPos[0] - vpRect[0] + cur.scrollX);
         paraY = multiline ? Math.max(0, vpPos[1] - vpRect[1] + multilineScrollY) : lineH * 0.5;
-      } else if (pointer.localPos !== null) {
-        const hPad = variant === 'ghost' ? 4 : 12;
-        const leadingOffset = resolveMaybeProp(props.leadingIcon) !== undefined ? 24 : 0;
-        paraX = Math.max(0, pointer.localPos[0] - hPad - leadingOffset + cur.scrollX);
-        paraY = multiline ? Math.max(0, pointer.localPos[1] - 8 + multilineScrollY) : lineH * 0.5;
+      } else if (pointer.localPos !== null && viewportHandle !== null) {
+        const box = engine().layout(viewportHandle);
+        paraX = Math.max(0, pointer.localPos[0] - box.x + cur.scrollX);
+        paraY = multiline
+          ? Math.max(0, pointer.localPos[1] - box.y + multilineScrollY)
+          : lineH * 0.5;
       } else {
         return;
       }
 
-      let pos: { readonly offset: number; readonly affinity: TextAffinity };
-      const hit = textHandle !== null && !obscure ? textHandle.hitTestPosition(paraX, paraY) : null;
-      if (hit !== null && Number.isFinite(hit.offset)) {
-        pos = {
-          offset: Math.max(0, Math.min(cur.text.length, Math.trunc(hit.offset))),
-          affinity: hit.affinity === 'upstream' ? 'upstream' : 'downstream',
-        };
-      } else {
-        pos = estimateOffsetForPoint(
-          cur.text,
-          paraX,
-          paraY,
-          untrack(resolvedFontSize),
-          lineH,
-          obscure,
-          multiline,
-        );
-      }
-      controller.selectPosition(pos.offset, pos.affinity, false);
-      refreshSnapshotAndScroll(true);
+      const hit = textHandle?.hitTestPosition(paraX, paraY);
+      if (!hit || !Number.isFinite(hit.offset)) return;
+      const map = untrack(paragraph);
+      const offset = map.source(Math.max(0, Math.min(map.text.length, Math.trunc(hit.offset))));
+      controller.selectPosition(
+        offset,
+        hit.affinity === WidgetTextAffinity.Upstream ? 'upstream' : 'downstream',
+        false,
+      );
+      refreshSnapshotAndScroll();
       controller.notifyProgrammaticSync();
     },
     trackPress: false,
@@ -1132,12 +926,13 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     topY: number,
   ): MeasureRect[] => {
     const th = textHandleSig();
-    if (th !== null && !obscure && text.length > 0) {
+    if (th !== null && text.length > 0) {
       paragraphRevision();
       const lo = Math.max(0, Math.min(text.length, Math.trunc(Math.min(startUtf16, endUtf16))));
       const hi = Math.max(lo, Math.min(text.length, Math.trunc(Math.max(startUtf16, endUtf16))));
       if (lo < hi) {
-        const nativeRects = th.selectionRects(lo, hi);
+        const map = paragraph();
+        const nativeRects = th.selectionRects(map.display(lo), map.display(hi));
         if (nativeRects.length > 0) {
           return nativeRects.map((r) => ({
             x: r[0],
@@ -1148,16 +943,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
         }
       }
     }
-    return rangeRectsForUtf16(
-      text,
-      startUtf16,
-      endUtf16,
-      resolvedFontSize(),
-      resolvedLineHeight(),
-      topY,
-      obscure,
-      multiline,
-    );
+    return [];
   };
 
   const selectionVisual = computed<VisualSpec>(() => {
@@ -1233,6 +1019,36 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     };
   });
 
+  const caretGeometry = computed(() => {
+    const snap = snapshot();
+    const fSize = resolvedFontSize();
+    const defaultLineH = resolvedLineHeight();
+    const topY = textTopOffsetY();
+    const th = textHandleSig();
+    paragraphRevision();
+    const rect = snap.text.length
+      ? th?.caretRect(paragraph().display(snap.selectionExtent), toWidgetAffinity(snap.affinity))
+      : null;
+    const caretX = rect?.[0] ?? 0;
+    const lineY = topY + (rect?.[1] ?? 0);
+    const lineH = rect && rect[3] > rect[1] ? rect[3] - rect[1] : defaultLineH;
+    const caretH = Math.max(fSize * 1.15, 14);
+    const caretY = lineY + Math.max(0, (lineH - caretH) * 0.5);
+    return { caretX, caretY, caretH };
+  });
+  watch(
+    scope,
+    () => {
+      const { caretX, caretY, caretH } = caretGeometry();
+      const [scrollX, scrollY] = scrollOffset();
+      return [caretX - scrollX, caretY - scrollY, CARET_WIDTH, caretH] as const;
+    },
+    (rect) => {
+      caretSlot.set(rect);
+    },
+    { immediate: true, equals: shallowArrayEqual },
+  );
+
   const caretVisual = computed<VisualSpec>(() => {
     const snap = snapshot();
     const active =
@@ -1240,6 +1056,8 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
       isFocused() &&
       !isEditLocked() &&
       snap.selectionBase === snap.selectionExtent;
+    const palette = props.palette();
+    const { caretX, caretY, caretH } = caretGeometry();
     if (!active) {
       return {
         hit: HitMode.IgnoreSubtree,
@@ -1247,51 +1065,6 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
         layer: { opacity: caretOpacitySlot.handle },
       };
     }
-    const palette = props.palette();
-    const fSize = resolvedFontSize();
-    const defaultLineH = resolvedLineHeight();
-    const topY = textTopOffsetY();
-    const th = textHandleSig();
-    let caretX: number;
-    let lineY: number;
-    let lineH = defaultLineH;
-    if (th !== null && !obscure && snap.text.length > 0) {
-      paragraphRevision();
-      const rect = th.caretRect(snap.selectionExtent, toWidgetAffinity(snap.affinity));
-      if (rect !== null && Number.isFinite(rect[0]) && Number.isFinite(rect[1])) {
-        caretX = rect[0];
-        lineY = topY + rect[1];
-        if (Number.isFinite(rect[3]) && rect[3] > 0) {
-          lineH = rect[3];
-        }
-      } else {
-        const pos = caretCoordsForUtf16(
-          snap.text,
-          snap.selectionExtent,
-          fSize,
-          defaultLineH,
-          topY,
-          obscure,
-          multiline,
-        );
-        caretX = pos.x;
-        lineY = pos.y;
-      }
-    } else {
-      const pos = caretCoordsForUtf16(
-        snap.text,
-        snap.selectionExtent,
-        fSize,
-        defaultLineH,
-        topY,
-        obscure,
-        multiline,
-      );
-      caretX = pos.x;
-      lineY = pos.y;
-    }
-    const caretH = Math.max(fSize * 1.15, 14);
-    const caretY = lineY + Math.max(0, (lineH - caretH) * 0.5);
     return {
       hit: HitMode.IgnoreSubtree,
       transform: scrollMatrixSlot.handle,
@@ -1307,11 +1080,6 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
         },
       ],
     };
-  });
-
-  const displayText = computed<string>(() => {
-    const raw = snapshot().text;
-    return obscure ? maskText(raw) : raw;
   });
 
   const showPlaceholder = computed<boolean>(() => {
@@ -1461,14 +1229,16 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
             onParagraphReady: (ref) => {
               textHandle = ref;
               textHandleSig(ref);
+              untrack(syncParagraphScroll);
             },
           });
           watch(
             branchScope,
-            () => [displayText(), resolvedFontSize(), resolvedLineHeight()] as const,
+            () => [sourceText(), resolvedFontSize(), resolvedLineHeight(), viewportBox()] as const,
             () => {
               if (textHandle !== null) {
                 paragraphRevision(untrack(paragraphRevision) + 1);
+                untrack(syncParagraphScroll);
               }
             },
             { equals: shallowArrayEqual },

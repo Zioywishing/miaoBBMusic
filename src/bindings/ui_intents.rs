@@ -85,7 +85,7 @@ pub(crate) enum MessageActionOp {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum DownloadActionOp {
-    Play { id: String },
+    Play { id: String, title: String },
     Detail { id: String },
     Pause { id: String },
     Resume { id: String },
@@ -93,7 +93,7 @@ pub(crate) enum DownloadActionOp {
     Remove { id: String },
     RemoveBatch { ids: Vec<String> },
     ClearAll,
-    PlayAll,
+    PlayAll { titles: Vec<(String, String)> },
     SetQuota { quota_gb: u64 },
 }
 
@@ -1912,14 +1912,31 @@ fn parse_message_action(obj: &Object<'_>) -> Result<UiIntent, String> {
     }
 }
 
+fn download_title(value: &JsValue<'_>) -> Result<String, String> {
+    let title = req_str_val(value, "title", MAX_PARAM_STRING_BYTES)?;
+    if title.chars().count() > MAX_PARAM_STRING_CHARS || title.contains('\0') {
+        return Err("InvalidParams: invalid playback title".into());
+    }
+    Ok(title)
+}
+
 fn parse_download_action(obj: &Object<'_>) -> Result<UiIntent, String> {
     let op = req_nonempty_str(obj, "op", 32)?;
     match op.as_str() {
-        "play" | "detail" | "pause" | "resume" | "cancel" | "remove" => {
+        "play" => {
+            check_allowed_keys(obj, "downloadAction.play", &["kind", "op", "id", "title"])?;
+            let id = req_nonempty_str(obj, "id", MAX_SHORT_ID_LEN)?;
+            let value = obj.get("title").map_err(|e| format!("JsError: {e}"))?;
+            let title = download_title(&value)?;
+            Ok(UiIntent::DownloadAction(DownloadActionOp::Play {
+                id,
+                title,
+            }))
+        }
+        "detail" | "pause" | "resume" | "cancel" | "remove" => {
             check_allowed_keys(obj, "downloadAction.item", &["kind", "op", "id"])?;
             let id = req_nonempty_str(obj, "id", MAX_SHORT_ID_LEN)?;
             let action = match op.as_str() {
-                "play" => DownloadActionOp::Play { id },
                 "detail" => DownloadActionOp::Detail { id },
                 "pause" => DownloadActionOp::Pause { id },
                 "resume" => DownloadActionOp::Resume { id },
@@ -1934,8 +1951,29 @@ fn parse_download_action(obj: &Object<'_>) -> Result<UiIntent, String> {
             Ok(UiIntent::DownloadAction(DownloadActionOp::ClearAll))
         }
         "playAll" => {
-            check_allowed_keys(obj, "downloadAction.playAll", &["kind", "op"])?;
-            Ok(UiIntent::DownloadAction(DownloadActionOp::PlayAll))
+            check_allowed_keys(obj, "downloadAction.playAll", &["kind", "op", "titles"])?;
+            let pairs: rquickjs::Array<'_> =
+                obj.get("titles").map_err(|e| format!("JsError: {e}"))?;
+            if pairs.len() > MAX_QUEUE_IDS {
+                return Err("InvalidParams: too many playback titles".into());
+            }
+            let mut titles = Vec::with_capacity(pairs.len());
+            for pair in pairs.iter::<rquickjs::Array<'_>>() {
+                let pair = pair.map_err(|e| format!("JsError: {e}"))?;
+                if pair.len() != 2 {
+                    return Err("InvalidParams: expected [id, title]".into());
+                }
+                let key = pair.get(0).map_err(|e| format!("JsError: {e}"))?;
+                let id = req_str_val(&key, "id", MAX_SHORT_ID_LEN)?;
+                if id.trim().is_empty() {
+                    return Err("InvalidParams: missing playback id".into());
+                }
+                let value = pair.get(1).map_err(|e| format!("JsError: {e}"))?;
+                titles.push((id, download_title(&value)?));
+            }
+            Ok(UiIntent::DownloadAction(DownloadActionOp::PlayAll {
+                titles,
+            }))
         }
         "setQuota" => {
             check_allowed_keys(obj, "downloadAction.setQuota", &["kind", "op", "quotaGb"])?;
@@ -4903,6 +4941,32 @@ mod tests {
                 .map_err(|e| anyhow::anyhow!("install ui_intents failed: {e}"))?;
         }
         Ok((vm, store))
+    }
+
+    #[test]
+    fn download_labels_are_bounded_text_only() -> Result<()> {
+        let (vm, store) = setup_runtime()?;
+        for args in [
+            "op:'play', id:'a', title:'album', url:'file:///x'",
+            "op:'play', id:'a', title:'a'.repeat(513)",
+            "op:'playAll', titles:[['a',1]]",
+            "op:'playAll', titles:[['a','title','extra']]",
+            "op:'playAll', titles:new Array(1025)",
+        ] {
+            let code = format!("__lim_ui_intents.emit({{kind:'downloadAction',{args}}})");
+            assert!(vm.eval::<()>(&code).is_err());
+        }
+        assert!(store.borrow().is_empty());
+        vm.eval::<()>(
+            "__lim_ui_intents.emit({kind:'downloadAction',op:'playAll',titles:[['a','part']]});",
+        )?;
+        assert_eq!(
+            store.borrow_mut().take_all(),
+            vec![UiIntent::DownloadAction(DownloadActionOp::PlayAll {
+                titles: vec![("a".into(), "part".into())],
+            })]
+        );
+        Ok(())
     }
 
     #[test]

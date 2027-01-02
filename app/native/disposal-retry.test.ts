@@ -44,14 +44,7 @@ import {
   type GlassBackdropSpec,
   type LimLiquidGlassGlobal,
 } from './glass';
-import {
-  bindGlassLensMotion,
-  bindSearchGlassFlight,
-  hostGlassMotion,
-  type GlassLensMotionSpec,
-  type LimGlassMotionGlobal,
-  type SearchGlassFlightSpec,
-} from './glassMotion';
+import { bindMotionMapping, flushMockMappings } from './motionMapping';
 import type { LimMediaImageGlobal } from './mediaImage';
 import {
   clearMotionSettledListeners,
@@ -85,7 +78,6 @@ import {
 interface TestGlobals {
   __lim_core?: LimCoreGlobal | undefined;
   __lim_liquid_glass?: LimLiquidGlassGlobal | undefined;
-  __lim_glass_motion?: LimGlassMotionGlobal | undefined;
   __lim_scroll?: LimScrollGlobal | undefined;
   __lim_motion?: LimMotionGlobal | undefined;
   __lim_text_input?: LimTextInputGlobal | undefined;
@@ -114,7 +106,6 @@ afterEach(() => {
   clearPrimaryScrolls();
   clearTextInputHostListeners();
   g.__lim_liquid_glass = undefined;
-  g.__lim_glass_motion = undefined;
   g.__lim_scroll = undefined;
   g.__lim_motion = undefined;
   g.__lim_text_input = undefined;
@@ -974,200 +965,64 @@ describe('P1-07 disposal failure retry & idempotency', () => {
     expect((45.7 + m[5]) * 1.5).toBeCloseTo(69, 6);
   });
 
-  test('glassMotion.ts: bindGlassLensMotion & bindSearchGlassFlight preserve bindingId on unbind throw, recover on retry, and are idempotent', () => {
+  test('glass geometry and search mappings retain both slots and the native id until successful unbind', () => {
     const { mock } = setupMockCore();
-
-    expect(hostGlassMotion()).toBeNull();
-    const fallbackScope = createScope();
-    const fallbackMat = createSlot(
-      fallbackScope,
-      SlotKind.Matrix,
-      mock.core.skia.Matrix.identity(),
-    );
-    const fallbackVec4 = createSlot(fallbackScope, SlotKind.Vec4, [0, 0, 64, 64]);
-    const fallbackScalar = createSlot(fallbackScope, SlotKind.Scalar, 1);
-
-    const lensSpec: GlassLensMotionSpec = {
-      stageWidth: 400,
-      stageHeight: 225,
-      diameter: 64,
-      dpr: 2,
-      spaceScale: 2,
-      performance: false,
-      shown: true,
-      reduced: false,
-      followStageFlight: true,
-    };
-    const searchSpec: SearchGlassFlightSpec = {
-      role: 'active',
-      destRect: [16, 48, 328, 44],
-      dpr: 2,
-      spaceScale: 2,
-      light: false,
-      performance: false,
-    };
-
-    const noopLens = bindGlassLensMotion(
-      fallbackScope,
-      {
-        translationSlot: fallbackMat.handle,
-        shapeRectSlot: fallbackVec4.handle,
-        opacitySlot: fallbackScalar.handle,
-        iconMatrixSlot: fallbackMat.handle,
-        hitMatrixSlot: fallbackMat.handle,
-      },
-      lensSpec,
-    );
-    expect(noopLens.id).toBeNull();
-    expect(noopLens.update(lensSpec)).toBe(false);
-    noopLens.dispose();
-
-    const noopFlight = bindSearchGlassFlight(
-      fallbackScope,
-      {
-        searchShift: fallbackMat.handle,
-        searchIconShift: fallbackMat.handle,
-        searchTextShift: fallbackMat.handle,
-        searchBodyShift: fallbackMat.handle,
-        searchBodyAlpha: fallbackScalar.handle,
-        searchChromeShift: fallbackMat.handle,
-        searchChromeAlpha: fallbackScalar.handle,
-        pillTranslation: fallbackMat.handle,
-        pillShapeRect: fallbackVec4.handle,
-      },
-      searchSpec,
-    );
-    expect(noopFlight.id).toBeNull();
-    expect(noopFlight.update(searchSpec)).toBe(false);
-    noopFlight.dispose();
-    fallbackScope.dispose();
-
-    const liveLens = new Set<number>();
-    const liveFlight = new Set<number>();
-    let nextId = 1;
-    let failUnbindLens = true;
-    let failUnbindFlight = true;
-    let unbindLensAttempts = 0;
-    let unbindFlightAttempts = 0;
-    const lensUpdates: Array<{ id: number; shown: boolean; hasGlassSlots: boolean }> = [];
-    const flightUpdates: Array<{ id: number; role: string; hasGlassSlots: boolean }> = [];
-
-    g.__lim_glass_motion = {
-      bindLens() {
-        const id = nextId++;
-        liveLens.add(id);
-        return { id };
-      },
-      updateLens(id, spec, glassSlots) {
-        if (!liveLens.has(id)) return false;
-        lensUpdates.push({ id, shown: spec.shown, hasGlassSlots: glassSlots != null });
-        return true;
-      },
-      unbindLens(id) {
-        unbindLensAttempts++;
-        if (failUnbindLens) {
-          throw new Error(`transient unbindLens failure (${id})`);
-        }
-        if (!liveLens.delete(id)) {
-          throw new Error(`double unbindLens (${id})`);
-        }
-        return true;
-      },
-      bindSearchFlight() {
-        const id = nextId++;
-        liveFlight.add(id);
-        return { id };
-      },
-      updateSearchFlight(id, spec, glassSlots) {
-        if (!liveFlight.has(id)) return false;
-        flightUpdates.push({ id, role: spec.role, hasGlassSlots: glassSlots != null });
-        return true;
-      },
-      unbindSearchFlight(id) {
-        unbindFlightAttempts++;
-        if (failUnbindFlight) {
-          throw new Error(`transient unbindSearchFlight failure (${id})`);
-        }
-        if (!liveFlight.delete(id)) {
-          throw new Error(`double unbindSearchFlight (${id})`);
-        }
-        return true;
-      },
-    };
-
-    const s1 = createScope();
-    const mat = createSlot(s1, SlotKind.Matrix, mock.core.skia.Matrix.identity());
-    const rect = createSlot(s1, SlotKind.Vec4, [0, 0, 64, 64]);
-    const alpha = createSlot(s1, SlotKind.Scalar, 1);
-
-    const lens = bindGlassLensMotion(
-      s1,
-      {
-        translationSlot: mat.handle,
-        shapeRectSlot: rect.handle,
-        opacitySlot: alpha.handle,
-        iconMatrixSlot: mat.handle,
-        hitMatrixSlot: mat.handle,
-      },
-      lensSpec,
-    );
-    expect(lens.id).toBe(1);
-    expect(lens.update({ ...lensSpec, shown: false })).toBe(true);
-    expect(lensUpdates).toEqual([{ id: 1, shown: false, hasGlassSlots: false }]);
-
-    // First direct dispose throws -> bindingId preserved
-    expect(() => lens.dispose()).toThrow(/transient unbindLens/);
-    expect(unbindLensAttempts).toBe(1);
-    expect(lens.id).toBe(1);
-    expect(liveLens.has(1)).toBe(true);
-
-    // Retry succeeds -> id nulled & idempotent
-    failUnbindLens = false;
-    lens.dispose();
-    expect(unbindLensAttempts).toBe(2);
-    expect(lens.id).toBeNull();
-    expect(liveLens.size).toBe(0);
-    lens.dispose();
-    expect(unbindLensAttempts).toBe(2);
-
-    // Scope-driven disposal retry for SearchGlassFlight (NativeResourcePhase.Reactive)
-    const flight = bindSearchGlassFlight(
-      s1,
-      {
-        searchShift: mat.handle,
-        searchIconShift: mat.handle,
-        searchTextShift: mat.handle,
-        searchBodyShift: mat.handle,
-        searchBodyAlpha: alpha.handle,
-        searchChromeShift: mat.handle,
-        searchChromeAlpha: alpha.handle,
-        pillTranslation: mat.handle,
-        pillShapeRect: rect.handle,
-      },
-      searchSpec,
-    );
-    expect(flight.id).toBe(2);
-    expect(flight.update({ ...searchSpec, role: 'returning' }, null)).toBe(true);
-    expect(flightUpdates).toEqual([{ id: 2, role: 'returning', hasGlassSlots: false }]);
-
-    expect(() => s1.dispose()).toThrow(/transient unbindSearchFlight/);
-    expect(unbindFlightAttempts).toBe(1);
-    expect(flight.id).toBe(2);
-    expect(s1.disposed).toBe(false);
-    expect(liveFlight.has(2)).toBe(true);
-
-    failUnbindFlight = false;
-    s1.dispose();
-    expect(unbindFlightAttempts).toBe(2);
-    expect(flight.id).toBeNull();
-    expect(s1.disposed).toBe(true);
-    expect(liveFlight.size).toBe(0);
-
-    // Repeated scope.dispose + flight.dispose are idempotent
-    s1.dispose();
-    flight.dispose();
-    expect(unbindFlightAttempts).toBe(2);
+    const fallback = createScope();
+    const progress = createSlot(fallback, SlotKind.Scalar, 0);
+    const shape = createSlot(fallback, SlotKind.Vec4, [0, 0, 0, 0]);
+    bindMotionMapping(fallback, (m) => m.write(shape.handle, 0, 0, m.read(progress.handle), 64));
+    progress.set(42);
+    flushMockMappings();
+    expect(mock.core.engine.getSlot(shape.handle)).toEqual([0, 0, 42, 64]);
+    fallback.dispose();
+    flushMockMappings();
     assertZeroLeaks(mock);
+    const active = new Set<number>();
+    const updates: number[] = [];
+    const attempts: number[] = [];
+    let next = 0;
+    let fail = true;
+    Object.assign(globalThis, {
+      __lim_motion: {
+        bindMapping() {
+          active.add(++next);
+          return next;
+        },
+        replaceMapping(id: number) {
+          expect(active.has(id)).toBeTrue();
+          updates.push(id);
+        },
+        unbindMapping(id: number) {
+          attempts.push(id);
+          if (fail) expect(mock.core.engine.slotCount()).toBe(2);
+          if (fail) throw new Error('transient unbind ' + id);
+          expect(active.delete(id)).toBeTrue();
+        },
+      },
+    });
+    for (const id of [1, 2]) {
+      const scope = createScope();
+      const target = signal(60);
+      const input = createSlot(scope, SlotKind.Scalar, 1);
+      const output = createSlot(scope, SlotKind.Matrix, mock.core.skia.Matrix.identity());
+      bindMotionMapping(scope, (m) => {
+        const scale = m.mul(target(), m.read(input.handle));
+        m.write(output.handle, scale, 0, 0, 0, scale, 0);
+      });
+      target(52);
+      flushAll();
+      expect(updates[updates.length - 1]).toBe(id);
+      fail = true;
+      expect(() => scope.dispose()).toThrow('transient unbind ' + id);
+      expect(active.has(id)).toBeTrue();
+      fail = false;
+      scope.dispose();
+      scope.dispose();
+      expect(active.size).toBe(0);
+      assertZeroLeaks(mock);
+    }
+    expect(updates).toEqual([1, 2]);
+    expect(attempts).toEqual([1, 1, 2, 2]);
   });
 
   test('GlassSurface.ts: dynamic 2-node (opacitySlot) & 1-node (pill) modes wire SlotRRect, onSlotsChange, and retry-safe disposal', () => {
@@ -1255,12 +1110,14 @@ describe('P1-07 disposal failure retry & idempotency', () => {
           light: fixed(false),
           dpr: fixed(2),
           dynamic: {
+            rimPlacement: 'centered',
+            uniformOwner: 'self',
             translationSlot: translationSlot.handle,
             shapeRectSlot: shapeRectSlot.handle,
-            opacitySlot: opacitySlot.handle,
+            groupOpacitySlot: opacitySlot.handle,
             envelopeWidth: fixed(72),
             envelopeHeight: fixed(72),
-            rimWidthDp: 1.5,
+            rimWidthDp: 2,
             onSlotsChange(slots, info) {
               slotChanges.push({ hasSlots: slots !== null, info });
             },
@@ -1272,14 +1129,13 @@ describe('P1-07 disposal failure retry & idempotency', () => {
 
     const container1 = mock.core.engine.children(root)[0]!;
     const container1Children = mock.core.engine.children(container1);
-    const shadowNode1 = container1Children[0]!;
-    const outerPlate = container1Children[1]!;
-    const rimPlate1 = container1Children[2]!;
+    expect(container1Children).toHaveLength(2);
+    const outerPlate = container1Children[0]!;
+    const shadowNode1 = container1Children[1]!;
     const innerPlate = mock.core.engine.children(outerPlate)[0]!;
     const shadowVisual1 = mock.getNodeVisual(shadowNode1)!;
     const outerVisual = mock.getNodeVisual(outerPlate)!;
     const innerVisual = mock.getNodeVisual(innerPlate)!;
-    const rimVisual1 = mock.getNodeVisual(rimPlate1)!;
 
     expect(shadowVisual1.clip).toBe(ClipScope.None);
     expect(outerVisual.clip).toBe(ClipScope.Children);
@@ -1289,14 +1145,12 @@ describe('P1-07 disposal failure retry & idempotency', () => {
     expect(innerVisual.shape).toMatchObject({ kind: NodeShapeKind.SlotRRect });
     expect(innerVisual.layer?.backdrop).toBeDefined();
     expect(innerVisual.layer?.opacity).toBeDefined();
-    expect(innerVisual.content?.length).toBe(1);
-    expect(rimVisual1.clip).toBe(ClipScope.None);
-    expect(rimVisual1.layer?.opacity).toBeDefined();
-    const rimOp = rimVisual1.content?.[0];
+    expect(innerVisual.content).toHaveLength(2);
+    const rimOp = innerVisual.content?.[1];
     expect(rimOp?.op).toBe(DrawOpKind.Shape);
     if (rimOp?.op === DrawOpKind.Shape) {
-      expect(rimOp.geometry).toMatchObject({ kind: NodeShapeKind.SlotRRect });
-      expect(rimOp.paint).toMatchObject({ strokeWidth: 3 });
+      expect(rimOp.geometry).toBeUndefined();
+      expect(rimOp.paint).toMatchObject({ strokeWidth: 4, color: [1, 1, 1, 110 / 255] });
     }
     expect(slotChanges[slotChanges.length - 1]).toEqual({
       hasSlots: true,
@@ -1340,6 +1194,9 @@ describe('P1-07 disposal failure retry & idempotency', () => {
           light: fixed(true),
           dpr: fixed(2),
           dynamic: {
+            rimPlacement: 'inset',
+            uniformOwner: 'self',
+            groupOpacitySlot: null,
             translationSlot: translationSlot.handle,
             shapeRectSlot: shapeRectSlot.handle,
             radiusSlot: radiusSlot.handle,
@@ -1356,18 +1213,20 @@ describe('P1-07 disposal failure retry & idempotency', () => {
 
     const container2 = mock.core.engine.children(root)[0]!;
     const container2Children = mock.core.engine.children(container2);
-    expect(mock.getNodeVisual(container2Children[0]!)?.clip).toBe(ClipScope.None);
-    const singlePlate = container2Children[1]!;
-    const singleRimPlate = container2Children[2]!;
+    expect(container2Children).toHaveLength(2);
+    expect(mock.getNodeVisual(container2Children[1]!)?.clip).toBe(ClipScope.None);
+    const singlePlate = container2Children[0]!;
     expect(mock.core.engine.children(singlePlate).length).toBe(0);
     const singleVisual = mock.getNodeVisual(singlePlate)!;
-    const singleRimVisual = mock.getNodeVisual(singleRimPlate)!;
     expect(singleVisual.clip).toBe(ClipScope.Content);
     expect(singleVisual.shape).toMatchObject({ kind: NodeShapeKind.SlotRRect });
     expect(singleVisual.underlay?.[0]?.op).toBe(DrawOpKind.Backdrop);
-    expect(singleVisual.content?.length).toBe(1);
-    expect(singleRimVisual.clip).toBe(ClipScope.None);
-    expect(singleRimVisual.content?.length).toBe(1);
+    expect(singleVisual.content).toHaveLength(2);
+    expect(singleVisual.content?.[1]).toMatchObject({
+      op: DrawOpKind.Shape,
+      geometry: { kind: NodeShapeKind.SlotRRect, inset: 1 },
+      paint: { strokeWidth: 2 },
+    });
     expect(pillSlotsLog[pillSlotsLog.length - 1]).toEqual({
       hasSlots: true,
       info: { spaceScale: 2, effectiveMode: 'liquid', dpr: 2 },

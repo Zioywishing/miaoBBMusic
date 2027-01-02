@@ -1,3 +1,4 @@
+import { isLiveOptions } from './LiveOptions';
 import { drawerFilters } from '../episodes/filters';
 import { quality, audio } from './quality';
 import { queuePanel, practice, type QueuePanelFacts, type PracticeFacts } from './queuePanel';
@@ -165,7 +166,7 @@ export function drawerSection(value: string): Section {
 }
 function route(e: Extract<DrawerEvent, { type: 'route' }>) {
   const section = drawerSection(e.section);
-  const popup = e.live && e.full && (section === 'quality' || section === 'line');
+  const popup = isLiveOptions(e.live, section);
   return {
     section,
     title: (popup ? '直播' : '') + titles[section],

@@ -19,6 +19,7 @@ import { Card, Column, Divider, Icon, Row, Text } from '../../components';
 import type { DrawerMediaInfo, PlayerDrawerProjection } from '../../contracts/drawer';
 import type { DrawerStore } from '../../stores/drawer';
 import { HIT_TARGET_MIN, TYPOGRAPHY, color4f, type ThemePalette } from '../../theme/tokens';
+import { formatLiveLineLabel } from '../playback/LiveOptions';
 import { audio as formatAudioQuality, quality as formatVideoQuality } from '../playback/quality';
 
 export interface MediaSelectSectionProps {
@@ -28,7 +29,7 @@ export interface MediaSelectSectionProps {
   readonly palette: Accessor<ThemePalette>;
   readonly interactions: InteractionRegistry;
   readonly reduced: Accessor<boolean>;
-  readonly compact?: Accessor<boolean> | undefined;
+  readonly liveRowHeight?: Accessor<number | undefined> | undefined;
 }
 
 const SPEED_OPTIONS = Object.freeze([0.5, 0.6, 0.75, 0.8, 0.9, 1, 1.25, 1.5, 2] as const);
@@ -45,6 +46,7 @@ function OptionRow(
   item: Accessor<SelectOption>,
   palette: Accessor<ThemePalette>,
   interactions: InteractionRegistry,
+  liveRowHeight?: Accessor<number | undefined>,
 ): LimChild {
   const t = taffy();
   const interactive = useInteractive(scope, interactions, {
@@ -95,17 +97,18 @@ function OptionRow(
 
   return LimNode(
     {
-      style: fixed({
+      style: () => ({
         display: t.Display.Flex,
         flexDirection: t.FlexDirection.Row,
         alignItems: t.AlignItems.Center,
         justifyContent: t.JustifyContent.SpaceBetween,
         gap: { width: t.LengthPercentage.length(8) },
         size: { width: t.Dimension.percent(1) },
-        minSize: { height: t.Dimension.length(HIT_TARGET_MIN) },
+        flexShrink: 0,
+        minSize: { height: t.Dimension.length(liveRowHeight?.() ?? HIT_TARGET_MIN) },
         padding: {
-          left: t.LengthPercentage.length(14),
-          right: t.LengthPercentage.length(14),
+          left: t.LengthPercentage.length(liveRowHeight?.() ? 10.4 : 14),
+          right: t.LengthPercentage.length(liveRowHeight?.() ? 10.4 : 14),
           top: t.LengthPercentage.length(8),
           bottom: t.LengthPercentage.length(8),
         },
@@ -115,7 +118,7 @@ function OptionRow(
     },
     Text(scope, {
       text: () => item().label,
-      fontSize: fixed(TYPOGRAPHY.label),
+      fontSize: () => (liveRowHeight?.() ? 13 : TYPOGRAPHY.label),
       fontWeight: () => (item().active ? 600 : 400),
       color: () => color4f(item().active ? palette().ink : palette().secondary),
       maxLines: fixed(1),
@@ -212,17 +215,15 @@ export function MediaSelectSection(scope: Scope, props: MediaSelectSectionProps)
           active: p.quality === q.id,
           onSelect: () => {
             drawer.setQuality(q.id);
-            if (p.livePopup) drawer.close();
           },
         }));
       case 'line':
-        return p.liveLines.map((line, index) => ({
+        return p.liveLines.map((_, index) => ({
           key: `line:${index}`,
-          label: line.trim() || `线路 ${index + 1}`,
+          label: formatLiveLineLabel(p.liveLines, index),
           active: p.liveLineIndex === index,
           onSelect: () => {
             drawer.setLine(index);
-            if (p.livePopup) drawer.close();
           },
         }));
       case 'audio':
@@ -311,7 +312,7 @@ export function MediaSelectSection(scope: Scope, props: MediaSelectSectionProps)
         listScope,
         {
           width: contentWidth,
-          gap: 4,
+          gap: () => (props.liveRowHeight?.() ? 2 : 4),
           shrink: 0,
           visual: fixed({ hit: HitMode.PassThroughSelf }),
         },
@@ -321,7 +322,8 @@ export function MediaSelectSection(scope: Scope, props: MediaSelectSectionProps)
             For({
               each: options,
               key: (opt) => opt.key,
-              children: (optScope, opt) => OptionRow(optScope, opt, palette, interactions),
+              children: (optScope, opt) =>
+                OptionRow(optScope, opt, palette, interactions, props.liveRowHeight),
             }),
           fallback: (emptyScope) =>
             Row(

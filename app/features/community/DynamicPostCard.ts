@@ -116,11 +116,7 @@ export function estimateDynamicPostCardHeight(
 ): number {
   let height = narrow ? 116 : 122;
   if (post.title.trim().length > 0) height += 28;
-  const textLen = post.text.trim().length;
-  if (textLen > 0) {
-    const lineCount = Math.min(6, Math.max(1, Math.ceil(textLen / (narrow ? 24 : 38))));
-    height += lineCount * 22;
-  }
+  if (post.text.trim()) height += 22;
   if (post.images.length > 0) {
     const rows = post.images.length === 1 ? 1 : Math.ceil(Math.min(post.images.length, 9) / 3);
     height += rows * (narrow ? 112 : 148) + 12;

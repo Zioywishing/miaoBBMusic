@@ -7,7 +7,7 @@
  * and zero per-frame JS animation.
  */
 
-import { HitMode, SlotKind, skia, taffy } from '@lim/ui-core';
+import { HitMode, SlotKind, engine, taffy } from '@lim/ui-core';
 import type { NodeHandle, TaffyStyle, VisualSpec } from '@lim/ui-core';
 import {
   LimNode,
@@ -19,6 +19,7 @@ import {
   createSlot,
   fixed,
   shallowArrayEqual,
+  signal,
   untrack,
   watch,
   type Accessor,
@@ -37,6 +38,8 @@ import {
 import {
   Column,
   GlassSurface,
+  Row,
+  Spacer,
   Icon,
   RetryState,
   Text,
@@ -46,9 +49,11 @@ import {
 import type { ImageViewerProjection } from '../../contracts/imageViewer';
 import {
   hostGallerySurface,
+  textureRequests,
   type GallerySurfaceBindSpec,
-  type GallerySurfaceSlots,
+  createGallerySlots,
 } from '../../native/gallerySurface';
+import { observeWorldRect } from '../../native/layoutMeasure';
 import { measureAnchorBox } from '../../native/measureAnchor';
 import { createClockController } from '../../native/motion';
 import type { AnchorBoxTuple } from '../../native/uiIntents';
@@ -141,41 +146,11 @@ half4 main(float2 coord) {
  */
 export function bindGallerySurface(
   scope: Scope,
-  specAccessor: Accessor<GallerySurfaceBindSpec>,
+  specAccessor: Accessor<GallerySurfaceBindSpec | null>,
+  store?: ImageViewerStore,
 ): BoundGallerySurface {
-  const poseSlot = createSlot(scope, SlotKind.Vec4, [1, 0, 0, 0] as const);
-  const alphaSlot = createSlot(scope, SlotKind.Scalar, 1);
-  const loadedSlot = createSlot(scope, SlotKind.Scalar, 0);
-  const cfgSlot = createSlot(scope, SlotKind.Scalar, 0);
-  const img0 = createSlot(scope, SlotKind.Image, null);
-  const img1 = createSlot(scope, SlotKind.Image, null);
-  const img2 = createSlot(scope, SlotKind.Image, null);
-  const underlay0 = createSlot(scope, SlotKind.Image, null);
-  const underlay1 = createSlot(scope, SlotKind.Image, null);
-  const underlay2 = createSlot(scope, SlotKind.Image, null);
-  const fade0 = createSlot(scope, SlotKind.Scalar, 1);
-  const fade1 = createSlot(scope, SlotKind.Scalar, 1);
-  const fade2 = createSlot(scope, SlotKind.Scalar, 1);
-  const underlayFade0 = createSlot(scope, SlotKind.Scalar, 1);
-  const underlayFade1 = createSlot(scope, SlotKind.Scalar, 1);
-  const underlayFade2 = createSlot(scope, SlotKind.Scalar, 1);
-  const zeroMatrix = skia().Matrix.scale(0, 0);
-  const xform0 = createSlot(scope, SlotKind.Matrix, zeroMatrix);
-  const xform1 = createSlot(scope, SlotKind.Matrix, zeroMatrix);
-  const xform2 = createSlot(scope, SlotKind.Matrix, zeroMatrix);
-
-  const slots: GallerySurfaceSlots = {
-    poseSlot: poseSlot.handle,
-    alphaSlot: alphaSlot.handle,
-    loadedSlot: loadedSlot.handle,
-    cfgSlot: cfgSlot.handle,
-    imageSlots: [img0.handle, img1.handle, img2.handle],
-    underlaySlots: [underlay0.handle, underlay1.handle, underlay2.handle],
-    fadeSlots: [fade0.handle, fade1.handle, fade2.handle],
-    underlayFadeSlots: [underlayFade0.handle, underlayFade1.handle, underlayFade2.handle],
-    transformSlots: [xform0.handle, xform1.handle, xform2.handle],
-  };
-
+  const { slots, poseSlot, alphaSlot, loadedSlot } = createGallerySlots(scope);
+  const motion = store?.attach(scope, slots);
   let bindingId: number | null = null;
   let canvasNode: NodeHandle | null = null;
   let clipNode: NodeHandle | null = null;
@@ -201,13 +176,15 @@ export function bindGallerySurface(
       return;
     }
     const api = hostGallerySurface();
-    if (api !== null) {
+    const spec = untrack(specAccessor);
+    if (api !== null && spec !== null) {
+      motion?.layout(spec);
       const res = api.bind(
         canvasNode,
         [slideNodes[0], slideNodes[1], slideNodes[2]],
         clipNode,
         slots,
-        untrack(specAccessor),
+        textureRequests(spec),
       );
       bindingId = res.id;
     }
@@ -256,10 +233,12 @@ export function bindGallerySurface(
     scope,
     () => {
       const spec = specAccessor();
+      if (spec === null) return [];
       const slideKey = spec.slides.map((s) => `${s.assetKey}:${s.width}x${s.height}`).join('|');
       return [
         slideKey,
         spec.index,
+        spec.viewportWidth,
         spec.stageRect[0],
         spec.stageRect[1],
         spec.stageRect[2],
@@ -268,8 +247,12 @@ export function bindGallerySurface(
       ] as const;
     },
     () => {
-      if (bindingId === null) return;
-      hostGallerySurface()?.update(bindingId, untrack(specAccessor));
+      if (bindingId === null) return tryBind();
+      const spec = untrack(specAccessor);
+      if (spec !== null) {
+        motion?.layout(spec);
+        hostGallerySurface()?.update(bindingId, textureRequests(spec));
+      }
     },
     { equals: shallowArrayEqual },
   );
@@ -291,8 +274,7 @@ function GlassOverlayButton(
     readonly label: string;
     readonly dpr: Accessor<number>;
     readonly glassMode: Accessor<GlassSurfaceMode>;
-    readonly viewportOrigin: Accessor<readonly [number, number]>;
-    readonly reduced: Accessor<boolean>;
+    readonly dark: Accessor<boolean>;
     readonly interactions: InteractionRegistry;
     readonly onClick?: (() => void) | undefined;
     readonly onTrigger?: ((anchor: AnchorBoxTuple) => void) | undefined;
@@ -300,14 +282,19 @@ function GlassOverlayButton(
   },
 ): LimChild {
   const t = taffy();
-  let handleRef: NodeHandle | null = null;
+  const origin = signal<readonly [number, number] | undefined>(undefined);
+  const measure: NodeAttachment = (node) =>
+    observeWorldRect(node, ({ x, y }) => {
+      const old = untrack(origin);
+      if (old?.[0] !== x || old[1] !== y) origin([x, y]);
+    });
 
   const interactive = useInteractive(scope, props.interactions, {
     onClick: (handle, pointer) => {
       props.onClick?.();
       if (props.onTrigger !== undefined) {
         props.onTrigger(
-          measureAnchorBox(handle ?? handleRef, pointer, {
+          measureAnchorBox(handle, pointer, {
             fallbackWidth: BUTTON_SIZE,
             fallbackHeight: BUTTON_SIZE,
           }),
@@ -343,20 +330,15 @@ function GlassOverlayButton(
         hit: HitMode.Auto,
         ...(interactive.pressed() ? { layer: { opacity: 0.72 } } : {}),
       }),
-      attach: interactive.attach,
-      onMountNode: (node) => {
-        handleRef = node;
-      },
-      onUnmountNode: () => {
-        handleRef = null;
-      },
+      attach: [interactive.attach, measure],
     },
     GlassSurface(
       scope,
       {
         mode: props.glassMode,
         dpr: props.dpr,
-        viewportOrigin: props.viewportOrigin,
+        viewportOrigin: origin,
+        dark: props.dark,
         width: fixed(BUTTON_SIZE),
         height: fixed(BUTTON_SIZE),
         radius: fixed(BUTTON_SIZE * 0.5),
@@ -398,32 +380,48 @@ export function ImageViewerPanel(scope: Scope, props: ImageViewerPanelProps): Li
   const safeLeftAcc: Accessor<number> = props.safeLeft ?? (() => 0);
   const safeRightAcc: Accessor<number> = props.safeRight ?? (() => 0);
 
-  const topInset = computed(() => Math.max(14, props.safeTop()));
-  const bottomInset = computed(() => Math.max(16, props.safeBottom()));
-  const leftInset = computed(() => Math.max(0, safeLeftAcc()));
-  const rightInset = computed(() => Math.max(0, safeRightAcc()));
-  const toolbarBottom = computed(() => topInset() + BUTTON_SIZE + 8);
-
-  const stageRect = computed<readonly [number, number, number, number]>(() => {
-    const sx = leftInset();
-    const w = Math.max(1, props.width() - sx - rightInset());
-    const tb = toolbarBottom();
-    const h = Math.max(1, props.height() - tb - bottomInset());
-    return [sx, tb, w, h];
-  });
-
+  const stageRect = signal<GallerySurfaceBindSpec['stageRect'] | null>(null);
+  let viewerRoot: NodeHandle | null = null;
+  const measureStage: NodeAttachment = (node) =>
+    observeWorldRect(node, (world) => {
+      const root = viewerRoot;
+      if (!root) return;
+      // RouteSheets scales its whole subtree during entry/exit. Native gallery geometry
+      // is local to the unscaled canvas, while the glass origins remain world-space.
+      const core = engine();
+      const local = core.withSpatial(core.nodeViewport(node), (snap) =>
+        snap.contains(root)
+          ? snap.mapRect(null, root, {
+              x: world.x,
+              y: world.y,
+              width: world.width,
+              height: world.height,
+            })
+          : null,
+      );
+      if (!local || local.width <= 0 || local.height <= 0) return;
+      const next = [local.x, local.y, local.width, local.height] as const;
+      const prev = untrack(stageRect);
+      if (!prev || next.some((value, i) => Math.abs(value - prev[i]!) > 0.001)) stageRect(next);
+    });
+  const assets = computed(() =>
+    slides().map(({ assetKey, width, height }) => ({ assetKey, width, height })),
+  );
   const surface = bindGallerySurface(
     scope,
-    computed<GallerySurfaceBindSpec>(() => ({
-      slides: slides().map((s) => ({
-        assetKey: s.assetKey,
-        width: s.width,
-        height: s.height,
-      })),
-      index: activeIndex(),
-      stageRect: stageRect(),
-      reduced: props.reduced(),
-    })),
+    () => {
+      const stage = stageRect();
+      return stage === null
+        ? null
+        : {
+            slides: assets(),
+            index: activeIndex(),
+            stageRect: stage,
+            viewportWidth: props.width(),
+            reduced: props.reduced(),
+          };
+    },
+    props.store,
   );
 
   // Native FrameClock + slot-driven loading spinner (rotates continuously while loading,
@@ -464,28 +462,18 @@ export function ImageViewerPanel(scope: Scope, props: ImageViewerPanelProps): Li
   const canStepPrev = computed<boolean>(() => showDesktopArrows() && activeIndex() > 0);
   const canStepNext = computed<boolean>(() => showDesktopArrows() && activeIndex() + 1 < count());
 
-  // Deterministic window-space origins for every GlassSurface control so physical pixel
-  // sampling (`viewportOrigin`) aligns 1:1 with layout at fractional DPR (e.g. dpr=2.25).
-  const closeX = computed<number>(() =>
-    Math.max(leftInset() + SPACING.lg, props.width() - rightInset() - SPACING.lg - BUTTON_SIZE),
-  );
-  const moreX = computed<number>(() =>
-    Math.max(leftInset() + SPACING.lg, closeX() - BUTTON_SIZE - TOP_BUTTON_GAP),
-  );
-  const counterX = computed<number>(() => leftInset() + SPACING.lg);
   const counterLabel = computed<string>(() => `${activeIndex() + 1} / ${count()}`);
-  const counterWidth = computed<number>(() => {
-    const rightGroupLeft = showMoreButton() ? moreX() : closeX();
-    const maxW = Math.max(BUTTON_SIZE, rightGroupLeft - counterX() - 12);
-    const estW = Math.ceil(counterLabel().length * 8 + 26);
-    return Math.max(BUTTON_SIZE, Math.min(maxW, estW));
+  const buttonProps = {
+    dpr: dprAcc,
+    glassMode: glassModeAcc,
+    dark: () => props.palette().dark,
+    interactions: props.interactions,
+  };
+  const chromeVisual = fixed<VisualSpec>({
+    hit: HitMode.PassThroughSelf,
+    layer: { opacity: surface.alphaSlot.handle },
   });
-  const prevArrowX = computed<number>(() => leftInset() + SPACING.lg);
-  const nextArrowX = computed<number>(() => closeX());
-  const arrowY = computed<number>(() => {
-    const [, sy, , sh] = stageRect();
-    return sy + (sh - BUTTON_SIZE) * 0.5;
-  });
+  const sidePadding = { left: SPACING.lg, right: SPACING.lg };
 
   const triggerClose = (): void => {
     if (props.onClose !== undefined) {
@@ -495,13 +483,12 @@ export function ImageViewerPanel(scope: Scope, props: ImageViewerPanelProps): Li
     }
   };
 
-  let counterHandle: NodeHandle | null = null;
   const counterInteractive = useInteractive(scope, props.interactions, {
     onClick: (handle, pointer) => {
       if (!untrack(isCoarse) || untrack(count) <= 1) return;
       props.store.openMoreMenu(
-        measureAnchorBox(handle ?? counterHandle, pointer, {
-          fallbackWidth: untrack(counterWidth),
+        measureAnchorBox(handle, pointer, {
+          fallbackWidth: BUTTON_SIZE,
           fallbackHeight: BUTTON_SIZE,
         }),
       );
@@ -578,6 +565,12 @@ export function ImageViewerPanel(scope: Scope, props: ImageViewerPanelProps): Li
       style: fullScreenStyle,
       visual: fixed({ hit: HitMode.PassThroughSelf }),
       attach: overlayRootA11y.attach,
+      onMountNode: (node) => {
+        viewerRoot = node;
+      },
+      onUnmountNode: () => {
+        viewerRoot = null;
+      },
     },
     // 1. Full-screen dark canvas + native DrawOp::Image slide nodes (zero PictureRecorder re-recording)
     LimNode(
@@ -611,341 +604,255 @@ export function ImageViewerPanel(scope: Scope, props: ImageViewerPanelProps): Li
         }),
       ),
     ),
-    // 2. Centered missing-image fallback or native-slot-gated loading indicator
-    Show({
-      when: () => count() === 0,
-      fallback: (_loadBranchScope) =>
+    Column(
+      scope,
+      {
+        width: '100%',
+        height: '100%',
+        align: 'stretch',
+        gap: 8,
+        visual: chromeVisual,
+        padding: () => ({
+          top: Math.max(14, props.safeTop()),
+          bottom: Math.max(16, props.safeBottom()),
+          left: Math.max(0, safeLeftAcc()),
+          right: Math.max(0, safeRightAcc()),
+        }),
+      },
+      Row(
+        scope,
+        {
+          height: BUTTON_SIZE,
+          shrink: 0,
+          align: 'center',
+          padding: sidePadding,
+          gap: TOP_BUTTON_GAP,
+        },
         Show({
-          when: () => !originalFailed(),
-          children: () =>
-            LimNode({
-              style: computed<TaffyStyle>(() => {
-                const [sx, sy, sw, sh] = stageRect();
-                return {
-                  position: t.Position.Absolute,
-                  inset: {
-                    left: t.LengthPercentageAuto.length(sx + (sw - LOADER_SIZE) * 0.5),
-                    top: t.LengthPercentageAuto.length(sy + (sh - LOADER_SIZE) * 0.5),
-                  },
-                  size: {
-                    width: t.Dimension.length(LOADER_SIZE),
-                    height: t.Dimension.length(LOADER_SIZE),
-                  },
-                };
+          when: () => count() > 1,
+          children: (counterScope) =>
+            Row(
+              counterScope,
+              {
+                align: 'center',
+                justify: 'center',
+                height: BUTTON_SIZE,
+                minWidth: BUTTON_SIZE,
+                shrink: 1,
+                padding: { left: 13, right: 13 },
+                attach: counterInteractive.attach,
+                visual: () => ({
+                  hit: isCoarse() ? HitMode.Auto : HitMode.IgnoreSubtree,
+                  ...(isCoarse() && counterInteractive.pressed()
+                    ? { layer: { opacity: 0.72 } }
+                    : {}),
+                }),
+              },
+              Text(counterScope, {
+                text: counterLabel,
+                fontSize: 13,
+                fontWeight: 400,
+                color: fixed(color4f(LIGHT_INK)),
+                maxLines: 1,
+                ellipsis: true,
+                a11yHidden: true,
               }),
-              visual: fixed<VisualSpec>({
-                hit: HitMode.IgnoreSubtree,
-                content: [
-                  shapeOp(loaderPaint.handle, {
-                    bounds: envelopeBounds([0, 0, LOADER_SIZE, LOADER_SIZE]),
-                  }),
-                ],
-              }),
+            ),
+        }),
+        Spacer({ grow: 1 }),
+        Show({
+          when: showMoreButton,
+          children: (moreScope) =>
+            GlassOverlayButton(moreScope, {
+              ...buttonProps,
+              icon: 'more',
+              label: '更多',
+              onTrigger: (anchor) => props.store.openMoreMenu(anchor),
             }),
         }),
-      children: (missingScope) =>
-        LimNode(
+        GlassOverlayButton(scope, {
+          ...buttonProps,
+          icon: 'close',
+          label: '关闭',
+          onClick: triggerClose,
+        }),
+      ),
+      Row(
+        scope,
+        {
+          grow: 1,
+          minHeight: 1,
+          align: 'center',
+          justify: 'between',
+          padding: sidePadding,
+          attach: measureStage,
+          style: fixed({ position: t.Position.Relative, flexBasis: t.Dimension.length(0) }),
+        },
+        // Matching side slots keep the center stable when one arrow is absent.
+        Row(
+          scope,
+          { width: BUTTON_SIZE, shrink: 0 },
+          Show({
+            when: canStepPrev,
+            children: (s) =>
+              GlassOverlayButton(s, {
+                ...buttonProps,
+                icon: 'chevron-left',
+                label: '上一张',
+                onClick: () => props.store.step(-1),
+              }),
+          }),
+        ),
+        Row(
+          scope,
           {
-            style: computed<TaffyStyle>(() => {
-              const [sx, sy, sw, sh] = stageRect();
-              return {
-                position: t.Position.Absolute,
-                inset: {
-                  left: t.LengthPercentageAuto.length(sx),
-                  top: t.LengthPercentageAuto.length(sy),
-                },
-                display: t.Display.Flex,
-                alignItems: t.AlignItems.Center,
-                justifyContent: t.JustifyContent.Center,
-                size: { width: t.Dimension.length(sw), height: t.Dimension.length(sh) },
-              };
-            }),
+            grow: 1,
+            minWidth: 0,
+            align: 'center',
+            justify: 'center',
             visual: fixed({ hit: HitMode.IgnoreSubtree }),
           },
-          Text(missingScope, {
-            text: fixed('图片不可用'),
-            fontSize: fixed(TYPOGRAPHY.label),
-            color: fixed(color4f(LIGHT_INK, 0.85)),
-          }),
-        ),
-    }),
-    // 3. Top safe-area chrome (0.4.0 layout):
-    //    Top-left page counter GlassSurface pill (`count > 1`, tappable on coarse touch)
-    //    Top-right `more` (...) + `close` (×) circular GlassSurface buttons
-    Show({
-      when: () => count() > 1,
-      children: (counterScope) =>
-        LimNode(
-          {
-            style: computed<TaffyStyle>(() => ({
-              position: t.Position.Absolute,
-              inset: {
-                left: t.LengthPercentageAuto.length(counterX()),
-                top: t.LengthPercentageAuto.length(topInset()),
-              },
-              display: t.Display.Flex,
-              alignItems: t.AlignItems.Center,
-              justifyContent: t.JustifyContent.Center,
-              size: {
-                width: t.Dimension.length(counterWidth()),
-                height: t.Dimension.length(BUTTON_SIZE),
-              },
-            })),
-            visual: () => ({
-              hit: isCoarse() ? HitMode.Auto : HitMode.IgnoreSubtree,
-              layer: {
-                opacity:
-                  isCoarse() && counterInteractive.pressed() ? 0.72 : surface.alphaSlot.handle,
-              },
-            }),
-            attach: counterInteractive.attach,
-            onMountNode: (node) => {
-              counterHandle = node;
-            },
-            onUnmountNode: () => {
-              counterHandle = null;
-            },
-          },
-          GlassSurface(
-            counterScope,
-            {
-              mode: glassModeAcc,
-              dpr: dprAcc,
-              viewportOrigin: () => [counterX(), topInset()] as const,
-              width: counterWidth,
-              height: fixed(BUTTON_SIZE),
-              radius: fixed(BUTTON_SIZE * 0.5),
-              light: fixed(false),
-              style: fixed<TaffyStyle>({
-                alignItems: t.AlignItems.Center,
-                justifyContent: t.JustifyContent.Center,
+          Show({
+            when: () => count() === 0,
+            children: (s) =>
+              Text(s, {
+                text: '图片不可用',
+                fontSize: TYPOGRAPHY.label,
+                color: fixed(color4f(LIGHT_INK, 0.85)),
               }),
-            },
-            Text(counterScope, {
-              text: counterLabel,
-              fontSize: fixed(TYPOGRAPHY.caption),
-              fontWeight: fixed(500),
-              color: fixed(color4f(LIGHT_INK)),
-              maxLines: fixed(1),
-            }),
-          ),
-        ),
-    }),
-    Show({
-      when: showMoreButton,
-      children: (moreScope) =>
-        LimNode(
-          {
-            style: computed<TaffyStyle>(() => ({
-              position: t.Position.Absolute,
-              inset: {
-                left: t.LengthPercentageAuto.length(moreX()),
-                top: t.LengthPercentageAuto.length(topInset()),
-              },
-            })),
-            visual: fixed({
-              hit: HitMode.PassThroughSelf,
-              layer: { opacity: surface.alphaSlot.handle },
-            }),
-          },
-          GlassOverlayButton(moreScope, {
-            icon: 'more',
-            label: '更多',
-            dpr: dprAcc,
-            glassMode: glassModeAcc,
-            viewportOrigin: () => [moreX(), topInset()] as const,
-            reduced: props.reduced,
-            interactions: props.interactions,
-            onTrigger: (anchor) => props.store.openMoreMenu(anchor),
+            fallback: () =>
+              Show({
+                when: () => !originalFailed(),
+                children: () =>
+                  LimNode({
+                    style: fixed<TaffyStyle>({
+                      flexShrink: 0,
+                      size: {
+                        width: t.Dimension.length(LOADER_SIZE),
+                        height: t.Dimension.length(LOADER_SIZE),
+                      },
+                    }),
+                    visual: fixed<VisualSpec>({
+                      hit: HitMode.IgnoreSubtree,
+                      content: [
+                        shapeOp(loaderPaint.handle, {
+                          bounds: envelopeBounds([0, 0, LOADER_SIZE, LOADER_SIZE]),
+                        }),
+                      ],
+                    }),
+                  }),
+              }),
           }),
         ),
-    }),
-    LimNode(
-      {
-        style: computed<TaffyStyle>(() => ({
-          position: t.Position.Absolute,
-          inset: {
-            left: t.LengthPercentageAuto.length(closeX()),
-            top: t.LengthPercentageAuto.length(topInset()),
-          },
-        })),
-        visual: fixed({
-          hit: HitMode.PassThroughSelf,
-          layer: { opacity: surface.alphaSlot.handle },
-        }),
-      },
-      GlassOverlayButton(scope, {
-        icon: 'close',
-        label: '关闭',
-        dpr: dprAcc,
-        glassMode: glassModeAcc,
-        viewportOrigin: () => [closeX(), topInset()] as const,
-        reduced: props.reduced,
-        interactions: props.interactions,
-        onClick: triggerClose,
-      }),
-    ),
-    // 4. Desktop previous / next arrow glass buttons (>= 44dp)
-    Show({
-      when: canStepPrev,
-      children: (prevScope) =>
-        LimNode(
-          {
-            style: computed<TaffyStyle>(() => ({
-              position: t.Position.Absolute,
-              inset: {
-                left: t.LengthPercentageAuto.length(prevArrowX()),
-                top: t.LengthPercentageAuto.length(arrowY()),
-              },
-            })),
-            visual: fixed({
-              hit: HitMode.PassThroughSelf,
-              layer: { opacity: surface.alphaSlot.handle },
-            }),
-          },
-          GlassOverlayButton(prevScope, {
-            icon: 'chevron-left',
-            label: '上一张',
-            dpr: dprAcc,
-            glassMode: glassModeAcc,
-            viewportOrigin: () => [prevArrowX(), arrowY()] as const,
-            reduced: props.reduced,
-            interactions: props.interactions,
-            onClick: () => props.store.step(-1),
+        Row(
+          scope,
+          { width: BUTTON_SIZE, shrink: 0 },
+          Show({
+            when: canStepNext,
+            children: (s) =>
+              GlassOverlayButton(s, {
+                ...buttonProps,
+                icon: 'chevron',
+                label: '下一张',
+                onClick: () => props.store.step(1),
+              }),
           }),
         ),
-    }),
-    Show({
-      when: canStepNext,
-      children: (nextScope) =>
-        LimNode(
+        Column(
+          scope,
           {
-            style: computed<TaffyStyle>(() => ({
+            align: 'center',
+            gap: SPACING.sm,
+            style: fixed({
               position: t.Position.Absolute,
               inset: {
-                left: t.LengthPercentageAuto.length(nextArrowX()),
-                top: t.LengthPercentageAuto.length(arrowY()),
+                left: t.LengthPercentageAuto.length(SPACING.lg),
+                right: t.LengthPercentageAuto.length(SPACING.lg),
+                bottom: t.LengthPercentageAuto.length(0),
               },
-            })),
-            visual: fixed({
-              hit: HitMode.PassThroughSelf,
-              layer: { opacity: surface.alphaSlot.handle },
             }),
           },
-          GlassOverlayButton(nextScope, {
-            icon: 'chevron',
-            label: '下一张',
-            dpr: dprAcc,
-            glassMode: glassModeAcc,
-            viewportOrigin: () => [nextArrowX(), arrowY()] as const,
-            reduced: props.reduced,
-            interactions: props.interactions,
-            onClick: () => props.store.step(1),
+          Show({
+            when: bannerFailure,
+            children: (bannerScope) =>
+              RetryState(bannerScope, {
+                failure: bannerFailure,
+                onRetry: () => props.store.retry(untrack(props.store.loadFailure)?.phase),
+                width: () =>
+                  Math.min(420, Math.max(1, (stageRect()?.[2] ?? props.width()) - SPACING.lg * 2)),
+                palette: props.palette,
+                interactions: props.interactions,
+                reduced: props.reduced,
+              }),
           }),
-        ),
-    }),
-    // 5. Bottom chrome: optional LoadFailure banner + clean plain-text original-failed retry + optional caption
-    LimNode(
-      {
-        style: computed<TaffyStyle>(() => ({
-          position: t.Position.Absolute,
-          inset: {
-            left: t.LengthPercentageAuto.length(leftInset() + SPACING.lg),
-            right: t.LengthPercentageAuto.length(rightInset() + SPACING.lg),
-            bottom: t.LengthPercentageAuto.length(bottomInset()),
-          },
-          display: t.Display.Flex,
-          flexDirection: t.FlexDirection.Column,
-          alignItems: t.AlignItems.Center,
-          gap: { height: t.LengthPercentage.length(SPACING.sm) },
-        })),
-        visual: fixed({
-          hit: HitMode.PassThroughSelf,
-          layer: { opacity: surface.alphaSlot.handle },
-        }),
-      },
-      Show({
-        when: bannerFailure,
-        children: (bannerScope) =>
-          RetryState(bannerScope, {
-            failure: bannerFailure,
-            onRetry: () => props.store.retry(untrack(props.store.loadFailure)?.phase),
-            width: () =>
-              Math.min(
-                420,
-                Math.max(200, props.width() - leftInset() - rightInset() - SPACING.lg * 2),
+          Show({
+            when: originalFailed,
+            children: (retryScope) =>
+              LimNode(
+                {
+                  style: fixed<TaffyStyle>({
+                    display: t.Display.Flex,
+                    flexDirection: t.FlexDirection.Row,
+                    alignItems: t.AlignItems.Center,
+                    justifyContent: t.JustifyContent.Center,
+                    minSize: {
+                      width: t.Dimension.length(162),
+                      height: t.Dimension.length(HIT_TARGET_MIN),
+                    },
+                    padding: {
+                      left: t.LengthPercentage.length(12),
+                      right: t.LengthPercentage.length(12),
+                    },
+                  }),
+                  visual: () => ({
+                    hit: HitMode.Auto,
+                    ...(retryInteractive.pressed() ? { layer: { opacity: 0.72 } } : {}),
+                  }),
+                  attach: retryInteractive.attach,
+                },
+                Text(retryScope, {
+                  text: fixed('原图加载失败 · 重试'),
+                  fontSize: fixed(TYPOGRAPHY.label),
+                  fontWeight: fixed(400),
+                  color: fixed(color4f(LIGHT_INK)),
+                  align: fixed('center'),
+                  maxLines: fixed(1),
+                }),
               ),
-            palette: props.palette,
-            interactions: props.interactions,
-            reduced: props.reduced,
           }),
-      }),
-      Show({
-        when: originalFailed,
-        children: (retryScope) =>
-          LimNode(
-            {
-              style: fixed<TaffyStyle>({
-                display: t.Display.Flex,
-                flexDirection: t.FlexDirection.Row,
-                alignItems: t.AlignItems.Center,
-                justifyContent: t.JustifyContent.Center,
-                minSize: {
-                  width: t.Dimension.length(162),
-                  height: t.Dimension.length(HIT_TARGET_MIN),
-                },
-                padding: {
-                  left: t.LengthPercentage.length(12),
-                  right: t.LengthPercentage.length(12),
-                },
-              }),
-              visual: () => ({
-                hit: HitMode.Auto,
-                ...(retryInteractive.pressed() ? { layer: { opacity: 0.72 } } : {}),
-              }),
-              attach: retryInteractive.attach,
+          Show({
+            when: () => {
+              const cap = activeSlide()?.caption.trim() ?? '';
+              return cap.length > 0 ? cap : null;
             },
-            Text(retryScope, {
-              text: fixed('原图加载失败 · 重试'),
-              fontSize: fixed(TYPOGRAPHY.label),
-              fontWeight: fixed(400),
-              color: fixed(color4f(LIGHT_INK)),
-              align: fixed('center'),
-              maxLines: fixed(1),
-            }),
-          ),
-      }),
-      Show({
-        when: () => {
-          const cap = activeSlide()?.caption.trim() ?? '';
-          return cap.length > 0 ? cap : null;
-        },
-        children: (capScope, capAcc) =>
-          Column(
-            capScope,
-            {
-              align: 'center',
-              padding: { left: 12, right: 12, top: 6, bottom: 6 },
-              visual: fixed({
-                shape: { kind: 'SelfRRect', radius: RADIUS.thumb },
-                hit: HitMode.IgnoreSubtree,
-                underlay: [
-                  {
-                    op: 'shape',
-                    paint: { color: color4f(PILL_BG_HEX, 0.72), antiAlias: true },
-                  },
-                ],
-              }),
-            },
-            Text(capScope, {
-              text: capAcc,
-              fontSize: fixed(TYPOGRAPHY.caption),
-              align: fixed('center'),
-              maxLines: fixed(2),
-              color: fixed(color4f(LIGHT_INK)),
-            }),
-          ),
-      }),
+            children: (capScope, capAcc) =>
+              Column(
+                capScope,
+                {
+                  align: 'center',
+                  padding: { left: 12, right: 12, top: 6, bottom: 6 },
+                  visual: fixed({
+                    shape: { kind: 'SelfRRect', radius: RADIUS.thumb },
+                    hit: HitMode.IgnoreSubtree,
+                    underlay: [
+                      {
+                        op: 'shape',
+                        paint: { color: color4f(PILL_BG_HEX, 0.72), antiAlias: true },
+                      },
+                    ],
+                  }),
+                },
+                Text(capScope, {
+                  text: capAcc,
+                  fontSize: fixed(TYPOGRAPHY.caption),
+                  align: fixed('center'),
+                  maxLines: fixed(2),
+                  color: fixed(color4f(LIGHT_INK)),
+                }),
+              ),
+          }),
+        ),
+      ),
     ),
   );
 }

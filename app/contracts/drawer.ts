@@ -96,8 +96,11 @@ export interface PlayerDrawerProjection {
   readonly live: boolean;
   readonly fullscreen: boolean;
   readonly embedded: boolean;
+  readonly viewportWidth?: number;
+  readonly viewportHeight?: number;
   readonly dockedRight: boolean;
   readonly split: boolean;
+  /** Host has an anchor for a live selector. Presentation is resolved against the current viewport. */
   readonly livePopup: boolean;
   readonly stageRect: StageRectTuple;
   readonly anchorRect?: StageRectTuple | null | undefined;
@@ -176,3 +179,12 @@ export interface PlayerDrawerProjection {
     readonly extensionDetail: PluginDetailProjection | null;
   };
 }
+
+/** The native payload carries viewport and media facts. Layout and display labels are store outputs. */
+export type DrawerFacts = Omit<
+  PlayerDrawerProjection,
+  'embedded' | 'dockedRight' | 'split' | 'livePopup' | 'mediaInfo'
+> & {
+  readonly viewportWidth: number;
+  readonly mediaInfo: Omit<DrawerMediaInfo, 'lineLabel' | 'hires'>;
+};

@@ -1,16 +1,17 @@
+import { stageHasSplitDrawer } from '../../features/playback/stageSafeArea';
 /**
  * Pure TS Signals `VideoDetail` / `Player` native page view (`mountVideoDetailPage`).
  *
  * `0.4.0` three-breakpoint layout parity (`docs/ui-guidelines.md`, `6d8dfca:src/watch.rs`):
  * - Fullscreen / PiP (`fullscreen || pip`): full-viewport `PlayerStageView` (`radius = 0`),
  *   reading column unmounted with zero placeholder.
- * - Wide (`w > 750`): root Taffy Flex `Row`:
+ * - Wide (`w > 750`): two-column Taffy Grid:
  *   - Left: full-height, flush-edge, `radius = 0`, pure black `PlayerStageView`
  *     (`stageWidth = w - railWidth`, `stageHeight = viewportHeight`, `railWidth = 368 / 416 dp`).
  *   - Right rail (`width = railWidth, height = viewportHeight`, theme `bg` `safeTop` inset +
  *     top status fade): naturally measured collapsible warm-grey `WatchInfoHeader` +
  *     continuous white (`palette.surface`) `WatchReadingTabs` (`20dp -> 0dp` top radius).
- * - Narrow (`w <= 750`): root Taffy Flex `Column`:
+ * - Narrow (`w <= 750`): three-row Taffy Grid:
  *   - Pure black top safe-area filler ONLY when `safeTop > 0`;
  *   - Top 16:9 `PlayerStageView` (`max 52%` height, `radius = 0`);
  *   - Naturally measured collapsible warm-grey `WatchInfoHeader` + continuous white
@@ -72,9 +73,18 @@ import {
   isDiscussionClosed,
 } from '../../features/discussion/CommentListPanel';
 import { CommentThreadPanel } from '../../features/discussion/CommentThreadPanel';
-import { computePauseBadgeDiameter } from '../../features/playback/PlayerControls';
+import { computePauseBadgeDiameter } from '../../features/playback/PauseBadge';
 import { PlayerStageView } from '../../features/playback/PlayerStageView';
-import { computeLocalStageSafeArea, type StageRect } from '../../features/playback/stageSafeArea';
+import {
+  computeLocalStageSafeArea,
+  narrowStageGrid,
+  narrowStageHeight,
+  splitDrawerReserve,
+  readingRailWidth,
+  observePlayerRect,
+  stageGridRow,
+  type StageRect,
+} from '../../features/playback/stageSafeArea';
 import { syncFeedCardMenuFacts } from '../../features/videoCard/feedMenu';
 import { markObservedLayoutsDirty, observeNodeLayout } from '../../native/layoutMeasure';
 import { createMatrixTweenController, createScalarTweenController } from '../../native/motion';
@@ -83,7 +93,6 @@ import type {
   DerivedStickyBindingHandle,
   ScrollControllerHandle,
 } from '../../native/scroll';
-import { emitUiIntent } from '../../native/uiIntents';
 import type { DiscussionStore } from '../../stores/discussion';
 import type { DomainStores } from '../../stores/domains';
 import type { TsOverlayStore } from '../../stores/overlay';
@@ -182,8 +191,10 @@ export interface VideoDetailViewProps {
   readonly interactions: InteractionRegistry;
 }
 
-export const WATCH_RAIL_MEDIUM_WIDTH = 368;
-export const WATCH_RAIL_WIDE_WIDTH = 416;
+export {
+  WATCH_RAIL_MEDIUM_WIDTH,
+  WATCH_RAIL_WIDE_WIDTH,
+} from '../../features/playback/stageSafeArea';
 
 const DEFAULT_STAGE_PROJECTION: PlayerStageProjection = Object.freeze({
   active: false,
@@ -201,7 +212,7 @@ const DEFAULT_STAGE_PROJECTION: PlayerStageProjection = Object.freeze({
   locked: false,
   controlsVisible: true,
   drawerOpen: false,
-  drawerSplit: false,
+  drawerSection: '',
   boostActive: false,
   gesturesEnabled: true,
   title: '',
@@ -213,7 +224,6 @@ const DEFAULT_STAGE_PROJECTION: PlayerStageProjection = Object.freeze({
   bufferedMs: 0,
   scrubMs: null,
   scrubThumbAsset: '',
-  scrubChapterTitle: '',
   speed: 1,
   volume: 1,
   muted: false,
@@ -229,7 +239,6 @@ const DEFAULT_STAGE_PROJECTION: PlayerStageProjection = Object.freeze({
   loopB: null,
   loopCount: 0,
   chapters: [],
-  gestureHud: null,
   autoNext: null,
   liveOnline: false,
   liveQuality: 0,
@@ -246,8 +255,6 @@ const DEFAULT_STAGE_PROJECTION: PlayerStageProjection = Object.freeze({
   safeLeft: 0,
 });
 
-const SPLIT_DRAWER_WIDTH = 360;
-const SPLIT_DRAWER_MIN_VIEWPORT = 960;
 const DEFAULT_INFO_HEADER_ESTIMATE = 178;
 const STICKY_CORNER_RADIUS_DP = 20;
 const WIDE_TOP_FADE_MAX_HEIGHT = 6;
@@ -274,10 +281,7 @@ export function computeWatchLayout(input: WatchLayoutInput): WatchLayoutMetrics 
   const safeBottom = sanitizeNonNegative(input.safeBottom);
 
   if (input.fullscreen || input.pip) {
-    const splitReserve =
-      input.drawerSplit === true && !input.pip && width >= SPLIT_DRAWER_MIN_VIEWPORT
-        ? SPLIT_DRAWER_WIDTH
-        : 0;
+    const splitReserve = splitDrawerReserve(width, input.drawerSplit === true && !input.pip);
     const stageWidth = Math.max(240, width - splitReserve);
     return {
       mode: 'fullscreen',
@@ -301,7 +305,7 @@ export function computeWatchLayout(input: WatchLayoutInput): WatchLayoutMetrics 
 
   const availableHeight = Math.max(1, viewportHeight - safeTop);
   if (width <= NARROW_BREAKPOINT) {
-    const stageHeight = Math.max(1, Math.min((width * 9) / 16, availableHeight * 0.52));
+    const stageHeight = narrowStageHeight(width, availableHeight);
     return {
       mode: 'narrow',
       wide: false,
@@ -324,7 +328,7 @@ export function computeWatchLayout(input: WatchLayoutInput): WatchLayoutMetrics 
 
   // Wide (`w > 750`): reserve theme `safeTop` above stage & right rail (`6d8dfca:src/watch.rs:5065-5085`).
   const isWide = width >= WIDE_BREAKPOINT;
-  const railWidth = isWide ? WATCH_RAIL_WIDE_WIDTH : WATCH_RAIL_MEDIUM_WIDTH;
+  const railWidth = readingRailWidth(width);
   const infoPadding = isWide ? SPACING.xxl : SPACING.xl;
   const stageWidth = Math.max(1, width - railWidth);
 
@@ -496,7 +500,7 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
       safeBottom: safe.bottom,
       fullscreen: p?.fullscreen === true,
       pip: p?.pip === true,
-      drawerSplit: p?.stage.drawerSplit === true,
+      drawerSplit: stageHasSplitDrawer(p?.stage),
     });
   });
 
@@ -579,19 +583,13 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
     radius: () => layout().stageRadius,
     mediaKey: () => props.watchStore.projection()?.detail?.videoId ?? '',
     onBack: () => props.watchStore.back(),
-    onOpenDrawer: (section, anchor) =>
-      emitUiIntent({
-        kind: 'watchAction',
-        op: 'openDrawer',
-        section,
-        ...(anchor !== undefined ? { anchor } : {}),
-      }),
-    onRetry: () => emitUiIntent({ kind: 'playerAction', op: 'retry' }),
+    onOpenDrawer: props.watchStore.openDrawer,
+    onRetry: () => props.watchStore.playerAction({ kind: 'playerAction', op: 'retry' }),
     onAuthorClick: () => {
       const mid = untrack(proj)?.detail?.authorMid ?? '';
       if (mid.length > 0) props.watchStore.openAuthor(mid);
     },
-    onAction: (intent) => emitUiIntent(intent),
+    onAction: props.watchStore.playerAction,
   });
 
   const renderBlockingError = (errScope: Scope, errAcc: Accessor<WatchErrorState>): LimChild =>
@@ -705,7 +703,7 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
         ],
       }),
     },
-    // Main layout container: Taffy Grid in wide (`w > 750`), Flex Column in narrow (`w <= 750`) / fullscreen.
+    // Main layout container: Taffy Grid in wide (`w > 750`), three Grid rows in narrow.
     // DOM order places Reading FIRST and Stage SECOND (`ClipScope.None`) so the flying stage always paints
     // ABOVE the reading area during fullscreen enter/exit with ZERO reparenting.
     LimNode(
@@ -727,8 +725,9 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
           }
           return {
             position: t.Position.Relative,
-            display: t.Display.Flex,
-            flexDirection: t.FlexDirection.Column,
+            ...(!isFullscreen() || enteringFullscreenFlight()
+              ? narrowStageGrid(rl.stageTopInset, rl.stageHeight)
+              : { display: t.Display.Flex, flexDirection: t.FlexDirection.Column }),
             size: {
               width: t.Dimension.percent(1),
               height: t.Dimension.percent(1),
@@ -746,7 +745,7 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
         children: () =>
           LimNode({
             style: () => ({
-              flexShrink: 0,
+              ...stageGridRow(1),
               size: {
                 width: t.Dimension.percent(1),
                 height: t.Dimension.length(readingLayout().stageTopInset),
@@ -804,7 +803,7 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
             },
           }),
       }),
-      // Sibling reading column FIRST in DOM order (Grid col 2 in wide; offset by stageHeight in narrow).
+      // Sibling reading column FIRST in DOM order (Grid col 2 in wide; Grid row 3 in narrow).
       // Stays mounted at non-fullscreen geometry during fullscreen enter flight so readingAlphaSlot fades 1 -> 0.
       Show({
         when: () => (!isFullscreen() || enteringFullscreenFlight()) && blockingError() === null,
@@ -956,6 +955,7 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
 
           return LimNode(
             {
+              ...observePlayerRect(props.playerControlsStore, 'reading'),
               style: computed<TaffyStyle>(() => {
                 const l = readingLayout();
                 return {
@@ -974,9 +974,7 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
                           end: t.GridPlacement.auto(),
                         },
                       }
-                    : {
-                        margin: { top: t.LengthPercentageAuto.length(l.stageHeight) },
-                      }),
+                    : stageGridRow(3)),
                   size: {
                     width: t.Dimension.length(l.readingWidth),
                     height: t.Dimension.length(l.readingHeight),
@@ -1490,11 +1488,8 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
               };
             }
             return {
-              position: t.Position.Absolute,
-              inset: {
-                left: t.LengthPercentageAuto.length(0),
-                top: t.LengthPercentageAuto.length(l.stageTopInset),
-              },
+              position: t.Position.Relative,
+              ...stageGridRow(2),
               size: {
                 width: t.Dimension.length(l.stageWidth),
                 height: t.Dimension.length(l.stageHeight),
@@ -1504,6 +1499,7 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
           visual: (): VisualSpec => ({
             hit: HitMode.PassThroughSelf,
             clip: ClipScope.None,
+            layer: props.playerControlsStore.surfaceCovered() ? { opacity: 0 } : null,
             ...(!enteringFullscreenFlight()
               ? {
                   underlay: [
@@ -1532,7 +1528,7 @@ function syncAllWatchStores(
   stores.watch.sync(proj, normalizeLoadFailure(address.loadFailure));
   stores.playerControls.sync(proj.stage);
   stores.discussion.sync(proj.discussion);
-  syncFeedCardMenuFacts(address.snapshot?.tileMenuFacts);
+  syncFeedCardMenuFacts(stores.overlay, address.snapshot?.tileMenuFacts);
 }
 
 export function mountVideoDetailPage(
@@ -1584,7 +1580,7 @@ export function mountVideoDetailPage(
       safeBottom: safe.bottom,
       fullscreen,
       pip,
-      drawerSplit: proj?.stage.drawerSplit === true,
+      drawerSplit: stageHasSplitDrawer(proj?.stage),
     });
     const diam = computePauseBadgeDiameter(
       addr.w,

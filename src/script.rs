@@ -133,9 +133,77 @@ impl ShellMotionSnapshot {
         })
     }
 }
-use crate::app::transition_motion::{
-    CoverOverlaySlots, PageTransitionSlots, SheetSlots, SheetTransitionState,
-};
+use crate::bindings::deadline::Deadlines;
+type Vec4Slot = Slot<[f32; 4]>;
+#[derive(Clone, Copy)]
+pub(crate) struct CoverOverlaySlots {
+    pub start_image: Slot<Option<skia_safe::Image>>,
+    pub cover_image: Slot<Option<skia_safe::Image>>,
+    pub start_alpha: Slot<f32>,
+    pub cover_alpha: Slot<f32>,
+    #[cfg(test)]
+    pub frame_alpha: Slot<f32>,
+    #[cfg(test)]
+    pub decor_alpha: Slot<f32>,
+    #[cfg(test)]
+    pub reading_alpha: Slot<f32>,
+}
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct SheetSlots {
+    pub enter_matrix: Slot<Matrix>,
+    pub enter_opacity: Slot<f32>,
+    pub leave_matrix: Slot<Matrix>,
+    pub leave_opacity: Slot<f32>,
+}
+#[derive(Clone, Copy)]
+pub(crate) struct PageTransitionSlots {
+    pub incoming_translation: Slot<Matrix>,
+    pub outgoing_translation: Slot<Matrix>,
+    #[cfg(test)]
+    pub incoming_opacity: Slot<f32>,
+    #[cfg(test)]
+    pub outgoing_opacity: Slot<f32>,
+}
+#[derive(Clone, Copy)]
+pub(crate) struct PresentationSlots {
+    pub elapsed: Slot<[f32; 2]>,
+    pub page: Slot<f32>,
+    pub sheet: Slot<f32>,
+    pub fullscreen_rect: Vec4Slot,
+    pub fullscreen_state: Vec4Slot,
+    pub rect: Vec4Slot,
+    pub image: Vec4Slot,
+    pub clip: Vec4Slot,
+    pub weights: Vec4Slot,
+    pub detail: Vec4Slot,
+    pub composite: Slot<[f32; 2]>,
+    pub search_dest: Vec4Slot,
+    pub search_visual: Vec4Slot,
+    pub search_clock: Slot<f32>,
+    #[cfg(test)]
+    pub search_overlay_hide: Slot<Matrix>,
+    pub search_body_shift: Slot<Matrix>,
+    pub search_body_alpha: Slot<f32>,
+    #[cfg(test)]
+    pub search_rect: Vec4Slot,
+    #[cfg(test)]
+    pub search_initial: Vec4Slot,
+    #[cfg(test)]
+    pub search_progress: Slot<f32>,
+    #[cfg(test)]
+    pub search_text_shift: Slot<Matrix>,
+    #[cfg(test)]
+    pub search_chrome_shift: Slot<Matrix>,
+    #[cfg(test)]
+    pub search_alpha: Vec4Slot,
+    pub background: Slot<f32>,
+    #[cfg(any(test, target_os = "android"))]
+    pub text_alpha: Slot<f32>,
+    pub focus_rect: Vec4Slot,
+    #[cfg(test)]
+    pub focus_outline: Vec4Slot,
+}
 
 #[derive(Debug)]
 pub struct Layout {
@@ -147,6 +215,7 @@ pub struct Layout {
     pub w: f32,
     pub h: f32,
     pub dark: bool,
+    pub panel_width: f32,
     #[cfg(test)]
     pub view: String,
     /// Native picture of the previous page, without chrome. Signals owns
@@ -158,10 +227,11 @@ pub struct Layout {
 /// All rectangles are absolute logical [x, y, width, height] in the viewport.
 /// The host supplies transition.elapsedMs and matching endpoint rectangles
 /// on update. Drop the previous picture when outgoing_alpha reaches zero.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Motion {
     pub kind: String,
     pub back: bool,
+    pub composite: [f32; 2],
     pub incoming_dx: f32,
     pub outgoing_dx: f32,
     pub outgoing_alpha: f32,
@@ -186,44 +256,32 @@ pub struct Motion {
 #[derive(Clone, Copy)]
 pub(crate) struct FullscreenFrame {
     pub rect: [f32; 4],
+    #[cfg(test)]
     pub radius: f32,
+    #[cfg(test)]
     pub progress: f32,
 }
 
 impl Motion {
     pub(crate) fn fullscreen_frame(&self) -> Option<FullscreenFrame> {
+        #[cfg(not(test))]
+        self.fullscreen_progress?;
+        #[cfg(test)]
         let progress = self.fullscreen_progress?;
         Some(FullscreenFrame {
             rect: self.rect?,
+            #[cfg(test)]
             radius: self.radius,
+            #[cfg(test)]
             progress,
         })
     }
 
     fn read(value: Object<'_>) -> rquickjs::Result<Self> {
-        let rect = |name: &str| -> rquickjs::Result<Option<[f32; 4]>> {
-            let Some(r) = value.get::<_, Option<Array>>(name)? else {
-                return Ok(None);
-            };
-            Ok(Some([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]))
-        };
         Ok(Self {
             kind: value.get("kind")?,
             back: value.get("back")?,
-            incoming_dx: value.get("incomingDx")?,
-            outgoing_dx: value.get("outgoingDx")?,
-            outgoing_alpha: value.get("outgoingAlpha")?,
-            incoming_alpha: value.get("incomingAlpha")?,
-            incoming_frame_alpha: value.get("incomingFrameAlpha")?,
-            outgoing_frame_alpha: value.get("outgoingFrameAlpha")?,
-            rect: rect("rect")?,
-            fullscreen_progress: value.get("fullscreenProgress")?,
-            image: rect("image")?,
-            clip: rect("clip")?,
-            radius: value.get("radius")?,
-            alpha: value.get("alpha")?,
-            decor_alpha: value.get("decorAlpha")?,
-            decor_scale: value.get("decorScale")?,
+            ..Default::default()
         })
     }
 }
@@ -239,7 +297,7 @@ pub(crate) fn install_linux_sans_serif_alias_on(fonts: &mut skia_safe::textlayou
     // measuring the first run. Linux Fontconfig expands "sans-serif" to
     // hundreds of faces per weight. Alias it locally to the primary installed
     // CJK/Latin sans family while keeping system fallback for missing glyphs.
-    let system = FontMgr::new();
+    let system = fonts.fallback_manager().unwrap_or_else(FontMgr::new);
     for name in ["Noto Sans CJK SC", "Noto Sans", "DejaVu Sans"] {
         let mut family = system.match_family(name);
         if family.count() == 0 {
@@ -274,13 +332,20 @@ pub struct Script {
     scroll_store: Rc<RefCell<ScrollStore>>,
     primary_scroll_id: Rc<Cell<Option<u32>>>,
     motion_store: Rc<RefCell<MotionAdapterStore>>,
+    callbacks: Rc<RefCell<std::collections::HashMap<u32, u64>>>,
     a11y_store: Rc<RefCell<A11yAdapterStore>>,
     text_input_store: Rc<RefCell<TextInputAdapterStore>>,
     text_input_bridge: Rc<RefCell<crate::bindings::text_input::ActiveTextFieldBridge>>,
     media_images: Rc<RefCell<crate::bindings::media_image::MediaImageStore>>,
     gallery_surface: Rc<RefCell<crate::bindings::gallery_surface::GallerySurfaceStore>>,
     stage_surface: Rc<RefCell<crate::bindings::stage_surface::StageSurfaceStore>>,
-    glass_motion: Rc<RefCell<crate::bindings::glass_motion::GlassMotionStore>>,
+    pub(crate) deadlines: Deadlines,
+    pub(crate) presentation: Option<PresentationSlots>,
+    pub(crate) narrow: bool,
+    pub(crate) focus_bounds: [f32; 2],
+    pub(crate) preload_distance: f32,
+    pub(crate) canvas: skia_safe::Color,
+    pub(crate) focused: Option<NodeId>,
     extension_panel_host:
         Rc<RefCell<crate::bindings::extension_panel_host::ExtensionPanelHostStore>>,
     ui_intents: Rc<RefCell<crate::bindings::ui_intents::UiIntentStore>>,
@@ -294,8 +359,9 @@ pub struct Script {
     nav_shift_slot: Option<Slot<Matrix>>,
     mini_shift_slot: Option<Slot<Matrix>>,
     mini_matrix_slot: Option<Slot<Matrix>>,
-    mini_progress_slot: Option<Slot<Matrix>>,
+    mini_playback_slot: Option<Slot<[f32; 4]>>,
     capture_hide_slot: Option<Slot<Matrix>>,
+    search_header_hide_slot: Option<Slot<Matrix>>,
     page_backdrop_hide_slot: Option<Slot<Matrix>>,
     cover_overlay_slots: Option<CoverOverlaySlots>,
     search_leaving_snapshot_slot: Option<Slot<Option<lim_ui_core::skia_safe::Image>>>,
@@ -315,10 +381,8 @@ pub struct Script {
     toast_closing: bool,
     pending_toast: RefCell<Option<String>>,
     page_transition_slots: Option<PageTransitionSlots>,
+    #[cfg(test)]
     sheet_slots: Option<SheetSlots>,
-    sheet_motion_meta: Option<SheetTransitionState>,
-    transition_direction: f32,
-    transition_clip_top: f32,
     last_page_scrollable: Option<bool>,
 }
 
@@ -331,11 +395,15 @@ impl Script {
     pub fn new_at(clock: Instant) -> Result<Self> {
         let handle = EngineHandle::new(UiEngine::new());
         let vm = Rc::new(LimJsRuntime::new(handle.clone())?);
+        // Load the immutable application module and mount the first tree without
+        // repeated cycle scans. The runtime's 64 MiB allocation limit still applies.
+        vm.runtime().set_gc_threshold(16 * 1024 * 1024);
         let port = crate::bindings::install(&vm)?;
         let glass_store = Rc::new(RefCell::new(LiquidGlassAdapterStore::new()));
         let interaction_registry = Rc::new(RefCell::new(InteractionRegistry::new()));
         let scroll_store = Rc::new(RefCell::new(ScrollStore::new()));
         let primary_scroll_id = Rc::new(Cell::new(None));
+        let callbacks = Rc::new(RefCell::new(std::collections::HashMap::new()));
         let motion_store = Rc::new(RefCell::new(MotionAdapterStore::new()));
         let a11y_store = Rc::new(RefCell::new(A11yAdapterStore::new(
             ViewportId(0),
@@ -351,12 +419,13 @@ impl Script {
         let gallery_surface = Rc::new(RefCell::new(
             crate::bindings::gallery_surface::GallerySurfaceStore::new(),
         ));
+        let texts = Rc::new(RefCell::new(TextAdapterStore::new()));
         let stage_surface = Rc::new(RefCell::new(
-            crate::bindings::stage_surface::StageSurfaceStore::default(),
+            crate::bindings::stage_surface::StageSurfaceStore::with_fonts(
+                texts.borrow().font_collection().clone(),
+            ),
         ));
-        let glass_motion = Rc::new(RefCell::new(
-            crate::bindings::glass_motion::GlassMotionStore::new(),
-        ));
+        let deadlines = Deadlines::default();
         let extension_panel_host = Rc::new(RefCell::new(
             crate::bindings::extension_panel_host::ExtensionPanelHostStore::new(),
         ));
@@ -366,7 +435,6 @@ impl Script {
         {
             let _phase = handle.enter_phase(EnginePhase::Script)?;
             vm.with_ctx(|ctx| {
-                let texts = Rc::new(RefCell::new(TextAdapterStore::new()));
                 let texts_for_fonts = Rc::clone(&texts);
                 let fonts_aliased = Rc::new(std::cell::Cell::new(false));
                 let ensure_fonts = Function::new(ctx.clone(), move || {
@@ -434,6 +502,18 @@ impl Script {
                 lim_motion_rquickjs::install(&ctx, handle.clone(), Rc::clone(&motion_store))
                     .catch(&ctx)
                     .map_err(|e| anyhow!("install LIM motion: {e}"))?;
+                let subscribed = callbacks.clone();
+                let api = ctx.globals().get::<_, Object>("__lim_motion")?;
+                api.set(
+                    "setCompletion",
+                    Function::new(ctx.clone(), move |id: u32, run: u64| {
+                        if run == 0 {
+                            subscribed.borrow_mut().remove(&id);
+                        } else {
+                            subscribed.borrow_mut().insert(id, run);
+                        }
+                    })?,
+                )?;
                 lim_a11y_rquickjs::install(&ctx, handle.clone(), Rc::clone(&a11y_store))
                     .catch(&ctx)
                     .map_err(|e| anyhow!("install LIM a11y: {e}"))?;
@@ -458,13 +538,10 @@ impl Script {
                 )
                 .catch(&ctx)
                 .map_err(|e| anyhow!("install LIM stage surface: {e}"))?;
-                crate::bindings::glass_motion::install(
-                    &ctx,
-                    handle.clone(),
-                    Rc::clone(&glass_motion),
-                )
-                .catch(&ctx)
-                .map_err(|e| anyhow!("install LIM glass motion: {e}"))?;
+                deadlines
+                    .install(&ctx)
+                    .catch(&ctx)
+                    .map_err(|e| anyhow!("install deadlines: {e}"))?;
                 crate::bindings::extension_panel_host::install(
                     &ctx,
                     handle.clone(),
@@ -504,13 +581,20 @@ impl Script {
             scroll_store,
             primary_scroll_id,
             motion_store,
+            callbacks,
             a11y_store,
             text_input_store,
             text_input_bridge,
             media_images,
             gallery_surface,
             stage_surface,
-            glass_motion,
+            deadlines,
+            presentation: None,
+            narrow: false,
+            focus_bounds: [0.; 2],
+            preload_distance: 0.,
+            canvas: skia_safe::Color::TRANSPARENT,
+            focused: None,
             extension_panel_host,
             ui_intents,
             clock,
@@ -523,8 +607,9 @@ impl Script {
             nav_shift_slot: None,
             mini_shift_slot: None,
             mini_matrix_slot: None,
-            mini_progress_slot: None,
+            mini_playback_slot: None,
             capture_hide_slot: None,
+            search_header_hide_slot: None,
             page_backdrop_hide_slot: None,
             cover_overlay_slots: None,
             search_leaving_snapshot_slot: None,
@@ -544,14 +629,22 @@ impl Script {
             toast_closing: false,
             pending_toast: RefCell::new(None),
             page_transition_slots: None,
+            #[cfg(test)]
             sheet_slots: None,
-            sheet_motion_meta: None,
-            transition_direction: 1.0,
-            transition_clip_top: 0.0,
             last_page_scrollable: None,
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn inspect_presentation(&self, engine: &mut UiEngine) -> Value {
+        let json: String = self
+            .call(engine, |ctx, app| {
+                let v: rquickjs::Value = app.get::<_, Function>("inspectPresentation")?.call(())?;
+                ctx.json_stringify(v)?.unwrap().to_string()
+            })
+            .unwrap();
+        serde_json::from_str(&json).unwrap()
+    }
     pub(crate) fn scroll_store(&self) -> &Rc<RefCell<ScrollStore>> {
         &self.scroll_store
     }
@@ -643,6 +736,8 @@ impl Script {
         facts: &Value,
     ) -> Result<bool> {
         let handle = self.vm.engine();
+        #[cfg(test)]
+        crate::bindings::ENCODINGS.set(crate::bindings::ENCODINGS.get() + 1);
         let data = serde_json::to_vec(facts)?;
         let (opened, shell) = self.call(engine, |ctx, _| {
             let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
@@ -689,6 +784,8 @@ impl Script {
     ) -> Result<bool> {
         let handle = self.vm.engine();
         let name = name.to_owned();
+        #[cfg(test)]
+        crate::bindings::ENCODINGS.set(crate::bindings::ENCODINGS.get() + 1);
         let data = serde_json::to_vec(payload)?;
         let (opened, shell) = self.call(engine, |ctx, _| {
             let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
@@ -869,7 +966,16 @@ impl Script {
     }
 
     pub(crate) fn dispatch_motion_settled(&mut self, engine: &mut UiEngine) -> Result<bool> {
-        let events = self.motion_store.borrow_mut().drain_settled();
+        let mut events = self.motion_store.borrow_mut().drain_settled();
+        // Draining an unobserved native completion must never enter the JS runtime.
+        events.retain(|event| {
+            let mut callbacks = self.callbacks.borrow_mut();
+            if callbacks.get(&event.controller_id) != Some(&event.run_id) {
+                return false;
+            }
+            callbacks.remove(&event.controller_id);
+            true
+        });
         if events.is_empty() {
             return Ok(false);
         }
@@ -946,12 +1052,125 @@ impl Script {
         &self.stage_surface
     }
 
-    pub(crate) fn glass_motion(
-        &self,
-    ) -> &Rc<RefCell<crate::bindings::glass_motion::GlassMotionStore>> {
-        &self.glass_motion
+    pub(crate) fn sample(&self, engine: &UiEngine, m: &mut Motion) -> Result<()> {
+        let (Some(s), Some(p)) = (self.presentation, self.page_transition_slots) else {
+            return Ok(());
+        };
+        m.incoming_dx = engine.get_slot(p.incoming_translation)?.translate_x();
+        m.outgoing_dx = engine.get_slot(p.outgoing_translation)?.translate_x();
+        [
+            m.incoming_alpha,
+            m.outgoing_alpha,
+            m.incoming_frame_alpha,
+            m.outgoing_frame_alpha,
+        ] = *engine.get_slot(s.weights)?;
+        [m.radius, m.alpha, m.decor_alpha, m.decor_scale] = *engine.get_slot(s.detail)?;
+        m.composite = *engine.get_slot(s.composite)?;
+        let [progress, radius, active, _] = *engine.get_slot(s.fullscreen_state)?;
+        if active > 0. {
+            m.rect = Some(*engine.get_slot(s.fullscreen_rect)?);
+            m.fullscreen_progress = Some(progress);
+            m.radius = radius;
+        } else if matches!(m.kind.as_str(), "cover-in" | "cover-out") {
+            m.rect = Some(*engine.get_slot(s.rect)?);
+            m.image = Some(*engine.get_slot(s.image)?);
+            m.clip = Some(*engine.get_slot(s.clip)?);
+        }
+        Ok(())
     }
-
+    pub(crate) fn begin_viewport_change(&self, engine: &mut UiEngine) -> Result<()> {
+        self.call(engine, |_, app| {
+            app.get::<_, Function>("beginViewportChange")?.call(())
+        })
+    }
+    pub(crate) fn detach_stage(&self, engine: &mut UiEngine) -> Result<()> {
+        self.call(engine, |_, app| {
+            app.get::<_, Function>("detachStage")?.call(())
+        })
+    }
+    pub(crate) fn capture_editor(&self, engine: &mut UiEngine) -> Result<()> {
+        self.call(engine, |_, app| {
+            app.get::<_, Function>("captureEditor")?.call(())
+        })
+    }
+    pub(crate) fn start_texture(
+        &self,
+        engine: &mut UiEngine,
+        img: &skia_safe::Image,
+        aspect: &str,
+        mirror: bool,
+        poster: bool,
+    ) -> Result<()> {
+        self.call(engine, |_, app| {
+            app.get::<_, Function>("startTexture")?.call((
+                img.width(),
+                img.height(),
+                aspect,
+                mirror,
+                poster,
+            ))
+        })
+    }
+    pub(crate) fn sync_focus(
+        &mut self,
+        engine: &mut UiEngine,
+        focus: Option<(NodeId, skia_safe::Rect)>,
+    ) -> Result<()> {
+        let Some(slots) = self.presentation else {
+            return Ok(());
+        };
+        let node = focus.map(|f| f.0);
+        if let Some((_, r)) = focus {
+            engine.set_slot(slots.focus_rect, [r.left, r.top, r.width(), r.height()])?;
+        }
+        if self.focused != node {
+            self.call(engine, |_, app| {
+                app.get::<_, Function>("focusChanged")?
+                    .call::<_, ()>((node.is_some(),))
+            })?;
+            self.focused = node;
+        }
+        Ok(())
+    }
+    pub(crate) fn viewer_transition(
+        &self,
+        engine: &mut UiEngine,
+        open: bool,
+        anchor: Option<[f32; 4]>,
+        animate: bool,
+    ) -> Result<()> {
+        self.call(engine, |_, app| {
+            app.get::<_, Function>("viewerTransition")?
+                .call((open, anchor.map(Vec::from), animate))
+        })
+    }
+    pub(crate) fn viewer_gesture(
+        &self,
+        engine: &mut UiEngine,
+        kind: &str,
+        [x, y, span, _]: [f32; 4],
+        count: usize,
+        time: f64,
+        edge: bool,
+    ) -> Result<()> {
+        self.call(engine, |_, app| {
+            app.get::<_, Function>("viewerGesture")?
+                .call((kind, x, y, span, count, time, edge))
+        })
+    }
+    pub(crate) fn run_deadlines(&self, engine: &mut UiEngine, now: Instant) -> Result<bool> {
+        let mut ran = false;
+        for _ in 0..64 {
+            let Some(id) = self.deadlines.take_due(now) else {
+                break;
+            };
+            self.call(engine, |_, app| {
+                app.get::<_, Function>("fireDeadline")?.call::<_, ()>((id,))
+            })?;
+            ran = true;
+        }
+        Ok(ran)
+    }
     pub(crate) fn extension_panel_host(
         &self,
     ) -> &Rc<RefCell<crate::bindings::extension_panel_host::ExtensionPanelHostStore>> {
@@ -990,12 +1209,16 @@ impl Script {
         self.mini_matrix_slot
     }
 
-    pub(crate) fn mini_progress_slot(&self) -> Option<Slot<Matrix>> {
-        self.mini_progress_slot
+    pub(crate) fn mini_playback_slot(&self) -> Option<Slot<[f32; 4]>> {
+        self.mini_playback_slot
     }
 
     pub(crate) fn capture_hide_slot(&self) -> Option<Slot<Matrix>> {
         self.capture_hide_slot
+    }
+
+    pub(crate) fn search_header_hide_slot(&self) -> Option<Slot<Matrix>> {
+        self.search_header_hide_slot
     }
 
     pub(crate) fn cover_overlay_slots(&self) -> Option<CoverOverlaySlots> {
@@ -1113,28 +1336,16 @@ impl Script {
         self.update_closing
     }
 
+    #[cfg(test)]
     pub(crate) fn page_transition_slots(&self) -> Option<PageTransitionSlots> {
         self.page_transition_slots
     }
 
+    #[cfg(test)]
     pub(crate) fn sheet_slots(&self) -> Option<SheetSlots> {
         self.sheet_slots
     }
 
-    pub(crate) fn sheet_motion_meta(&self) -> Option<SheetTransitionState> {
-        self.sheet_motion_meta
-    }
-
-    pub(crate) fn transition_direction(&self) -> f32 {
-        self.transition_direction
-    }
-
-    pub(crate) fn transition_clip_top(&self) -> f32 {
-        self.transition_clip_top
-    }
-
-    /// Synchronously clears static cover hole masks and resets page transition slots
-    /// without JSON serialization before `freeze_page` captures an interrupted cover.
     pub(crate) fn clear_transition_mask(&mut self, engine: &mut UiEngine) -> Result<()> {
         self.call(engine, |ctx, _| {
             let Ok(bridge) = ctx.globals().get::<_, Object<'_>>("__lim_interactions") else {
@@ -1299,6 +1510,8 @@ impl Script {
                 match catch_unwind(AssertUnwindSafe(|| -> Result<T> {
                     let value = {
                         let _phase = handle.enter_phase(EnginePhase::Script)?;
+                        #[cfg(test)]
+                        crate::bindings::JS_ENTRIES.set(crate::bindings::JS_ENTRIES.get() + 1);
                         self.vm.with_ctx(|ctx| {
                             ctx.globals()
                                 .get("__app")
@@ -1316,6 +1529,9 @@ impl Script {
             )
         })
         .map_err(|e| anyhow!("{e}"))?;
+        self.motion_store
+            .borrow_mut()
+            .anchor_runs(crate::motion::now());
         match outcome {
             Outcome::Done(res) => res,
             Outcome::Panic(panic) => resume_unwind(panic),
@@ -1330,6 +1546,8 @@ impl Script {
     ) -> Result<crate::bindings::view::Mounted> {
         use crate::bindings::view::Mounted;
         let handle = self.vm.engine();
+        #[cfg(test)]
+        crate::bindings::ENCODINGS.set(crate::bindings::ENCODINGS.get() + 1);
         let data = serde_json::to_vec(input)?;
         self.call(engine, |ctx, app| {
             let output: Object = app
@@ -1375,6 +1593,8 @@ impl Script {
             viewport.0
         );
         let handle = self.vm.engine();
+        #[cfg(test)]
+        crate::bindings::ENCODINGS.set(crate::bindings::ENCODINGS.get() + 1);
         let json = serde_json::to_vec(state)?;
         let now = crate::motion::elapsed(&self.clock).as_secs_f64() * 1000.0;
         struct ShellSync {
@@ -1386,8 +1606,9 @@ impl Script {
             nav_shift_slot: Slot<Matrix>,
             mini_shift_slot: Slot<Matrix>,
             mini_matrix_slot: Slot<Matrix>,
-            mini_progress_slot: Option<Slot<Matrix>>,
+            mini_playback_slot: Option<Slot<[f32; 4]>>,
             capture_hide_slot: Option<Slot<Matrix>>,
+            search_header_hide_slot: Option<Slot<Matrix>>,
             page_backdrop_hide_slot: Option<Slot<Matrix>>,
             cover_overlay_slots: Option<CoverOverlaySlots>,
             search_leaving_snapshot_slot: Option<Slot<Option<lim_ui_core::skia_safe::Image>>>,
@@ -1406,11 +1627,10 @@ impl Script {
             toast_active: bool,
             toast_closing: bool,
             pending_toast: Option<String>,
+            presentation: PresentationSlots,
             page_transition_slots: PageTransitionSlots,
+            #[cfg(test)]
             sheet_slots: SheetSlots,
-            sheet_motion_meta: Option<SheetTransitionState>,
-            transition_direction: f32,
-            transition_clip_top: f32,
         }
         let sync = self.call(engine, |ctx, app| {
             let update: Function = app.get("update")?;
@@ -1444,14 +1664,20 @@ impl Script {
             let mini_matrix_slot = handle
                 .extract_slot_matrix(&result.get("miniMatrixSlot")?)
                 .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
-            let mini_progress_slot = result
-                .get::<_, Option<rquickjs::Value>>("miniProgressSlot")
+            let mini_playback_slot = result
+                .get::<_, Option<rquickjs::Value>>("miniPlaybackSlot")
+                .ok()
+                .flatten()
+                .filter(|v| !v.is_null() && !v.is_undefined())
+                .and_then(|v| handle.extract_slot_vec4(&v).ok());
+            let capture_hide_slot = result
+                .get::<_, Option<rquickjs::Value>>("captureHideSlot")
                 .ok()
                 .flatten()
                 .filter(|v| !v.is_null() && !v.is_undefined())
                 .and_then(|v| handle.extract_slot_matrix(&v).ok());
-            let capture_hide_slot = result
-                .get::<_, Option<rquickjs::Value>>("captureHideSlot")
+            let search_header_hide_slot = result
+                .get::<_, Option<rquickjs::Value>>("searchHeaderHideSlot")
                 .ok()
                 .flatten()
                 .filter(|v| !v.is_null() && !v.is_undefined())
@@ -1468,21 +1694,12 @@ impl Script {
                 .flatten()
                 .and_then(|c| {
                     Some(CoverOverlaySlots {
-                        clip_rect: handle.extract_slot_vec4(&c.get("clipRectSlot").ok()?).ok()?,
-                        frame_rect: handle
-                            .extract_slot_vec4(&c.get("frameRectSlot").ok()?)
-                            .ok()?,
-                        frame_radius: handle
-                            .extract_slot_scalar(&c.get("frameRadiusSlot").ok()?)
-                            .ok()?,
+                        #[cfg(test)]
                         frame_alpha: handle
                             .extract_slot_scalar(&c.get("frameAlphaSlot").ok()?)
                             .ok()?,
                         start_image: handle
                             .extract_slot_image(&c.get("startImageSlot").ok()?)
-                            .ok()?,
-                        start_matrix: handle
-                            .extract_slot_matrix(&c.get("startMatrixSlot").ok()?)
                             .ok()?,
                         start_alpha: handle
                             .extract_slot_scalar(&c.get("startAlphaSlot").ok()?)
@@ -1490,18 +1707,14 @@ impl Script {
                         cover_image: handle
                             .extract_slot_image(&c.get("coverImageSlot").ok()?)
                             .ok()?,
-                        cover_matrix: handle
-                            .extract_slot_matrix(&c.get("coverMatrixSlot").ok()?)
-                            .ok()?,
                         cover_alpha: handle
                             .extract_slot_scalar(&c.get("coverAlphaSlot").ok()?)
                             .ok()?,
-                        decor_matrix: handle
-                            .extract_slot_matrix(&c.get("decorMatrixSlot").ok()?)
-                            .ok()?,
+                        #[cfg(test)]
                         decor_alpha: handle
                             .extract_slot_scalar(&c.get("decorAlphaSlot").ok()?)
                             .ok()?,
+                        #[cfg(test)]
                         reading_alpha: handle
                             .extract_slot_scalar(&c.get("readingAlphaSlot").ok()?)
                             .ok()?,
@@ -1516,18 +1729,14 @@ impl Script {
             let page_transition_slots = {
                 let p_obj: Object = result.get("pageTransitionSlots")?;
                 PageTransitionSlots {
-                    incoming_frame_opacity: handle
-                        .extract_slot_scalar(&p_obj.get("incomingFrameOpacity")?)
-                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
+                    #[cfg(test)]
                     incoming_opacity: handle
                         .extract_slot_scalar(&p_obj.get("incomingOpacity")?)
                         .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
                     incoming_translation: handle
                         .extract_slot_matrix(&p_obj.get("incomingTranslation")?)
                         .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
-                    outgoing_frame_opacity: handle
-                        .extract_slot_scalar(&p_obj.get("outgoingFrameOpacity")?)
-                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
+                    #[cfg(test)]
                     outgoing_opacity: handle
                         .extract_slot_scalar(&p_obj.get("outgoingOpacity")?)
                         .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
@@ -1536,6 +1745,7 @@ impl Script {
                         .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
                 }
             };
+            #[cfg(test)]
             let sheet_slots = {
                 let s_obj: Object = result.get("sheetSlots")?;
                 SheetSlots {
@@ -1553,23 +1763,54 @@ impl Script {
                         .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?,
                 }
             };
-            let sheet_motion_meta = result
-                .get::<_, Option<Object>>("sheetMotionMeta")?
-                .and_then(|m| {
-                    let has_enter: bool = m.get("hasEnter").ok()?;
-                    let has_leave: bool = m.get("hasLeave").ok()?;
-                    (has_enter || has_leave).then(|| SheetTransitionState {
-                        has_enter,
-                        enter_gallery: m.get("enterGallery").unwrap_or(false),
-                        has_leave,
-                        leave_gallery: m.get("leaveGallery").unwrap_or(false),
-                        viewer_anchored: m.get("viewerAnchored").unwrap_or(false),
-                        w: m.get("width").unwrap_or(0.0),
-                        h: m.get("height").unwrap_or(0.0),
-                    })
-                });
-            let transition_direction: f32 = result.get("transitionDirection").unwrap_or(1.0);
-            let transition_clip_top: f32 = result.get("transitionClipTop").unwrap_or(0.0);
+            let t: Object = result.get("transitionInputs")?;
+            let m: Object = result.get("motionSlots")?;
+            let q: Object = result.get("searchSlots")?;
+            macro_rules! slot {
+                ($o:ident,$k:literal,$f:ident) => {
+                    handle
+                        .$f(&$o.get($k)?)
+                        .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?
+                };
+            }
+            let presentation = PresentationSlots {
+                elapsed: slot!(t, "elapsed", extract_slot_vec2),
+                page: slot!(t, "page", extract_slot_scalar),
+                sheet: slot!(t, "sheet", extract_slot_scalar),
+                fullscreen_rect: slot!(t, "fullscreenRect", extract_slot_vec4),
+                fullscreen_state: slot!(t, "fullscreenState", extract_slot_vec4),
+                rect: slot!(m, "rect", extract_slot_vec4),
+                image: slot!(m, "image", extract_slot_vec4),
+                clip: slot!(m, "clip", extract_slot_vec4),
+                weights: slot!(m, "weights", extract_slot_vec4),
+                detail: slot!(m, "detail", extract_slot_vec4),
+                composite: slot!(m, "composite", extract_slot_vec2),
+                #[cfg(test)]
+                search_rect: slot!(q, "rect", extract_slot_vec4),
+                #[cfg(test)]
+                search_initial: slot!(q, "initial", extract_slot_vec4),
+                #[cfg(test)]
+                search_progress: slot!(q, "progress", extract_slot_scalar),
+                #[cfg(test)]
+                search_text_shift: slot!(q, "textShift", extract_slot_matrix),
+                #[cfg(test)]
+                search_chrome_shift: slot!(q, "chromeShift", extract_slot_matrix),
+                search_dest: slot!(q, "dest", extract_slot_vec4),
+                search_visual: slot!(q, "visual", extract_slot_vec4),
+                search_clock: slot!(q, "clock", extract_slot_scalar),
+                #[cfg(test)]
+                search_overlay_hide: slot!(q, "overlayHide", extract_slot_matrix),
+                search_body_shift: slot!(q, "bodyShift", extract_slot_matrix),
+                search_body_alpha: slot!(q, "bodyAlpha", extract_slot_scalar),
+                #[cfg(test)]
+                search_alpha: slot!(q, "alpha", extract_slot_vec4),
+                background: slot!(q, "background", extract_slot_scalar),
+                #[cfg(any(test, target_os = "android"))]
+                text_alpha: slot!(q, "textAlpha", extract_slot_scalar),
+                focus_rect: slot!(result, "focusRect", extract_slot_vec4),
+                #[cfg(test)]
+                focus_outline: slot!(result, "focusOutline", extract_slot_vec4),
+            };
             let layout = Layout {
                 body: mount("body")?,
                 outgoing: mount("outgoing")?,
@@ -1581,6 +1822,7 @@ impl Script {
                 w: rect.get("width")?,
                 h: rect.get("height")?,
                 dark: result.get("dark")?,
+                panel_width: result.get("panelWidth")?,
                 #[cfg(test)]
                 view: result.get("view")?,
             };
@@ -1593,8 +1835,9 @@ impl Script {
                 nav_shift_slot,
                 mini_shift_slot,
                 mini_matrix_slot,
-                mini_progress_slot,
+                mini_playback_slot,
                 capture_hide_slot,
+                search_header_hide_slot,
                 page_backdrop_hide_slot,
                 cover_overlay_slots,
                 search_leaving_snapshot_slot,
@@ -1626,11 +1869,10 @@ impl Script {
                     .ok()
                     .flatten()
                     .filter(|s| !s.is_empty()),
+                presentation,
                 page_transition_slots,
+                #[cfg(test)]
                 sheet_slots,
-                sheet_motion_meta,
-                transition_direction,
-                transition_clip_top,
             })
         })?;
         #[cfg(test)]
@@ -1644,8 +1886,9 @@ impl Script {
         self.nav_shift_slot = Some(sync.nav_shift_slot);
         self.mini_shift_slot = Some(sync.mini_shift_slot);
         self.mini_matrix_slot = Some(sync.mini_matrix_slot);
-        self.mini_progress_slot = sync.mini_progress_slot;
+        self.mini_playback_slot = sync.mini_playback_slot;
         self.capture_hide_slot = sync.capture_hide_slot;
+        self.search_header_hide_slot = sync.search_header_hide_slot;
         self.page_backdrop_hide_slot = sync.page_backdrop_hide_slot;
         self.cover_overlay_slots = sync.cover_overlay_slots;
         self.search_leaving_snapshot_slot = sync.search_leaving_snapshot_slot;
@@ -1671,14 +1914,18 @@ impl Script {
             *self.pending_toast.borrow_mut() = Some(msg);
         }
         self.page_transition_slots = Some(sync.page_transition_slots);
-        self.sheet_slots = Some(sync.sheet_slots);
-        self.sheet_motion_meta = sync.sheet_motion_meta;
-        self.transition_direction = sync.transition_direction;
-        self.transition_clip_top = sync.transition_clip_top;
+        #[cfg(test)]
+        {
+            self.sheet_slots = Some(sync.sheet_slots);
+        }
+        self.presentation = Some(sync.presentation);
         if let Some(scrollable) = state["chrome"]["pageScrollable"].as_bool() {
             self.last_page_scrollable = Some(scrollable);
         }
-        Ok(sync.layout)
+        self.motion_store.borrow_mut().sync_mappings(engine)?;
+        let mut layout = sync.layout;
+        self.sample(engine, &mut layout.motion)?;
+        Ok(layout)
     }
 
     /// Request another frame while the shell is moving or shows activity.
@@ -1697,7 +1944,10 @@ impl Script {
             .retain_lease_scopes(&HashSet::new());
         self.gallery_surface.borrow_mut().clear_bindings();
         self.stage_surface.borrow_mut().clear_bindings();
-        self.glass_motion.borrow_mut().clear_bindings();
+        self.callbacks.borrow_mut().clear();
+        self.deadlines.clear();
+        self.presentation = None;
+        self.focused = None;
         self.extension_panel_host.borrow_mut().clear_pictures();
         self.a11y_store.borrow_mut().tree_mut().set_focus(None);
         self.primary_scroll_id.set(None);
@@ -1708,8 +1958,9 @@ impl Script {
         self.nav_shift_slot = None;
         self.mini_shift_slot = None;
         self.mini_matrix_slot = None;
-        self.mini_progress_slot = None;
+        self.mini_playback_slot = None;
         self.capture_hide_slot = None;
+        self.search_header_hide_slot = None;
         self.page_backdrop_hide_slot = None;
         self.cover_overlay_slots = None;
         self.search_leaving_snapshot_slot = None;
@@ -1729,10 +1980,10 @@ impl Script {
         self.toast_closing = false;
         *self.pending_toast.borrow_mut() = None;
         self.page_transition_slots = None;
-        self.sheet_slots = None;
-        self.sheet_motion_meta = None;
-        self.transition_direction = 1.0;
-        self.transition_clip_top = 0.0;
+        #[cfg(test)]
+        {
+            self.sheet_slots = None;
+        }
         self.last_page_scrollable = None;
         Ok(())
     }
@@ -1760,6 +2011,57 @@ mod tests {
                 "systemDark":false, "fullscreen":false, "reduced":false, "loading":false
             }),
         ))
+    }
+
+    #[test]
+    fn presentation_lifecycle_returns_to_baseline() -> Result<()> {
+        let (mut script, mut engine, root, mut state) = scene()?;
+        let initial = engine.slot_count();
+        let resources = script.resource_stats();
+        for cycle in 0..100 {
+            for (route, kind, elapsed) in [
+                ("home", "none", 0),
+                ("search", "none", 0),
+                ("home", "none", 0),
+                ("search", "none", 0),
+                ("home", "none", 0),
+                ("detail", "cover-in", 0),
+                ("detail", "cover-in", 160),
+                ("home", "cover-out", 0),
+                ("detail", "fullscreen-in", 64),
+                ("detail", "fullscreen-out", 0),
+                ("home", "none", 0),
+            ] {
+                state["route"] = json!(route);
+                state["fullscreen"] = json!(kind == "fullscreen-in");
+                state["transition"] = json!({"kind":kind,"from":[24,64,128,72],"to":[0,0,390,220],"elapsedMs":elapsed,"coverImageSize":[160,90],"image":[160,90]});
+                script.update(&mut engine, TEST_VP, root, &state)?;
+            }
+            script.unmount(&mut engine)?;
+            let motion = script.motion_store.borrow();
+            assert_eq!(
+                (
+                    motion.total_controllers(),
+                    motion.mapping_count(),
+                    motion.clock_count(),
+                    motion.pending_settled_count()
+                ),
+                (0, 0, 0, 0),
+                "cycle {cycle}"
+            );
+            assert_eq!(engine.slot_count(), initial, "cycle {cycle}");
+            assert_eq!(script.resource_stats(), resources, "cycle {cycle}");
+            assert!(script.callbacks.borrow().is_empty() && script.deadlines.next().is_none());
+            assert!(
+                script.scroll_store.borrow().is_empty()
+                    && !script.scroll_store.borrow().has_pending_events()
+            );
+            assert!(engine.children(root)?.is_empty());
+        }
+        eprintln!(
+            "LIFETIME cycles=100 controllers=0 mappings=0 clocks=0 events=0 deadlines=0 slot_delta=0 resource_delta=0"
+        );
+        Ok(())
     }
 
     #[test]

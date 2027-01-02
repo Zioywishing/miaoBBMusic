@@ -8,7 +8,14 @@
  * - Loading skeletons, `<RetryState>` failure recovery, `<EmptyState>`, and `feedMenu` context menu.
  */
 
-import { HitMode, taffy, type NodeHandle, type TaffyStyle, type VisualSpec } from '@lim/ui-core';
+import {
+  ClipScope,
+  HitMode,
+  taffy,
+  type NodeHandle,
+  type TaffyStyle,
+  type VisualSpec,
+} from '@lim/ui-core';
 import {
   LimNode,
   Show,
@@ -33,6 +40,7 @@ import {
 } from '../../components';
 import {
   CoverOverlayDecor,
+  createCoverFrame,
   resolveCoverHairlineBorder,
   type CoverOverlayDecorSpec,
 } from '../../components/CoverOverlayDecor';
@@ -141,6 +149,7 @@ function RelatedHorizontalRow(
     return ms > 0 ? formatDurationMs(ms) : '';
   });
 
+  const coverFrame = createCoverFrame(scope);
   const coverDecorSpec = computed<CoverOverlayDecorSpec>(() => {
     const dur = durationText();
     return {
@@ -259,9 +268,15 @@ function RelatedHorizontalRow(
             height: t.Dimension.length(props.coverH()),
           },
         })),
-        visual: fixed({ hit: HitMode.IgnoreSubtree }),
+        visual: fixed<VisualSpec>({
+          shape: { kind: 'SelfRRect', radius: RADIUS.thumb },
+          clip: ClipScope.ContentAndChildren,
+          hit: HitMode.IgnoreSubtree,
+          ...coverFrame.visual,
+        }),
       },
       Image(scope, {
+        visibilitySlot: coverFrame.visibilitySlot,
         assetKey: () => props.item().coverAsset,
         role: fixed('cover'),
         width: props.coverW,

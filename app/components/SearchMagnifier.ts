@@ -1,3 +1,4 @@
+import { observeNodeLayout } from '../native/layoutMeasure';
 /**
  * Unified vector search magnifier (`SearchMagnifier`) shared 1:1 across `NavigationBar`,
  * `SearchBarSection`, and `SearchTransitionOverlay`.
@@ -19,7 +20,6 @@ import {
   SlotKind,
   StrokeCap,
   StrokeJoin,
-  skia,
   taffy,
   type Color4f,
   type DrawOp,
@@ -33,15 +33,12 @@ import {
 } from '@lim/ui-core';
 import {
   LimNode,
-  NativeResourcePhase,
   computed,
   createDerivedSlot,
   createRuntimeShader,
-  deferDisposeReactive,
+  createShaderPaint,
   readProp,
   readPropOr,
-  signal,
-  watch,
   type LimChild,
   type Prop,
   type Scope,
@@ -87,6 +84,7 @@ half4 main(float2 coord) {
 `;
 
 export interface SearchMagnifierProps {
+  readonly onSize?: ((size: number) => void) | undefined;
   /** Base icon layout size in dp (`25` in NavigationBar / SearchTransitionOverlay, `20` in SearchBarSection). */
   readonly size: Prop<number>;
   /** Fixed ink color when `toneAlphaSlot` is omitted. */
@@ -127,10 +125,8 @@ export function SearchMagnifier(scope: Scope, props: SearchMagnifierProps): LimC
   const toneAlphaSlot = props.toneAlphaSlot;
   const scaleSlot = props.scaleSlot;
 
-  let activeMainPaint: ReactivePaintHandle | null = null;
-  let activeShadowPaint: ReactivePaintHandle | null = null;
-  const mainPaintSig = signal<ReactivePaintHandle | null>(null);
-  const shadowPaintSig = signal<ReactivePaintHandle | null>(null);
+  let mainPaintSig: () => ReactivePaintHandle | null = () => null;
+  let shadowPaintSig: () => ReactivePaintHandle | null = () => null;
 
   if (toneAlphaSlot !== undefined) {
     const toneEffect = createRuntimeShader(scope, SEARCH_MAGNIFIER_TONE_SKSL);
@@ -143,90 +139,24 @@ export function SearchMagnifier(scope: Scope, props: SearchMagnifierProps): LimC
       toShadowVal() ? SEARCH_MAGNIFIER_SHADOW_COLOR : ZERO_COLOR,
     );
 
-    scope.onResourceDispose(NativeResourcePhase.Reactive, () => {
-      if (activeMainPaint !== null) {
-        const prev = activeMainPaint;
-        skia().destroyReactive(prev);
-        activeMainPaint = null;
-        mainPaintSig(null);
-      }
-    });
-    scope.onResourceDispose(NativeResourcePhase.Reactive, () => {
-      if (activeShadowPaint !== null) {
-        const prev = activeShadowPaint;
-        skia().destroyReactive(prev);
-        activeShadowPaint = null;
-        shadowPaintSig(null);
-      }
-    });
-
-    watch(
-      scope,
-      () => sizeVal(),
-      (size) => {
-        const retireAll = (): void => {
-          if (activeMainPaint !== null) {
-            const prev = activeMainPaint;
-            activeMainPaint = null;
-            mainPaintSig(null);
-            deferDisposeReactive(prev);
-          }
-          if (activeShadowPaint !== null) {
-            const prev = activeShadowPaint;
-            activeShadowPaint = null;
-            shadowPaintSig(null);
-            deferDisposeReactive(prev);
-          }
-        };
-
-        if (size <= 0) {
-          retireAll();
-          return;
-        }
-
-        const strokeWidth = SEARCH_MAGNIFIER_STROKE_WIDTH_24 * (size / 24);
-        const strokeSpec = {
-          style: PaintStyle.Stroke,
-          strokeWidth,
-          strokeCap: StrokeCap.Round,
-          strokeJoin: StrokeJoin.Round,
-          antiAlias: true,
-        };
-
-        const nextMain = skia().bindShaderPaint({
-          effect: toneEffect.handle,
-          uniforms: {
-            u_tone: toneAlphaSlot,
-            u_from: fromColorSlot.handle,
-            u_to: toColorSlot.handle,
-          },
-          paint: strokeSpec,
-        });
-        const prevMain = activeMainPaint;
-        activeMainPaint = nextMain;
-        mainPaintSig(nextMain);
-        if (prevMain !== null) {
-          deferDisposeReactive(prevMain);
-        }
-
-        const nextShadow = skia().bindShaderPaint({
-          effect: toneEffect.handle,
-          uniforms: {
-            u_tone: toneAlphaSlot,
-            u_from: fromShadowSlot.handle,
-            u_to: toShadowSlot.handle,
-          },
-          paint: strokeSpec,
-        });
-        const prevShadow = activeShadowPaint;
-        activeShadowPaint = nextShadow;
-        shadowPaintSig(nextShadow);
-        if (prevShadow !== null) {
-          deferDisposeReactive(prevShadow);
-        }
-      },
-      { immediate: true },
-    );
+    const bindStroke = (from: SlotHandle<'vec4'>, to: SlotHandle<'vec4'>) =>
+      createShaderPaint(scope, sizeVal, (size) =>
+        size > 0
+          ? {
+              effect: toneEffect.handle,
+              uniforms: { u_tone: toneAlphaSlot, u_from: from, u_to: to },
+              paint: {
+                style: PaintStyle.Stroke,
+                strokeWidth: (SEARCH_MAGNIFIER_STROKE_WIDTH_24 * size) / 24,
+                strokeCap: StrokeCap.Round,
+                strokeJoin: StrokeJoin.Round,
+                antiAlias: true,
+              },
+            }
+          : null,
+      );
+    mainPaintSig = bindStroke(fromColorSlot.handle, toColorSlot.handle);
+    shadowPaintSig = bindStroke(fromShadowSlot.handle, toShadowSlot.handle);
   }
 
   const nodeStyle = computed<TaffyStyleFull>(() => {
@@ -339,6 +269,12 @@ export function SearchMagnifier(scope: Scope, props: SearchMagnifierProps): LimC
   });
 
   return LimNode({
+    ...(props.onSize
+      ? {
+          onMountNode: (node: import('@lim/ui-core').NodeHandle) =>
+            scope.onCleanup(observeNodeLayout(node, (box) => props.onSize!(box.width))),
+        }
+      : {}),
     style: nodeStyle,
     visual: nodeVisual,
   });

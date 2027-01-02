@@ -82,6 +82,7 @@ export interface DiscussionStore {
   retryComments(): void;
   retryThread(): void;
   retryFocused(): void;
+  back(): void;
   refresh(): void;
   goLogin(): void;
   reset(): void;
@@ -324,6 +325,9 @@ export function createDiscussionStore(deps: DiscussionStoreDeps): DiscussionStor
     },
     retryFocused() {
       deps.emitIntent({ kind: 'discussionAction', op: 'retryFocused' });
+    },
+    back() {
+      deps.emitIntent({ kind: 'back' });
     },
     refresh() {
       deps.emitIntent({ kind: 'discussionAction', op: 'refresh' });

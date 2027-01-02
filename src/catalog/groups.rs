@@ -44,19 +44,14 @@ pub(super) async fn load(
             out.extra["mid"] = json!(mid);
             out.extra["name"] = p["name"].clone();
             out.extra["tagIds"] = context["tagIds"].take();
-            let name = s(&p["name"]);
-            out.title = if name.is_empty() {
-                "设置分组".into()
-            } else {
-                format!("设置分组  ·  {name}")
-            };
+            out.title = "设置分组".into();
         }
         Mode::Members => {
             let group = items(&out.extra["groups"])
                 .iter()
                 .find(|tag| tag["tagId"].is_i64() && tag["tagId"] == p["tagId"])
                 .ok_or_else(|| "此分组已被删除".to_owned())?;
-            out.title = format!("{}  ·  {} 人", s(&group["name"]), count(&context["total"]));
+            out.title = s(&group["name"]).to_owned();
             out.extra["group"] = group.clone();
             pager(&mut out, route, &context, owner).await?;
             out.extra["total"] = context["total"].take();
