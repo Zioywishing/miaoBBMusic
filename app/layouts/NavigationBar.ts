@@ -23,6 +23,7 @@
  */
 
 import {
+  engine,
   ClipScope,
   FilterNodeKind,
   HitMode,
@@ -109,6 +110,7 @@ import { NARROW_BREAKPOINT, color4f, edgeMargin } from '../theme/tokens';
 import { destinations } from './Chrome';
 
 export interface NavigationBarProps {
+  readonly searchStore?: import('../stores/search').SearchStore;
   readonly store: ChromeStore;
   readonly interactions: InteractionRegistry;
 }
@@ -180,11 +182,11 @@ const LIGHT_LENS_FILL: Color4f = [0x10 / 255, 0x13 / 255, 0x19 / 255, 0x12 / 255
 // ellipse coordinates so the highlight follows the actual stretched radii.
 export const LENS_SHINE_SKSL = `
 uniform float u_lift;
-uniform float2 u_radii;
+uniform float4 u_lens;
 uniform float u_edge;
 half4 main(float2 coord) {
-  float2 axis = u_radii * float2(0.48, 0.87);
-  float2 p = (coord / 24.0 - 1.0) * u_radii;
+  float2 axis = u_lens.zw * float2(0.48, 0.87);
+  float2 p = (coord / 24.0 - 1.0) * u_lens.zw;
   float t = clamp(0.5 + 0.5 * dot(p,axis) / max(dot(axis,axis),0.0001), 0.0, 1.0);
   float4 stops = u_edge > 0.0 ? float4(255.0,110.0,54.0,224.0) : float4(100.0,8.0,0.0,32.0);
   float shine = t < 0.32 ? mix(stops.x,stops.y,t/0.32)
@@ -348,8 +350,33 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
   const navShiftRef = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
   const miniShiftRef = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
   const searchShiftRef = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const searchSeparated = computed(() =>
+    props.searchStore
+      ? store.route() === 'search' || props.searchStore.flight.leaving() !== null
+      : store.separateSearch(),
+  );
+  const iconSize = signal<number>(SEARCH_MAGNIFIER_NAV_SIZE);
+  const searchRect = signal<readonly [number, number, number, number] | null>(null);
+  effect(scope, () => {
+    const rect = searchRect();
+    const size = iconSize();
+    if (rect) untrack(() => props.searchStore?.flight.measure('nav', rect, size));
+  });
+  const measureSearch = (node: NodeHandle) => {
+    if (!props.searchStore) return;
+    scope.onCleanup(
+      observeWorldRect(node, (box) => {
+        // Both ancestor transforms are translations. Remove them before publishing
+        // the resting endpoint, including while the button is parked offscreen.
+        const a = engine().getSlot(navShiftRef.handle);
+        const b = engine().getSlot(searchShiftRef.handle);
+        searchRect([box.x - a[2] - b[2], box.y - a[5] - b[5], box.width, box.height]);
+      }),
+    );
+  };
 
   // Lens uniform slots bound to native 120Hz controllers and liquid-glass backdrop.
+  const lensShape = createSlot(scope, SlotKind.Vec4, [0, 0, 0, 0]);
   const lensGeomRef = createSlot(scope, SlotKind.Vec4, [0, 0, 0, 0]);
   const lensLiftRef = createSlot(scope, SlotKind.Scalar, 0.28);
 
@@ -419,7 +446,6 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
     return { ...dock, buttons };
   });
   const positionRef = createSlot(scope, SlotKind.Scalar, initialSelected);
-  const radiiRef = createSlot(scope, SlotKind.Vec2, [24, 24]);
   const shownRef = createSlot(scope, SlotKind.Scalar, initialEnabled ? 1 : 0);
   let navVisibilityPhase: VisibilityPhase = initialEnabled ? 'shown' : 'hidden';
   let lastTargetPos = initialSelected;
@@ -501,7 +527,17 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
     const along = m.mul(r, m.add(base, m.mul(0.15, stretch)));
     const across = m.mul(r, m.sub(base, m.mul(0.04, stretch)));
     const [rx, ry] = d.phone ? ([along, across] as const) : ([across, along] as const);
-    m.write(radiiRef.handle, rx, ry);
+    m.write(lensShape.handle, x, y, rx, ry);
+  });
+  bindMotionMapping(scope, (m) => {
+    const x = m.read(lensShape.handle, 0),
+      y = m.read(lensShape.handle, 1);
+    const rx = m.read(lensShape.handle, 2),
+      ry = m.read(lensShape.handle, 3);
+    const lift = m.read(liftRef.handle);
+    const d = measuredDock();
+    const pos = m.read(positionRef.handle);
+    // The glass shader expands its input by 14% at full optical lift.
     m.write(lensMatrixRef.handle, m.div(rx, 24), 0, m.sub(x, rx), 0, m.div(ry, 24), m.sub(y, ry));
     const opticalLift = m.lerp(0.28, 1, lift);
     const factor = m.add(1, m.mul(0.14, opticalLift));
@@ -697,7 +733,7 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
   const shinePaint = (edge: boolean) =>
     createShaderPaint(scope, {
       effect: shineEffect.handle,
-      uniforms: { u_lift: liftRef.handle, u_radii: radiiRef.handle, u_edge: edge ? 1 : 0 },
+      uniforms: { u_lift: liftRef.handle, u_lens: lensShape.handle, u_edge: edge ? 1 : 0 },
       paint: { antiAlias: true, ...(edge ? { style: PaintStyle.Stroke, strokeWidth: 1 } : {}) },
     });
   const lensShine = shinePaint(false);
@@ -823,6 +859,7 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
   }
 
   function syncSearchShift(sepSearch: boolean): void {
+    if (props.searchStore) return;
     searchShiftRef.set(
       sepSearch ? skia().Matrix.translate(HIDDEN_OFFSET_X, 0) : skia().Matrix.identity(),
     );
@@ -962,7 +999,7 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
         store.fullscreen(),
         store.selectedIndex(),
         store.navLight(),
-        store.separateSearch(),
+        searchSeparated(),
         store.reduced(),
       ] as const,
     ([synced, enabled, full, selected, light, sepSearch, reduced]) => {
@@ -972,6 +1009,8 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
       initialized = true;
       const target = enabled ? 1 : 0;
       const end = enabled ? 'shown' : 'hidden';
+      if (!visibilityTween.isActive())
+        navVisibilityPhase = visibilityTween.current() > 0 ? 'shown' : 'hidden';
       const pending = enabled ? 'showing' : 'hiding';
       if (
         snap ||
@@ -981,14 +1020,10 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
         navVisibilityPhase = end;
       } else if (navVisibilityPhase !== end && navVisibilityPhase !== pending) {
         navVisibilityPhase = pending;
-        visibilityTween.start(
-          target,
-          { durationSecs: VISIBILITY_DURATION_SECS, curve: 'ease' },
-          () => {
-            if (!scope.closing && !scope.disposed && navVisibilityPhase === pending)
-              navVisibilityPhase = end;
-          },
-        );
+        visibilityTween.start(target, {
+          durationSecs: VISIBILITY_DURATION_SECS,
+          curve: 'ease',
+        });
       }
       syncContrast(light ? 1 : 0, snap || navVisibilityPhase === 'hidden');
       if (!untrack(store.navTracking)) syncLens(selected, 0, false, snap);
@@ -1015,7 +1050,7 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
   );
 
   // Sync initial search visibility & liquid-glass uniform snapshot.
-  syncSearchShift(untrack(store.separateSearch));
+  syncSearchShift(untrack(searchSeparated));
 
   // Guard against double navigation when a host emits both DragPhase.Up and Click on tap.
   let suppressNextTrackClick = false;
@@ -1281,7 +1316,7 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
 
   const searchInteractive = useInteractive(scope, interactions, {
     onClick: () => {
-      if (!untrack(store.navEnabled) || untrack(store.separateSearch)) return;
+      if (!untrack(store.navEnabled) || untrack(searchSeparated)) return;
       emitUiIntent({ kind: 'go', route: 'search' });
     },
     trackPress: false,
@@ -1445,7 +1480,7 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
 
   const searchFaceVisual = computed<VisualSpec>(() =>
     makeVisual({
-      hit: store.navEnabled() && !store.separateSearch() ? HitMode.Auto : HitMode.IgnoreSubtree,
+      hit: store.navEnabled() && !searchSeparated() ? HitMode.Auto : HitMode.IgnoreSubtree,
     }),
   );
 
@@ -1490,9 +1525,15 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
           style: searchFaceStyle,
           visual: searchFaceVisual,
           attach: searchInteractive.attach,
+          onMountNode: measureSearch,
         },
         SearchMagnifier(scope, {
           size: fixed(SEARCH_MAGNIFIER_NAV_SIZE),
+          ...(props.searchStore
+            ? {
+                onSize: iconSize,
+              }
+            : {}),
           fromColor: fixed(DARK_INK),
           toColor: fixed(LIGHT_INK),
           fromShadow: fixed(true),

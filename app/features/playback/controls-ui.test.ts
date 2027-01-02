@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import { initializeTransitionInputs } from '../../native/transition';
 import {
   ClipScope,
   SlotKind,
@@ -26,11 +27,9 @@ import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtim
 import type { DrawerSectionId } from '../../contracts/drawer';
 import type { PlayerStageProjection } from '../../contracts/player';
 import type { LimLiquidGlassGlobal } from '../../native/glass';
-import type {
-  GlassLensMotionSlots,
-  GlassLensMotionSpec,
-  LimGlassMotionGlobal,
-} from '../../native/glassMotion';
+import { fireDeadline, clearDeadlines } from '../../native/deadline';
+import type { GlassBackdropSlots } from '../../native/glass';
+import { createSlot } from '@lim/signals-runtime';
 import { createAppInteractions } from '../../native/interactions';
 import { flushMockMappings } from '../../native/motionMapping';
 import { observedLayoutCount, syncObservedLayouts } from '../../native/layoutMeasure';
@@ -41,9 +40,6 @@ import type {
   StageSurfaceNodes,
   StageSurfaceSlots,
   StageSurfaceSpec,
-  StageTimelineNodes,
-  StageTimelineSlots,
-  StageTimelineSpec,
 } from '../../native/stageSurface';
 import { setTestUiIntentSink, type PlayerActionIntent } from '../../native/uiIntents';
 import { createPlayerControlsStore } from '../../stores/player/controls';
@@ -60,7 +56,7 @@ interface TestGlobals {
   __lim_text?: LimTextGlobal | undefined;
   __lim_media_image?: LimMediaImageGlobal | undefined;
   __lim_liquid_glass?: LimLiquidGlassGlobal | undefined;
-  __lim_glass_motion?: LimGlassMotionGlobal | undefined;
+  __lim_deadline?: { arm(id: number, ms: number): void; cancel(id: number): void } | undefined;
 }
 
 const g = globalThis as unknown as TestGlobals;
@@ -82,7 +78,7 @@ function baseStage(overrides: Partial<PlayerStageProjection> = {}): PlayerStageP
     locked: false,
     controlsVisible: true,
     drawerOpen: false,
-    drawerSplit: false,
+    drawerSection: '',
     boostActive: false,
     gesturesEnabled: true,
     title: 'MiaoBili Live Session',
@@ -94,7 +90,6 @@ function baseStage(overrides: Partial<PlayerStageProjection> = {}): PlayerStageP
     bufferedMs: 60_000,
     scrubMs: null,
     scrubThumbAsset: '',
-    scrubChapterTitle: '',
     speed: 1,
     volume: 0.8,
     muted: false,
@@ -113,7 +108,6 @@ function baseStage(overrides: Partial<PlayerStageProjection> = {}): PlayerStageP
       { fromMs: 0, title: '开场' },
       { fromMs: 60_000, title: '副歌' },
     ],
-    gestureHud: null,
     autoNext: null,
     liveOnline: true,
     liveQuality: 0,
@@ -209,10 +203,7 @@ function setupHarness() {
     number,
     { nodes: StageSurfaceNodes; slots: StageSurfaceSlots; spec: StageSurfaceSpec }
   >();
-  const timelineBinds = new Map<
-    number,
-    { nodes: StageTimelineNodes; slots: StageTimelineSlots; spec: StageTimelineSpec }
-  >();
+  const timelineBinds = new Map<number, { node: NodeHandle; dragX: SlotHandle<'scalar'> }>();
   let timelineUpdates = 0;
   let nextSurfaceId = 1;
 
@@ -227,19 +218,13 @@ function setupHarness() {
       if (c) c.spec = spec;
     },
     unbindStage: (id) => stageBinds.delete(id),
-    bindTimeline(nodes, slots, spec) {
-      // The stage adapter owns the label visual after binding.
-      mock.core.engine.setVisual(nodes.timeLabelNode, { hit: HitMode.IgnoreSubtree });
+    bindDrag(node, dragX) {
       const id = nextSurfaceId++;
-      timelineBinds.set(id, { nodes, slots, spec });
-      return { id };
-    },
-    updateTimeline(id, spec) {
       timelineUpdates++;
-      const c = timelineBinds.get(id);
-      if (c) c.spec = spec;
+      timelineBinds.set(id, { node, dragX });
+      return id;
     },
-    unbindTimeline: (id) => timelineBinds.delete(id),
+    unbindDrag: (id) => timelineBinds.delete(id),
   };
 
   const findByLabel = (label: string): NodeHandle | undefined => {
@@ -273,13 +258,30 @@ function setupHarness() {
   };
 }
 
+function readPercentage(h: ReturnType<typeof setupHarness>) {
+  flushMockMappings();
+  const eng = h.mock.core.engine;
+  const pct = [...h.textsByNode].find(
+    ([node, label]) => label === '%' && eng.containsNode(node),
+  )![0];
+  const clip = eng.children(eng.parent(pct)!)[0]!;
+  const labels = eng.children(clip).flatMap((column) => {
+    const visual = h.mock.getNodeVisual(column)!;
+    if (!eng.getSlot(visual.layer!.opacity as SlotHandle<'scalar'>)) return [];
+    const y = eng.getSlot(visual.transform as SlotHandle<'matrix'>)[5];
+    const glyph = eng.children(column)[-y / 20]!;
+    return h.textsByNode.get(glyph) ?? '';
+  });
+  return Number(labels.join(''));
+}
 afterEach(() => {
   setTestUiIntentSink(null);
   resetMockTweens();
   resetA11yRegistry();
   g.__lim_stage_surface = undefined;
   g.__lim_liquid_glass = undefined;
-  g.__lim_glass_motion = undefined;
+  clearDeadlines();
+  g.__lim_deadline = undefined;
   g.__lim_a11y = undefined;
   g.__lim_text = undefined;
   g.__lim_media_image = undefined;
@@ -558,9 +560,14 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
       op: 'scrubPreview',
       ms: 60_000,
     });
-    expect(
-      Array.from(h.textsByNode.values()).some((t) => t.includes('01:00') && t.includes('副歌')),
-    ).toBe(true);
+    flushMockMappings();
+    const chapter = [...h.textsByNode].find(([, text]) => text === '副歌')![0];
+    let parent = h.mock.core.engine.parent(chapter)!;
+    while (!h.mock.getNodeVisual(parent)?.layer?.opacity)
+      parent = h.mock.core.engine.parent(parent)!;
+    const alpha = h.mock.getNodeVisual(parent)!.layer!.opacity as SlotHandle<'scalar'>;
+    expect(h.mock.core.engine.getSlot(alpha)).toBe(1);
+    expect([...h.textsByNode.values()]).toContain(':');
 
     const bubble = h.mock.core.engine
       .children(h.mock.core.engine.parent(sliderNode)!)
@@ -569,7 +576,9 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     const shift = h.mock.getNodeVisual(bubble!)!.transform as SlotHandle<'matrix'>;
     flushMockMappings();
     expect(h.mock.core.engine.getSlot(shift)[2]).toBeCloseTo(206 - 69);
-    h.interactions.bridge.dispatchNodeDrag(sliderNode, 306, 22, DragPhase.Move);
+    const before = actions.length;
+    h.mock.core.engine.setSlot([...h.timelineBinds.values()][0]!.dragX, 306);
+    expect(actions.length).toBe(before);
     flushAll();
     flushMockMappings();
     expect(h.mock.core.engine.getSlot(shift)[2]).toBeCloseTo(412 * 0.75 - 69);
@@ -757,7 +766,14 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     h.assertZeroLeaks();
   });
 
-  test('w5fix_b04_double_tap_hud_auto_clears after transient display window', () => {
+  test('double tap HUD clears after one deadline', () => {
+    let hudDeadline = 0;
+    g.__lim_deadline = {
+      arm(id, ms) {
+        if (ms === 650) hudDeadline = id;
+      },
+      cancel() {},
+    };
     const h = setupHarness();
     const stageSig = signal(baseStage({ durationMs: 120_000, controlsVisible: false }));
     const controls = createPlayerControlsStore();
@@ -789,8 +805,8 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     flushAll();
     expect(controls.gestureHud()).toEqual({ mode: 'doubleTapSeek', deltaMs: -10_000 });
 
-    // Advance native motion timers past HUD auto-hide window (~650 ms): HUD must clear automatically.
-    stepMockTweens(1.0);
+    expect(hudDeadline).toBeGreaterThan(0);
+    fireDeadline(hudDeadline);
     flushAll();
     expect(controls.gestureHud()).toBeNull();
 
@@ -804,11 +820,11 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     const gAny = globalThis as unknown as {
       __lim_stage_surface?: {
         unbindStage(id: number): void;
-        unbindTimeline(id: number): void;
+        unbindDrag(id: number): void;
       };
     };
     const origStageUnbind = gAny.__lim_stage_surface!.unbindStage;
-    const origTimelineUnbind = gAny.__lim_stage_surface!.unbindTimeline;
+    const origTimelineUnbind = gAny.__lim_stage_surface!.unbindDrag;
     let stageUnbindAttempts = 0;
     let timelineUnbindAttempts = 0;
     gAny.__lim_stage_surface!.unbindStage = (id: number) => {
@@ -816,7 +832,7 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
       if (stageUnbindAttempts === 1) throw new Error('transient stage unbind error');
       origStageUnbind(id);
     };
-    gAny.__lim_stage_surface!.unbindTimeline = (id: number) => {
+    gAny.__lim_stage_surface!.unbindDrag = (id: number) => {
       timelineUnbindAttempts += 1;
       if (timelineUnbindAttempts === 1) throw new Error('transient timeline unbind error');
       origTimelineUnbind(id);
@@ -862,7 +878,7 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     expect(h.timelineBinds.size).toBe(0);
   });
 
-  test('PauseCenterBadge sizes strictly by windowWidth, binds universal GlassSurface + glassMotion on video, falls back on audioOnly, and disposes with zero leaks', () => {
+  test('PauseCenterBadge sizes strictly by windowWidth, binds universal GlassSurface + retained motion on video, falls back on audioOnly, and disposes with zero leaks', () => {
     expect(computePauseBadgeDiameter(1138, 770, 711, false)).toBe(76);
     expect(computePauseBadgeDiameter(1280, 1280, 800, true)).toBe(88);
     expect(computePauseBadgeDiameter(390, 390, 219, false)).toBe(60);
@@ -873,6 +889,7 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     let compiledEffects = 0;
     let destroyedEffects = 0;
     let deviceBackdropBinds = 0;
+    let glass!: GlassBackdropSlots;
     let nextEffectId = 1;
     const makeMockFilter = () =>
       h.mock.core.skia.bindBackdropFilter({
@@ -893,40 +910,14 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
       bindBackdrop() {
         return makeMockFilter();
       },
-      bindDeviceBackdrop() {
+      bindDeviceBackdrop(_id, _spec, slots) {
+        glass = slots;
         deviceBackdropBinds += 1;
         return makeMockFilter();
       },
       bindShadow() {
         throw new Error('not used');
       },
-    };
-
-    const lensBinds = new Map<
-      number,
-      { slots: GlassLensMotionSlots; spec: GlassLensMotionSpec; hasGlassSlots: boolean }
-    >();
-    let nextLensId = 1;
-    g.__lim_glass_motion = {
-      bindLens(slots, spec) {
-        const id = nextLensId++;
-        lensBinds.set(id, { slots, spec, hasGlassSlots: Boolean(slots.glassSlots) });
-        return { id };
-      },
-      updateLens(id, spec, glassSlots) {
-        const cur = lensBinds.get(id);
-        if (cur) {
-          cur.spec = spec;
-          if (glassSlots !== undefined) cur.hasGlassSlots = glassSlots !== null;
-        }
-        return true;
-      },
-      unbindLens(id) {
-        return lensBinds.delete(id);
-      },
-      bindSearchFlight: () => ({ id: 1 }),
-      updateSearchFlight: () => true,
-      unbindSearchFlight: () => true,
     };
 
     const stageSig = signal(
@@ -960,24 +951,30 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
 
     // Window width 1138 > 750 -> 76dp diameter (even though stage width is 770) + liquid glass backdrop bound!
     expect(deviceBackdropBinds).toBe(1);
-    expect(lensBinds.size).toBe(1);
-    const bound = Array.from(lensBinds.values())[0]!;
-    expect(bound.spec.diameter).toBe(76);
-    expect(bound.spec.dpr).toBe(2);
-    expect(bound.spec.followStageFlight).toBe(true);
-    expect(bound.hasGlassSlots).toBe(true);
-    expect(bound.spec.anchorNode).toBe(h.mock.core.engine.parent(h.findByLabel('继续播放')!)!);
+    flushMockMappings();
+    const eng = h.mock.core.engine;
+    expect(eng.getSlot(glass.trackGeom)[2]).toBeCloseTo(37.55);
+    expect(eng.getSlot(glass.opticsA)[2]).toBeCloseTo(0.62);
+    const anchor = eng.parent(h.findByLabel('继续播放')!)!;
+    expect(h.mock.getNodeStyle(anchor)?.size?.width).toEqual(
+      h.mock.core.taffy.Dimension.length((Math.ceil(76 * 1.08 * 2) + 8) / 2),
+    );
 
     // Switching to audioOnly switches cleanly to dark circle fallback (detaches glass slots, keeps badge visible).
     stageSig(baseStage({ paused: true, videoReady: false, audioOnly: true, fullscreen: false }));
     flushAll();
     expect(controls.pauseBadgeActive()).toBe(true);
-    expect(bound.hasGlassSlots).toBe(false);
+    flushDeferredDisposals();
+    expect(destroyedEffects).toBe(compiledEffects);
+    expect(eng.parent(h.findByLabel('继续播放')!)).toBe(anchor);
+    expect(
+      eng.children(anchor).some((n) => h.mock.getNodeVisual(n)?.shape?.kind === 'SlotRRect'),
+    ).toBe(true);
     expect(h.findByLabel('继续播放')).toBeDefined();
 
     app.unmount();
     flushDeferredDisposals();
-    expect(lensBinds.size).toBe(0);
+    expect(eng.containsNode(anchor)).toBe(false);
     expect(destroyedEffects).toBe(compiledEffects);
     h.assertZeroLeaks();
   });
@@ -1037,8 +1034,9 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     expect(stageBind.slots.leftCenterShiftSlot).toBeDefined();
 
     const tlBind = Array.from(h.timelineBinds.values())[0]!;
-    expect(tlBind.slots.playbackSlot.kind).toBe(SlotKind.Vec4);
-    expect(tlBind.slots.widthDeltaSlot.kind).toBe(SlotKind.Scalar);
+    expect(stageBind.slots.playbackSlot.kind).toBe(SlotKind.Vec4);
+    expect(stageBind.slots.contentWidthDeltaSlot?.kind).toBe(SlotKind.Scalar);
+    expect(tlBind.dragX.kind).toBe(SlotKind.Scalar);
 
     // 0.4.0 VOD bar parity:
     // - 72dp volume slider appears at stageW = 864 > 860 even when coarse = true!
@@ -1085,9 +1083,11 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     const windowWidth = signal(1280);
     const dpr = signal(2);
 
+    let sync!: ReturnType<typeof initializeTransitionInputs>;
     const app = mountLimApp(
-      (scope) =>
-        PlayerStageView(scope, {
+      (scope) => {
+        sync = initializeTransitionInputs(scope);
+        return PlayerStageView(scope, {
           stage: stageSig,
           controls,
           palette,
@@ -1097,7 +1097,8 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
           height,
           windowWidth,
           dpr,
-        }),
+        });
+      },
       { viewport: 0, root: h.root },
     );
     flushAll();
@@ -1116,6 +1117,7 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
 
     // Exit fullscreen (diameter target drops 88 -> 76): during 320ms exit flight, mounted box MUST stay at max(88, 76) = 88!
     batch(() => {
+      sync({ reduced: false, transition: { kind: 'fullscreen-out', elapsedMs: 0 } });
       stageSig(baseStage({ paused: true, videoReady: false, audioOnly: true, fullscreen: false }));
       width(864);
       height(776);
@@ -1124,11 +1126,16 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     expect(readLen((h.mock.getNodeStyle(hitNode) as TaffyStyleFull).size.width)).toBe(88);
 
     stepMockTweens(0.16);
+    sync({ reduced: false, transition: { kind: 'fullscreen-out', elapsedMs: 160 } });
     flushAll();
     expect(readLen((h.mock.getNodeStyle(hitNode) as TaffyStyleFull).size.width)).toBe(88);
 
     // After 320ms flight settles, mounted size resets cleanly to target 76.
     stepMockTweens(0.2);
+    sync({ reduced: false, transition: { kind: 'fullscreen-out', elapsedMs: 320 } });
+    flushAll();
+    expect(readLen((h.mock.getNodeStyle(hitNode) as TaffyStyleFull).size.width)).toBe(88);
+    sync({ reduced: false, transition: { kind: 'none', elapsedMs: 0 } });
     flushAll();
     expect(readLen((h.mock.getNodeStyle(hitNode) as TaffyStyleFull).size.width)).toBe(76);
 
@@ -1212,15 +1219,25 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     syncObservedLayouts(0, true);
     expect(rect(wrapper)).toEqual([0, 0, 325.5, 19]);
     expect(h.mock.getNodeVisual(sliderNode)?.transform).toBeUndefined();
+    expect(tlBind.node).toBe(sliderNode);
+    const trackWidth = rect(sliderNode)[2];
+    const timeCell = allNodes.find(
+      (n) =>
+        h.mock.getNodeVisual(n)?.clip === ClipScope.Children &&
+        h.mock.getNodeVisual(n)?.shape?.kind === 'SlotRRect' &&
+        rect(n)[0] === 4,
+    )!;
+    const labelWidth = rect(timeCell)[2];
     eng.setSlot(stageBind.slots.contentWidthDeltaSlot!, -41);
-    eng.setSlot(tlBind.slots.widthDeltaSlot, 80);
-    eng.setSlot(tlBind.slots.playbackSlot, [30000, 120000, 90000, 0]);
+    eng.setSlot(stageBind.slots.playbackSlot, [30000, 120000, 90000, -1]);
     flushMockMappings();
     expect(rect(wrapper)).toEqual([0, 0, 284.5, 19]);
-    expect(rect(sliderNode)).toEqual([0, 0, tlBind.spec.trackWidth + 80, 44]);
-    const timeCell = eng.parent(tlBind.nodes.timeLabelNode)!;
+    expect(rect(sliderNode)).toEqual([0, 0, trackWidth - 41, 44]);
     expect(h.mock.getNodeVisual(timeCell)?.clip).toBe(ClipScope.Children);
-    expect(rect(timeCell)).toEqual([4, 0, tlBind.spec.labelWidth - 41, 20]);
+    expect(rect(timeCell)).toEqual([4, 0, labelWidth - 41, 20]);
+    eng.setSlot(stageBind.slots.contentWidthDeltaSlot!, 80);
+    flushMockMappings();
+    expect(rect(sliderNode)).toEqual([0, 0, trackWidth + 80, 44]);
     let ancestor = eng.parent(sliderNode);
     while (ancestor && h.mock.getNodeVisual(ancestor)?.clip !== ClipScope.Children) {
       expect(h.mock.getNodeVisual(ancestor)?.clip ?? ClipScope.None).toBe(ClipScope.None);
@@ -1230,8 +1247,9 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
       kind: 'SlotRRect',
       rect: stageBind.slots.flightClipRectSlot,
     });
-    expect(rect(tlBind.nodes.playedNode)[2]).toBeCloseTo((tlBind.spec.trackWidth + 80) * 0.25);
-    expect(rect(tlBind.nodes.bufferedNode)[2]).toBeCloseTo((tlBind.spec.trackWidth + 80) * 0.75);
+    const rails = eng.children(sliderNode);
+    expect(rect(rails[2]!)[2]).toBeCloseTo((trackWidth + 80) * 0.25);
+    expect(rect(rails[1]!)[2]).toBeCloseTo((trackWidth + 80) * 0.75);
 
     // 5. Controls hide drives subtle vertical slide (top -> -8dp, bottom -> +8dp) over 160ms
     const findSlideSlots = (): Array<{ node: NodeHandle; ty: number }> => {
@@ -1463,24 +1481,32 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     controls.sync(stageSig());
     const reduced = signal(false);
     const trackWidth = signal(400);
+    let slots!: { widthDeltaSlot: SlotHandle<'scalar'>; playbackSlot: SlotHandle<'vec4'> };
 
     const app = mountLimApp(
-      (scope) =>
-        PlayerTimeline(scope, {
+      (scope) => {
+        slots = {
+          widthDeltaSlot: createSlot(scope, SlotKind.Scalar, 0).handle,
+          playbackSlot: createSlot(scope, SlotKind.Vec4, [30000, 120000, 60000, -1]).handle,
+        };
+        return PlayerTimeline(scope, {
+          ...slots,
           stage: stageSig,
           controls,
           width: trackWidth,
           interactions: h.interactions.registry,
           reduced,
           onAction: () => {},
-        }),
+        });
+      },
       { viewport: 0, root: h.root },
     );
     flushAll();
 
     const sliderNode = h.findByLabel('播放进度')!;
     expect(sliderNode).toBeDefined();
-    const { nodes, slots } = [...h.timelineBinds.values()][0]!;
+    const children = h.mock.core.engine.children(sliderNode);
+    const nodes = { playedNode: children[2]!, thumbNode: children[children.length - 1]! };
     const rail = h.mock.getNodeVisual(nodes.playedNode)?.shape;
     if (rail?.kind !== 'SlotRRect') throw new Error('Missing mapped rail');
     const eng = h.mock.core.engine;
@@ -1541,7 +1567,7 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
 
   test('P1-07: PlayerStageView drives 160ms fade on gesture HUD & 2.0x boost pill plus looping ▸▸ pulse, honoring reducedMotion', () => {
     const h = setupHarness();
-    const stageSig = signal(baseStage({ boostActive: false, gestureHud: null }));
+    const stageSig = signal(baseStage({ boostActive: false, gestureKind: 0 }));
     const controls = createPlayerControlsStore();
     const palette = signal<ThemePalette>(DARK_PALETTE);
     const reduced = signal(false);
@@ -1622,20 +1648,23 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     expect(findNodeByText('2.0x 快进中')).toBeUndefined();
 
     // 2) Activate gesture HUD -> fades in over 160ms, stays mounted during 160ms fade-out, then unmounts!
-    stageSig(baseStage({ boostActive: false, gestureHud: { mode: 'volume', value: 0.8 } }));
+    h.mock.core.engine.setSlot([...h.stageBinds.values()][0]!.slots.gestureSlot, [2, 0.8, 0, 0]);
+    stageSig(baseStage({ boostActive: false, gestureKind: 2, fullscreen: true }));
     flushAll();
-    expect(findNodeByText('音量 80%')).toBeDefined();
+    expect(findNodeByText('音量 ')).toBeDefined();
+    expect(readPercentage(h)).toBe(80);
     stepMockTweens(0.18);
     flushAll();
 
-    stageSig(baseStage({ boostActive: false, gestureHud: null }));
+    stageSig(baseStage({ boostActive: false, gestureKind: 0 }));
     flushAll();
     stepMockTweens(0.08);
     flushAll();
-    expect(findNodeByText('音量 80%')).toBeDefined();
+    expect(findNodeByText('音量 ')).toBeDefined();
+    expect(readPercentage(h)).toBe(80);
     stepMockTweens(0.12);
     flushAll();
-    expect(findNodeByText('音量 80%')).toBeUndefined();
+    expect(findNodeByText('音量 ')).toBeUndefined();
 
     // reducedMotion snaps immediately on show/hide and holds chevrons steady at alpha = 1
     reduced(true);
@@ -1744,7 +1773,7 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     };
 
     // 1. Scrub preview bubble -> ElevationShadow level="large" (pad = 72)
-    const scrubTextNode = findNodeByText((t) => t.includes(':'));
+    const scrubTextNode = findNodeByText((t) => t === '副歌');
     expect(scrubTextNode).toBeDefined();
     assertHasLeadingElevationShadow(scrubTextNode!, 72);
 
@@ -1865,8 +1894,19 @@ describe('Measured player overlays', () => {
     const h = mountStage({ loopA: 14000 }, 920);
     try {
       const bind = [...h.timelineBinds.values()][0]!;
-      expect(Object.keys(bind.slots).sort()).toEqual(['playbackSlot', 'widthDeltaSlot']);
-      expect(bind.spec.labelWidth).toBe(100);
+      expect(bind.node).toBe(h.findByLabel('播放进度')!);
+      const walk = (n: NodeHandle): NodeHandle[] => [
+        n,
+        ...h.mock.core.engine.children(n).flatMap(walk),
+      ];
+      expect(
+        walk(h.root).some((n) => {
+          const shape = h.mock.getNodeVisual(n)?.shape;
+          if (shape?.kind !== 'SlotRRect') return false;
+          const [x, , width, height] = h.mock.core.engine.getSlot(shape.rect);
+          return x === 4 && width === 100 && height === 20;
+        }),
+      ).toBe(true);
       expect([...h.textsByNode.values()]).toContain('A');
       h.stage({ ...h.stage(), loopB: 16000 });
       flushAll();
@@ -1894,10 +1934,12 @@ describe('Measured player overlays', () => {
     }
   });
   test('gesture HUD follows the flying stage center and waits for no JS layout tick', () => {
-    const h = mountStage({ gestureHud: { mode: 'volume', value: 0.54 } });
+    const h = mountStage({ gestureKind: 2, fullscreen: true });
     try {
       const eng = h.mock.core.engine;
-      const text = [...h.textsByNode].find(([, s]) => s === '音量 54%')![0];
+      eng.setSlot([...h.stageBinds.values()][0]!.slots.gestureSlot, [2, 0.54, 0, 0]);
+      expect(readPercentage(h)).toBe(54);
+      const text = [...h.textsByNode].find(([, s]) => s === '音量 ')![0];
       let hud = eng.parent(text)!;
       while (!h.mock.getNodeVisual(hud)?.transform && eng.parent(hud)) hud = eng.parent(hud)!;
       expect(h.mock.getNodeStyle(hud)?.alignItems).toBe(h.mock.core.taffy.AlignItems.Center);
@@ -1938,4 +1980,141 @@ describe('Measured player overlays', () => {
       h.dispose();
     }
   });
+});
+
+test('gesture policy and HUD follow permission, cancellation, interruption and fullscreen', () => {
+  const controls = createPlayerControlsStore();
+  const stage = baseStage({ fullscreen: true, coarse: true, gestureKind: 1 });
+  controls.sync(stage);
+  expect(controls.policy()).toEqual({
+    seekMs: 120000,
+    split: 0.5,
+    volumeRight: true,
+    brightnessMin: 0.1,
+    boostSpeed: 2,
+    vertical: true,
+    rollback: true,
+    slop: 12,
+  });
+  for (const [index, mode] of (['seek', 'volume', 'brightness'] as const).entries()) {
+    controls.sync({ ...stage, gestureKind: index + 1 });
+    expect(controls.gestureHud()).toEqual({ mode, native: true });
+    controls.sync({ ...stage, gestureKind: 0 });
+    expect(controls.gestureHud()).toBeNull();
+  }
+  for (const change of [
+    { foreground: false },
+    { locked: true },
+    { gesturesEnabled: false },
+    { drawerOpen: true },
+    { pip: true },
+    { active: false },
+    { error: 'denied' },
+  ]) {
+    controls.sync(stage);
+    controls.setLocalBoost(true);
+    controls.beginScrub(100);
+    controls.sync({ ...stage, gestureKind: 0, ...change });
+    expect(controls.policy()).toMatchObject({
+      seekMs: 0,
+      boostSpeed: 0,
+      vertical: false,
+      rollback: true,
+    });
+    expect(controls.gestureHud()).toBeNull();
+    expect(controls.boostActive()).toBe(false);
+    expect(controls.scrubMs()).toBeNull();
+  }
+  controls.sync(baseStage({ paused: true }));
+  expect(controls.policy()).toMatchObject({ seekMs: 120000, boostSpeed: 0, vertical: false });
+  controls.sync(baseStage({ live: true, fullscreen: true }));
+  expect(controls.policy()).toMatchObject({ seekMs: 0, boostSpeed: 0, vertical: true });
+});
+
+test('one-shot controls deadline survives media ticks and cancels across lifecycle boundaries', () => {
+  const timers = new Map<number, number>();
+  g.__lim_deadline = {
+    arm(id, ms) {
+      timers.set(id, ms);
+    },
+    cancel(id) {
+      timers.delete(id);
+    },
+  };
+  const c = createPlayerControlsStore();
+  let hides = 0;
+  const st = baseStage({ fullscreen: true, foreground: true, controlsEpoch: 1 });
+  c.sync(st);
+  expect(timers.size).toBe(0);
+  const detach = c.attachControls(() => hides++);
+  const current = (ms: number) => {
+    expect([...timers.values()]).toEqual([ms]);
+    return [...timers.keys()][0]!;
+  };
+  const first = current(2400);
+  c.sync({ ...st, positionMs: 40000, loading: true });
+  expect(current(2400)).toBe(first);
+  c.showControls();
+  expect(current(2400)).not.toBe(first);
+  fireDeadline(first);
+  expect(hides).toBe(0);
+  for (const patch of [
+    { paused: true },
+    { foreground: false },
+    { drawerOpen: true },
+    { gestureKind: 1 },
+    { boostActive: true },
+    { pip: true },
+    { audioOnly: true },
+    { ended: true },
+    { active: false },
+  ]) {
+    const stale = current(2400);
+    c.sync({ ...st, ...patch });
+    expect(timers.size).toBe(0);
+    fireDeadline(stale);
+    expect(hides).toBe(0);
+    c.sync(st);
+    expect(current(2400)).not.toBe(stale);
+  }
+  c.beginScrub(0);
+  c.updateScrub(50);
+  expect(timers.size).toBe(0);
+  c.cancelScrub();
+  current(2400);
+  c.beginScrub(0);
+  c.commitScrub(200);
+  current(2400);
+  c.setGestureHud({ mode: 'doubleTapToggle' });
+  expect(timers.size).toBe(0);
+  c.setGestureHud(null);
+  current(2400);
+  c.setLocalBoost(true);
+  expect(timers.size).toBe(0);
+  c.setLocalBoost(false);
+  current(2400);
+  c.sync({ ...st, paused: true, locked: true });
+  current(2400);
+  c.sync({ ...st, live: true });
+  const live = current(2500);
+  timers.delete(live);
+  fireDeadline(live);
+  fireDeadline(live);
+  expect(hides).toBe(1);
+  expect(c.controlsVisible()).toBe(false);
+  c.sync({ ...st, live: true, controlsEpoch: 2 });
+  current(2500);
+  detach();
+  c.sync(st);
+  c.showControls();
+  expect(timers.size).toBe(0);
+  const cleanup = c.attachControls(() => hides++);
+  current(2400);
+  c.sync(null);
+  expect(timers.size).toBe(0);
+  c.sync(st);
+  current(2400);
+  c.reset();
+  expect(timers.size).toBe(0);
+  cleanup();
 });

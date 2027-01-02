@@ -148,6 +148,7 @@ fn parse_string_default(obj: &Object<'_>, field: &str) -> String {
 pub(crate) struct ActiveTextFieldTarget {
     pub(crate) controller_id: u32,
     pub(crate) node_id: NodeId,
+    pub(crate) caret: Option<lim_ui_core::Slot<[f32; 4]>>,
     pub(crate) page_generation: u64,
     pub(crate) connection_id: Option<ImeConnectionId>,
     pub(crate) multiline: bool,
@@ -253,6 +254,7 @@ impl ActiveTextFieldBridge {
             self.previous_replaced_id = Some(prev.controller_id);
         }
         self.active = Some(ActiveTextFieldTarget {
+            caret: None,
             controller_id,
             node_id,
             page_generation: self.current_page_generation,
@@ -532,9 +534,17 @@ pub(crate) fn install<'js>(
                     let muted_argb = opts_obj
                         .map(|o| parse_i32_default(o, "mutedArgb", -9_474_193))
                         .unwrap_or(-9_474_193);
-                    let mut guard = br.try_borrow_mut().map_err(|_| {
-                        throw_js(&ctx, "ReentrantBorrow: ActiveTextFieldBridge")
-                    })?;
+                    let mut guard = br
+                        .try_borrow_mut()
+                        .map_err(|_| throw_js(&ctx, "ReentrantBorrow: ActiveTextFieldBridge"))?;
+                    let caret = opts_obj
+                        .and_then(|opts| opts.get::<_, Value>("caretSlot").ok())
+                        .filter(|v| !v.is_undefined())
+                        .map(|v| {
+                            eng.extract_slot_vec4(&v)
+                                .map_err(|e| throw_js(&ctx, e.to_string()))
+                        })
+                        .transpose()?;
                     guard.focus(
                         id,
                         node_id,
@@ -548,6 +558,9 @@ pub(crate) fn install<'js>(
                         ink_argb,
                         muted_argb,
                     );
+                    if let Some(target) = guard.active.as_mut() {
+                        target.caret = caret;
+                    }
                     Ok(())
                 },
             )?,

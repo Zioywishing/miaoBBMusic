@@ -23,6 +23,19 @@ use crate::types::{
     ViewportId,
 };
 
+pub(crate) type VisualTable = SecondaryMap<NodeId, std::rc::Rc<VisualSpec>>;
+
+/// A retained command stream for an atomic handoff. The display list shares
+/// immutable native drawing objects. No raster capture or recording is involved.
+struct PriorFrame {
+    plan: RenderPlan,
+    state: SpatialState,
+    visuals: VisualTable,
+    bindings: SecondaryMap<NodeId, NodeBindings>,
+    slots: SlotStore,
+    selected: bool,
+}
+
 /// Diagnostic metrics exposed read-only for a viewport.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ViewportStats {
@@ -37,6 +50,8 @@ pub(crate) struct ViewportState {
     pub dpr: f32,
     pub round_pixels: bool,
     pub dirty: EngineDirtyFlags,
+    prior: Option<PriorFrame>,
+    commits: u64,
     pub full_repaint_needed: bool,
     pub spatial_state_dirty: bool,
     pub spatial_version: u64,
@@ -69,12 +84,13 @@ pub struct UiEngine {
     custom_layout: SparseSecondaryMap<NodeId, Box<dyn CustomLayout>>,
 
     // Visual & bounds tables
-    visuals: SecondaryMap<NodeId, VisualSpec>,
+    visuals: crate::engine::VisualTable,
     node_bindings: SecondaryMap<NodeId, NodeBindings>,
     bounds: SecondaryMap<NodeId, ComputedBounds>,
 
     // Typed reactive slots & persistent resolved object cache
     slots: SlotStore,
+    slot_revision: (usize, u64),
     viewports: HashMap<ViewportId, ViewportState>,
     calc_resolver: Option<Box<dyn CalcResolver>>,
     gpu_generation: u64,
@@ -89,6 +105,8 @@ impl Default for UiEngine {
 
 impl UiEngine {
     pub fn new() -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_STORE: AtomicUsize = AtomicUsize::new(1);
         Self {
             tree: SlotMap::with_key(),
             styles: SecondaryMap::new(),
@@ -102,6 +120,7 @@ impl UiEngine {
             node_bindings: SecondaryMap::new(),
             bounds: SecondaryMap::new(),
             slots: SlotStore::new(),
+            slot_revision: (NEXT_STORE.fetch_add(1, Ordering::Relaxed), 0),
             viewports: HashMap::new(),
             calc_resolver: None,
             gpu_generation: 0,
@@ -147,6 +166,70 @@ impl UiEngine {
     // Viewport Lifecycle
     // ========================================================================
 
+    /// Presentation serial. An aborted replay does not advance it.
+    pub fn committed_frames(&self, id: ViewportId) -> Result<u64, EngineError> {
+        Ok(self
+            .viewports
+            .get(&id)
+            .ok_or(EngineError::InvalidViewport(id))?
+            .commits)
+    }
+
+    /// Keep the current draw commands available while the node tree is replaced.
+    /// Custom draw objects must remain immutable for the duration of the handoff.
+    /// A second request before presentation keeps the original source.
+    pub fn retain_frame(&mut self, id: ViewportId) -> Result<(), EngineError> {
+        if self.viewports.get(&id).is_some_and(|v| v.prior.is_some()) {
+            return Ok(());
+        }
+        self.sync_viewport(id)?;
+        let vp = self
+            .viewports
+            .get_mut(&id)
+            .ok_or(EngineError::InvalidViewport(id))?;
+        let mut visuals = VisualTable::new();
+        let mut bindings = SecondaryMap::new();
+        for link in &vp.plan.spatial.chain {
+            let n = link.node;
+            visuals.insert(n, self.visuals[n].clone());
+            if let Some(b) = self.node_bindings.get(n) {
+                bindings.insert(n, NodeBindings { ids: b.ids.clone() });
+            }
+        }
+        vp.prior = Some(PriorFrame {
+            plan: vp.plan.clone(),
+            state: vp.spatial_state.clone(),
+            visuals,
+            bindings,
+            slots: self.slots.retain_values(),
+            selected: false,
+        });
+        Ok(())
+    }
+
+    /// Select the retained command stream for one successful presentation,
+    /// or discard it before replay. Spatial queries always see the new tree.
+    pub fn select_retained_frame(
+        &mut self,
+        id: ViewportId,
+        selected: bool,
+    ) -> Result<(), EngineError> {
+        let vp = self
+            .viewports
+            .get_mut(&id)
+            .ok_or(EngineError::InvalidViewport(id))?;
+        if selected {
+            if let Some(prior) = &mut vp.prior {
+                prior.selected = true;
+                vp.full_repaint_needed = true;
+                vp.dirty.insert(EngineDirtyFlags::PAINT);
+            }
+        } else {
+            vp.prior = None;
+        }
+        Ok(())
+    }
+
     pub fn create_viewport(
         &mut self,
         id: ViewportId,
@@ -170,6 +253,8 @@ impl UiEngine {
                 dirty: EngineDirtyFlags::LAYOUT
                     | EngineDirtyFlags::RENDER_PLAN
                     | EngineDirtyFlags::PAINT,
+                prior: None,
+                commits: 0,
                 full_repaint_needed: true,
                 spatial_state_dirty: true,
                 spatial_version: 1,
@@ -279,6 +364,7 @@ impl UiEngine {
             if !sc && !dc {
                 return Ok(());
             }
+            vp.prior = None;
             vp.size = size;
             vp.dpr = dpr;
             vp.full_repaint_needed = true;
@@ -387,7 +473,7 @@ impl UiEngine {
         self.layouts.insert(id, taffy::Layout::new());
         self.unrounded_layouts.insert(id, taffy::Layout::new());
         self.caches.insert(id, taffy::Cache::new());
-        self.visuals.insert(id, visual);
+        self.visuals.insert(id, std::rc::Rc::new(visual));
         self.node_bindings.insert(id, bindings);
         self.bounds.insert(id, ComputedBounds::default());
         Ok(id)
@@ -784,6 +870,7 @@ impl UiEngine {
     // ========================================================================
 
     pub fn create_slot<T: SlotType>(&mut self, value: T) -> Slot<T> {
+        self.slot_revision.1 = self.slot_revision.1.wrapping_add(1);
         self.slots.create_slot(value)
     }
 
@@ -798,6 +885,7 @@ impl UiEngine {
             affected.push((node, effects));
         })?;
         if changed {
+            self.slot_revision.1 = self.slot_revision.1.wrapping_add(1);
             for (node, effects) in affected {
                 self.record_node_slot_effect(node, effects);
             }
@@ -806,7 +894,16 @@ impl UiEngine {
     }
 
     pub fn destroy_slot<T: SlotType>(&mut self, slot: Slot<T>) -> Result<(), EngineError> {
-        self.slots.destroy_slot(slot)
+        self.slots.destroy_slot(slot)?;
+        self.slot_revision.1 = self.slot_revision.1.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Store identity and change counter for retained numeric graphs. Compare
+    /// for equality only. Allocation, removal and changed values invalidate it.
+    #[must_use]
+    pub fn slot_revision(&self) -> (usize, u64) {
+        self.slot_revision
     }
 
     pub fn slot_count(&self) -> usize {
@@ -946,7 +1043,7 @@ impl UiEngine {
             }
             old_bindings.unregister_all(&mut self.slots);
         }
-        self.visuals.insert(node, visual);
+        self.visuals.insert(node, std::rc::Rc::new(visual));
         self.mark_visual_plan_dirty(node);
         Ok(())
     }
@@ -954,6 +1051,7 @@ impl UiEngine {
     pub fn visual(&self, node: NodeId) -> Result<&VisualSpec, EngineError> {
         self.visuals
             .get(node)
+            .map(std::rc::Rc::as_ref)
             .ok_or(EngineError::InvalidNode(node))
     }
 
@@ -963,6 +1061,9 @@ impl UiEngine {
     pub fn on_gpu_context_lost(&mut self) {
         self.gpu_generation = self.gpu_generation.wrapping_add(1);
         self.slots.invalidate_gpu_generation();
+        for vp in self.viewports.values_mut() {
+            vp.prior = None;
+        }
         let affected_nodes = self.slots.invalidate_gpu_images();
         for node in affected_nodes {
             self.record_node_slot_effect(node, BindingEffects::MATERIAL);
@@ -1372,6 +1473,19 @@ impl<'a> PreparedFrame<'a> {
     ) -> Result<PaintStats, EngineError> {
         let _scope = crate::profile::scope("Replay");
         let vp = &self.engine.viewports[&self.viewport];
+        if let Some(prior) = vp.prior.as_ref().filter(|p| p.selected) {
+            return replay_plan(
+                vp.size,
+                vp.dpr,
+                &prior.plan,
+                &prior.state,
+                &prior.visuals,
+                &prior.bindings,
+                &prior.slots,
+                canvas,
+                request,
+            );
+        }
         replay_plan(
             vp.size,
             vp.dpr,
@@ -1394,6 +1508,15 @@ impl<'a> PreparedFrame<'a> {
             .viewports
             .get_mut(&self.viewport)
             .expect("viewport alive while PreparedFrame borrows engine");
+        vp.commits = vp.commits.wrapping_add(1);
+        if let Some(prior) = vp.prior.as_mut().filter(|p| p.selected) {
+            // A reversal before the next replay must keep the displayed commands.
+            prior.selected = false;
+            vp.full_repaint_needed = true;
+            self.committed = true;
+            return;
+        }
+        vp.prior = None;
         vp.committed_world_output
             .clone_from(&vp.spatial_state.world_output);
         vp.committed_subtree_output

@@ -44,7 +44,7 @@ fn propagate_forward_through_layers(
     dpr: f32,
     plan: &RenderPlan,
     state: &SpatialState,
-    visuals: &SecondaryMap<NodeId, VisualSpec>,
+    visuals: &crate::engine::VisualTable,
     node_bindings: &SecondaryMap<NodeId, NodeBindings>,
     slots: &SlotStore,
 ) -> Extent {
@@ -116,7 +116,7 @@ fn backdrop_effect_extents(
     dpr: f32,
     plan: &RenderPlan,
     state: &SpatialState,
-    visuals: &SecondaryMap<NodeId, VisualSpec>,
+    visuals: &crate::engine::VisualTable,
     node_bindings: &SecondaryMap<NodeId, NodeBindings>,
     slots: &SlotStore,
 ) -> (Extent, Extent) {
@@ -234,7 +234,7 @@ fn expand_backdrop_fixpoint(
     dpr: f32,
     plan: &RenderPlan,
     state: &SpatialState,
-    visuals: &SecondaryMap<NodeId, VisualSpec>,
+    visuals: &crate::engine::VisualTable,
     node_bindings: &SecondaryMap<NodeId, NodeBindings>,
     slots: &SlotStore,
 ) -> Extent {
@@ -352,7 +352,7 @@ pub(crate) fn compute_logical_damage(
     state: &SpatialState,
     committed_world_output: &[Extent],
     committed_subtree_output: &[Extent],
-    visuals: &SecondaryMap<NodeId, VisualSpec>,
+    visuals: &crate::engine::VisualTable,
     node_bindings: &SecondaryMap<NodeId, NodeBindings>,
     slots: &SlotStore,
 ) -> Damage {
@@ -458,7 +458,7 @@ pub(crate) fn compute_logical_damage(
 
     // 3 & 4. Unified fixpoint closure over Backdrop effects, ancestor/self SaveLayer filters,
     //        AA padding, AND exact outward device-pixel integer rounding (matching
-    //        `Damage::to_device_irect`) so even `Background::Restored` hosts strictly following
+    //        `Damage::to_device_irect`) so even `Background::Restored` hosts strictly honoring
     //        `logical_damage()` never clip into an unexpanded adjacent Backdrop.
     let aa_pad = (1.0 / dpr.max(0.1)).max(0.5);
     let safe_dpr = dpr.max(1e-4);
@@ -575,7 +575,7 @@ pub(crate) fn replay_plan(
     dpr: f32,
     plan: &RenderPlan,
     state: &SpatialState,
-    visuals: &SecondaryMap<NodeId, VisualSpec>,
+    visuals: &crate::engine::VisualTable,
     node_bindings: &SecondaryMap<NodeId, NodeBindings>,
     slots: &SlotStore,
     canvas: &sk::Canvas,
@@ -772,7 +772,7 @@ fn replay_steps_into_canvas(
     dpr: f32,
     plan: &RenderPlan,
     state: &SpatialState,
-    visuals: &SecondaryMap<NodeId, VisualSpec>,
+    visuals: &crate::engine::VisualTable,
     node_bindings: &SecondaryMap<NodeId, NodeBindings>,
     slots: &SlotStore,
     canvas: &sk::Canvas,

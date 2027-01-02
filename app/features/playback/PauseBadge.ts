@@ -1,12 +1,4 @@
-import {
-  HitMode,
-  SlotKind,
-  skia,
-  taffy,
-  type NodeHandle,
-  type TaffyStyle,
-  type VisualSpec,
-} from '@lim/ui-core';
+import { HitMode, SlotKind, skia, taffy, type TaffyStyle, type VisualSpec } from '@lim/ui-core';
 import {
   LimNode,
   Show,
@@ -26,7 +18,9 @@ import { GlassSurface, type GlassSurfaceMode } from '../../components/GlassSurfa
 import { ElevationShadow } from '../../components/ElevationShadow';
 import type { PlayerStageProjection } from '../../contracts/player';
 import { clampGlassDpr, type GlassBackdropSlots } from '../../native/glass';
-import { bindGlassLensMotion, type GlassLensMotionSpec } from '../../native/glassMotion';
+import { tryTransitionInputs } from '../../native/transition';
+import { bindPauseMotion } from './pauseMotion';
+import { observeWorldRect } from '../../native/layoutMeasure';
 import { createScalarTweenController } from '../../native/motion';
 import type { PlayerActionIntent } from '../../native/uiIntents';
 import type { PlayerControlsStore } from '../../stores/player/controls';
@@ -36,7 +30,7 @@ import { NARROW_BREAKPOINT, color4f } from '../../theme/tokens';
 export interface PauseCenterBadgeProps {
   readonly stage: Accessor<Pick<PlayerStageProjection, 'fullscreen' | 'audioOnly' | 'videoReady'>>;
   readonly dark: Accessor<boolean>;
-  readonly controls: Pick<PlayerControlsStore, 'pauseBadgeActive'>;
+  readonly controls: Pick<PlayerControlsStore, 'pauseBadgeActive' | 'committingSurface'>;
   readonly width: Accessor<number>;
   readonly height: Accessor<number>;
   readonly windowWidth?: Accessor<number> | undefined;
@@ -65,7 +59,7 @@ export function computePauseBadgeDiameter(
 
 /**
  * Center pause glass badge using universal `GlassSurface` (`SaveLayerSpec::backdrop`) +
- * native `bindGlassLensMotion` (`320 ms` bidirectional back spring, window-width diameter,
+ * retained numeric mapping (`320 ms` bidirectional back spring, window-width diameter,
  * `GlassSpace(dpr)` alignment, fullscreen center tracking).
  */
 export function PauseCenterBadge(scope: Scope, props: PauseCenterBadgeProps): LimChild {
@@ -87,15 +81,7 @@ export function PauseCenterBadge(scope: Scope, props: PauseCenterBadgeProps): Li
   // `6d8dfca:src/app/overlay_motion.rs:105-123`: hold `mounted = max(prev, target)` throughout
   // fullscreen transition flight so GlassSurface & center box never prematurely shrink then jump.
   const mountedDiameterSig = signal<number>(untrack(diameter));
-  const flightSettleSlot = createSlot(scope, SlotKind.Scalar, 1);
-  const flightSettleTween = createScalarTweenController(scope, flightSettleSlot.handle, {
-    initial: 1,
-    curve: 'linear',
-    durationSecs: DURATION.spatial / 1000,
-  });
-  let lastFullscreen = untrack(() => props.stage().fullscreen);
-  let flightSizingActive = false;
-
+  const flight = tryTransitionInputs();
   const envelopeSide = computed(() => {
     const d = mountedDiameterSig();
     const scale = dpr();
@@ -110,57 +96,20 @@ export function PauseCenterBadge(scope: Scope, props: PauseCenterBadgeProps): Li
   });
 
   const mounted = signal(untrack(shouldShow));
-  const exitTimerSlot = createSlot(scope, SlotKind.Scalar, untrack(shouldShow) ? 1 : 0);
-  const exitTimerTween = createScalarTweenController(scope, exitTimerSlot.handle, {
-    initial: untrack(shouldShow) ? 1 : 0,
+  const phase = createSlot(scope, SlotKind.Scalar, 0);
+  const presence = createScalarTweenController(scope, phase.handle, {
+    initial: 0,
     curve: 'linear',
     durationSecs: DURATION.spatial / 1000,
   });
 
   watch(
     scope,
-    () => [diameter(), props.stage().fullscreen, props.reduced()] as const,
-    ([nextD, isFs, isReduced]) => {
-      const fsChanged = isFs !== lastFullscreen;
-      lastFullscreen = isFs;
-      const prevMounted = untrack(mountedDiameterSig);
-      if (isReduced || !untrack(mounted)) {
-        flightSizingActive = false;
-        flightSettleTween.snap(1);
-        mountedDiameterSig(nextD);
-        return;
-      }
-      if (fsChanged) {
-        const held = Math.max(prevMounted, nextD);
-        mountedDiameterSig(held);
-        if (held > nextD + 1e-3) {
-          flightSizingActive = true;
-          flightSettleTween.start(
-            1,
-            {
-              from: 0,
-              durationSecs: DURATION.spatial / 1000,
-              curve: 'linear',
-              reducedMotion: false,
-            },
-            () => {
-              flightSizingActive = false;
-              mountedDiameterSig(untrack(diameter));
-            },
-          );
-        } else {
-          flightSizingActive = false;
-          flightSettleTween.snap(1);
-        }
-        return;
-      }
-      if (flightSizingActive) {
-        if (nextD > prevMounted) {
-          mountedDiameterSig(nextD);
-        }
-        return;
-      }
-      mountedDiameterSig(nextD);
+    () => [diameter(), flight?.fullscreenActive() === true, props.reduced()] as const,
+    ([next, active, reduced]) => {
+      mountedDiameterSig(
+        active && !reduced && untrack(mounted) ? Math.max(next, untrack(mountedDiameterSig)) : next,
+      );
     },
     { equals: shallowArrayEqual },
   );
@@ -169,36 +118,32 @@ export function PauseCenterBadge(scope: Scope, props: PauseCenterBadgeProps): Li
     scope,
     () => [shouldShow(), props.reduced()] as const,
     ([visible, isReduced]) => {
-      if (visible) {
-        mounted(true);
-        exitTimerTween.snap(1);
-      } else if (untrack(mounted)) {
-        if (isReduced) {
-          exitTimerTween.snap(0);
+      if (visible) mounted(true);
+      const target = visible ? 1 : 0;
+      const settle = () => {
+        if (!untrack(shouldShow)) {
           mounted(false);
-          flightSizingActive = false;
+
           mountedDiameterSig(untrack(diameter));
-        } else {
-          exitTimerTween.start(
-            0,
-            {
-              from: 1,
-              durationSecs: DURATION.spatial / 1000,
-              curve: 'linear',
-              reducedMotion: false,
-            },
-            () => {
-              if (!untrack(shouldShow)) {
-                mounted(false);
-                flightSizingActive = false;
-                mountedDiameterSig(untrack(diameter));
-              }
-            },
-          );
         }
+      };
+      const distance = Math.abs(phase.get() - target);
+      if (isReduced || props.controls.committingSurface || distance === 0) {
+        presence.snap(target);
+        settle();
+      } else {
+        presence.start(
+          target,
+          {
+            curve: 'linear',
+            durationSecs: (DURATION.spatial / 1000) * distance,
+            reducedMotion: false,
+          },
+          settle,
+        );
       }
     },
-    { equals: shallowArrayEqual },
+    { immediate: true, equals: shallowArrayEqual },
   );
 
   return Show({
@@ -225,59 +170,24 @@ export function PauseCenterBadge(scope: Scope, props: PauseCenterBadgeProps): Li
       const dynamicSpaceScale = signal<number>(1);
       const dynamicPerformance = signal<boolean>(untrack(glassMode) === 'performance');
 
-      const anchorNode = signal<NodeHandle | undefined>(undefined);
-      const buildLensSpec = (): GlassLensMotionSpec => {
-        const video = untrack(hasVideo);
-        return {
-          anchorNode: untrack(anchorNode),
-          stageWidth: untrack(stageW),
-          stageHeight: untrack(stageH),
-          diameter: untrack(diameter),
-          mountedDiameter: untrack(mountedDiameterSig),
-          dpr: untrack(dpr),
-          spaceScale: video ? untrack(dynamicSpaceScale) : 1,
-          performance: video ? untrack(dynamicPerformance) : untrack(glassMode) === 'performance',
-          shown: untrack(shouldShow),
-          reduced: untrack(props.reduced),
-          followStageFlight: true,
-        };
-      };
-
-      const lensHandle = bindGlassLensMotion(
-        badgeScope,
-        {
-          translationSlot: translationSlot.handle,
-          shapeRectSlot: shapeRectSlot.handle,
-          opacitySlot: opacitySlot.handle,
-          iconMatrixSlot: iconMatrixSlot.handle,
-          hitMatrixSlot: hitMatrixSlot.handle,
-        },
-        buildLensSpec(),
-      );
-
-      watch(
-        badgeScope,
-        () =>
-          [
-            stageW(),
-            stageH(),
-            diameter(),
-            mountedDiameterSig(),
-            envelopeSide(),
-            dpr(),
-            hasVideo(),
-            dynamicSpaceScale(),
-            dynamicPerformance(),
-            dynamicGlassSlots(),
-            shouldShow(),
-            props.reduced(),
-            anchorNode(),
-          ] as const,
-        () => {
-          lensHandle.update(buildLensSpec(), untrack(hasVideo) ? untrack(dynamicGlassSlots) : null);
-        },
-        { immediate: true, equals: shallowArrayEqual },
-      );
+      const anchor = signal<readonly [number, number]>([0, 0]);
+      let stop: (() => void) | undefined;
+      badgeScope.onCleanup(() => stop?.());
+      bindPauseMotion(badgeScope, {
+        phase: phase.handle,
+        diameter,
+        mounted: mountedDiameterSig,
+        side: envelopeSide,
+        glass: () => (hasVideo() ? dynamicGlassSlots() : null),
+        performance: dynamicPerformance,
+        spaceScale: () => (hasVideo() ? dynamicSpaceScale() : 1),
+        anchor,
+        translation: translationSlot.handle,
+        icon: iconMatrixSlot.handle,
+        hit: hitMatrixSlot.handle,
+        rect: shapeRectSlot.handle,
+        opacity: opacitySlot.handle,
+      });
 
       const tap = useInteractive(badgeScope, props.interactions, {
         onClick: () => props.onAction({ kind: 'playerAction', op: 'toggle' }),
@@ -343,7 +253,10 @@ export function PauseCenterBadge(scope: Scope, props: PauseCenterBadgeProps): Li
               alignItems: t.AlignItems.Center,
               justifyItems: t.AlignItems.Center,
             }),
-            onMountNode: (h) => anchorNode(h),
+            onMountNode(h) {
+              stop = observeWorldRect(h, (r) => anchor([r.x, r.y]));
+            },
+            onUnmountNode: () => stop?.(),
             visual: fixed({ hit: HitMode.PassThroughSelf }),
           },
           Show({

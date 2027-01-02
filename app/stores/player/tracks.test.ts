@@ -219,3 +219,7 @@ test('lyric intent requires the same part and revision, deletion preserves other
     selection: { ...selection, offset: 500 },
   });
 });
+
+test('media windows include two slowest traversals and bound the input burst per second', () => {
+  expect(sync()).toMatchObject({ window: [6000, 25000, 40] });
+});

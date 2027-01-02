@@ -256,7 +256,7 @@ fn navigation_places_the_single_lens_between_actual_buttons() {
         b.app.set_coarse(true);
         w6_set_glass_mode(&mut b, "liquid");
         b.settled();
-        let dock = layout_metrics::Dock::at(w, h, b.app.safe, true);
+        let dock = b.dock();
         let a = dock.button(0).center();
         let mid = sk::Point::new(
             (dock.button(1).center_x() + dock.button(2).center_x()) / 2.,

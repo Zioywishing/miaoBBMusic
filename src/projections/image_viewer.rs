@@ -151,7 +151,7 @@ pub(crate) fn image_step(route: &Route, delta: i32) -> Action {
     Action::Replace(Route::new("image", params))
 }
 
-/// Returns `(index, count, active_best_url)` for mounting `Scene.viewer` and
+/// Returns `(index, count, active_best_url)` for validating the current route and
 /// querying `Images::original_failed(...)` in the native host render pass.
 pub(crate) fn viewer_mount_info(route: &Route) -> Option<(usize, usize, String)> {
     let gallery = ParsedGallery::parse(&route.params)?;
@@ -173,14 +173,6 @@ pub(crate) fn image_viewer_projection(
 ) -> Value {
     let Some(gallery) = ParsedGallery::parse(&route.params) else {
         return json!({
-            "frame": {
-                "x": 0.0,
-                "y": 0.0,
-                "width": 0.0,
-                "height": 0.0,
-                "top": 0.0,
-                "bottom": 0.0,
-            },
             "index": 0,
             "count": 0,
             "slides": [],
@@ -207,14 +199,6 @@ pub(crate) fn image_viewer_projection(
         .collect();
 
     json!({
-        "frame": {
-            "x": 0.0,
-            "y": 0.0,
-            "width": 0.0,
-            "height": 0.0,
-            "top": 0.0,
-            "bottom": 0.0,
-        },
         "index": gallery.index,
         "count": slides.len(),
         "slides": slides,
@@ -289,6 +273,7 @@ mod tests {
         let mut media = MediaImageStore::new();
         let proj = image_viewer_projection(&route, true, false, false, &mut media);
 
+        assert!(proj.get("frame").is_none());
         assert_eq!(proj["index"], 0);
         assert_eq!(proj["count"], 2);
         assert_eq!(proj["canCopyPost"], true);

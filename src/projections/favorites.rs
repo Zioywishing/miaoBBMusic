@@ -44,19 +44,19 @@ fn button_has_cloud_edit(btn: &Button, field: &str) -> bool {
     }
 }
 
-fn folder_paths<'a>(node: &'a Value, prefix: &str, out: &mut Vec<(&'a Value, String)>) {
+// Preorder with parent indices preserves identity even when names are duplicated.
+fn collect_folders<'a>(
+    node: &'a Value,
+    parent: Option<usize>,
+    nodes: &mut Vec<(&'a Value, Option<usize>)>,
+) {
     if !node.is_object() {
         return;
     }
-    let name = s(&node["name"]);
-    let path = if prefix.is_empty() {
-        name.to_owned()
-    } else {
-        format!("{prefix} / {name}")
-    };
-    out.push((node, path.clone()));
+    let index = nodes.len();
+    nodes.push((node, parent));
     for child in list(&node["children"]) {
-        folder_paths(child, &path, out);
+        collect_folders(child, Some(index), nodes);
     }
 }
 
@@ -334,7 +334,7 @@ pub(crate) fn favorites_projection(
             };
             let mut local_nodes = Vec::new();
             if !cloud {
-                folder_paths(&page.extra["favorites"], "", &mut local_nodes);
+                collect_folders(&page.extra["favorites"], None, &mut local_nodes);
             }
             let entries = &page.folders.nodes;
             let picker_loading = entries.is_empty() && loading;
@@ -653,15 +653,22 @@ pub(crate) fn favorites_projection(
             let active_id = active_local_folder_id(route, page);
             let has_folder_param = !s(&route.params["folderId"]).is_empty();
             let root_id = s(&page.extra["favorites"]["id"]);
-            let mut paths = Vec::new();
-            folder_paths(&page.extra["favorites"], "", &mut paths);
-            let (selected_node, selected_path) = paths
+            let mut nodes = Vec::new();
+            collect_folders(&page.extra["favorites"], None, &mut nodes);
+            let selected = nodes
                 .iter()
-                .find(|(node, _)| s(&node["id"]) == active_id)
-                .map_or(
-                    (&page.extra["favorites"], s(&page.extra["favorites"]["name"])),
-                    |(node, p)| (*node, p.as_str()),
-                );
+                .position(|(node, _)| s(&node["id"]) == active_id)
+                .unwrap_or(0);
+            let selected_node = nodes
+                .get(selected)
+                .map_or(&page.extra["favorites"], |(node, _)| *node);
+            let mut ancestry = Vec::new();
+            let mut cursor = nodes.get(selected);
+            while let Some((node, parent)) = cursor {
+                ancestry.push(json!({"id": s(&node["id"]), "name": s(&node["name"])}));
+                cursor = parent.and_then(|index| nodes.get(index));
+            }
+            ancestry.reverse();
             let can_create = page
                 .folders
                 .create
@@ -688,7 +695,7 @@ pub(crate) fn favorites_projection(
                     } else {
                         media_images.register_asset(&hit.image)
                     };
-                    let node_val = paths
+                    let node_val = nodes
                         .iter()
                         .find(|(node, _)| s(&node["id"]) == fid)
                         .map(|(node, _)| *node);
@@ -756,7 +763,7 @@ pub(crate) fn favorites_projection(
                 "folders": folders,
                 "activeFolderId": active_id,
                 "hasFolderParam": has_folder_param,
-                "selectedPath": selected_path,
+                "ancestry": ancestry,
                 "canCreate": can_create,
                 "canCreateChild": can_create_child,
                 "canExportJson": can_export_json,
@@ -1455,6 +1462,11 @@ mod tests {
             &mut media,
         );
         assert_eq!(local_proj["local"]["folders"][0]["canRename"], false);
+        assert!(local_proj["local"].get("selectedPath").is_none());
+        assert_eq!(
+            local_proj["local"]["ancestry"],
+            json!([{"id":"root","name":"Root Folder"}])
+        );
         assert_eq!(local_proj["local"]["folders"][0]["canDelete"], false);
         assert_eq!(local_proj["local"]["folders"][1]["canRename"], true);
         assert_eq!(local_proj["local"]["folders"][1]["canDelete"], true);

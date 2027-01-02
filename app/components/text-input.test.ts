@@ -1438,6 +1438,7 @@ describe('TextInput host focus/IME bridge', () => {
       id: 1,
       node: viewport1,
       options: {
+        caretSlot: expect.objectContaining({ kind: 'vec4' }),
         multiline: false,
         search: true,
         suppressSoftKeyboard: false,

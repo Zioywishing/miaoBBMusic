@@ -1,6 +1,6 @@
 import { quality } from './quality';
 
-// Clocks, custom stream labels and untrusted media titles stay on the host.
+// Only discrete playback state belongs here. Time and gesture previews use retained mappings.
 export type Visibility = {
   type: 'visibility';
   visible: boolean;

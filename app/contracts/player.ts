@@ -6,10 +6,9 @@
 export type StageRectTuple = readonly [x: number, y: number, width: number, height: number];
 
 export interface GestureHudProjection {
+  readonly native?: boolean;
   readonly mode: 'seek' | 'volume' | 'brightness' | 'doubleTapSeek' | 'doubleTapToggle';
-  readonly targetMs?: number | undefined;
   readonly deltaMs?: number | undefined;
-  readonly value?: number | undefined;
 }
 
 export interface AutoNextProjection {
@@ -23,6 +22,17 @@ export interface PlayerQualityOption {
 }
 
 export interface PlayerStageProjection {
+  readonly tracksWindow?: import('./tracks').TracksWindow | null;
+  readonly liveWindow?: import('./danmaku').LiveWindow | null;
+  readonly controllerOverlays?: readonly {
+    fromMs: number;
+    toMs: number;
+    text: string;
+    kind: string;
+    color?: number;
+    x?: number;
+    y?: number;
+  }[];
   readonly active: boolean;
   readonly live: boolean;
   readonly videoReady: boolean;
@@ -39,7 +49,10 @@ export interface PlayerStageProjection {
   readonly locked: boolean;
   readonly controlsVisible: boolean;
   readonly drawerOpen: boolean;
-  readonly drawerSplit: boolean;
+  readonly drawerSection?: string;
+  readonly controlsEpoch?: number;
+  readonly foreground?: boolean;
+  readonly gestureKind?: number;
   readonly boostActive: boolean;
   readonly gesturesEnabled: boolean;
   readonly title: string;
@@ -52,7 +65,6 @@ export interface PlayerStageProjection {
   readonly bufferedMs: number;
   readonly scrubMs: number | null;
   readonly scrubThumbAsset: string;
-  readonly scrubChapterTitle: string;
   readonly speed: number;
   readonly volume: number;
   readonly muted: boolean;
@@ -68,11 +80,15 @@ export interface PlayerStageProjection {
   readonly loopA: number | null;
   readonly loopB: number | null;
   readonly loopCount: number;
-  readonly chapters: readonly { readonly fromMs: number; readonly title: string }[];
-  readonly gestureHud: GestureHudProjection | null;
+  readonly chapters: readonly {
+    readonly fromMs: number;
+    readonly title: string;
+    readonly coverAsset?: string;
+  }[];
   readonly autoNext: AutoNextProjection | null;
   readonly liveOnline: boolean;
   readonly liveQuality: number;
+  readonly qualityLabel?: string;
   readonly liveQualityLabel: string;
   readonly liveQualities: readonly PlayerQualityOption[];
   readonly liveLineIndex: number;

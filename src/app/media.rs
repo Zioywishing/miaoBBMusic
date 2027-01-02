@@ -1,5 +1,11 @@
 use super::*;
 
+#[derive(Clone)]
+pub(super) struct CoverResume {
+    pub values: Value,
+    pub start_image: Option<sk::Image>,
+    pub cover_image: Option<sk::Image>,
+}
 pub(super) enum CoverSource {
     Card {
         scale: f32,
@@ -11,7 +17,7 @@ pub(super) enum CoverSource {
     },
     Stage {
         live: bool,
-        resume: Option<super::transition_motion::CoverResume>,
+        resume: Option<CoverResume>,
         stage_snapshot: Option<sk::Image>,
     },
 }
@@ -44,7 +50,7 @@ pub(super) struct Media {
     pub locked: bool,
     pub visible: bool,
     pub transition: Option<Transition>,
-    pub last: Instant,
+    pub controls_epoch: u32,
     pub scrub: Option<u64>,
     pub gesture: Value,
     pub boost: bool,
@@ -52,7 +58,6 @@ pub(super) struct Media {
     pub timer: Option<Instant>,
     pub stop_at: Option<String>,
     pub bypassed: Vec<Value>,
-    pub last_cue: String,
     pub moving_comments: bool,
     pub last_volume: f32,
     pub frame: Option<sk::Image>,
@@ -79,7 +84,7 @@ impl Media {
             locked: false,
             visible: false,
             transition: None,
-            last: crate::motion::now(),
+            controls_epoch: 0,
             scrub: None,
             gesture: Value::Null,
             boost: false,
@@ -87,7 +92,6 @@ impl Media {
             timer: None,
             stop_at: None,
             bypassed: vec![],
-            last_cue: String::new(),
             moving_comments: false,
             last_volume: 1.,
             frame: None,
@@ -102,7 +106,7 @@ impl Media {
         self.current.is_some()
     }
     pub fn show(&mut self) {
-        self.last = crate::motion::now();
+        self.controls_epoch = self.controls_epoch.wrapping_add(1);
         self.visible = true
     }
     pub fn expand(&mut self, key: String, from: CoverAnchor, img: sk::Image, source: CoverSource) {
@@ -126,7 +130,7 @@ impl Media {
         });
         merge(
             &mut v,
-            json!({"scrubMs":self.scrub,"gestureHud":self.gesture,"stageBrightness":self.brightness,"boostActive":self.boost,"screenLocked":self.locked,
+            json!({"scrubMs":self.scrub,"stageBrightness":self.brightness,"boostActive":self.boost,"screenLocked":self.locked,
           "coarsePointer":coarse,"danmakuEnabled":tracks.danmaku_enabled(),"subtitleActive":tracks.subtitles_enabled(),
           "sleepRemainingMinutes":sleep_remaining_minutes}),
         );
@@ -387,7 +391,7 @@ impl App {
         self.media.fullscreen = value;
         self.media.locked = false;
         self.host_io.request_fullscreen(value);
-        self.media.last = crate::motion::now();
+        self.media.controls_epoch = self.media.controls_epoch.wrapping_add(1);
         self.media.visible = self.keep_video_controls();
         self.invalidate()
     }
@@ -534,25 +538,18 @@ impl App {
                     {
                         self.dirty = true
                     }
-                    if self.tracks.subtitles_enabled() || !self.media.last_cue.is_empty() {
-                        let cue = self.tracks.subtitle(pos);
-                        if cue != self.media.last_cue {
-                            self.media.last_cue = cue;
-                            self.dirty = true;
-                        }
+                    let surface = self.scene.script.stage_surface().borrow();
+                    if pos != status.position_ms && !current.live {
+                        visual |= surface.needs_window(pos);
                     }
-                    let moving = if current.live {
-                        self.live_chat.moving(&self.settings) && !current.paused
-                    } else {
-                        !current.paused
-                            && self.tracks.danmaku_enabled()
-                            && !self.tracks.danmaku(pos).is_empty()
-                    };
+                    let moving = surface.moving(pos, current.live) && !current.paused;
                     if moving || self.media.moving_comments {
                         self.dirty = true
                     }
                     self.media.moving_comments = moving;
-                    if self.media.visible && current.position_ms != status.position_ms {
+                    if (self.media.visible || self.tracks.subtitles_enabled())
+                        && current.position_ms != status.position_ms
+                    {
                         self.dirty = true;
                     }
                     // Timestamp-dependent watch lists still need their active row updated.
@@ -592,10 +589,21 @@ impl App {
             self.dispatch(engine, a)
         }
         if let Some(t) = &self.media.transition {
-            let start = match t {
-                Transition::Full { start, .. } | Transition::Cover { start, .. } => *start,
-            };
-            if crate::motion::elapsed(&start) >= Duration::from_secs_f32(crate::motion::SPATIAL) {
+            if self.animation.as_ref().is_some_and(|a| {
+                a.start
+                    == match t {
+                        Transition::Full { start, .. } | Transition::Cover { start, .. } => *start,
+                    }
+            }) && self
+                .animation
+                .as_ref()
+                .and_then(|a| a.terminal)
+                .is_some_and(|n| {
+                    engine
+                        .committed_frames(self.scene.viewport)
+                        .is_ok_and(|now| now != n)
+                })
+            {
                 if matches!(
                     t,
                     Transition::Cover {
@@ -607,15 +615,18 @@ impl App {
                     self.media.clicked_media_instance = None;
                 }
                 self.media.transition = None;
+                let mounted = self
+                    .animation
+                    .as_ref()
+                    .is_some_and(|a| a.motion.image.is_some());
                 self.animation = None;
-                if let Some(slots) = self.scene.script.cover_overlay_slots() {
-                    let _ =
-                        super::transition_motion::TransitionPlayback::clear_cover_overlay_slots(
-                            engine, &slots,
-                        );
+                self.previous = None;
+                self.outgoing = None;
+                if mounted {
+                    self.dirty = true;
+                } else {
+                    self.invalidate();
                 }
-                let _ = self.scene.script.set_cover_overlay_payload(engine, None, None);
-                self.invalidate()
             } else {
                 self.dirty = true
             }
@@ -623,12 +634,6 @@ impl App {
         if !self.media.visible && self.keep_video_controls() && self.in_stage() {
             self.media.show();
             self.invalidate();
-        } else if self.can_auto_hide_controls()
-            && now.saturating_duration_since(self.media.last).as_millis()
-                >= if self.player.status.live { 2500 } else { 2400 }
-        {
-            self.media.visible = false;
-            self.invalidate()
         }
         if self.media.timer.is_some_and(|end| now >= end) {
             self.media.timer = None;
@@ -649,18 +654,6 @@ impl App {
                 Err(error) => self.notify(error),
             }
         }
-    }
-
-    pub(super) fn can_auto_hide_controls(&self) -> bool {
-        self.media.visible
-            && !self.keep_video_controls()
-            && self.in_stage()
-            && (self.media.locked
-                || (!self.player.status.paused
-                    && !self.player.status.loading
-                    && !self.player.status.ended))
-            && !self.has_active_modal()
-            && self.pointer.is_none()
     }
 
     pub(super) fn keep_video_controls(&self) -> bool {
@@ -693,7 +686,7 @@ impl App {
             if self
                 .active_drawer
                 .as_deref()
-                .is_some_and(|tab| crate::projections::drawer::is_live_selector(true, tab))
+                .is_some_and(|tab| matches!(tab, "quality" | "line"))
             {
                 self.close_drawer();
             }
@@ -704,7 +697,13 @@ impl App {
                 result = self.queue.handle("queue.current", Value::Null, 0)
             }
             "player.toggle" => self.player.toggle(),
-            "player.controls" => self.media.visible = self.keep_video_controls() || !kept,
+            "player.controls" => {
+                if self.keep_video_controls() || !kept {
+                    self.media.show()
+                } else {
+                    self.media.visible = false
+                }
+            }
             "player.close" if !self.media.playing() => self.media.dormant_dismissed = true,
             "player.close" => self.stop_media(),
             "player.pip" => self.set_pip(!self.pip),

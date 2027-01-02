@@ -84,7 +84,7 @@ export const SEARCH_SUGGESTIONS_MAX_HEIGHT = 234;
 export const SEARCH_SUGGESTIONS_MIN_HEIGHT = 58;
 
 /**
- * Computes the resting glass pill input width aligned 1:1 with `src/projections/search.rs::search_bar_rect`
+ * Computes the resting glass pill input width for the initial Taffy constraints
  * across desktop, mobile, and ultra-narrow split-screen viewports.
  */
 export function computeSearchBarPillWidth(barWidth: number, idle: boolean): number {
@@ -118,6 +118,7 @@ export interface SearchBarSectionProps {
   readonly reduced: Accessor<boolean>;
   readonly flightSlots?: SearchBarFlightSlots | undefined;
   readonly pillOrigin?: Accessor<readonly [number, number]> | undefined;
+  readonly onIconSize?: ((size: number) => void) | undefined;
   readonly onPillSlotsChange?:
     | ((slots: GlassBackdropSlots | null, info: GlassSurfaceDynamicInfo) => void)
     | undefined;
@@ -292,6 +293,7 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
     flightSlots?.toneAlpha !== undefined
       ? SearchMagnifier(scope, {
           size: fixed(SEARCH_MAGNIFIER_BAR_SIZE),
+          onSize: props.onIconSize,
           fromColor: () => (navLight() ? SEARCH_MAGNIFIER_LIGHT_INK : SEARCH_MAGNIFIER_DARK_INK),
           toColor: () => color4f(props.palette().ink),
           fromShadow: () => !navLight(),
@@ -301,6 +303,7 @@ export function SearchBarSection(scope: Scope, props: SearchBarSectionProps): Li
         })
       : SearchMagnifier(scope, {
           size: fixed(SEARCH_MAGNIFIER_BAR_SIZE),
+          onSize: props.onIconSize,
           color: () => color4f(props.palette().ink),
           ...(flightSlots?.iconScale !== undefined ? { scaleSlot: flightSlots.iconScale } : {}),
         }),

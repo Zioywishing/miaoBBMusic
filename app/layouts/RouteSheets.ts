@@ -1,13 +1,3 @@
-/**
- * Pure-TS Signals route sheet host (`RouteSheets`) rendering stacked modal drawers
- * (`SpaceRelationsPanel`) and full-screen image lightboxes (`ImageViewerPanel`) with
- * zero `NativePart` bindings.
- *
- * Keeps native Rust `SheetSlots` (`enterMatrix`/`enterOpacity`/`leaveMatrix`/`leaveOpacity`)
- * and `sheetMotionMeta()` so 60/120fps enter/leave slides run purely in Rust `transition_motion`
- * with zero per-frame JS re-entry.
- */
-
 import {
   computed,
   createSlot,
@@ -23,10 +13,8 @@ import {
 import {
   ClipScope,
   HitMode,
-  skia,
   SlotKind,
   taffy,
-  type Matrix3,
   type TaffyStyle,
   type VisualSpec,
 } from '@lim/ui-core';
@@ -38,7 +26,10 @@ import { emitUiIntent } from '../native/uiIntents';
 import type { SheetResource } from '../contracts/sections';
 import type { DomainStores } from '../stores/domains';
 import { screen } from '../theme/layout';
-import { DURATION, easeCurve } from '../theme/motion';
+import { tryTransitionInputs } from '../native/transition';
+import { observeWorldRect } from '../native/layoutMeasure';
+import { sheetMotion, sheetSize } from './sheetMotion';
+export type { SheetMotionMeta } from './sheetMotion';
 import { RADIUS, color4f, resolvePalette } from '../theme/tokens';
 
 export function sheetPlan(list: readonly SheetResource[], _width: number, _coarse: boolean) {
@@ -51,31 +42,7 @@ export function sheetPlan(list: readonly SheetResource[], _width: number, _coars
   }));
 }
 
-function sheetMatrix(w: number, h: number, progress: number, gallery: boolean): Matrix3 {
-  const a = Math.max(0, Math.min(1, progress));
-  const k = 1 - a;
-  if (k <= 0) return skia().Matrix.identity();
-  if (gallery) {
-    const scale = 1 - 0.04 * k;
-    return [scale, 0, w * 0.5 * (1 - scale), 0, scale, h * 0.5 * (1 - scale), 0, 0, 1];
-  }
-  if (w <= 600) {
-    return skia().Matrix.translate(0, h * 0.82 * k);
-  }
-  return skia().Matrix.translate(Math.min(w * 0.9, 416) * k, 0);
-}
-
 const empty: readonly SheetResource[] = [];
-
-export interface SheetMotionMeta {
-  readonly hasEnter: boolean;
-  readonly enterGallery: boolean;
-  readonly hasLeave: boolean;
-  readonly leaveGallery: boolean;
-  readonly viewerAnchored: boolean;
-  readonly width: number;
-  readonly height: number;
-}
 
 export interface RouteSheetsProps {
   readonly dark: Accessor<boolean>;
@@ -111,23 +78,9 @@ export function RouteSheets(scope: Scope, props: RouteSheetsProps) {
 
   // Dual independent slot pairs so nested returns keep the parent sheet
   // completely opaque and static while only the departing child slides out.
-  const enterMatrix = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
-  const enterOpacity = createSlot(scope, SlotKind.Scalar, 1);
-  const leaveMatrix = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
-  const leaveOpacity = createSlot(scope, SlotKind.Scalar, 1);
-
-  let enterDirty = false;
-  let leaveDirty = false;
-  let motionMeta: SheetMotionMeta = {
-    hasEnter: false,
-    enterGallery: false,
-    hasLeave: false,
-    leaveGallery: false,
-    viewerAnchored: false,
-    width: 0,
-    height: 0,
-  };
-
+  const input = tryTransitionInputs()?.sheet ?? createSlot(scope, SlotKind.Scalar, 1).handle;
+  const motion = sheetMotion(scope, input);
+  const { enterMatrix, leaveMatrix, enterOpacity, leaveOpacity } = motion;
   const node = For({
     each: ordered,
     key: (row) => row.key,
@@ -176,15 +129,10 @@ export function RouteSheets(scope: Scope, props: RouteSheetsProps) {
         };
       };
 
-      const isMobileSheet = computed(() => width() <= 600);
-      const sheetW = computed(() => {
-        const w = Math.max(1, width());
-        return isMobileSheet() ? w : Math.min(w * 0.9, 416);
-      });
-      const sheetH = computed(() => {
-        const h = Math.max(1, height());
-        return isMobileSheet() ? Math.min(h * 0.82, h) : h;
-      });
+      const size = computed(() => sheetSize(Math.max(1, width()), Math.max(1, height())));
+      const isMobileSheet = () => size().mobile;
+      const sheetW = () => size().width;
+      const sheetH = () => size().height;
       const relationsPanelStyle = computed<TaffyStyle>(() => {
         const w = Math.max(1, width());
         const h = Math.max(1, height());
@@ -263,6 +211,7 @@ export function RouteSheets(scope: Scope, props: RouteSheetsProps) {
                 {
                   style: relationsPanelStyle,
                   visual: relationsPanelVisual,
+                  onMountNode: (node) => relScope.onCleanup(observeWorldRect(node, motion.measure)),
                 },
                 SpaceRelationsPanel(relScope, {
                   data: () => row().spaceData ?? null,
@@ -333,69 +282,26 @@ export function RouteSheets(scope: Scope, props: RouteSheetsProps) {
       }
     }
 
-    if (nextRows.length === 0) {
-      motionMeta = {
-        hasEnter: false,
-        enterGallery: false,
-        hasLeave: false,
-        leaveGallery: false,
-        viewerAnchored: Boolean(viewerAnchored),
-        width: w,
-        height: h,
-      };
-      if (enterDirty) {
-        enterMatrix.set(skia().Matrix.identity());
-        enterOpacity.set(1);
-        enterDirty = false;
-      }
-      if (leaveDirty) {
-        leaveMatrix.set(skia().Matrix.identity());
-        leaveOpacity.set(1);
-        leaveDirty = false;
-      }
-      return;
-    }
-
-    const tVal =
-      reduced || elapsedMs === undefined
-        ? 1
-        : easeCurve(Math.max(0, Math.min(1, elapsedMs / DURATION.standard)));
-
     const enterRow = nextRows.find((r) => r.phase === 'enter');
     const leaveRow = nextRows.find((r) => r.phase === 'leave');
     const enterGallery = enterRow?.widget === 'lightbox';
     const leaveGallery = leaveRow?.widget === 'lightbox';
-    motionMeta = {
-      hasEnter: enterRow !== undefined,
-      enterGallery,
-      hasLeave: leaveRow !== undefined,
-      leaveGallery,
-      viewerAnchored: Boolean(viewerAnchored),
-      width: w,
-      height: h,
-    };
-
-    if (enterRow) {
-      const a = enterGallery && viewerAnchored ? 1 : tVal;
-      enterMatrix.set(sheetMatrix(w, h, a, enterGallery));
-      enterOpacity.set(a);
-      enterDirty = true;
-    } else if (enterDirty) {
-      enterMatrix.set(skia().Matrix.identity());
-      enterOpacity.set(1);
-      enterDirty = false;
-    }
-
-    if (leaveRow) {
-      const a = leaveGallery && viewerAnchored ? 1 : 1 - tVal;
-      leaveMatrix.set(sheetMatrix(w, h, a, leaveGallery));
-      leaveOpacity.set(a);
-      leaveDirty = true;
-    } else if (leaveDirty) {
-      leaveMatrix.set(skia().Matrix.identity());
-      leaveOpacity.set(1);
-      leaveDirty = false;
-    }
+    motion.update(
+      {
+        hasEnter: enterRow !== undefined,
+        enterGallery,
+        hasLeave: leaveRow !== undefined,
+        leaveGallery,
+        viewerAnchored: Boolean(viewerAnchored),
+        width: w,
+        height: h,
+      },
+      Boolean(reduced ?? reducedAcc()) || elapsedMs === undefined,
+      {
+        enter: enterRow && enterRow.widget + '/' + enterRow.id,
+        leave: leaveRow && leaveRow.widget + '/' + leaveRow.id,
+      },
+    );
   }
 
   return {
@@ -407,6 +313,6 @@ export function RouteSheets(scope: Scope, props: RouteSheetsProps) {
       leaveMatrix: leaveMatrix.handle,
       leaveOpacity: leaveOpacity.handle,
     }),
-    sheetMotionMeta: () => motionMeta,
+    sheetMotionMeta: motion.meta,
   };
 }

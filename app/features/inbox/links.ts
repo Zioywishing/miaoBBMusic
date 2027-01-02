@@ -92,7 +92,6 @@ export function messageBindings(items: MessageFacts[]) {
             : '';
     return {
       system: item.kind === 'system',
-      titleFallback: '系统通知',
       summary: item.extra !== '0' ? '等 ' + String(BigInt(item.extra) + 1n) + ' 人' + label : label,
       ...links(item),
     };

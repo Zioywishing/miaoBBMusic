@@ -1,12 +1,22 @@
+import { createTransitions } from '../stores/chrome/transitions';
+import { coverMotion } from './coverMotion';
+import { bindMotionMapping, flushMockMappings } from '../native/motionMapping';
 import { afterEach, describe, expect, test } from 'bun:test';
 import {
+  SlotKind,
   ClipScope,
   HitMode,
   type LimCoreGlobal,
   type NodeHandle,
   type ReactivePictureHandle,
 } from '@lim/ui-core';
-import { flushAll, flushDeferredDisposals, mountLimApp, signal } from '@lim/signals-runtime';
+import {
+  createSlot,
+  flushAll,
+  flushDeferredDisposals,
+  mountLimApp,
+  signal,
+} from '@lim/signals-runtime';
 import {
   resetA11yRegistry,
   type LimA11yGlobal,
@@ -23,7 +33,6 @@ import { clearCoverDecorRegistry, registerCoverDecorSpec } from '../native/media
 import { DARK_PALETTE, LIGHT_PALETTE, RADIUS, color4f } from '../theme/tokens';
 import {
   CoverTransitionOverlay,
-  sampleCoverOutAlphas,
   type CoverTransitionOverlayHandle,
 } from './CoverTransitionOverlay';
 
@@ -113,6 +122,7 @@ afterEach(() => {
 describe('CoverTransitionOverlay (P0-06 / P0-07)', () => {
   test('mounts 4 native Slot-driven layers, swaps CoverOverlayDecor via setPayload & registry, exposes readingAlphaSlot, and disposes with zero leaks', () => {
     const h = setupHarness();
+    const transitions = createTransitions();
     const widthSig = signal(1138);
     const heightSig = signal(711);
     const paletteSig = signal(LIGHT_PALETTE);
@@ -125,6 +135,15 @@ describe('CoverTransitionOverlay (P0-06 / P0-07)', () => {
           height: heightSig,
           palette: paletteSig,
         });
+        transitions.bindTransitions(
+          s,
+          {
+            page: createSlot(s, SlotKind.Scalar, 0).handle,
+            fullscreenRect: createSlot(s, SlotKind.Vec4, [0, 0, 0, 0]).handle,
+            fullscreenState: createSlot(s, SlotKind.Vec4, [0, 0, 0, 0]).handle,
+          },
+          handle.slots,
+        );
         return handle.node;
       },
       { viewport: 0, root: h.root },
@@ -220,10 +239,35 @@ describe('CoverTransitionOverlay (P0-06 / P0-07)', () => {
       opacity: handle.slots.decorAlphaSlot,
     });
 
-    // Clearing payload unmounts CoverOverlayDecor and resets all flight slots
-    h.mock.core.engine.setSlot(handle.slots.frameRectSlot, [32, 118, 674, 379]);
-    h.mock.core.engine.setSlot(handle.slots.coverAlphaSlot, 1);
+    transitions.update({
+      route: 'home',
+      w: 1138,
+      h: 711,
+      top: 51,
+      bottom: 0,
+      mini: 0,
+      dpr: 2,
+      loading: false,
+      settings: {},
+      systemDark: false,
+      fullscreen: false,
+      params: null,
+      reduced: false,
+      transition: {
+        kind: 'cover-out',
+        elapsedMs: 0,
+        from: [32, 118, 674, 379],
+        to: [32, 419, 255, 143],
+        image: [640, 360],
+      },
+    });
+    flushAll();
     handle.setPayload(null);
+    flushAll();
+    // Detaching the asset does not own the flight or zero its geometry.
+    expect(h.mock.core.engine.getSlot(handle.slots.frameRectSlot)).toEqual([32, 118, 674, 379]);
+    expect(h.mock.core.engine.getSlot(handle.slots.coverAlphaSlot)).toBe(1);
+    transitions.clear();
     flushAll();
     expect(handle.active()).toBe(false);
     expect(h.liveTexts()).toEqual([]);
@@ -241,6 +285,10 @@ describe('CoverTransitionOverlay (P0-06 / P0-07)', () => {
     const h = setupHarness();
     let handle!: CoverTransitionOverlayHandle;
 
+    let sampleCoverOutAlphas!: (
+      ms: number,
+      options?: { resumeStartAlpha: number },
+    ) => { startAlpha: number; coverAlpha: number };
     const app = mountLimApp(
       (s) => {
         handle = CoverTransitionOverlay(s, {
@@ -248,6 +296,51 @@ describe('CoverTransitionOverlay (P0-06 / P0-07)', () => {
           height: () => 711,
           palette: () => LIGHT_PALETTE,
         });
+        const progress = createSlot(s, SlotKind.Scalar, 0);
+        const startAlpha = signal(1);
+        bindMotionMapping(s, (m) => {
+          coverMotion(
+            m,
+            handle.slots,
+            {
+              kind: 'cover-out',
+              elapsedMs: 0,
+              from: [32, 118, 674, 379],
+              to: [32, 419, 255, 143],
+              startImageSize: [674, 379],
+              image: [640, 360],
+              resume: {
+                rect: null,
+                image: null,
+                radius: 0,
+                alpha: 0,
+                decorAlpha: 0,
+                decorScale: 1,
+                back: false,
+                incomingAlpha: 1,
+                outgoingAlpha: 0,
+                incomingFrameAlpha: 1,
+                outgoingFrameAlpha: 1,
+                startAlpha: startAlpha(),
+              },
+            },
+            m.read(progress.handle),
+            [0, 0, 1138, 711],
+            true,
+            true,
+            false,
+          );
+        });
+        sampleCoverOutAlphas = (ms, options) => {
+          progress.set(ms / 320);
+          startAlpha(options?.resumeStartAlpha ?? 1);
+          flushAll();
+          flushMockMappings();
+          return {
+            startAlpha: h.mock.core.engine.getSlot(handle.slots.startAlphaSlot),
+            coverAlpha: h.mock.core.engine.getSlot(handle.slots.coverAlphaSlot),
+          };
+        };
         return handle.node;
       },
       { viewport: 0, root: h.root },
@@ -287,9 +380,6 @@ describe('CoverTransitionOverlay (P0-06 / P0-07)', () => {
       at40.startAlpha * 1.0 + (1 - at40.startAlpha) * (at40.coverAlpha * 1.0);
     expect(compositeLuminance).toBeCloseTo(1.0, 6);
 
-    // Apply sampled alphas to overlay slots and verify slot values match.
-    h.mock.core.engine.setSlot(handle.slots.coverAlphaSlot, at40.coverAlpha);
-    h.mock.core.engine.setSlot(handle.slots.startAlphaSlot, at40.startAlpha);
     expect(h.mock.core.engine.getSlot(handle.slots.coverAlphaSlot)).toBe(1);
     expect(h.mock.core.engine.getSlot(handle.slots.startAlphaSlot)).toBeCloseTo(20 / 27, 5);
 

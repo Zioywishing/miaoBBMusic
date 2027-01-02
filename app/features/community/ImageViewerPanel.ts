@@ -7,7 +7,7 @@
  * and zero per-frame JS animation.
  */
 
-import { HitMode, SlotKind, engine, skia, taffy } from '@lim/ui-core';
+import { HitMode, SlotKind, engine, taffy } from '@lim/ui-core';
 import type { NodeHandle, TaffyStyle, VisualSpec } from '@lim/ui-core';
 import {
   LimNode,
@@ -49,8 +49,9 @@ import {
 import type { ImageViewerProjection } from '../../contracts/imageViewer';
 import {
   hostGallerySurface,
+  textureRequests,
   type GallerySurfaceBindSpec,
-  type GallerySurfaceSlots,
+  createGallerySlots,
 } from '../../native/gallerySurface';
 import { observeWorldRect } from '../../native/layoutMeasure';
 import { measureAnchorBox } from '../../native/measureAnchor';
@@ -146,40 +147,10 @@ half4 main(float2 coord) {
 export function bindGallerySurface(
   scope: Scope,
   specAccessor: Accessor<GallerySurfaceBindSpec | null>,
+  store?: ImageViewerStore,
 ): BoundGallerySurface {
-  const poseSlot = createSlot(scope, SlotKind.Vec4, [1, 0, 0, 0] as const);
-  const alphaSlot = createSlot(scope, SlotKind.Scalar, 1);
-  const loadedSlot = createSlot(scope, SlotKind.Scalar, 0);
-  const cfgSlot = createSlot(scope, SlotKind.Scalar, 0);
-  const img0 = createSlot(scope, SlotKind.Image, null);
-  const img1 = createSlot(scope, SlotKind.Image, null);
-  const img2 = createSlot(scope, SlotKind.Image, null);
-  const underlay0 = createSlot(scope, SlotKind.Image, null);
-  const underlay1 = createSlot(scope, SlotKind.Image, null);
-  const underlay2 = createSlot(scope, SlotKind.Image, null);
-  const fade0 = createSlot(scope, SlotKind.Scalar, 1);
-  const fade1 = createSlot(scope, SlotKind.Scalar, 1);
-  const fade2 = createSlot(scope, SlotKind.Scalar, 1);
-  const underlayFade0 = createSlot(scope, SlotKind.Scalar, 1);
-  const underlayFade1 = createSlot(scope, SlotKind.Scalar, 1);
-  const underlayFade2 = createSlot(scope, SlotKind.Scalar, 1);
-  const zeroMatrix = skia().Matrix.scale(0, 0);
-  const xform0 = createSlot(scope, SlotKind.Matrix, zeroMatrix);
-  const xform1 = createSlot(scope, SlotKind.Matrix, zeroMatrix);
-  const xform2 = createSlot(scope, SlotKind.Matrix, zeroMatrix);
-
-  const slots: GallerySurfaceSlots = {
-    poseSlot: poseSlot.handle,
-    alphaSlot: alphaSlot.handle,
-    loadedSlot: loadedSlot.handle,
-    cfgSlot: cfgSlot.handle,
-    imageSlots: [img0.handle, img1.handle, img2.handle],
-    underlaySlots: [underlay0.handle, underlay1.handle, underlay2.handle],
-    fadeSlots: [fade0.handle, fade1.handle, fade2.handle],
-    underlayFadeSlots: [underlayFade0.handle, underlayFade1.handle, underlayFade2.handle],
-    transformSlots: [xform0.handle, xform1.handle, xform2.handle],
-  };
-
+  const { slots, poseSlot, alphaSlot, loadedSlot } = createGallerySlots(scope);
+  const motion = store?.attach(scope, slots);
   let bindingId: number | null = null;
   let canvasNode: NodeHandle | null = null;
   let clipNode: NodeHandle | null = null;
@@ -207,12 +178,13 @@ export function bindGallerySurface(
     const api = hostGallerySurface();
     const spec = untrack(specAccessor);
     if (api !== null && spec !== null) {
+      motion?.layout(spec);
       const res = api.bind(
         canvasNode,
         [slideNodes[0], slideNodes[1], slideNodes[2]],
         clipNode,
         slots,
-        spec,
+        textureRequests(spec),
       );
       bindingId = res.id;
     }
@@ -266,6 +238,7 @@ export function bindGallerySurface(
       return [
         slideKey,
         spec.index,
+        spec.viewportWidth,
         spec.stageRect[0],
         spec.stageRect[1],
         spec.stageRect[2],
@@ -276,7 +249,10 @@ export function bindGallerySurface(
     () => {
       if (bindingId === null) return tryBind();
       const spec = untrack(specAccessor);
-      if (spec !== null) hostGallerySurface()?.update(bindingId, spec);
+      if (spec !== null) {
+        motion?.layout(spec);
+        hostGallerySurface()?.update(bindingId, textureRequests(spec));
+      }
     },
     { equals: shallowArrayEqual },
   );
@@ -431,17 +407,22 @@ export function ImageViewerPanel(scope: Scope, props: ImageViewerPanelProps): Li
   const assets = computed(() =>
     slides().map(({ assetKey, width, height }) => ({ assetKey, width, height })),
   );
-  const surface = bindGallerySurface(scope, () => {
-    const stage = stageRect();
-    return stage === null
-      ? null
-      : {
-          slides: assets(),
-          index: activeIndex(),
-          stageRect: stage,
-          reduced: props.reduced(),
-        };
-  });
+  const surface = bindGallerySurface(
+    scope,
+    () => {
+      const stage = stageRect();
+      return stage === null
+        ? null
+        : {
+            slides: assets(),
+            index: activeIndex(),
+            stageRect: stage,
+            viewportWidth: props.width(),
+            reduced: props.reduced(),
+          };
+    },
+    props.store,
+  );
 
   // Native FrameClock + slot-driven loading spinner (rotates continuously while loading,
   // snaps to static arc under reducedMotion, vanishes natively when `loadedSlot` flips to 1.0).

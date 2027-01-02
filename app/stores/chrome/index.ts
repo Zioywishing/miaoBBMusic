@@ -20,6 +20,59 @@ import { destinations, isPrimary } from '../../layouts/Chrome';
 import type { Dest } from '../../router/routes';
 import { NARROW_BREAKPOINT, edgeMargin } from '../../theme/tokens';
 
+export function chromeLayout(
+  width: number,
+  height: number,
+  safeInsets: readonly [number, number, number, number],
+  primary: boolean,
+  mini: boolean,
+  fullscreen: boolean,
+  selector = false,
+) {
+  const [top, right, bottom, left] = safeInsets;
+  const narrow = width <= NARROW_BREAKPOINT;
+  const reserve = primary && narrow && !fullscreen ? 92 : 0;
+  const bar = mini && !fullscreen ? 84 : 0;
+  return {
+    narrow,
+    split: fullscreen && !selector && width >= 960,
+    bottom: bottom + reserve,
+    mini: bar,
+    availableWidth: Math.max(0, width - left - right),
+    availableHeight: Math.max(0, height - top - bottom - reserve - bar),
+  };
+}
+
+// Floating controls never shorten the scroll viewport. The end padding
+// belongs to the content, so covers can pass underneath the glass.
+export function pageFrame(
+  s: import('../../contracts/sections').PageInput,
+  page: { view: string; wide: boolean; sticky?: boolean },
+) {
+  const { w, h, fullscreen, route } = s;
+  const primary = isPrimary(route);
+  const flush = fullscreen || page.view === 'watch' || page.sticky;
+  const edge = flush ? 0 : edgeMargin(w);
+  const rail = primary && w > NARROW_BREAKPOINT && !fullscreen ? 60 + edge : 0;
+  const left = Math.min(w / 2, edge + rail + (flush ? 0 : (s.safeLeft ?? 0)));
+  const side = Math.min(w / 2, edge + (flush ? 0 : (s.safeRight ?? 0)));
+  const top = Math.min(h, s.top + edge);
+  const limit = flush
+    ? w
+    : page.wide
+      ? w < 1280
+        ? 1032
+        : 1248
+      : route === 'messages'
+        ? w < 1280
+          ? 780
+          : 828
+        : w < 1280
+          ? 768
+          : 832;
+  return { width: w, height: h, left, side, top, bottom: Math.min(h - top, s.bottom), limit };
+}
+
 export interface DockRect {
   readonly x: number;
   readonly y: number;
@@ -58,19 +111,6 @@ export interface MiniPlayerProjection {
   readonly coarse: boolean;
 }
 
-export type ReturningSearchMode = 'idle' | 'results';
-
-export interface ReturningSearchProjection {
-  readonly active: boolean;
-  readonly rect: readonly [number, number, number, number];
-  readonly leavingRect?: readonly [number, number, number, number] | null | undefined;
-  readonly light: boolean;
-  readonly query: string;
-  readonly mode?: ReturningSearchMode | undefined;
-  readonly draft?: string | undefined;
-  readonly placeholder?: string | undefined;
-}
-
 export interface ChromeSyncInput {
   readonly width: number;
   readonly height: number;
@@ -89,7 +129,6 @@ export interface ChromeSyncInput {
   readonly unread: number;
   readonly pageScrollable: boolean;
   readonly mini: MiniPlayerProjection | null;
-  readonly returningSearch?: ReturningSearchProjection | null | undefined;
   readonly nowMs: number;
 }
 
@@ -112,6 +151,7 @@ export interface NavGestureState {
 }
 
 export interface ChromeStore {
+  readonly layout: Accessor<ReturnType<typeof chromeLayout>>;
   readonly width: Accessor<number>;
   readonly height: Accessor<number>;
   readonly dpr: Accessor<number>;
@@ -129,7 +169,6 @@ export interface ChromeStore {
   readonly unread: Accessor<number>;
   readonly pageScrollable: Accessor<boolean>;
   readonly mini: Accessor<MiniPlayerProjection | null>;
-  readonly returningSearch: Accessor<ReturningSearchProjection | null>;
   readonly nowMs: Accessor<number>;
   readonly synced: Accessor<boolean>;
   readonly dock: Accessor<DockGeometry>;
@@ -342,33 +381,6 @@ function sameMini(a: MiniPlayerProjection | null, b: MiniPlayerProjection | null
   );
 }
 
-function sameRectTuple(
-  a: readonly [number, number, number, number] | null | undefined,
-  b: readonly [number, number, number, number] | null | undefined,
-): boolean {
-  if (a === b) return true;
-  if (a == null || b == null) return false;
-  return a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
-}
-
-function sameReturningSearch(
-  a: ReturningSearchProjection | null,
-  b: ReturningSearchProjection | null,
-): boolean {
-  if (a === b) return true;
-  if (a === null || b === null) return false;
-  return (
-    a.active === b.active &&
-    a.light === b.light &&
-    a.query === b.query &&
-    a.mode === b.mode &&
-    a.draft === b.draft &&
-    a.placeholder === b.placeholder &&
-    sameRectTuple(a.rect, b.rect) &&
-    sameRectTuple(a.leavingRect, b.leavingRect)
-  );
-}
-
 function primaryTabIndex(route: string): number {
   for (let i = 0; i < destinations.length; i++) {
     if (destinations[i] === route) return i;
@@ -407,7 +419,6 @@ export function createChromeStore(
   const unreadSig = signal(0);
   const pageScrollableSig = signal(true);
   const miniSig = signal<MiniPlayerProjection | null>(null);
-  const returningSearchSig = signal<ReturningSearchProjection | null>(null);
   const nowMsSig = signal(0);
   const syncedSig = signal(false);
 
@@ -445,7 +456,6 @@ export function createChromeStore(
   const unread: Accessor<number> = () => unreadSig();
   const pageScrollable: Accessor<boolean> = () => pageScrollableSig();
   const mini: Accessor<MiniPlayerProjection | null> = () => miniSig();
-  const returningSearch: Accessor<ReturningSearchProjection | null> = () => returningSearchSig();
   const nowMs: Accessor<number> = () => nowMsSig();
   const synced: Accessor<boolean> = () => syncedSig();
   const selectedIndex: Accessor<number> = () => selectedSig();
@@ -465,6 +475,16 @@ export function createChromeStore(
 
   const navEnabled = computed<boolean>(() => isPrimary(routeSig()) && !fullscreenSig());
 
+  const layout = computed(() =>
+    chromeLayout(
+      widthSig(),
+      heightSig(),
+      safeInsets(),
+      navEnabled(),
+      miniSig()?.visible === true,
+      fullscreenSig(),
+    ),
+  );
   const dock = computed<DockGeometry>((prev) => {
     const next = computeDockGeometry(widthSig(), heightSig(), safeInsets(), navEnabled());
     if (prev !== undefined && sameDock(prev, next)) {
@@ -677,7 +697,6 @@ export function createChromeStore(
     const nextUnread = Math.max(0, Number.isFinite(input.unread) ? Math.trunc(input.unread) : 0);
     const nextScrollable = Boolean(input.pageScrollable);
     const nextMini = input.mini;
-    const nextReturningSearch = input.returningSearch ?? null;
     const nextNowMs = Number.isFinite(input.nowMs) ? input.nowMs : 0;
 
     const nextEnabled = isPrimary(nextRoute) && !nextFullscreen;
@@ -701,12 +720,6 @@ export function createChromeStore(
       if (untrack(unreadSig) !== nextUnread) unreadSig(nextUnread);
       if (untrack(pageScrollableSig) !== nextScrollable) pageScrollableSig(nextScrollable);
       if (!sameMini(untrack(miniSig), nextMini)) miniSig(nextMini);
-      if (
-        input.returningSearch !== undefined &&
-        !sameReturningSearch(untrack(returningSearchSig), nextReturningSearch)
-      ) {
-        returningSearchSig(nextReturningSearch);
-      }
       const rawFallback = untrack(getGlassFallbackNotice);
       if (rawFallback === null) {
         fallbackShownAtMs = null;
@@ -782,6 +795,7 @@ export function createChromeStore(
   }
 
   return {
+    layout,
     width,
     height,
     dpr,
@@ -799,7 +813,6 @@ export function createChromeStore(
     unread,
     pageScrollable,
     mini,
-    returningSearch,
     nowMs,
     synced,
     dock,

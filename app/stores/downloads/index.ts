@@ -14,7 +14,7 @@ import type {
   DownloadsProjection,
   DownloadTabId,
 } from '../../contracts/downloads';
-import { emitUiIntent, type UiIntentEmitter } from '../../native/uiIntents';
+import { clampUnicodeChars, emitUiIntent, type UiIntentEmitter } from '../../native/uiIntents';
 import {
   clamp01,
   sameStringList,
@@ -547,6 +547,11 @@ export function isDownloadItemTrackable(item: Pick<DownloadItemView, 'status'>):
   return item.status !== 'completed' && item.status !== 'failed';
 }
 
+// Only label metadata crosses this boundary. The host selects every queue entry itself.
+function playbackTitle(title: string): string {
+  return clampUnicodeChars(title.split('\0').join(''), 512);
+}
+
 function formatTaskDisplayTitle(title: string, partTitle: string): string {
   if (partTitle.length === 0 || title.includes(partTitle)) {
     return title;
@@ -954,7 +959,11 @@ export function createDownloadsDomain(deps?: DownloadsDomainDeps): DownloadsDoma
 
   function playAll(): void {
     if (!untrack(canPlayAll)) return;
-    emitIntent({ kind: 'downloadAction', op: 'playAll' });
+    const titles = untrack(items)
+      .filter((item) => item.status === 'completed')
+      .slice(0, 1024)
+      .map((item) => [item.id, playbackTitle(item.title)] as const);
+    emitIntent({ kind: 'downloadAction', op: 'playAll', titles });
   }
 
   function openItem(item: Pick<DownloadItemView, 'id' | 'status'>): void {
@@ -962,8 +971,11 @@ export function createDownloadsDomain(deps?: DownloadsDomainDeps): DownloadsDoma
       toggleSelect(item.id);
       return;
     }
-    if (item.status === 'completed') {
-      emitIntent({ kind: 'downloadAction', op: 'play', id: item.id });
+    const task = untrack(tasksByIdSig).get(item.id);
+    if (!task) return;
+    if (task.status === 'completed') {
+      const title = playbackTitle(formatTaskDisplayTitle(task.title, task.partTitle));
+      emitIntent({ kind: 'downloadAction', op: 'play', id: task.id, title });
     } else {
       emitIntent({ kind: 'downloadAction', op: 'detail', id: item.id });
     }

@@ -1,3 +1,4 @@
+import { createSearchFlight } from '../../features/search/searchFlight';
 import type { SlotHandle } from '@lim/ui-core';
 import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
 import {
@@ -205,6 +206,8 @@ export const DEFAULT_SEARCH_PROJECTION: SearchProjection = Object.freeze({
 });
 
 export interface SearchStore {
+  readonly flight: ReturnType<typeof createSearchFlight>;
+  syncRoute(route: string, reduced: boolean, results: boolean): void;
   readonly headerHideSlot: Accessor<SlotHandle<'matrix'> | null>;
   bindHeaderHideSlot(slot: SlotHandle<'matrix'>): () => void;
   readonly idle: Accessor<boolean>;
@@ -737,6 +740,7 @@ export function createSearchStore(
   const overlay = resolved.overlay;
   const readQueueVisible = resolved.queueVisible;
 
+  const flight = createSearchFlight();
   const headerHideSlot = signal<SlotHandle<'matrix'> | null>(null);
   const rawLiteral = signal<boolean>(DEFAULT_SEARCH_PROJECTION.literal);
   const rawLinkFlag = signal<boolean>(DEFAULT_SEARCH_PROJECTION.linkFlag);
@@ -1518,6 +1522,17 @@ export function createSearchStore(
   }
 
   return {
+    flight,
+    syncRoute(route, reduced, results) {
+      flight.syncRoute(
+        route,
+        reduced,
+        results,
+        untrack(query),
+        untrack(draft),
+        untrack(showSubmitButton),
+      );
+    },
     headerHideSlot: () => headerHideSlot(),
     bindHeaderHideSlot(slot) {
       headerHideSlot(slot);

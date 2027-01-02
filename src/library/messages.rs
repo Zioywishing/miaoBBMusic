@@ -97,7 +97,6 @@ struct Control {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MessageBinding {
     pub system: bool,
-    pub title_fallback: String,
     pub summary: String,
     actor: Link,
     body: Link,

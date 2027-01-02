@@ -1,3 +1,4 @@
+import { stageHasSplitDrawer } from '../../features/playback/stageSafeArea';
 /**
  * Pure TS Signals Live room view (`LiveRoomView`).
  *
@@ -175,7 +176,7 @@ const DEFAULT_STAGE_BASE: Omit<
   locked: false,
   controlsVisible: true,
   drawerOpen: false,
-  drawerSplit: false,
+  drawerSection: '',
   boostActive: false,
   gesturesEnabled: false,
   aspectRatio: 'fit',
@@ -185,7 +186,6 @@ const DEFAULT_STAGE_BASE: Omit<
   bufferedMs: 0,
   scrubMs: null,
   scrubThumbAsset: '',
-  scrubChapterTitle: '',
   speed: 1,
   volume: 1,
   muted: false,
@@ -201,7 +201,6 @@ const DEFAULT_STAGE_BASE: Omit<
   loopB: null,
   loopCount: 0,
   chapters: [],
-  gestureHud: null,
   autoNext: null,
   liveQuality: 0,
   liveQualityLabel: '',
@@ -291,7 +290,7 @@ export function LiveRoomView(scope: Scope, props: LiveRoomViewProps): LimChild {
       props.height(),
       rawSafeInsets().top,
       props.store.fullscreen(),
-      props.store.stage()?.drawerSplit === true,
+      stageHasSplitDrawer(props.store.stage()),
     ),
   );
   const isFullscreen = computed(() => layout().mode === 'fullscreen');

@@ -86,10 +86,15 @@ impl Binding {
 impl MotionAdapterStore {
     /// Synchronize external numeric inputs without advancing any clock.
     pub fn sync_mappings(&mut self, engine: &mut UiEngine) -> Result<bool, MotionError> {
+        if self.mapped_at == Some(engine.slot_revision()) {
+            return Ok(false);
+        }
         let mut changed = false;
         for m in &mut self.mappings {
             changed |= m.sync(engine)?;
         }
+        // All consumers have seen their upstream writes in topological order.
+        self.mapped_at = Some(engine.slot_revision());
         Ok(changed)
     }
 
@@ -156,6 +161,7 @@ impl MotionAdapterStore {
         }
         // Keep the previous binding intact until the replacement has a valid first sample.
         next.sync(e)?;
+        self.mapped_at = None;
         self.mappings.retain(|m| m.id != id);
         self.mappings.push(next);
         self.mappings.sort_unstable_by_key(|m| order[&m.id]);
@@ -312,6 +318,7 @@ pub(super) fn install<'js>(
                 .position(|m| m.id == id)
                 .ok_or_else(|| throw_js(&ctx, "unknown mapping"))?;
             st.mappings.remove(i);
+            st.mapped_at = None;
             Ok::<_, lim_rquickjs::rquickjs::Error>(())
         })?,
     )?;

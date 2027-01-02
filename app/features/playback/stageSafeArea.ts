@@ -1,3 +1,5 @@
+import { isLiveOptions } from './LiveOptions';
+import type { PlayerStageProjection } from '../../contracts/player';
 /**
  * Pure window-to-stage local safe-area projection shared by `VideoDetail` and `Live`.
  *
@@ -114,5 +116,33 @@ export function observePlayerRect(controls: PlayerControlsStore, key: PlayerRect
       stop?.();
       stop = undefined;
     },
+  };
+}
+
+export function stageHasSplitDrawer(stage?: PlayerStageProjection | null) {
+  return (
+    !!stage?.drawerOpen &&
+    stage.fullscreen &&
+    !stage.pip &&
+    !isLiveOptions(stage.live, stage.drawerSection ?? '')
+  );
+}
+
+export function drawerLayout(
+  live: boolean,
+  section: string,
+  fullscreen: boolean,
+  width: number,
+  anchor?: readonly number[] | null,
+) {
+  const selector = isLiveOptions(live, section);
+  const split = fullscreen && !selector && splitDrawerReserve(width, true) > 0;
+  const embedded = !fullscreen && !selector && width > 750;
+  return {
+    split,
+    embedded,
+    dockedRight: !selector && (fullscreen || embedded),
+    livePopup:
+      selector && !!anchor && anchor.every(Number.isFinite) && anchor[2]! > 0 && anchor[3]! > 0,
   };
 }

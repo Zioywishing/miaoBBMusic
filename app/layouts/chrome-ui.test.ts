@@ -1530,6 +1530,7 @@ describe('MiniPlayer', () => {
     expect((mock.core.engine.getSlot(outerMatrixSlot) as Matrix3)[5]).toBeCloseTo(0, 3);
 
     stepMockTweens(0.044); // 44ms of 160ms -> ease ≈ 0.8 -> alpha ≈ 0.2, dy ≈ 12.8
+    flushMockMappings();
     const midAlpha = mock.core.engine.getSlot(outerAlphaSlot) as number;
     expect(midAlpha).toBeGreaterThan(0.1);
     expect(midAlpha).toBeLessThan(0.35);

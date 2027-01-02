@@ -2,7 +2,7 @@
  * Real liquid-glass returning search overlay (`SearchTransitionOverlay`) mounted at chrome level
  * above `NavigationBar` during the 280 ms `Search -> Primary` flight.
  *
- * Drives all geometry, tone, icon scale, and handoff slots directly from Rust via
+ * Drives all geometry, tone, icon scale, and handoff slots from a shared clock via
  * `bindSearchGlassFlight` (`role: 'returning'`) with zero per-frame JS re-entry:
  * - Outer hide wrapper (`overlayHide`) and `NavigationBar` search button (`navSearchHide`)
  *   flip atomically in the same frame on flight completion (zero double-button ghosting).
@@ -57,7 +57,8 @@ import {
 import { Text } from '../components/Text';
 import { computeGlassAreaPx, resolveWindowGlassMode } from '../contracts/window';
 import { clampGlassDpr, computeGlassSpaceMatrix, type GlassBackdropSlots } from '../native/glass';
-import { bindSearchGlassFlight, type SearchGlassFlightSpec } from '../native/glassMotion';
+import { bindSearchGlassFlight, type SearchGlassFlightSpec } from '../features/search/searchFlight';
+import { bindMotionMapping } from '../native/motionMapping';
 import { emitUiIntent } from '../native/uiIntents';
 import {
   LeavingDiscoverySnapshotView,
@@ -67,10 +68,11 @@ import {
   SEARCH_BAR_IDLE_GAP,
   SEARCH_BAR_IDLE_HEIGHT,
   SEARCH_BAR_MAX_WIDTH,
-  SEARCH_BAR_RESULTS_HEIGHT,
+  type ReturningSearchMode,
+  type ReturningSearchProjection,
   SEARCH_PLACEHOLDER,
 } from '../features/search/leavingSnapshot';
-import type { ChromeStore, ReturningSearchMode, ReturningSearchProjection } from '../stores/chrome';
+import type { ChromeStore } from '../stores/chrome';
 import type { SearchStore } from '../stores/search';
 import { HIT_TARGET_MIN, color4f, resolvePalette } from '../theme/tokens';
 
@@ -78,40 +80,16 @@ export interface SearchTransitionOverlayProps {
   readonly store: ChromeStore;
   readonly navSearchHideSlot: SlotHandle<'matrix'>;
   readonly interactions: InteractionRegistry;
-  readonly searchStore?: SearchStore | undefined;
+  readonly searchStore: SearchStore;
 }
 
 export interface SearchTransitionOverlayHandle {
   readonly node: LimChild;
   readonly active: () => boolean;
+  readonly flying: () => boolean;
+  readonly slots: import('../features/search/searchFlight').SearchSlots;
   readonly searchHeaderHideSlot: SlotHandle<'matrix'>;
   readonly leavingSnapshotSlot: SlotHandle<'image'>;
-}
-
-const DEFAULT_FALLBACK_RECT: readonly [number, number, number, number] = [0, 0, 60, 60];
-
-function sanitizeRect(
-  rect: readonly [number, number, number, number] | null | undefined,
-): readonly [number, number, number, number] {
-  if (!rect || rect.length !== 4) return DEFAULT_FALLBACK_RECT;
-  const x = Number.isFinite(rect[0]) ? rect[0] : 0;
-  const y = Number.isFinite(rect[1]) ? rect[1] : 0;
-  const w = Number.isFinite(rect[2]) && rect[2] > 0 ? rect[2] : 1;
-  const h = Number.isFinite(rect[3]) && rect[3] > 0 ? rect[3] : 1;
-  return [x, y, w, h];
-}
-
-export function resolveReturningSearchMode(proj: ReturningSearchProjection): ReturningSearchMode {
-  if (proj.mode === 'idle' || proj.mode === 'results') {
-    return proj.mode;
-  }
-  if (proj.query.trim().length > 0 && proj.leavingRect == null) {
-    return 'results';
-  }
-  if (proj.leavingRect != null && proj.leavingRect[3] <= SEARCH_BAR_RESULTS_HEIGHT + 1) {
-    return 'results';
-  }
-  return 'idle';
 }
 
 export function SearchTransitionOverlay(
@@ -124,41 +102,40 @@ export function SearchTransitionOverlay(
   // Outer-scope Image slot exposed once at mount so Rust can write the real frozen leaving
   // Search frame directly; inner Show branches borrow this handle with zero SlotInUse on teardown.
   const searchHeaderHideSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
-  if (searchStore) scope.onCleanup(searchStore.bindHeaderHideSlot(searchHeaderHideSlot.handle));
+  scope.onCleanup(searchStore.bindHeaderHideSlot(searchHeaderHideSlot.handle));
   const leavingSnapshotSlot = createSlot(scope, SlotKind.Image, null);
-  const isReturningActive = computed<boolean>(() => store.returningSearch()?.active === true);
+  const slots = searchStore.flight.mount(scope);
+  // Remain valid across disposal of the leaving subtree. The same native
+  // evaluation transfers the final pixel and the pointer target to the dock.
+  const overlayHide = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  bindMotionMapping(scope, (m) => {
+    const returning = m.read(slots.visual, 3);
+    const hidden = -32768;
+    m.write(overlayHide.handle, 1, 0, m.select(returning, 0, hidden), 0, 1, 0);
+    m.write(
+      navSearchHideSlot,
+      1,
+      0,
+      store.route() === 'search' ? hidden : m.select(returning, hidden, 0),
+      0,
+      1,
+      0,
+    );
+  });
+  const isReturningActive = computed(() => searchStore.flight.leaving() !== null);
 
   const node = Show({
     when: isReturningActive,
     children: (overlayScope) => {
       // Cache last valid returning payload so disposal/teardown reads remain well-formed.
-      let lastValid: ReturningSearchProjection = untrack(store.returningSearch) ?? {
-        active: true,
-        rect: DEFAULT_FALLBACK_RECT,
-        leavingRect: null,
-        light: !untrack(store.dark),
-        query: '',
-      };
-
-      const current = computed<ReturningSearchProjection>(() => {
-        const next = store.returningSearch();
-        if (next !== null && next.active) {
-          lastValid = next;
-        }
-        return lastValid;
-      });
-
+      const initial = untrack(searchStore.flight.leaving)!;
+      const current = computed<ReturningSearchProjection>(
+        (previous) => searchStore.flight.leaving() ?? previous ?? initial,
+      );
       const palette = computed(() => resolvePalette(store.dark()));
-      const returningMode = computed<ReturningSearchMode>(() =>
-        resolveReturningSearchMode(current()),
-      );
-      const destRect = computed<readonly [number, number, number, number]>(() =>
-        sanitizeRect(current().rect),
-      );
-      const leavingRect = computed<readonly [number, number, number, number] | null>(() => {
-        const raw = current().leavingRect;
-        return raw != null ? sanitizeRect(raw) : null;
-      });
+      const returningMode = computed<ReturningSearchMode>(() => current().mode);
+      const destRect = computed(() => current().rect);
+      const leavingRect = computed(() => current().leavingRect ?? null);
 
       const initDest = untrack(destRect);
       const initLeaving = untrack(leavingRect);
@@ -167,17 +144,14 @@ export function SearchTransitionOverlay(
 
       const searchShift = createSlot(overlayScope, SlotKind.Matrix, skia().Matrix.identity());
       const searchIconShift = createSlot(overlayScope, SlotKind.Matrix, skia().Matrix.identity());
-      const searchTextShift = createSlot(overlayScope, SlotKind.Matrix, skia().Matrix.identity());
       const searchBodyShift = createSlot(overlayScope, SlotKind.Matrix, skia().Matrix.identity());
       const searchBodyAlpha = createSlot(overlayScope, SlotKind.Scalar, 1);
       const searchBgAlpha = createSlot(overlayScope, SlotKind.Scalar, 1);
-      const searchChromeShift = createSlot(overlayScope, SlotKind.Matrix, skia().Matrix.identity());
       const searchChromeAlpha = createSlot(overlayScope, SlotKind.Scalar, 1);
       const pillTranslation = createSlot(overlayScope, SlotKind.Matrix, skia().Matrix.identity());
       const pillShapeRect = createSlot(overlayScope, SlotKind.Vec4, [0, 0, initW, initH]);
       const iconScale = createSlot(overlayScope, SlotKind.Matrix, skia().Matrix.identity());
       const toneAlpha = createSlot(overlayScope, SlotKind.Scalar, 0);
-      const overlayHide = createSlot(overlayScope, SlotKind.Matrix, skia().Matrix.identity());
 
       const pillGlassSlotsSig = signal<GlassBackdropSlots | null>(null);
       const pillSpaceScaleSig = signal<number>(1);
@@ -200,7 +174,6 @@ export function SearchTransitionOverlay(
         info: GlassSurfaceDynamicInfo,
       ): void => {
         if (overlayScope.disposed || overlayScope.closing) {
-          flightHandle?.update(untrack(flightSpec), null);
           return;
         }
         pillGlassSlotsSig(slots);
@@ -225,6 +198,7 @@ export function SearchTransitionOverlay(
 
       const flightSpec = computed<SearchGlassFlightSpec>(() => ({
         role: 'returning',
+        mode: returningMode(),
         destRect: destRect(),
         dpr: clampGlassDpr(store.dpr()),
         spaceScale: pillSpaceScaleSig(),
@@ -236,17 +210,17 @@ export function SearchTransitionOverlay(
           pillEffectiveModeSig() === 'performance' || pillRequestedMode() === 'performance',
       }));
 
-      let flightHandle: ReturnType<typeof bindSearchGlassFlight> | null = null;
-      flightHandle = bindSearchGlassFlight(
+      bindSearchGlassFlight(
         overlayScope,
+        searchStore.flight,
         {
           searchShift: searchShift.handle,
           searchIconShift: searchIconShift.handle,
-          searchTextShift: searchTextShift.handle,
+          searchTextShift: slots.textShift,
           searchBodyShift: searchBodyShift.handle,
           searchBodyAlpha: searchBodyAlpha.handle,
           searchBgAlpha: searchBgAlpha.handle,
-          searchChromeShift: searchChromeShift.handle,
+          searchChromeShift: slots.chromeShift,
           searchChromeAlpha: searchChromeAlpha.handle,
           pillTranslation: pillTranslation.handle,
           pillShapeRect: pillShapeRect.handle,
@@ -256,14 +230,9 @@ export function SearchTransitionOverlay(
           navSearchHide: navSearchHideSlot,
           glassSlots: untrack(pillGlassSlotsSig),
         },
-        untrack(flightSpec),
+        flightSpec,
+        pillGlassSlotsSig,
       );
-
-      effect(overlayScope, () => {
-        const spec = flightSpec();
-        const glassSlots = pillGlassSlotsSig();
-        flightHandle?.update(spec, glassSlots);
-      });
 
       const searchButtonInteractive = useInteractive(overlayScope, interactions, {
         onClick: () => {
@@ -357,29 +326,14 @@ export function SearchTransitionOverlay(
         }),
       );
 
-      // Search bar leaving text:
-      // - Results mode: real query (or draft) at 16dp in primary ink (never renders right `×`).
-      // - Idle mode: prefers non-empty `current().draft`, else live `searchStore.draft()` /
-      //   `current().query` in primary ink, or placeholder in tertiary ink, matching SearchBarSection 1:1.
-      const barDisplayText = computed<{
-        readonly text: string;
-        readonly isPlaceholder: boolean;
-      } | null>(() => {
+      // Keep the same editor content even if a late projection updates the store.
+      const barDisplayText = computed(() => {
         const cur = current();
-        const mode = returningMode();
-        if (mode === 'results') {
-          const q = (
-            cur.query ||
-            cur.draft ||
-            (searchStore !== undefined ? searchStore.query() || searchStore.draft() : '')
-          ).trim();
+        if (cur.mode === 'results') {
+          const q = (cur.query || cur.draft).trim();
           return q.length > 0 ? { text: q, isPlaceholder: false } : null;
         }
-        const projDraft = (cur.draft ?? '').trim();
-        const draft =
-          projDraft.length > 0
-            ? projDraft
-            : (searchStore !== undefined ? searchStore.draft().trim() : '') || cur.query.trim();
+        const draft = cur.draft.trim() || cur.query.trim();
         if (draft.length > 0) {
           return { text: draft, isPlaceholder: false };
         }
@@ -396,7 +350,7 @@ export function SearchTransitionOverlay(
         if (returningMode() !== 'idle' || display === null || display.isPlaceholder) {
           return false;
         }
-        return searchStore !== undefined ? searchStore.showSubmitButton() : false;
+        return current().showSubmit;
       });
 
       const queryTextNode = Show({
@@ -430,7 +384,7 @@ export function SearchTransitionOverlay(
               }),
               visual: fixed<VisualSpec>({
                 hit: HitMode.IgnoreSubtree,
-                transform: searchTextShift.handle,
+                transform: slots.textShift,
                 layer: { opacity: searchBodyAlpha.handle },
               }),
             },
@@ -590,7 +544,7 @@ export function SearchTransitionOverlay(
               style: rootStyle,
               visual: fixed<VisualSpec>({
                 hit: HitMode.IgnoreSubtree,
-                transform: searchChromeShift.handle,
+                transform: slots.chromeShift,
               }),
             },
             closeGlass,
@@ -613,7 +567,7 @@ export function SearchTransitionOverlay(
               style: rootStyle,
               visual: fixed<VisualSpec>({
                 hit: HitMode.IgnoreSubtree,
-                transform: searchChromeShift.handle,
+                transform: slots.chromeShift,
               }),
             },
             LimNode(
@@ -751,6 +705,8 @@ export function SearchTransitionOverlay(
   return {
     node,
     active: () => untrack(isReturningActive),
+    flying: () => untrack(searchStore.flight.active),
+    slots,
     searchHeaderHideSlot: searchHeaderHideSlot.handle,
     leavingSnapshotSlot: leavingSnapshotSlot.handle,
   };

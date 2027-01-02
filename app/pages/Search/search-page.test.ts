@@ -1,5 +1,7 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { flushMockMappings } from '../../native/motionMapping';
+import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import {
+  batch,
   createSlot,
   flushAll,
   flushDeferredDisposals,
@@ -57,10 +59,10 @@ import type {
 } from '../../contracts/search';
 import type { LimLiquidGlassGlobal } from '../../native/glass';
 import type {
-  LimGlassMotionGlobal,
   SearchGlassFlightSlots,
   SearchGlassFlightSpec,
-} from '../../native/glassMotion';
+} from '../../features/search/searchFlight';
+import * as flights from '../../features/search/searchFlight';
 import { observedLayoutCount, syncObservedLayouts } from '../../native/layoutMeasure';
 import type { LimMediaImageGlobal } from '../../native/mediaImage';
 import {
@@ -137,7 +139,6 @@ interface TestGlobals {
   __lim_motion?: LimMotionGlobal | undefined;
   __lim_media_image?: LimMediaImageGlobal | undefined;
   __lim_liquid_glass?: LimLiquidGlassGlobal | undefined;
-  __lim_glass_motion?: LimGlassMotionGlobal | undefined;
   __lim_text_input?: LimTextInputGlobal | undefined;
 }
 
@@ -715,7 +716,6 @@ function setupHarness(width = 390, height = 844): TestHarness {
     interactions.clearAll();
     resetA11yRegistry();
     g.__lim_text_input = undefined;
-    g.__lim_glass_motion = undefined;
     g.__lim_liquid_glass = undefined;
     g.__lim_media_image = undefined;
     g.__lim_motion = undefined;
@@ -2851,55 +2851,66 @@ describe('Search IME, primary scroll, right-click isolation & RetryState', () =>
 // 7. Bidirectional Search Glass Flight, Zero +8dp Shift & Returning Overlay
 // ---------------------------------------------------------------------------
 
+// Observe the real mapping declaration, leaving its native slot writes and cleanup intact.
+function observeFlights() {
+  const records = new Map<
+    number,
+    {
+      slots: SearchGlassFlightSlots;
+      spec: SearchGlassFlightSpec;
+      glassSlots: SearchGlassFlightSlots['glassSlots'];
+    }
+  >();
+  const counts = { created: 0, removed: 0 };
+  const bind = flights.bindSearchGlassFlight;
+  const spy = spyOn(flights, 'bindSearchGlassFlight').mockImplementation(
+    (scope, flight, slots, spec, glass) => {
+      const id = ++counts.created;
+      records.set(id, {
+        slots,
+        get spec() {
+          return spec();
+        },
+        get glassSlots() {
+          return glass();
+        },
+      });
+      scope.onCleanup(() => {
+        counts.removed++;
+        records.delete(id);
+      });
+      return bind(scope, flight, slots, spec, glass);
+    },
+  );
+  restoreFlightObserver = () => spy.mockRestore();
+  return { records, counts };
+}
+let restoreFlightObserver: (() => void) | undefined;
+afterEach(() => {
+  restoreFlightObserver?.();
+  restoreFlightObserver = undefined;
+});
+
+function startReturn(
+  store: ReturnType<typeof createSearchStore>,
+  mode: 'idle' | 'results',
+  target: readonly [number, number, number, number],
+  bar: readonly [number, number, number, number],
+  query: string,
+) {
+  batch(() => {
+    store.syncRoute('search', true, mode === 'results');
+    store.flight.measure(mode, bar);
+    store.flight.measure('nav', target);
+    store.flight.syncRoute('home', false, false, query, store.draft(), store.showSubmitButton());
+  });
+}
 describe('Search bidirectional glass flight, zero +8dp shift & returning overlay', () => {
   test('SearchView binds active SearchGlassFlight with zero +8dp shift, reactive destRect/glassSlots updates, and unified chrome/dpr resolution', () => {
     const h = setupHarness(1024, 768);
     activeHarness = h;
 
-    interface RecordedFlight {
-      readonly id: number;
-      readonly slots: SearchGlassFlightSlots;
-      spec: SearchGlassFlightSpec;
-      glassSlots: SearchGlassFlightSlots['glassSlots'];
-      updates: number;
-    }
-
-    const activeFlights = new Map<number, RecordedFlight>();
-    let nextFlightId = 1;
-    let bindCalls = 0;
-    let unbindCalls = 0;
-
-    g.__lim_glass_motion = {
-      bindLens: () => ({ id: 999 }),
-      updateLens: () => true,
-      unbindLens: () => true,
-      bindSearchFlight(slots, spec) {
-        bindCalls += 1;
-        const id = nextFlightId++;
-        activeFlights.set(id, {
-          id,
-          slots,
-          spec,
-          glassSlots: slots.glassSlots ?? null,
-          updates: 0,
-        });
-        return { id };
-      },
-      updateSearchFlight(id, spec, glassSlots) {
-        const rec = activeFlights.get(id);
-        if (!rec) return false;
-        rec.spec = spec;
-        if (glassSlots !== undefined) {
-          rec.glassSlots = glassSlots;
-        }
-        rec.updates += 1;
-        return true;
-      },
-      unbindSearchFlight(id) {
-        unbindCalls += 1;
-        return activeFlights.delete(id);
-      },
-    };
+    const { records: activeFlights, counts } = observeFlights();
 
     const store = createSearchStore(
       makeProjection({
@@ -2977,7 +2988,7 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     flushAll();
 
     // Active flight bound once with role='active' and real liquid glassSlots.
-    expect(bindCalls).toBe(1);
+    expect(counts.created).toBe(1);
     expect(activeFlights.size).toBe(1);
     const flight = activeFlights.get(1)!;
     expect(flight.spec.role).toBe('active');
@@ -2987,7 +2998,7 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     expect(flight.spec.spaceScale).toBe(2);
     expect(flight.glassSlots).not.toBeNull();
 
-    // Verify destRect matches Rust `search_bar_rect` in idle mode.
+    // Check the idle pill against its actual content constraints.
     const expectedBarW = Math.min(frame.width, SEARCH_BAR_MAX_WIDTH);
     const expectedFieldX = frame.x + (frame.width - expectedBarW) * 0.5;
     const expectedIdleY = frame.y + computeSearchIdlePadding(768, frame.y);
@@ -3079,7 +3090,7 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     // Unmount cleanly unbinds SearchGlassFlight and leaves zero leaks.
     activeApp.unmount();
     activeApp = null;
-    expect(unbindCalls).toBe(1);
+    expect(counts.removed).toBe(1);
     expect(activeFlights.size).toBe(0);
     h.assertZeroLeaks();
   });
@@ -3088,46 +3099,9 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     const h = setupHarness(390, 844);
     activeHarness = h;
 
-    interface RecordedFlight {
-      readonly id: number;
-      readonly slots: SearchGlassFlightSlots;
-      spec: SearchGlassFlightSpec;
-      glassSlots: SearchGlassFlightSlots['glassSlots'];
-    }
+    const { records: activeFlights, counts } = observeFlights();
 
-    const activeFlights = new Map<number, RecordedFlight>();
-    let nextFlightId = 1;
-    let bindCalls = 0;
-    let unbindCalls = 0;
-
-    g.__lim_glass_motion = {
-      bindLens: () => ({ id: 999 }),
-      updateLens: () => true,
-      unbindLens: () => true,
-      bindSearchFlight(slots, spec) {
-        bindCalls += 1;
-        const id = nextFlightId++;
-        activeFlights.set(id, {
-          id,
-          slots,
-          spec,
-          glassSlots: slots.glassSlots ?? null,
-        });
-        return { id };
-      },
-      updateSearchFlight(id, spec, glassSlots) {
-        const rec = activeFlights.get(id);
-        if (!rec) return false;
-        rec.spec = spec;
-        if (glassSlots !== undefined) rec.glassSlots = glassSlots;
-        return true;
-      },
-      unbindSearchFlight(id) {
-        unbindCalls += 1;
-        return activeFlights.delete(id);
-      },
-    };
-
+    const searchStore = createSearchStore();
     const chromeStore = createChromeStore({
       width: 390,
       height: 844,
@@ -3146,15 +3120,9 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
       unread: 0,
       pageScrollable: true,
       mini: null,
-      returningSearch: {
-        active: false,
-        rect: [314, 748, 60, 60],
-        leavingRect: null,
-        light: false,
-        query: '',
-      },
       nowMs: 0,
     });
+    searchStore.syncRoute('home', true, false);
 
     let navHandle!: ReturnType<typeof NavigationBar>;
     let overlayHandle!: ReturnType<typeof SearchTransitionOverlay>;
@@ -3163,10 +3131,12 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
       (scope) => {
         navHandle = NavigationBar(scope, {
           store: chromeStore,
+          searchStore,
           interactions: h.interactions,
         });
         overlayHandle = SearchTransitionOverlay(scope, {
           store: chromeStore,
+          searchStore,
           navSearchHideSlot: navHandle.searchShiftSlot,
           interactions: h.interactions,
         });
@@ -3178,7 +3148,7 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
 
     // Inactive initially -> zero returning flight bindings.
     expect(overlayHandle.active()).toBe(false);
-    expect(bindCalls).toBe(0);
+    expect(counts.created).toBe(0);
 
     // Activate returningSearch from idle search -> mounts real liquid glass returning overlay.
     chromeStore.sync({
@@ -3199,19 +3169,13 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
       unread: 0,
       pageScrollable: true,
       mini: null,
-      returningSearch: {
-        active: true,
-        rect: [314, 748, 60, 60],
-        leavingRect: [16, 200, 294, 52],
-        light: false,
-        query: '离开关键词',
-      },
       nowMs: 16,
     });
+    startReturn(searchStore, 'idle', [314, 748, 60, 60], [16, 200, 294, 52], '离开关键词');
     flushAll();
 
     expect(overlayHandle.active()).toBe(true);
-    expect(bindCalls).toBe(1);
+    expect(counts.created).toBe(1);
     const returningFlight = activeFlights.get(1)!;
     expect(returningFlight.spec.role).toBe('returning');
     expect(returningFlight.spec.destRect).toEqual([314, 748, 60, 60]);
@@ -3242,19 +3206,21 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
       unread: 0,
       pageScrollable: true,
       mini: null,
-      returningSearch: {
-        active: false,
-        rect: [314, 748, 60, 60],
-        leavingRect: null,
-        light: false,
-        query: '',
-      },
       nowMs: 320,
     });
+    const hide = returningFlight.slots.overlayHide!;
+    const engine = h.mock.core.engine;
+    stepMockTweens(0.279);
+    flushMockMappings();
+    expect(engine.getSlot(hide)[2]).toBe(0);
+    expect(engine.getSlot(navHandle.searchShiftSlot)[2]).toBe(-32768);
+    stepMockTweens(0.001);
     flushAll();
-
+    flushMockMappings();
+    expect(engine.getSlot(hide)[2]).toBe(-32768);
+    expect(engine.getSlot(navHandle.searchShiftSlot)[2]).toBe(0);
     expect(overlayHandle.active()).toBe(false);
-    expect(unbindCalls).toBe(1);
+    expect(counts.removed).toBe(1);
     expect(activeFlights.size).toBe(0);
     expect(h.collectTexts()).not.toContain('离开关键词');
 
@@ -3267,24 +3233,9 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     const h = setupHarness(390, 844);
     activeHarness = h;
 
-    const activeFlights = new Map<number, SearchGlassFlightSlots>();
-    let nextFlightId = 1;
+    const { records: activeFlights } = observeFlights();
 
-    g.__lim_glass_motion = {
-      bindLens: () => ({ id: 999 }),
-      updateLens: () => true,
-      unbindLens: () => true,
-      bindSearchFlight(slots) {
-        const id = nextFlightId++;
-        activeFlights.set(id, slots);
-        return { id };
-      },
-      updateSearchFlight: () => true,
-      unbindSearchFlight(id) {
-        return activeFlights.delete(id);
-      },
-    };
-
+    const searchStore = createSearchStore();
     const chromeStore = createChromeStore({
       width: 390,
       height: 844,
@@ -3303,25 +3254,21 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
       unread: 0,
       pageScrollable: true,
       mini: null,
-      returningSearch: {
-        active: true,
-        rect: [314, 748, 60, 60],
-        leavingRect: [16, 200, 294, 52],
-        light: false,
-        query: '离开关键词',
-      },
       nowMs: 16,
     });
+    startReturn(searchStore, 'idle', [314, 748, 60, 60], [16, 200, 294, 52], '离开关键词');
 
     let navHandle!: ReturnType<typeof NavigationBar>;
     activeApp = mountLimApp(
       (scope) => {
         navHandle = NavigationBar(scope, {
           store: chromeStore,
+          searchStore,
           interactions: h.interactions,
         });
         const overlay = SearchTransitionOverlay(scope, {
           store: chromeStore,
+          searchStore,
           navSearchHideSlot: navHandle.searchShiftSlot,
           interactions: h.interactions,
         });
@@ -3331,7 +3278,7 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     );
     flushAll();
 
-    const slots = activeFlights.get(1)!;
+    const slots = activeFlights.get(1)!.slots;
     const findQueryContainer = (query: string): NodeHandle => {
       const textNode = h.findA11yNodes(
         (spec) => spec.role === A11yRole.Label && spec.label === query,
@@ -3378,15 +3325,9 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
       unread: 0,
       pageScrollable: true,
       mini: null,
-      returningSearch: {
-        active: true,
-        rect: [24, 160, 44, 44],
-        leavingRect: null,
-        light: true,
-        query: '现场',
-      },
       nowMs: 32,
     });
+    startReturn(searchStore, 'results', [24, 160, 44, 44], [16, 44, 260, 48], '现场');
     flushAll();
 
     const resultsQueryBox = findQueryContainer('现场');
@@ -3414,30 +3355,7 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     const h = setupHarness(1024, 768);
     activeHarness = h;
 
-    const boundFlights = new Map<
-      number,
-      { slots: SearchGlassFlightSlots; spec: SearchGlassFlightSpec }
-    >();
-    let nextId = 1;
-    g.__lim_glass_motion = {
-      bindLens: () => ({ id: 999 }),
-      updateLens: () => true,
-      unbindLens: () => true,
-      bindSearchFlight(slots, spec) {
-        const id = nextId++;
-        boundFlights.set(id, { slots, spec });
-        return { id };
-      },
-      updateSearchFlight(id, spec) {
-        const rec = boundFlights.get(id);
-        if (!rec) return false;
-        rec.spec = spec;
-        return true;
-      },
-      unbindSearchFlight(id) {
-        return boundFlights.delete(id);
-      },
-    };
+    const { records: activeFlights, counts } = observeFlights();
 
     // 1) Active SearchView in Results mode verifies 640dp width, 16dp input font, -6dp back offset,
     //    unified SearchMagnifier path, and iconScale/toneAlpha/navLight flight slot wiring.
@@ -3452,6 +3370,7 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
       (intent) => h.intents.push(intent),
     );
     const frame = makeFrame(1024, 768, 24);
+    const searchStore = createSearchStore();
     const chromeStore = createChromeStore({
       width: 390,
       height: 844,
@@ -3528,7 +3447,7 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     );
     flushAll();
 
-    const activeFlight = boundFlights.get(1)!;
+    const activeFlight = activeFlights.get(1)!;
     expect(activeFlight.spec.role).toBe('active');
     expect(activeFlight.spec.navLight).toBe(false);
     expect(activeFlight.spec.searchLight).toBe(true);
@@ -3579,8 +3498,8 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     // 2) SearchTransitionOverlay: Idle close retains 16dp placeholder, right × glass button + shadow,
     //    captured body, and zero left back button; Results close retains left ← back at -6dp
     //    and NEVER renders right × glass button!
-    boundFlights.clear();
-    nextId = 1;
+    activeFlights.clear();
+    counts.created = 0;
     chromeStore.sync({
       width: 390,
       height: 844,
@@ -3599,28 +3518,21 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
       unread: 0,
       pageScrollable: true,
       mini: null,
-      returningSearch: {
-        active: true,
-        mode: 'idle',
-        rect: [314, 748, 60, 60],
-        leavingRect: [16, 200, 294, 52],
-        light: false,
-        query: '',
-        draft: '',
-        placeholder: SEARCH_PLACEHOLDER,
-      },
       nowMs: 16,
     });
+    startReturn(searchStore, 'idle', [314, 748, 60, 60], [16, 200, 294, 52], '');
 
     let navHandle!: ReturnType<typeof NavigationBar>;
     activeApp = mountLimApp(
       (scope) => {
         navHandle = NavigationBar(scope, {
           store: chromeStore,
+          searchStore,
           interactions: h.interactions,
         });
         const overlay = SearchTransitionOverlay(scope, {
           store: chromeStore,
+          searchStore,
           navSearchHideSlot: navHandle.searchShiftSlot,
           interactions: h.interactions,
         });
@@ -3635,7 +3547,7 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     );
     flushAll();
 
-    const retFlight = boundFlights.get(1)!;
+    const retFlight = activeFlights.get(1)!;
     expect(retFlight.spec.role).toBe('returning');
     expect(retFlight.spec.navLight).toBe(false);
     expect(retFlight.spec.searchLight).toBe(true);
@@ -3686,16 +3598,9 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
       unread: 0,
       pageScrollable: true,
       mini: null,
-      returningSearch: {
-        active: true,
-        mode: 'results',
-        rect: [314, 748, 60, 60],
-        leavingRect: [60, 60, 314, 48],
-        light: false,
-        query: '结果离场词',
-      },
       nowMs: 32,
     });
+    startReturn(searchStore, 'results', [314, 748, 60, 60], [60, 60, 314, 48], '结果离场词');
     flushAll();
 
     const resultsTexts = h.collectTexts();
@@ -3724,30 +3629,7 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     const h = setupHarness(390, 844);
     activeHarness = h;
 
-    const boundFlights = new Map<
-      number,
-      { slots: SearchGlassFlightSlots; spec: SearchGlassFlightSpec }
-    >();
-    let nextId = 1;
-    g.__lim_glass_motion = {
-      bindLens: () => ({ id: 999 }),
-      updateLens: () => true,
-      unbindLens: () => true,
-      bindSearchFlight(slots, spec) {
-        const id = nextId++;
-        boundFlights.set(id, { slots, spec });
-        return { id };
-      },
-      updateSearchFlight(id, spec) {
-        const rec = boundFlights.get(id);
-        if (!rec) return false;
-        rec.spec = spec;
-        return true;
-      },
-      unbindSearchFlight(id) {
-        return boundFlights.delete(id);
-      },
-    };
+    const { records: activeFlights } = observeFlights();
 
     const searchStore = createSearchStore(
       makeProjection({ query: '', draft: '实时草稿关键词', editing: true }),
@@ -3771,15 +3653,9 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
       unread: 0,
       pageScrollable: true,
       mini: null,
-      returningSearch: {
-        active: false,
-        rect: [314, 748, 60, 60],
-        leavingRect: null,
-        light: false,
-        query: '',
-      },
       nowMs: 0,
     });
+    searchStore.syncRoute('home', true, false);
 
     let navHandle!: ReturnType<typeof NavigationBar>;
     let overlayHandle!: ReturnType<typeof SearchTransitionOverlay>;
@@ -3787,13 +3663,14 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
       (scope) => {
         navHandle = NavigationBar(scope, {
           store: chromeStore,
+          searchStore,
           interactions: h.interactions,
         });
         overlayHandle = SearchTransitionOverlay(scope, {
           store: chromeStore,
+          searchStore,
           navSearchHideSlot: navHandle.searchShiftSlot,
           interactions: h.interactions,
-          searchStore,
         });
         return [navHandle.node, overlayHandle.node];
       },
@@ -3834,24 +3711,20 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
       unread: 0,
       pageScrollable: true,
       mini: null,
-      returningSearch: {
-        active: true,
-        mode: 'idle',
-        rect: [314, 748, 60, 60],
-        leavingRect: [16, 200, 294, 52],
-        light: false,
-        query: '',
-        draft: '',
-      },
       nowMs: 16,
     });
+    startReturn(searchStore, 'idle', [314, 748, 60, 60], [16, 200, 294, 52], '');
     flushAll();
 
-    const retFlight = boundFlights.get(1)!;
+    const retFlight = activeFlights.get(1)!;
     expect(retFlight.slots.searchBgAlpha).toBeDefined();
     expect(retFlight.slots.searchBgAlpha?.kind).toBe(SlotKind.Scalar);
 
-    // Idle pill reads live draft from searchStore when current().draft is empty, and avoids legacy double-draw.
+    // The visible TS draft belongs to this departure, including after a late edit.
+    expect(searchStore.flight.leaving()).toMatchObject({ mode: 'idle', draft: '实时草稿关键词' });
+    searchStore.setDraft('迟到的输入');
+    flushAll();
+    expect(searchStore.flight.leaving()?.draft).toBe('实时草稿关键词');
     const idleTexts = h.collectTexts();
     expect(idleTexts).toContain('实时草稿关键词');
     expect(idleTexts).toEqual(['实时草稿关键词', '实时草稿关键词']); // recorded text and its accessibility label
@@ -3894,16 +3767,9 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
       unread: 0,
       pageScrollable: true,
       mini: null,
-      returningSearch: {
-        active: true,
-        mode: 'results',
-        rect: [314, 748, 60, 60],
-        leavingRect: [60, 60, 314, 48],
-        light: false,
-        query: '冻结结果查询',
-      },
       nowMs: 32,
     });
+    startReturn(searchStore, 'results', [314, 748, 60, 60], [60, 60, 314, 48], '冻结结果查询');
     flushAll();
 
     const expectedSplitY = 60 + 48 + 6; // 114
@@ -3957,15 +3823,9 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
       unread: 0,
       pageScrollable: true,
       mini: null,
-      returningSearch: {
-        active: false,
-        rect: [314, 748, 60, 60],
-        leavingRect: null,
-        light: false,
-        query: '',
-      },
       nowMs: 320,
     });
+    searchStore.syncRoute('home', true, false);
     flushAll();
     expect(overlayHandle.active()).toBe(false);
     expect(h.mock.core.engine.getSlot(overlayHandle.leavingSnapshotSlot)).toBe(fakeSnapshot);
@@ -3984,6 +3844,7 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     // - destRect 60x60 => 60*60*9 = 32,400 px² (<= 180,000 => blur)
     // - leavingRect 420x52 => 420*52*9 = 196,560 px² (> 180,000 => tint!)
     // Pill MUST resolve 'tint' (zero DrawOp::Backdrop) so frame 0 matches SearchBarSection without tint->blur flash!
+    const searchStore = createSearchStore();
     const chromeStore = createChromeStore({
       width: 480,
       height: 844,
@@ -4002,26 +3863,21 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
       unread: 0,
       pageScrollable: true,
       mini: null,
-      returningSearch: {
-        active: true,
-        mode: 'idle',
-        rect: [390, 748, 60, 60],
-        leavingRect: [16, 200, 420, 52],
-        light: false,
-        query: '',
-      },
       nowMs: 16,
     });
+    startReturn(searchStore, 'idle', [390, 748, 60, 60], [16, 200, 420, 52], '');
 
     let navHandle!: ReturnType<typeof NavigationBar>;
     activeApp = mountLimApp(
       (scope) => {
         navHandle = NavigationBar(scope, {
           store: chromeStore,
+          searchStore,
           interactions: h.interactions,
         });
         const overlay = SearchTransitionOverlay(scope, {
           store: chromeStore,
+          searchStore,
           navSearchHideSlot: navHandle.searchShiftSlot,
           interactions: h.interactions,
         });
@@ -4066,16 +3922,9 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
       unread: 0,
       pageScrollable: true,
       mini: null,
-      returningSearch: {
-        active: true,
-        mode: 'idle',
-        rect: [314, 748, 60, 60],
-        leavingRect: [16, 200, 294, 52],
-        light: false,
-        query: '',
-      },
       nowMs: 32,
     });
+    startReturn(searchStore, 'idle', [314, 748, 60, 60], [16, 200, 294, 52], '');
     flushAll();
 
     const smallPillContainer = h

@@ -17,7 +17,8 @@ import type {
   LimGallerySurfaceGlobal,
 } from '../../native/gallerySurface';
 import type { GlassBackdropSpec, LimLiquidGlassGlobal } from '../../native/glass';
-import type { LimMotionGlobal } from '../../native/motion';
+import { stepMockTweens, type LimMotionGlobal } from '../../native/motion';
+import { flushMockMappings } from '../../native/motionMapping';
 import type { UiIntent } from '../../native/uiIntents';
 import { syncObservedLayouts } from '../../native/layoutMeasure';
 import { createChromeStore } from '../../stores/chrome';
@@ -217,7 +218,6 @@ function setupHarness(width = 1024, height = 768): TestHarness {
 
 function makeProjection(overrides: Partial<ImageViewerProjection> = {}): ImageViewerProjection {
   return {
-    frame: { x: 0, y: 0, width: 1024, height: 768, top: 24, bottom: 16 },
     index: 0,
     count: 3,
     slides: [
@@ -274,7 +274,7 @@ function makeAddress(
       pending: false,
       authenticated: true,
       userId: '1',
-      frame: proj.frame,
+      frame: { x: 0, y: 0, width: 1024, height: 768, top: 24, bottom: 16 },
       imageViewerData: proj,
     },
     ...overrides,
@@ -501,6 +501,73 @@ describe('Image page & ImageViewerPanel native GallerySurface binding and chrome
     expect(harness.mock.liveReactiveCount()).toBe(0);
     expect(harness.mock.liveEffectCount()).toBe(0);
     expect(harness.mock.core.engine.slotCount()).toBe(0);
+  });
+
+  test('transition before mount retains the same surface through reverse exit and input', () => {
+    const h = setupHarness(400, 780);
+    activeHarness = h;
+    const e = h.mock.core.engine;
+    const intents: UiIntent[] = [];
+    const store = createImageViewerStore({
+      emitIntent: (i) => intents.push(i),
+      overlay: createTsOverlayStore(() => {}),
+    });
+    const origin = [60, 80, 56, 84] as const;
+    store.transition(true, origin, true);
+    activeApp = mountLimApp(
+      (scope) =>
+        mountImagePage(scope, {
+          address: signal(makeAddress(makeProjection(), { w: 400, h: 780, reduced: false })),
+          dark: () => true,
+          reduced: () => false,
+          interactions: h.interactions,
+          stores: { imageViewer: store },
+        }).node,
+      { viewport: 1, root: h.root },
+    );
+    flushAll();
+    presentGallery(h, [0, 64, 400, 700]);
+    const { slots } = Array.from(h.activeGalleryBindings.values())[0]!;
+    expect(e.getSlot(slots.alphaSlot)).toBe(0);
+    expect(e.getSlot(slots.clipSlot)).toEqual(origin);
+    const sample = (seconds: number) => {
+      stepMockTweens(seconds);
+      flushMockMappings();
+    };
+    sample(0.05);
+    const shown = e.getSlot(slots.alphaSlot);
+    expect(shown).toBeGreaterThan(0);
+    expect(shown).toBeLessThan(1);
+    store.transition(false, origin, true);
+    flushAll();
+    expect(e.getSlot(slots.alphaSlot)).toBe(shown);
+    sample(0.02);
+    expect(e.getSlot(slots.alphaSlot)).toBeLessThan(shown);
+    store.transition(true, origin, true);
+    flushAll();
+    sample(0.32);
+    const updates = h.galleryUpdates.length;
+    store.gesture('down', 280, 400, 0, 1, 500, false);
+    flushAll();
+    store.gesture('drag', 260, 400, 0, 1, 520, false);
+    flushAll();
+    e.setSlot(slots.inputSlot, [90, 400, 0, 0]);
+    flushMockMappings();
+    expect(e.getSlot(slots.poseSlot)).toEqual([1, 0, 0, -190]);
+    store.gesture('up', 90, 400, 0, 0, 600, false);
+    flushAll();
+    expect(intents).toEqual([{ kind: 'imageViewerAction', op: 'step', delta: 1 }]);
+    store.transition(false, origin, true);
+    flushAll();
+    sample(0.32);
+    expect(h.galleryUpdates.length).toBe(updates);
+    expect(e.getSlot(slots.alphaSlot)).toBe(0);
+    expect(e.getSlot(slots.clipSlot)).toEqual(origin);
+    expect(h.activeGalleryBindings.size).toBe(1);
+    activeApp.unmount();
+    activeApp = null;
+    expect(h.activeGalleryBindings.size).toBe(0);
+    expect(e.slotCount()).toBe(0);
   });
 
   test('w4fix_a04: surfaces LoadFailure banner with RetryState and emits retry intent', () => {

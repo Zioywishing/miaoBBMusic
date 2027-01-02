@@ -21,7 +21,7 @@
  *    at the card's original layout dimensions (`cardWidth × cardHeight`) scaled uniformly
  *    without reflow so badges, progress bar, tint, and 1px stroke match static cards 1:1.
  *
- * Also exposes `readingAlphaSlot` (`Slot<Scalar>`) driven by `transition_motion.rs`
+ * Also exposes `readingAlphaSlot` (`Slot<Scalar>`) derived from fullscreen progress
  * during fullscreen transitions (`1 -> 0` enter, `0 -> 1` exit, `1` idle).
  */
 
@@ -49,7 +49,6 @@ import {
 } from '@lim/signals-runtime';
 import { CoverOverlayDecor, type CoverOverlayDecorSpec } from '../components/CoverOverlayDecor';
 import { lookupCoverDecorEntry } from '../native/mediaImage';
-import { DURATION, smoothCurve } from '../theme/motion';
 import { color4f, type ThemePalette } from '../theme/tokens';
 
 export interface CoverTransitionOverlaySlots {
@@ -106,40 +105,6 @@ const ZERO_RECT: readonly [number, number, number, number] = [0, 0, 0, 0];
 const UNIT_DST = Object.freeze({ x: 0, y: 0, width: 1, height: 1 });
 const AUTO_BOUNDS = Object.freeze({ kind: 'Auto' as const });
 
-export interface CoverOutAlphaSample {
-  readonly coverAlpha: number;
-  readonly startAlpha: number;
-}
-
-export interface CoverOutAlphaOptions {
-  readonly hasCoverImage?: boolean | undefined;
-  readonly hasStartImage?: boolean | undefined;
-  readonly resumeStartAlpha?: number | undefined;
-}
-
-/**
- * Deterministic `cover-out` layer alpha parity with `src/app/transition_motion.rs`:
- * the lower target cover stays fully opaque (`1.0`) whenever present while the upper
- * departing stage slice fades smoothly to `0.0` over `DURATION.micro` (`120 ms`),
- * eliminating any dark-backdrop dip when white-on-white surfaces crossfade.
- */
-export function sampleCoverOutAlphas(
-  elapsedMs: number,
-  options?: CoverOutAlphaOptions,
-): CoverOutAlphaSample {
-  const hasCover = options?.hasCoverImage ?? true;
-  const hasStart = options?.hasStartImage ?? true;
-  const safeElapsed = Number.isFinite(elapsedMs) ? Math.max(0, elapsedMs) : 0;
-  const release = smoothCurve(safeElapsed / DURATION.micro);
-  const startFrom =
-    options?.resumeStartAlpha !== undefined && Number.isFinite(options.resumeStartAlpha)
-      ? Math.max(0, Math.min(1, options.resumeStartAlpha))
-      : 1;
-  const startAlpha = hasStart ? Math.max(0, Math.min(1, startFrom * (1 - release))) : 0;
-  const coverAlpha = hasCover ? 1 : 0;
-  return { coverAlpha, startAlpha };
-}
-
 function sanitizePositive(val: number, fallback: number): number {
   return Number.isFinite(val) && val > 0 ? val : fallback;
 }
@@ -179,25 +144,13 @@ export function CoverTransitionOverlay(
 
   const payloadSig = signal<CoverTransitionOverlayPayload | null>(null);
 
-  const resetOverlaySlots = (): void => {
-    clipRectSlot.set(ZERO_RECT);
-    frameRectSlot.set(ZERO_RECT);
-    frameRadiusSlot.set(0);
-    frameAlphaSlot.set(0);
-    startImageSlot.set(null);
-    startMatrixSlot.set(skia().Matrix.identity());
-    startAlphaSlot.set(0);
-    coverImageSlot.set(null);
-    coverMatrixSlot.set(skia().Matrix.identity());
-    coverAlphaSlot.set(0);
-    decorMatrixSlot.set(skia().Matrix.identity());
-    decorAlphaSlot.set(0);
-  };
-
   const setPayload = (payload: CoverTransitionOverlayPayload | null): void => {
     if (payload === null) {
       payloadSig(null);
-      resetOverlaySlots();
+      // Only end the resource lease. The transition mapping owns all numeric
+      // outputs, including the final pose while a new lease is being attached.
+      startImageSlot.set(null);
+      coverImageSlot.set(null);
       return;
     }
     payloadSig({

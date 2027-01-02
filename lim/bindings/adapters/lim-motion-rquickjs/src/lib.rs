@@ -393,6 +393,7 @@ pub struct TweenController {
     pub curve: TweenCurve,
     /// Run duration in seconds (`>= 0.0`).
     pub duration_secs: f32,
+    origin: Option<(std::time::Instant, f32)>,
     elapsed_secs: f32,
     delay_remaining_secs: f32,
     repeat: TweenRepeat,
@@ -572,7 +573,9 @@ impl MotionStepReport {
 /// Retained motion controller store shared between the 120Hz Rust frame loop and QuickJS.
 #[derive(Debug, Default)]
 pub struct MotionAdapterStore {
+    last_sample: Option<std::time::Instant>,
     mappings: Vec<mapping::Binding>,
+    mapped_at: Option<(usize, u64)>,
     springs: HashMap<u32, SpringSlotController>,
     lenses: HashMap<u32, LiquidLensController>,
     heroes: HashMap<u32, HeroTransitionController>,
@@ -589,7 +592,9 @@ impl MotionAdapterStore {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            last_sample: None,
             mappings: Vec::new(),
+            mapped_at: None,
             springs: HashMap::new(),
             lenses: HashMap::new(),
             heroes: HashMap::new(),
@@ -620,6 +625,45 @@ impl MotionAdapterStore {
         &mut self,
         engine: &mut UiEngine,
         dt: f32,
+    ) -> Result<MotionStepReport, MotionError> {
+        self.step_inner(engine, dt, None)
+    }
+
+    /// Anchor newly started fixed-duration runs at the current presentation time.
+    /// Existing anchors survive unrelated changes to the graph.
+    pub fn anchor_runs(&mut self, now: std::time::Instant) {
+        let now = self.last_sample.map_or(now, |last| last.max(now));
+        for tween in self.tweens.values_mut() {
+            if tween.active && tween.origin.is_none() && tween.repeat == TweenRepeat::None {
+                tween.origin = Some((now, tween.delay_remaining_secs - tween.elapsed_secs));
+            }
+        }
+    }
+
+    /// Sample fixed-duration runs from a monotonic time. Physics, loops and
+    /// continuous clocks use the supplied integration interval in seconds.
+    pub fn step_all_at(
+        &mut self,
+        engine: &mut UiEngine,
+        now: std::time::Instant,
+        dt: f32,
+    ) -> Result<MotionStepReport, MotionError> {
+        let time = self.last_sample.map_or(now, |last| last.max(now));
+        let interval = if self.last_sample == Some(time) && dt.is_finite() && dt >= 0. {
+            0.
+        } else {
+            dt
+        };
+        let result = self.step_inner(engine, interval, Some(time))?;
+        self.last_sample = Some(time);
+        Ok(result)
+    }
+
+    fn step_inner(
+        &mut self,
+        engine: &mut UiEngine,
+        dt: f32,
+        now: Option<std::time::Instant>,
     ) -> Result<MotionStepReport, MotionError> {
         if !dt.is_finite() || dt < 0.0 {
             return Err(MotionError::InvalidDt("dt must be finite and >= 0"));
@@ -743,6 +787,18 @@ impl MotionAdapterStore {
                 continue;
             }
             let mut step_dt = dt;
+            if let (Some(time), Some((start, delay))) = (now, tween.origin) {
+                let elapsed = time.saturating_duration_since(start).as_secs_f32() - delay;
+                tween.delay_remaining_secs = (-elapsed).max(0.);
+                if elapsed < 0. {
+                    animations_active = true;
+                    continue;
+                }
+                step_dt = elapsed.max(tween.elapsed_secs);
+                tween.elapsed_secs = 0.;
+            } else if now.is_none() {
+                tween.origin = None;
+            }
             if tween.delay_remaining_secs > 0.0 {
                 if step_dt < tween.delay_remaining_secs {
                     tween.delay_remaining_secs -= step_dt;
@@ -2483,6 +2539,7 @@ pub fn install<'js>(
                             },
                             curve,
                             duration_secs,
+                            origin: None,
                             elapsed_secs: 0.0,
                             delay_remaining_secs: 0.0,
                             repeat: TweenRepeat::None,
@@ -2548,6 +2605,7 @@ pub fn install<'js>(
                             },
                             curve,
                             duration_secs,
+                            origin: None,
                             elapsed_secs: 0.0,
                             delay_remaining_secs: 0.0,
                             repeat: TweenRepeat::None,
@@ -2624,6 +2682,7 @@ pub fn install<'js>(
                             },
                             curve,
                             duration_secs,
+                            origin: None,
                             elapsed_secs: 0.0,
                             delay_remaining_secs: 0.0,
                             repeat: TweenRepeat::None,
@@ -2695,6 +2754,7 @@ pub fn install<'js>(
                         if let Some(c) = common.curve_opt {
                             tween.curve = c;
                         }
+                        tween.origin = None;
                         tween.elapsed_secs = 0.0;
                         tween.run_id = run_id;
 
@@ -2804,6 +2864,7 @@ pub fn install<'js>(
                         if let Some(c) = common.curve_opt {
                             tween.curve = c;
                         }
+                        tween.origin = None;
                         tween.elapsed_secs = 0.0;
                         tween.run_id = run_id;
 
@@ -2917,6 +2978,7 @@ pub fn install<'js>(
                         if let Some(c) = common.curve_opt {
                             tween.curve = c;
                         }
+                        tween.origin = None;
                         tween.elapsed_secs = 0.0;
                         tween.run_id = run_id;
 
@@ -3014,6 +3076,7 @@ pub fn install<'js>(
                         let tween = guard.tweens.get_mut(&id).ok_or_else(|| {
                             throw_js(&ctx, format!("InvalidHandle: unknown tween id {id}"))
                         })?;
+                        tween.origin = None;
                         tween.elapsed_secs = 0.0;
                         tween.delay_remaining_secs = 0.0;
                         tween.repeat = TweenRepeat::None;
@@ -3080,6 +3143,7 @@ pub fn install<'js>(
                         let tween = guard.tweens.get_mut(&id).ok_or_else(|| {
                             throw_js(&ctx, format!("InvalidHandle: unknown tween id {id}"))
                         })?;
+                        tween.origin = None;
                         tween.elapsed_secs = 0.0;
                         tween.delay_remaining_secs = 0.0;
                         tween.repeat = TweenRepeat::None;
@@ -3152,6 +3216,7 @@ pub fn install<'js>(
                         let tween = guard.tweens.get_mut(&id).ok_or_else(|| {
                             throw_js(&ctx, format!("InvalidHandle: unknown tween id {id}"))
                         })?;
+                        tween.origin = None;
                         tween.elapsed_secs = 0.0;
                         tween.delay_remaining_secs = 0.0;
                         tween.repeat = TweenRepeat::None;
@@ -3255,6 +3320,7 @@ pub fn install<'js>(
                     guard.clear_settled_for(id);
                     if let Some(tween) = guard.tweens.get_mut(&id) {
                         tween.active = false;
+                        tween.origin = None;
                         tween.elapsed_secs = 0.0;
                         tween.delay_remaining_secs = 0.0;
                         tween.repeat = TweenRepeat::None;

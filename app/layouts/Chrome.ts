@@ -1,7 +1,6 @@
 import type { Dest } from '../router/routes';
 
-// Primary order is also used by the shell motion sampler and by the native
-// drag target table. Each position has one of the four authored dock glyphs.
+// The route direction and the drag target index use the same dock order.
 export const destinations = [
   'home',
   'following',
@@ -11,9 +10,7 @@ export const destinations = [
 export const isPrimary = (name: string) => destinations.some((id) => id === name);
 export const destinationIndex = (name: (typeof destinations)[number]) => destinations.indexOf(name);
 
-// The host needs these layout facts before the first route event (for a
-// transition snapshot, touch sampling or an IME inset change). The build
-// exports immutable projections for the two possible address shapes.
+// Resolve the route policy once when the host publishes a viewport change.
 export function chrome(name: Dest, hasRoom: boolean) {
   const video = name === 'detail' || name === 'player';
   const stage = video || (name === 'live' && hasRoom);

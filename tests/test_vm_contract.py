@@ -62,7 +62,13 @@ class VMContract(unittest.TestCase):
         self.assertEqual(root.count("createOwners(newCapabilities(takePort()))"), 1)
         self.assertIn("exportconstbridge={...owners,", root)
         self.assertIn("const{selectors,...owners}=", root)
-        self.assertCountEqual(installed, expected + ["present", "update", "unmount"])
+        # The view bridge has a fixed typed protocol outside the serialized domain port.
+        surface = ["present", "update", "unmount", "startTexture", "focusChanged",
+                   "fireDeadline", "viewerTransition", "viewerGesture", "inspectPresentation"]
+        self.assertCountEqual(installed, expected + surface)
+        script = source("src/script.rs")
+        for key in surface:
+            self.assertIn(f'"{key}"', script)
         self.assertIn("Rc<LimJsRuntime>", source("src/bindings/mod.rs"))
 
     def test_imports_respect_page_ownership_and_have_no_cycles(self):

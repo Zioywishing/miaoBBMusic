@@ -1,6 +1,6 @@
 use super::*;
 
-fn paused_stage(w: f32, h: f32, dpr: f32, mode: &str) -> Bench {
+pub(super) fn paused_stage(w: f32, h: f32, dpr: f32, mode: &str) -> Bench {
     let mut b = Bench::new();
     b.resize(w, h, dpr);
     b.app.set_coarse(w <= 750.);
@@ -13,6 +13,9 @@ fn paused_stage(w: f32, h: f32, dpr: f32, mode: &str) -> Bench {
         true,
     );
     b.settled();
+    // Freeze the fixture clock before installing a deterministic paused frame.
+    // Otherwise a decoder update between two draws at the same timestamp moves the thumb.
+    b.app.player.stop();
     b.app.media.current = Some(Action::Play {
         video_id: "BV1FIXTURE001".into(),
         part_id: "1000".into(),
@@ -272,7 +275,14 @@ fn viewer_zoom_survives_rebuild_and_inset_changes() {
         false,
     );
     b.settled();
-    let stage = b.app.scene.viewer.stage;
+    let stage = b
+        .app
+        .scene
+        .script
+        .gallery_surface()
+        .borrow()
+        .stage(&b.engine)
+        .unwrap();
     assert!(
         stage.left >= 18. && stage.right <= 375. && stage.top >= 42. && stage.bottom <= 817.,
         "{stage:?}"
@@ -283,7 +293,14 @@ fn viewer_zoom_survives_rebuild_and_inset_changes() {
         b.touch(&mut events, ms * 1_000_000, 0, phase, [163., 405.]);
     }
     b.settled();
-    let pose = b.app.scene.viewer.pose_value();
+    let pose = b
+        .app
+        .scene
+        .script
+        .gallery_surface()
+        .borrow()
+        .pose(&b.engine)
+        .unwrap();
     assert_eq!(pose[0], 2.);
     let zoomed = b.host.read_presented_rgba().unwrap();
     let roi = [stage.left, stage.top, stage.width(), stage.height()];
@@ -293,8 +310,26 @@ fn viewer_zoom_survives_rebuild_and_inset_changes() {
         b.app.invalidate();
         b.app.scan = true;
         b.draw();
-        assert_eq!(pose, b.app.scene.viewer.pose_value());
-        assert_eq!(stage, b.app.scene.viewer.stage);
+        assert_eq!(
+            pose,
+            b.app
+                .scene
+                .script
+                .gallery_surface()
+                .borrow()
+                .pose(&b.engine)
+                .unwrap()
+        );
+        assert_eq!(
+            stage,
+            b.app
+                .scene
+                .script
+                .gallery_surface()
+                .borrow()
+                .stage(&b.engine)
+                .unwrap()
+        );
         let redraw = b.host.read_presented_rgba().unwrap();
         let delta = w7_diff_rgba_region(&zoomed, &redraw, 390, 844, roi, 1.);
         eprintln!(
@@ -305,8 +340,26 @@ fn viewer_zoom_survives_rebuild_and_inset_changes() {
     }
     b.app.set_safe_area(&mut b.engine, 57., 28., 42., 31.);
     b.settled();
-    assert_ne!(stage, b.app.scene.viewer.stage);
-    assert_eq!(2., b.app.scene.viewer.zoom());
+    assert_ne!(
+        stage,
+        b.app
+            .scene
+            .script
+            .gallery_surface()
+            .borrow()
+            .stage(&b.engine)
+            .unwrap()
+    );
+    assert_eq!(
+        2.,
+        b.app
+            .scene
+            .script
+            .gallery_surface()
+            .borrow()
+            .pose(&b.engine)
+            .unwrap()[0]
+    );
     b.app.teardown(&mut b.engine);
 }
 

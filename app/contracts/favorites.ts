@@ -62,7 +62,7 @@ export interface FavoritesLocalProjection {
   readonly folders: readonly FavoritesLocalFolderItemProjection[];
   readonly activeFolderId: string;
   readonly hasFolderParam: boolean;
-  readonly selectedPath: string;
+  readonly ancestry: readonly FavoritesChildFolderChip[];
   readonly canCreate: boolean;
   readonly canCreateChild: boolean;
   readonly canExportJson: boolean;

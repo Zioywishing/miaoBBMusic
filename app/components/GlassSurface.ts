@@ -470,7 +470,7 @@ export function GlassSurface(
     const mat = materialVal();
     const origin = originVal();
 
-    if (ownedSlots === null) return;
+    if (ownedSlots === null || dynamic?.toneAlphaSlot) return;
     syncUniformSlots(ownedSlots, mode, mat, w, h, r, light, origin);
   });
 
@@ -511,7 +511,8 @@ export function GlassSurface(
       const light = untrack(lightVal);
       const origin = untrack(originVal);
       const tier: GlassTier = mode === 'performance' ? 'balanced' : 'ultra';
-      syncUniformSlots(res.slots, mode, mat, envW, envH, r, light, origin);
+      if (!dynamic?.toneAlphaSlot)
+        syncUniformSlots(res.slots, mode, mat, envW, envH, r, light, origin);
 
       const spec = {
         tier,

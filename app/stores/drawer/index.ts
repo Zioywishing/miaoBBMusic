@@ -1,3 +1,4 @@
+import { drawerLayout } from '../../features/playback/stageSafeArea';
 /**
  * Application-scoped reactive store (`DrawerStore`) for `PlayerDrawerHost`,
  * `TrackPanel`, `DownloadDrawer`, and `ExtensionDrawer`.
@@ -7,6 +8,7 @@
 
 import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
 import type {
+  DrawerFacts,
   DownloadCandidateItem,
   DrawerSectionId,
   PlayerDrawerProjection,
@@ -80,7 +82,7 @@ export interface DrawerStore {
   readonly sceneManageMode: Accessor<boolean>;
   readonly pluginOrderExpanded: Accessor<boolean>;
   readonly isExitFrozen: Accessor<boolean>;
-  sync(next: PlayerDrawerProjection | null): void;
+  sync(next: DrawerFacts | PlayerDrawerProjection | null): void;
   settleExit(): void;
   reset(): void;
   close(): void;
@@ -191,12 +193,31 @@ export interface DrawerStore {
   ): void;
 }
 
+function projectDrawer(
+  input: DrawerFacts | PlayerDrawerProjection | null,
+): PlayerDrawerProjection | null {
+  if (!input) return null;
+  if ('split' in input && input.viewportWidth === undefined) return input;
+  const { live, section, fullscreen, viewportWidth, anchorRect, mediaInfo } = input;
+  const codec = mediaInfo.audioCodec.trim().toLowerCase();
+  const hires =
+    !mediaInfo.flacFallback &&
+    (codec === 'hi-res flac' || (mediaInfo.audioQuality === 30251 && (!codec || codec === 'flac')));
+  const lineLabel = input.liveLines[input.liveLineIndex]?.trim() ?? '';
+  return {
+    ...input,
+    ...drawerLayout(live, section, fullscreen, viewportWidth ?? 0, anchorRect),
+    mediaInfo: { ...mediaInfo, hires, lineLabel },
+  };
+}
+
 export function createDrawerStore(
   deps?: DrawerStoreDeps,
-  initial: PlayerDrawerProjection | null = null,
+  facts: DrawerFacts | PlayerDrawerProjection | null = null,
 ): DrawerStore {
   const emit: UiIntentEmitter = deps?.emitIntent ?? emitUiIntent;
 
+  const initial = projectDrawer(facts);
   const projectionSig = signal<PlayerDrawerProjection | null>(initial);
   const frozenProjectionSig = signal<PlayerDrawerProjection | null>(null);
   const selectedPartIdsSig = signal<readonly string[]>(EMPTY_IDS);
@@ -301,7 +322,8 @@ export function createDrawerStore(
     }
   }
 
-  function sync(next: PlayerDrawerProjection | null): void {
+  function sync(input: DrawerFacts | PlayerDrawerProjection | null): void {
+    const next = projectDrawer(input);
     batch(() => {
       const prev = untrack(projectionSig);
       const prevActive = prev !== null && prev.open ? prev : untrack(frozenProjectionSig);

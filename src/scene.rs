@@ -8,7 +8,6 @@
 
 use crate::{
     model::{Action, Card},
-    motion::{Curve, MICRO, ScalarMotion},
     script::Script,
 };
 use anyhow::Result;
@@ -26,28 +25,6 @@ pub type Offsets = HashMap<&'static str, [f32; 2]>;
 
 pub fn hidden_shift() -> sk::Matrix {
     sk::Matrix::translate((-32768., 0.))
-}
-
-pub fn color_to_vec4(c: Color) -> [f32; 4] {
-    [
-        c.r() as f32 / 255.,
-        c.g() as f32 / 255.,
-        c.b() as f32 / 255.,
-        c.a() as f32 / 255.,
-    ]
-}
-
-fn vec4_to_color([r, g, b, a]: [f32; 4]) -> Color {
-    Color::from_argb(
-        (a.clamp(0., 1.) * 255.).round() as u8,
-        (r.clamp(0., 1.) * 255.).round() as u8,
-        (g.clamp(0., 1.) * 255.).round() as u8,
-        (b.clamp(0., 1.) * 255.).round() as u8,
-    )
-}
-
-fn scale_alpha(c: Color, factor: f32) -> Color {
-    c.with_a((c.a() as f32 * factor.clamp(0., 1.)).round() as u8)
 }
 
 /// Static silhouette shared by the page mask and the GPU snapshot.
@@ -85,36 +62,19 @@ pub struct MediaHit {
 pub struct Scene {
     pub viewport: ViewportId,
     pub reduced: bool,
-    pub viewer: crate::gallery::Viewer,
     pub occluded: Slot<f32>,
-    pub search_shift: Slot<sk::Matrix>,
-    pub search_icon_shift: Slot<sk::Matrix>,
-    pub search_text_shift: Slot<sk::Matrix>,
-    pub search_body_shift: Slot<sk::Matrix>,
-    pub search_bg_alpha: Slot<f32>,
-    pub search_chrome_alpha: Slot<f32>,
-    pub search_chrome_shift: Slot<sk::Matrix>,
-    pub search_body_alpha: Slot<f32>,
     pub backdrop_capture_hide: Slot<sk::Matrix>,
     pub search_rect: Option<Rect>,
 
     pub(crate) preferences: crate::bindings::view::Presentation,
     pub(crate) composition: crate::bindings::view::Projection<crate::bindings::view::Mounted>,
 
-    focus_rect: Slot<[f32; 4]>,
-    focus_color: Slot<[f32; 4]>,
-    focus_alpha: ScalarMotion,
-    focus_rect_t: ScalarMotion,
-    focus_from: [f32; 4],
-    focus_to: [f32; 4],
-    focus_rgb: Color,
     pub(crate) composite_node: Option<NodeId>,
     pub router: lim_input_router::TopologyRouter,
     pub script: Script,
     pub root: NodeId,
     pub layers: HashMap<NodeId, Vec<NodeId>>,
     pub view_generation: u64,
-    pub fonts: sk::textlayout::FontCollection,
     pub error: Option<anyhow::Error>,
     torn_down: bool,
 }
@@ -187,11 +147,6 @@ impl Scene {
             )?,
         };
         engine.set_viewport_round_pixels(viewport, false)?;
-        let mut fonts = sk::textlayout::FontCollection::new();
-        fonts.set_default_font_manager(sk::FontMgr::new(), None);
-        crate::script::install_linux_sans_serif_alias_on(&mut fonts);
-        let search_body_shift = engine.create_slot(sk::Matrix::new_identity());
-        let search_body_alpha = engine.create_slot(1.);
         let script = Script::new_at(clock_origin)?;
         let preferences = script
             .program()
@@ -199,34 +154,17 @@ impl Scene {
         Ok(Self {
             viewport,
             reduced: false,
-            viewer: crate::gallery::Viewer::new(engine),
             occluded: engine.create_slot(0.),
-            search_shift: engine.create_slot(sk::Matrix::new_identity()),
-            search_icon_shift: engine.create_slot(sk::Matrix::new_identity()),
-            search_text_shift: engine.create_slot(sk::Matrix::new_identity()),
-            search_body_shift,
-            search_bg_alpha: engine.create_slot(1.),
-            search_chrome_alpha: engine.create_slot(1.),
-            search_chrome_shift: engine.create_slot(sk::Matrix::new_identity()),
-            search_body_alpha,
             backdrop_capture_hide: engine.create_slot(sk::Matrix::new_identity()),
             search_rect: None,
 
             preferences,
             composition: Default::default(),
 
-            focus_rect: engine.create_slot([0.; 4]),
-            focus_color: engine.create_slot([0.; 4]),
-            focus_alpha: ScalarMotion::at(0.),
-            focus_rect_t: ScalarMotion::at(1.),
-            focus_from: [0.; 4],
-            focus_to: [0.; 4],
-            focus_rgb: Color::TRANSPARENT,
             composite_node: None,
             router: Default::default(),
             root,
             script,
-            fonts,
             layers: HashMap::new(),
             view_generation: 0,
             error: None,
@@ -286,7 +224,7 @@ impl Scene {
             h,
             composite,
         } = mount;
-        let root = self.layer(engine, overlay_parent, w, h);
+        let _ = overlay_parent;
         self.composite_node = composite.map(|draw| {
             let comp_layer = self.layer(engine, composite_parent, w, h);
             self.add(
@@ -303,104 +241,7 @@ impl Scene {
                 },
             )
         });
-
-        let focus_rect = self.focus_rect;
-        let focus_color = self.focus_color;
-        let focus_shape = Reactive::dynamic([focus_rect.into()], move |ctx| {
-            let [x, y, rw, rh] = *ctx.read(focus_rect)?;
-            if rw <= 0. || rh <= 0. {
-                Ok(NodeShape::Rect(Rect::new_empty()))
-            } else {
-                Ok(NodeShape::RRect(sk::RRect::new_rect_xy(
-                    Rect::from_xywh(x - 3., y - 3., rw + 6., rh + 6.),
-                    16.,
-                    16.,
-                )))
-            }
-        });
-        let focus_paint = Reactive::dynamic([focus_color.into()], move |ctx| {
-            let rgba = *ctx.read(focus_color)?;
-            let mut paint = fill(vec4_to_color(rgba));
-            paint.set_stroke(true).set_stroke_width(2.);
-            Ok(paint)
-        });
-        self.add(
-            engine,
-            root,
-            Rect::from_wh(w, h),
-            VisualSpec {
-                hit: HitMode::IgnoreSubtree,
-                shape: focus_shape,
-                content: vec![DrawOp::Shape {
-                    geometry: None,
-                    paint: focus_paint,
-                    bounds: BoundsPolicy::Auto,
-                }],
-                ..Default::default()
-            },
-        );
     }
-
-    pub fn update_overlays(
-        &mut self,
-        engine: &mut UiEngine,
-        focus: Option<(Rect, Color)>,
-    ) -> Result<()> {
-
-        let now = crate::motion::now();
-        let reduced = self.reduced;
-        match focus {
-            Some((r, color)) => {
-                let target = [r.left, r.top, r.width(), r.height()];
-                let was_hidden =
-                    self.focus_alpha.value <= 0.001 && self.focus_alpha.target <= 0.001;
-                if was_hidden {
-                    self.focus_from = target;
-                    self.focus_to = target;
-                    self.focus_rect_t.snap(1.);
-                    if !reduced {
-                        self.focus_alpha.snap(0.12);
-                    }
-                } else if self.focus_to != target {
-                    let t = self.focus_rect_t.value;
-                    let cur = std::array::from_fn(|i| {
-                        self.focus_from[i] + (self.focus_to[i] - self.focus_from[i]) * t
-                    });
-                    self.focus_from = cur;
-                    self.focus_to = target;
-                    if reduced {
-                        self.focus_from = target;
-                        self.focus_rect_t.snap(1.);
-                    } else {
-                        self.focus_rect_t.snap(0.);
-                        self.focus_rect_t.to(1., false);
-                    }
-                }
-                self.focus_rgb = color;
-                self.focus_alpha.to(1., reduced);
-            }
-            None => {
-                self.focus_alpha.to(0., reduced);
-            }
-        }
-        let fa = self.focus_alpha.step(now, MICRO, Curve::Ease, reduced);
-        let ft = self.focus_rect_t.step(now, MICRO, Curve::Ease, reduced);
-        if fa > 0.001 {
-            let rect = std::array::from_fn(|i| {
-                self.focus_from[i] + (self.focus_to[i] - self.focus_from[i]) * ft
-            });
-            engine.set_slot(self.focus_rect, rect)?;
-            engine.set_slot(
-                self.focus_color,
-                color_to_vec4(scale_alpha(self.focus_rgb, fa)),
-            )?;
-        } else {
-            engine.set_slot(self.focus_rect, [0.; 4])?;
-            engine.set_slot(self.focus_color, [0.; 4])?;
-        }
-        Ok(())
-    }
-
     pub fn offsets(&self) -> Offsets {
         HashMap::new()
     }
@@ -437,49 +278,10 @@ impl Scene {
         self.router.on_viewport_destroyed(self.viewport);
         self.clear(engine)?;
         self.script.unmount(engine)?;
-        self.viewer.teardown(engine)?;
-        for slot in [
-            self.search_shift,
-            self.search_icon_shift,
-            self.search_text_shift,
-            self.search_body_shift,
-            self.search_chrome_shift,
-            self.backdrop_capture_hide,
-        ] {
-            engine.destroy_slot(slot)?;
-        }
-        for slot in [
-            self.occluded,
-            self.search_bg_alpha,
-            self.search_chrome_alpha,
-            self.search_body_alpha,
-        ] {
-            engine.destroy_slot(slot)?;
-        }
-        for slot in [self.focus_rect, self.focus_color] {
-            engine.destroy_slot(slot)?;
-        }
+        engine.destroy_slot(self.backdrop_capture_hide)?;
+        engine.destroy_slot(self.occluded)?;
         Ok(())
     }
-
-    pub fn ui_motions_active(&self) -> bool {
-        self.viewer.active()
-            || self.focus_alpha.active()
-            || self.focus_rect_t.active()
-            || self.script.glass_motion().borrow().has_active_animations()
-    }
-
-    pub fn finish_ui_motions(&mut self) -> bool {
-        self.focus_alpha.finish();
-        self.focus_rect_t.finish();
-        false
-    }
-
-    pub fn sample_ui_motions(&mut self, engine: &mut UiEngine, reduced: bool) -> Result<()> {
-        self.viewer.sample(engine, reduced)?;
-        Ok(())
-    }
-
     /// Captures the clean page into an offscreen Skia canvas without floating
     /// chrome or transient overlays, using `abort_frame()` so the host's
     /// `FramePump` / `DamageHistory` committed baseline is never consumed.
@@ -506,8 +308,6 @@ impl Scene {
         let saved_capture_hide = capture_hide_slot
             .map(|slot| engine.get_slot(slot).copied())
             .transpose()?;
-        let saved_focus_rect = *engine.get_slot(self.focus_rect)?;
-        let saved_focus_color = *engine.get_slot(self.focus_color)?;
 
         let _ = self.script.set_capture_clean(engine, true);
         if let Some(slot) = capture_hide_slot {
@@ -519,8 +319,6 @@ impl Scene {
         if let Some(slot) = mini_matrix_slot {
             engine.set_slot(slot, hidden_shift())?;
         }
-        engine.set_slot(self.focus_rect, [0.; 4])?;
-        engine.set_slot(self.focus_color, [0.; 4])?;
 
         let result = (|| -> Result<()> {
             let frame = engine.prepare_frame(self.viewport)?;
@@ -536,8 +334,6 @@ impl Scene {
             Ok(())
         })();
 
-        engine.set_slot(self.focus_color, saved_focus_color)?;
-        engine.set_slot(self.focus_rect, saved_focus_rect)?;
         if let (Some(slot), Some(matrix)) = (mini_matrix_slot, saved_mini) {
             engine.set_slot(slot, matrix)?;
         }

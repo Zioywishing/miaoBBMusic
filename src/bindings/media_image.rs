@@ -1303,6 +1303,8 @@ fn build_reactive_picture(
                 Rect::from_wh(bw, bh)
             };
 
+            #[cfg(test)]
+            crate::bindings::RECORDINGS.set(crate::bindings::RECORDINGS.get() + 1);
             let mut recorder = sk::PictureRecorder::new();
             let canvas = recorder.begin_recording(bounds, false);
             if valid_size

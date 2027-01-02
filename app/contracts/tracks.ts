@@ -96,3 +96,17 @@ export interface TracksPanelProjection {
   readonly editorError: string;
   readonly editorRetryOp: string | null;
 }
+
+export interface MediaCue {
+  from: number;
+  to: number;
+  text: string;
+}
+export interface TracksWindow {
+  from: number;
+  to: number;
+  style: import('./danmaku').DanmakuStyle;
+  comments: readonly import('./danmaku').CommentRecord[];
+  primary: readonly MediaCue[];
+  secondary: readonly MediaCue[];
+}

@@ -2,7 +2,7 @@
  * Application-scoped domain store for the full-screen `Image` lightbox viewer.
  */
 
-import { batch, signal, untrack, type Accessor } from '@lim/signals-runtime';
+import { batch, signal, untrack, type Accessor, type Scope } from '@lim/signals-runtime';
 import type { MenuItemSpec } from '../../components/Menu';
 import type { ImageViewerProjection } from '../../contracts/imageViewer';
 import {
@@ -11,8 +11,11 @@ import {
   type LoadFailure,
   type LoadFailurePhase,
 } from '../../contracts/loadFailure';
+import type { GallerySurfaceSlots } from '../../native/gallerySurface';
 import type { AnchorBoxTuple, UiIntent } from '../../native/uiIntents';
 import type { TsOverlayStore } from '../overlay';
+import type { GalleryGesture } from './gestures';
+import { createViewerMotion, type ViewerMotion, type Display, type Flight } from './motion';
 
 export interface ImageViewerStoreDeps {
   readonly emitIntent: (intent: UiIntent) => void;
@@ -26,6 +29,9 @@ export interface ImageViewerStore {
     next: ImageViewerProjection | null | undefined,
     loadFailure?: LoadFailure | null | undefined,
   ): void;
+  transition(open: boolean, anchor: AnchorBoxTuple | null, animate: boolean): void;
+  gesture: GalleryGesture;
+  attach(scope: Scope, slots: GallerySurfaceSlots): ViewerMotion;
   step(delta: -1 | 1): void;
   copyLink(): void;
   copyPostLink(): void;
@@ -41,6 +47,10 @@ const DEFAULT_ANCHOR: AnchorBoxTuple = [0, 0, 44, 44];
 export function createImageViewerStore(deps: ImageViewerStoreDeps): ImageViewerStore {
   const data = signal<ImageViewerProjection | null>(null);
   const loadFailure = signal<LoadFailure | null>(null);
+
+  let motion: ViewerMotion | null = null;
+  let saved: Display | null = null;
+  let flight: Flight = { open: true, anchor: null, animate: false };
 
   function step(delta: -1 | 1): void {
     const cur = untrack(data);
@@ -135,6 +145,32 @@ export function createImageViewerStore(deps: ImageViewerStoreDeps): ImageViewerS
         }
       });
     },
+    transition(open, anchor, animate) {
+      if (open && !motion) saved = null;
+      flight = { open, anchor, animate };
+      motion?.transition(flight);
+    },
+    gesture(...args) {
+      motion?.gesture(...args);
+    },
+    attach(scope, slots) {
+      const view = createViewerMotion(
+        scope,
+        slots,
+        flight,
+        motion?.display() ?? saved,
+        step,
+        close,
+      );
+      motion = view;
+      scope.onCleanup(() => {
+        if (motion === view) {
+          saved = view.display();
+          motion = null;
+        }
+      });
+      return view;
+    },
     step,
     copyLink,
     copyPostLink,
@@ -143,6 +179,8 @@ export function createImageViewerStore(deps: ImageViewerStoreDeps): ImageViewerS
     close,
     openMoreMenu,
     reset() {
+      saved = null;
+      flight = { open: true, anchor: null, animate: false };
       batch(() => {
         data(null);
         loadFailure(null);

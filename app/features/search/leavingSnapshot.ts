@@ -20,6 +20,19 @@ export const SEARCH_HISTORY_HEADING = '搜索历史';
 export const SEARCH_HISTORY_CLEAR = '清空';
 export const SEARCH_HOT_HEADING = '热门搜索';
 
+export type ReturningSearchMode = 'idle' | 'results';
+
+export interface ReturningSearchProjection {
+  readonly rect: readonly [number, number, number, number];
+  readonly leavingRect?: readonly [number, number, number, number] | null | undefined;
+  readonly light: boolean;
+  readonly query: string;
+  readonly mode: ReturningSearchMode;
+  readonly draft: string;
+  readonly showSubmit: boolean;
+  readonly placeholder?: string | undefined;
+}
+
 export interface LeavingDiscoverySnapshotViewProps {
   readonly source: SlotHandle<'image'>;
   readonly viewportWidth: Accessor<number>;

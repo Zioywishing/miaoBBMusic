@@ -1,5 +1,4 @@
 use super::*;
-use crate::app::layout_metrics as chrome;
 use crate::projections::num;
 use std::rc::Rc;
 
@@ -902,7 +901,7 @@ impl App {
     }
     /// One gate for push, replace and pop. A filter change within a page and a
     /// second navigation during a flight must not record either partly drawn tree.
-    fn begin_change(&mut self, next: &Route) -> bool {
+    fn begin_change(&mut self, engine: &mut UiEngine, next: &Route) -> bool {
         let now = crate::motion::now();
         let router::Change{changed,gallery,leave}=match self.scene.script.program().navigation(
             &json!({"op":"change","from":router::identity(&self.screen.route),"to":router::identity(next)})) {
@@ -914,107 +913,72 @@ impl App {
         if !changed {
             return false;
         }
-        let mut prev_search_flight = self.search_flight.take();
-        if let (Some(prev), Some(dest)) = (&mut prev_search_flight, self.scene.search_rect)
-            && !prev.finished()
-        {
-            let _ = prev.sample(dest, now);
-        }
-        let active_search_rect = prev_search_flight
-            .as_ref()
-            .filter(|f| !f.finished() && f.current.width() > 0.5 && f.current.height() > 0.5)
-            .map(|f| f.current);
-        let reversing_search = ((self.screen.route.name == "search"
-            && (next.name == "search" || chrome::primary(next)))
-            || (chrome::primary(&self.screen.route) && next.name == "search"))
-            && active_search_rect.is_some();
-        self.interrupted_search_rect = if chrome::primary(&self.screen.route)
-            && next.name == "search"
-        {
-            active_search_rect
-        } else {
-            None
-        };
         self.tile_menu_facts = None;
-        let search_flight_already_finished = prev_search_flight
-            .as_ref()
-            .is_some_and(|f| f.finished());
-        let interrupted = (self.previous.is_some() && !search_flight_already_finished)
-            || self.media.transition.is_some()
-            || self
-                .last_leave
-                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(120));
-        self.last_leave = Some(now);
-        let animate = !self.reduced && (!interrupted || gallery || reversing_search);
-        let leaving_search_to_primary =
-            self.screen.route.name == "search" && chrome::primary(next);
-        let leaving_idle_search = self.screen.route.name == "search"
-            && s(&self.screen.route.params["query"]).is_empty()
-            && (next.name != "search" || !s(&next.params["query"]).is_empty());
-        if animate && leaving_idle_search {
-            self.leaving_search_bg = self.search_background.take();
-        } else {
-            self.leaving_search_bg = None;
-            if next.name != "search" || !s(&next.params["query"]).is_empty() {
-                self.search_background = None;
-            }
+        #[derive(serde::Deserialize)]
+        struct Change {
+            animate: bool,
+            search: bool,
+            leave: bool,
+            capture: bool,
+            open: bool,
         }
-        let start_search_rect = active_search_rect.or(self.scene.search_rect);
-        self.leaving_search_overlay = if animate && leaving_search_to_primary {
-            start_search_rect.map(|rect| {
-                let query = s(&self.screen.route.params["query"]).trim().to_owned();
-                let idle = query.is_empty()
-                    || (self.screen.route.params["literal"] != true
-                        && self.screen.page.extra["link"] == true);
-                let mode = if idle { "idle" } else { "results" };
-                let draft = self
-                    .active_input_text()
-                    .filter(|t| !t.is_empty())
-                    .or_else(|| {
-                        self.ts_input_text_cache
-                            .as_deref()
-                            .filter(|t| !t.is_empty())
-                            .map(str::to_owned)
-                    })
-                    .unwrap_or_else(|| query.clone());
-                let [bg_alpha_start, body_alpha_start, chrome_alpha_start] =
-                    if active_search_rect.is_some() {
-                        self.last_search_alphas
-                    } else {
-                        [1.0, 1.0, 1.0]
-                    };
-                render::LeavingSearchOverlay {
-                    rect,
-                    mode,
-                    draft,
-                    snapshot: None,
-                    bg_alpha_start,
-                    body_alpha_start,
-                    chrome_alpha_start,
-                }
-            })
-        } else {
-            None
+        let idle = |r: &Route| r.name == "search" && s(&r.params["query"]).is_empty();
+        let paused = self
+            .last_leave
+            .map(|t| now.saturating_duration_since(t).as_millis());
+        let decision: Change = match self.scene.script.program().resource_change(&json!([
+            self.screen.route.name,
+            next.name,
+            idle(&self.screen.route),
+            idle(next),
+            self.previous.is_some() || self.media.transition.is_some(),
+            gallery,
+            self.reduced,
+            paused
+        ])) {
+            Ok(value) => value,
+            Err(e) => {
+                self.notify(e.to_string());
+                return false;
+            }
         };
+        self.last_leave = Some(now);
+        if decision.animate
+            && !gallery
+            && self.retained.is_some()
+            && let Err(e) = engine.retain_frame(self.scene.viewport)
+        {
+            self.scene.error = Some(e.into());
+        }
+        self.search_resources = decision.search;
+        self.search_presented = None;
+        self.opening_search = decision.open;
+        self.leaving_search_bg = decision
+            .leave
+            .then(|| self.search_background.take())
+            .flatten();
+        if !idle(next) {
+            self.search_background = None;
+        }
+        self.leaving_search_overlay = decision.capture.then(|| render::LeavingSearchOverlay {
+            idle: idle(&self.screen.route)
+                || (self.screen.route.params["literal"] != true
+                    && self.screen.page.extra["link"] == true),
+            snapshot: None,
+        });
         self.media.transition = None;
         self.animation = None;
         self.previous = None;
         self.leaving_dialog = None;
         self.outgoing = None;
-        if animate
-            && self.screen.route.name == "search"
-            && (next.name == "search" || chrome::primary(next))
-        {
-            self.search_flight = start_search_rect.map(render::SearchFlight::new);
-        }
-        animate
+        decision.animate
     }
 
     fn capture_leaving_search_snapshot(&mut self, engine: &mut UiEngine) {
         let Some(idle) = self
             .leaving_search_overlay
             .as_ref()
-            .map(|leaving| leaving.mode == "idle")
+            .map(|leaving| leaving.idle)
         else {
             return;
         };
@@ -1025,7 +989,7 @@ impl App {
             sk::Color::TRANSPARENT
         } else {
             self.retained
-                .map_or_else(|| canvas_bg(self.system_dark), |(bg, _, _)| bg)
+                .map_or_else(|| self.scene.script.canvas, |(bg, _, _)| bg)
         };
         if let Ok(Some(img)) = self
             .scene
@@ -1110,7 +1074,7 @@ impl App {
                 current_offsets.clone(),
             );
         }
-        let changes_view = self.begin_change(&route);
+        let changes_view = self.begin_change(engine, &route);
         if route.name == "image" && self.screen.route.name != "image" {
             let anchor = self.scene.thumbnail_bounds(
                 engine,
@@ -1118,7 +1082,16 @@ impl App {
                 Rect::from_wh(self.w, self.h),
                 self.mouse,
             );
-            self.scene.viewer.open(anchor, changes_view);
+            self.viewer_anchored = anchor.is_some();
+            if let Err(err) = self.scene.script.viewer_transition(
+                engine,
+                true,
+                anchor.map(|r| [r.left, r.top, r.width(), r.height()]),
+                changes_view,
+            ) {
+                self.scene.error = Some(err);
+            }
+            self.viewer_contacts = Default::default();
         }
         self.return_page = None;
         let mut new = Screen::new(route);
@@ -1224,9 +1197,7 @@ impl App {
         {
             self.stop_media()
         }
-        let opening_search = new.route.name == "search"
-            && s(&new.route.params["query"]).is_empty()
-            && chrome::primary(&self.screen.route);
+        let opening_search = self.opening_search;
         if (changes_view || opening_search) && !router::is_drawer(&new.route) {
             self.capture_leaving_search_snapshot(engine);
             let ready = self.prepared_page.as_mut().and_then(|(_, pic)| pic.take());
@@ -1235,12 +1206,7 @@ impl App {
                 self.search_background = ready
                     .map(|pic| (pic, true))
                     .or_else(|| self.outgoing.clone().map(|pic| (pic, false)));
-                if changes_view {
-                    let button = chrome::Dock::at(self.w, self.h, self.safe, true).search;
-                    let start_rect = self.interrupted_search_rect.take().unwrap_or(button);
-                    self.search_flight = Some(render::SearchFlight::new(start_rect));
-                } else {
-                    self.interrupted_search_rect = None;
+                if !changes_view {
                     self.outgoing = None;
                 }
             }
@@ -1372,7 +1338,7 @@ impl App {
         } else {
             None
         };
-        let changes_view = self.begin_change(&prev.route) || resume.is_some();
+        let changes_view = self.begin_change(engine, &prev.route) || resume.is_some();
         if self.screen.route.name == "image" {
             let anchor = self.scene.thumbnail_bounds(
                 engine,
@@ -1380,7 +1346,16 @@ impl App {
                 Rect::from_wh(self.w, self.h),
                 self.mouse,
             );
-            self.scene.viewer.close(anchor, changes_view);
+            self.viewer_anchored = anchor.is_some();
+            if let Err(err) = self.scene.script.viewer_transition(
+                engine,
+                false,
+                anchor.map(|r| [r.left, r.top, r.width(), r.height()]),
+                changes_view,
+            ) {
+                self.scene.error = Some(err);
+            }
+            self.viewer_contacts = Default::default();
         }
         if !changes_view || prev.stale || prev.route.name != "home" {
             self.return_page = None;

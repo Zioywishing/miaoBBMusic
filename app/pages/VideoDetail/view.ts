@@ -1,3 +1,4 @@
+import { stageHasSplitDrawer } from '../../features/playback/stageSafeArea';
 /**
  * Pure TS Signals `VideoDetail` / `Player` native page view (`mountVideoDetailPage`).
  *
@@ -212,7 +213,7 @@ const DEFAULT_STAGE_PROJECTION: PlayerStageProjection = Object.freeze({
   locked: false,
   controlsVisible: true,
   drawerOpen: false,
-  drawerSplit: false,
+  drawerSection: '',
   boostActive: false,
   gesturesEnabled: true,
   title: '',
@@ -224,7 +225,6 @@ const DEFAULT_STAGE_PROJECTION: PlayerStageProjection = Object.freeze({
   bufferedMs: 0,
   scrubMs: null,
   scrubThumbAsset: '',
-  scrubChapterTitle: '',
   speed: 1,
   volume: 1,
   muted: false,
@@ -240,7 +240,6 @@ const DEFAULT_STAGE_PROJECTION: PlayerStageProjection = Object.freeze({
   loopB: null,
   loopCount: 0,
   chapters: [],
-  gestureHud: null,
   autoNext: null,
   liveOnline: false,
   liveQuality: 0,
@@ -502,7 +501,7 @@ export function VideoDetailView(scope: Scope, props: VideoDetailViewProps): LimC
       safeBottom: safe.bottom,
       fullscreen: p?.fullscreen === true,
       pip: p?.pip === true,
-      drawerSplit: p?.stage.drawerSplit === true,
+      drawerSplit: stageHasSplitDrawer(p?.stage),
     });
   });
 
@@ -1587,7 +1586,7 @@ export function mountVideoDetailPage(
       safeBottom: safe.bottom,
       fullscreen,
       pip,
-      drawerSplit: proj?.stage.drawerSplit === true,
+      drawerSplit: stageHasSplitDrawer(proj?.stage),
     });
     const diam = computePauseBadgeDiameter(
       addr.w,

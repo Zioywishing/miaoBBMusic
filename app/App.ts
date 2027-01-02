@@ -1,3 +1,4 @@
+import { FocusRing } from './layouts/FocusRing';
 import { RouteSheets } from './layouts/RouteSheets';
 import { ActivityBar } from './layouts/ActivityBar';
 import { ActionBanner } from './layouts/ActionBanner';
@@ -38,7 +39,8 @@ import { discoveryEvent } from './pages/Search/requests';
 import { feedPlan } from './features/videoFeed/query';
 import { startupEvent } from './features/playback/startup';
 import type { ActionBannerProjection } from './contracts/player';
-import type { ReturningSearchProjection } from './stores/chrome';
+import { initializeTransitionInputs, transitionInputs } from './native/transition';
+import { fireDeadline, clearDeadlines } from './native/deadline';
 import {
   engine,
   hexColor4f,
@@ -65,10 +67,6 @@ import {
   type Scope,
 } from '@lim/signals-runtime';
 import { createShell, type Shell, type ShellState } from './layouts/Shell';
-
-type ShellStateWithReturningSearch = ShellState & {
-  readonly returningSearch?: ReturningSearchProjection | null | undefined;
-};
 
 const t = taffy();
 const px = t.Dimension.length;
@@ -116,12 +114,7 @@ function resolveDark(state: ShellState): boolean {
   return mode === 'dark' || (mode === 'system' && state.systemDark);
 }
 
-function mount(
-  viewport: number,
-  root: NodeHandle,
-  initial: ShellStateWithReturningSearch,
-  touch: boolean,
-) {
+function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: boolean) {
   const ui = createShell(initial, touch);
   const interactions = createAppInteractions();
   const uninstallInteractions = interactions.installGlobal();
@@ -145,7 +138,6 @@ function mount(
       unread: initial.chrome.unread,
       pageScrollable: initial.chrome.pageScrollable,
       mini: initial.chrome.mini,
-      returningSearch: initial.returningSearch ?? null,
       nowMs: 0,
     });
   }
@@ -175,6 +167,7 @@ function mount(
     }
   }
 
+  let focus!: ReturnType<typeof FocusRing>;
   let banner!: ReturnType<typeof SessionBanner>;
   let activityBar!: ReturnType<typeof ActivityBar>;
   let toastLayer!: ReturnType<typeof ToastLayer>;
@@ -190,33 +183,11 @@ function mount(
   let pendingToast: string | null = null;
   let captureHideSlot!: ReturnType<typeof createSlot<typeof SlotKind.Matrix>>;
   let pageBackdropHideSlot!: ReturnType<typeof createSlot<typeof SlotKind.Matrix>>;
-  let incomingFrameOpacitySlot!: ReturnType<typeof createSlot<typeof SlotKind.Scalar>>;
-  let incomingOpacitySlot!: ReturnType<typeof createSlot<typeof SlotKind.Scalar>>;
-  let incomingTranslationSlot!: ReturnType<typeof createSlot<typeof SlotKind.Matrix>>;
-  let outgoingFrameOpacitySlot!: ReturnType<typeof createSlot<typeof SlotKind.Scalar>>;
-  let outgoingOpacitySlot!: ReturnType<typeof createSlot<typeof SlotKind.Scalar>>;
-  let outgoingTranslationSlot!: ReturnType<typeof createSlot<typeof SlotKind.Matrix>>;
+  let transitions!: ReturnType<typeof ui.bindTransitions>;
+  let updateTiming!: ReturnType<typeof initializeTransitionInputs>;
   let content: NodeHandle;
   const layers = nativeLayers();
   let page!: ReturnType<typeof MainLayout>;
-
-  let pageTransitionSlotsDirty = false;
-  function syncPageTransitionSlots(force = false): void {
-    const m = untrack(ui.animation);
-    const composite = untrack(ui.compositeCover);
-    const changing =
-      !composite && (m.kind === 'page' || m.kind === 'cover-in' || m.kind === 'cover-out');
-    if (!force && !changing && !pageTransitionSlotsDirty) {
-      return;
-    }
-    incomingFrameOpacitySlot.set(changing && !m.back ? m.incomingFrameAlpha : 1);
-    incomingOpacitySlot.set(changing ? m.incomingAlpha : 1);
-    incomingTranslationSlot.set(skia().Matrix.translate(changing ? m.incomingDx : 0, 0));
-    outgoingFrameOpacitySlot.set(changing && m.back ? m.outgoingFrameAlpha : 1);
-    outgoingOpacitySlot.set(changing ? m.outgoingAlpha : 0);
-    outgoingTranslationSlot.set(skia().Matrix.translate(changing ? m.outgoingDx : 0, 0));
-    pageTransitionSlotsDirty = changing;
-  }
 
   function drainPendingToast(): string | null {
     const consumed = chromeStore.consumeGlassFallbackNotice();
@@ -229,6 +200,8 @@ function mount(
   }
 
   function App(scope: Scope) {
+    updateTiming = initializeTransitionInputs(scope);
+    updateTiming(initial);
     const paletteAcc = computed(() => resolvePalette(ui.dark()));
     const unsubGlassNotice = chromeStore.onGlassFallbackNotice((notice) => {
       pendingToast = notice;
@@ -240,6 +213,7 @@ function mount(
     });
     captureHideSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
     pageBackdropHideSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+    focus = FocusRing(scope, ui.dark, ui.reduced);
     banner = SessionBanner(scope, ui, interactions.registry);
     activityBar = ActivityBar(scope, {
       loading: ui.loading,
@@ -268,18 +242,14 @@ function mount(
       reduced: ui.reduced,
       interactions: interactions.registry,
     });
-    incomingFrameOpacitySlot = createSlot(scope, SlotKind.Scalar, 1);
-    incomingOpacitySlot = createSlot(scope, SlotKind.Scalar, 1);
-    incomingTranslationSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
-    outgoingFrameOpacitySlot = createSlot(scope, SlotKind.Scalar, 1);
-    outgoingOpacitySlot = createSlot(scope, SlotKind.Scalar, 0);
-    outgoingTranslationSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
     coverOverlay = CoverTransitionOverlay(scope, {
       width: ui.width,
       height: ui.height,
       palette: paletteAcc,
     });
+    transitions = ui.bindTransitions(scope, transitionInputs(), coverOverlay.slots);
     navigationBar = NavigationBar(scope, {
+      searchStore: selectors.stores.search,
       store: chromeStore,
       interactions: interactions.registry,
     });
@@ -352,7 +322,7 @@ function mount(
       const onSearch = untrack(ui.view) === 'search';
       return {
         open: onSearch || returning,
-        active: returning,
+        active: searchTransitionOverlay.flying(),
         closing: returning,
       };
     };
@@ -430,7 +400,6 @@ function mount(
     });
     interactions.setClearTransitionMaskHandler(() => {
       ui.clearTransition();
-      syncPageTransitionSlots(true);
     });
     interactions.setCoverOverlayHandler((keys, fallbackSize) => {
       if (keys === null) {
@@ -486,9 +455,10 @@ function mount(
         };
       });
       const foreground = computed(() => changingPage() && ui.animation().back === leaving);
-      const frameOpacity = leaving ? outgoingFrameOpacitySlot : incomingFrameOpacitySlot;
-      const opacity = leaving ? outgoingOpacitySlot : incomingOpacitySlot;
-      const translation = leaving ? outgoingTranslationSlot : incomingTranslationSlot;
+      const slots = transitions.pageTransitionSlots;
+      const frameOpacity = leaving ? slots.outgoingFrameOpacity : slots.incomingFrameOpacity;
+      const opacity = leaving ? slots.outgoingOpacity : slots.incomingOpacity;
+      const translation = leaving ? slots.outgoingTranslation : slots.incomingTranslation;
       return LimNode(
         {
           style: slotStyle,
@@ -498,7 +468,7 @@ function mount(
                   hit,
                   zIndex: -1,
                   underlay: canvasFill(ui.dark()),
-                  layer: { opacity: frameOpacity.handle },
+                  layer: { opacity: frameOpacity },
                 }
               : { hit, zIndex: -2 },
         },
@@ -509,8 +479,8 @@ function mount(
               hit,
               shape: shape(),
               clip: hidden() ? 'Children' : 'None',
-              transform: translation.handle,
-              layer: changingPage() || leaving ? { opacity: opacity.handle } : null,
+              transform: translation,
+              layer: changingPage() || leaving ? { opacity: opacity } : null,
             }),
             ...(leaving ? { attach: layers.attach('outgoing') } : {}),
           },
@@ -557,6 +527,7 @@ function mount(
         tsOverlay.node,
         actionBanner.node,
         toastLayer.node,
+        focus.node,
       ),
     ];
   }
@@ -568,7 +539,14 @@ function mount(
   let measuredFrame: ReturnType<typeof ui.frame> | undefined;
   let rect: LayoutRect;
 
-  function update(state: ShellStateWithReturningSearch, now: number) {
+  function update(state: ShellState, now: number) {
+    selectors.stores.playerControls.committingSurface =
+      ui.animation().kind.startsWith('cover-') && state.transition?.kind === 'none';
+    selectors.stores.search.syncRoute(
+      state.route,
+      state.reduced,
+      state.params?.searchResults === true,
+    );
     selectors.syncUiStores();
 
     if (state.chrome) {
@@ -590,7 +568,6 @@ function mount(
         unread: state.chrome.unread,
         pageScrollable: state.chrome.pageScrollable,
         mini: state.chrome.mini,
-        returningSearch: state.returningSearch ?? null,
         nowMs: now,
       });
     }
@@ -668,9 +645,8 @@ function mount(
     );
     banner.present(state, selectors.expiration(), now);
     syncMediaImageStatusRevision();
-    ui.update(state, now);
+    updateTiming(ui.update(state, now));
     flushAll();
-    syncPageTransitionSlots();
 
     const frame = ui.frame();
     if (measuredFrame !== frame) {
@@ -688,20 +664,16 @@ function mount(
       body: page.foreground(),
       outgoing: layers.get('outgoing'),
       motion: ui.animation(),
-      transitionDirection: ui.transitionDirection(),
-      transitionClipTop: ui.transitionClipTop(),
-      pageTransitionSlots: {
-        incomingFrameOpacity: incomingFrameOpacitySlot.handle,
-        incomingOpacity: incomingOpacitySlot.handle,
-        incomingTranslation: incomingTranslationSlot.handle,
-        outgoingFrameOpacity: outgoingFrameOpacitySlot.handle,
-        outgoingOpacity: outgoingOpacitySlot.handle,
-        outgoingTranslation: outgoingTranslationSlot.handle,
-      },
+      transitionInputs: transitionInputs(),
+      focusRect: focus.rect,
+      focusOutline: focus.outline,
+      panelWidth: Math.min(640, rect.width),
+      ...transitions,
+      searchSlots: searchTransitionOverlay.slots,
       chrome: layers.get('chrome'),
       underlay: layers.get('underlay'),
       sheetSlots: sheets.slots(),
-      sheetMotionMeta: sheets.sheetMotionMeta(),
+
       overlay: layers.get('overlay'),
       rect,
       dark: ui.dark(),
@@ -745,11 +717,25 @@ function mount(
       syncMediaImageStatusRevision();
       const result = page.present(input);
       syncObservedLayouts(viewport, true);
+      selectors.stores.playerControls.committingSurface = false;
       const toastMsg = drainPendingToast();
       return toastMsg !== null ? { ...result, pendingToast: toastMsg } : result;
     },
+    startTexture(width: number, height: number) {
+      const state = ui.state();
+      const t = state.transition;
+      if (t?.kind !== 'cover-in') return;
+      ui.update(
+        { ...state, transition: { ...t, toLive: true, startImageSize: [width, height] } },
+        0,
+      );
+      flushAll();
+    },
     viewportChanged: ui.viewportChanged,
+    focusChanged: focus.change,
     unmount() {
+      selectors.stores.playerControls.reset();
+      clearDeadlines();
       app.unmount();
       selectors.setUiMounted(false);
       uninstallInteractions();
@@ -761,6 +747,33 @@ let app: ReturnType<typeof mount> | undefined;
 const { selectors, ...owners } = createOwners(new Capabilities(takePort()));
 export const bridge = {
   ...owners,
+  viewport,
+  inspectPresentation() {
+    return { ...selectors.stores.chrome.dock(), leaving: selectors.stores.search.flight.leaving() };
+  },
+  resource_change(args: Parameters<typeof resourceChange>) {
+    return resourceChange(...args);
+  },
+  startTexture(width: number, height: number) {
+    app?.startTexture(width, height);
+  },
+  focusChanged(visible: boolean) {
+    app?.focusChanged(visible);
+    flushAll();
+  },
+  fireDeadline,
+  viewerTransition(
+    open: boolean,
+    anchor: readonly [number, number, number, number] | null,
+    animate: boolean,
+  ) {
+    selectors.stores.imageViewer.transition(open, anchor, animate);
+    flushAll();
+  },
+  viewerGesture(...args: Parameters<typeof selectors.stores.imageViewer.gesture>) {
+    selectors.stores.imageViewer.gesture(...args);
+    flushAll();
+  },
   keyboard: keyboardEvent,
   platform: platformEvent,
   command: commandEvent,
@@ -792,3 +805,67 @@ export const bridge = {
     flushAll();
   },
 };
+
+import { chrome, isPrimary } from './layouts/Chrome';
+import { chromeLayout, resolveGlassMode } from './stores/chrome';
+import type { Dest } from './router/routes';
+
+type ViewportFacts = {
+  width: number;
+  height: number;
+  safe: readonly [number, number, number, number];
+  dpr: number;
+  route: Dest;
+  room: boolean;
+  gpu: boolean;
+  glass: string | null;
+  fullscreen: boolean;
+  immersive: boolean;
+  session: boolean;
+  dormant: boolean;
+  mini: boolean;
+};
+export function viewport(f: ViewportFacts) {
+  const mode = chrome(f.route, f.room);
+  const primary = isPrimary(f.route);
+  const bar = mode.bar && !f.immersive;
+  const resume = mode.resume && f.dormant;
+  const mini = f.mini && (f.session || resume) && mode.mini && !f.fullscreen;
+  const layout = chromeLayout(f.width, f.height, f.safe, primary, mini, f.fullscreen);
+  return {
+    bar,
+    primary,
+    resume,
+    mini,
+    top: (bar ? 52 : 0) + (mode.inset && !f.fullscreen ? f.safe[0] : 0),
+    narrow: layout.narrow,
+    padding: layout.bottom + layout.mini,
+    filter: { blur: 4, alpha: 0.7, flat: 50 },
+    liquid: resolveGlassMode(f.glass, f.gpu, f.width * f.height * f.dpr * f.dpr) === 'liquid',
+    lightCanvas: parseInt(colors.light.canvas.slice(1), 16),
+    darkCanvas: parseInt(colors.dark.canvas.slice(1), 16),
+  };
+}
+export function resourceChange(
+  from: string,
+  to: string,
+  fromIdle: boolean,
+  toIdle: boolean,
+  interrupted: boolean,
+  gallery: boolean,
+  reduced: boolean,
+  since: number | null,
+) {
+  const search =
+    (from === 'search' && (to === 'search' || isPrimary(to))) ||
+    (isPrimary(from) && to === 'search');
+  const animate =
+    !reduced && ((!interrupted && (since == null || since >= 120)) || gallery || search);
+  return {
+    animate,
+    search: animate && search,
+    leave: animate && fromIdle && !toIdle,
+    capture: animate && from === 'search' && isPrimary(to),
+    open: toIdle && isPrimary(from),
+  };
+}

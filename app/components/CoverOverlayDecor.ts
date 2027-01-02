@@ -205,10 +205,7 @@ export function CoverOverlayDecor(scope: Scope, props: CoverOverlayDecorProps): 
     const h = height();
     const r = Math.min(radius(), w * 0.5, h * 0.5);
     const s = resolvedSpec();
-    const shape: NodeShape =
-      r > 0
-        ? { kind: 'RRect', rect: { x: 0, y: 0, width: w, height: h }, radius: r }
-        : { kind: 'SelfBox' };
+    const shape: NodeShape = r > 0 ? { kind: 'SelfRRect', radius: r } : { kind: 'SelfBox' };
 
     const tint = asColor4f(s?.tintColor);
     const underlay: DrawOp[] =

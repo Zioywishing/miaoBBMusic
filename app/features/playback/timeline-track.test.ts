@@ -37,8 +37,8 @@ test('rail, chapter, loop, thumb and hit area follow one physical width without 
   let played!: NodeHandle, thumb!: NodeHandle, buffered!: NodeHandle;
   const app = mountLimApp(
     (scope) => {
-      hit = createSlot(scope, SlotKind.Vec4, [0, 0, 0, 0]).handle;
-      playback = createSlot(scope, SlotKind.Vec4, [50000, 100000, 80000, 0]).handle;
+      hit = createSlot(scope, SlotKind.Vec4, [0, 0, 0, -1]).handle;
+      playback = createSlot(scope, SlotKind.Vec4, [50000, 100000, 80000, -1]).handle;
       delta = createSlot(scope, SlotKind.Scalar, 0).handle;
       scrub = createSlot(scope, SlotKind.Scalar, -1).handle;
       return TimelineTrack(scope, {
@@ -121,14 +121,14 @@ test('rail, chapter, loop, thumb and hit area follow one physical width without 
     eng.setSlot(scrub, 0);
     flushMockMappings();
     expect(rect(played)[2]).toBe(0);
-    eng.setSlot(playback, [200000, 100000, 300000, 0]);
+    eng.setSlot(playback, [200000, 100000, 300000, -1]);
     flushMockMappings();
     expect(rect(played)[2]).toBe(0);
     expect(rect(buffered)[2]).toBe(745);
     eng.setSlot(scrub, -1);
     flushMockMappings();
     expect(eng.getSlot(matrix)[2]).toBe(733);
-    eng.setSlot(playback, [100, 0, 300, 0]);
+    eng.setSlot(playback, [100, 0, 300, -1]);
     eng.setSlot(delta, -500);
     flushMockMappings();
     expect(eng.getSlot(hit)[2]).toBe(1);

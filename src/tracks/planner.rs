@@ -38,6 +38,7 @@ struct Plan {
     reuse: bool,
     cues: Vec<Demand>,
     filter: danmaku::Filter,
+    window: [u64; 3],
 }
 
 impl Demand {
@@ -124,10 +125,9 @@ impl Tracks {
     }
 
     pub(super) fn sync(&mut self, catalog_changed: bool) -> Result<()> {
-        let Some(prefs) = self.settings.get() else {
+        let Some(_) = self.settings.get() else {
             return Ok(());
         };
-        let style = prefs.style;
         let chapter_result = self
             .catalog
             .get()
@@ -171,12 +171,7 @@ impl Tracks {
                 }
             }
         }
-        let subtitles = self.subtitles_enabled();
-        if self.danmaku_enabled()
-            && let Load::Ready(stream) = &mut self.comments
-        {
-            stream.layout(style, subtitles);
-        }
+        self.window_request = plan.window;
         Ok(())
     }
     #[cfg(test)]

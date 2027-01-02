@@ -269,6 +269,8 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
   const caretBlinkVisible = signal(true);
   const viewportBox = signal<{ readonly width: number; readonly height: number } | null>(null);
 
+  const caretSlot = createSlot(scope, SlotKind.Vec4, [0, 0, 0, 0]);
+  const scrollOffset = signal<readonly [number, number]>([0, 0]);
   const scrollMatrixSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
   const caretOpacitySlot = createSlot(scope, SlotKind.Scalar, 0);
 
@@ -312,6 +314,8 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
       scrollX > 0 || scrollY > 0
         ? skia().Matrix.translate(-scrollX, -scrollY)
         : skia().Matrix.identity();
+    const old = untrack(scrollOffset);
+    if (old[0] !== scrollX || old[1] !== scrollY) scrollOffset([scrollX, scrollY]);
     scrollMatrixSlot.set(nextMatrix);
   };
 
@@ -412,7 +416,7 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     hostDetached = false;
     hostFocused = true;
     lastHostFocusOpts = opts;
-    controller.focusHost(viewportHandle, opts);
+    controller.focusHost(viewportHandle, { ...opts, caretSlot: caretSlot.handle });
   };
 
   const blurHostNow = (): void => {
@@ -1004,13 +1008,6 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
       isFocused() &&
       !isEditLocked() &&
       snap.selectionBase === snap.selectionExtent;
-    if (!active) {
-      return {
-        hit: HitMode.IgnoreSubtree,
-        transform: scrollMatrixSlot.handle,
-        layer: { opacity: caretOpacitySlot.handle },
-      };
-    }
     const palette = props.palette();
     const fSize = resolvedFontSize();
     const defaultLineH = resolvedLineHeight();
@@ -1025,6 +1022,15 @@ export function TextInput(scope: Scope, props: TextInputProps): LimChild {
     const lineH = rect && rect[3] > rect[1] ? rect[3] - rect[1] : defaultLineH;
     const caretH = Math.max(fSize * 1.15, 14);
     const caretY = lineY + Math.max(0, (lineH - caretH) * 0.5);
+    const [scrollX, scrollY] = scrollOffset();
+    caretSlot.set([caretX - scrollX, caretY - scrollY, CARET_WIDTH, caretH]);
+    if (!active) {
+      return {
+        hit: HitMode.IgnoreSubtree,
+        transform: scrollMatrixSlot.handle,
+        layer: { opacity: caretOpacitySlot.handle },
+      };
+    }
     return {
       hit: HitMode.IgnoreSubtree,
       transform: scrollMatrixSlot.handle,

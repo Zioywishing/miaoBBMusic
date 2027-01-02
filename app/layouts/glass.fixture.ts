@@ -40,7 +40,11 @@ function mountGlass(
         const effect = createRuntimeShader(scope, LENS_SHINE_SKSL);
         const paint = createShaderPaint(scope, {
           effect: effect.handle,
-          uniforms: { u_lift: opacity, u_radii: [28, 22], u_edge: variant === 'edge' ? 1 : 0 },
+          uniforms: {
+            u_lift: opacity,
+            u_lens: [24, 24, 28, 22],
+            u_edge: variant === 'edge' ? 1 : 0,
+          },
         });
         return LimNode({
           style: fixed({ size: { width: t.Dimension.length(48), height: t.Dimension.length(48) } }),

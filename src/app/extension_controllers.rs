@@ -121,7 +121,7 @@ impl App {
         };
         let danmaku: Vec<_> = if loaded && !status.live {
             self.tracks
-                .danmaku(status.position_ms)
+                .visible_danmaku(&self.scene.script.stage_surface().borrow())
                 .into_iter()
                 .take(32)
                 .map(|(text, x, y, color)| json!({"text":label(&text),"x":x,"y":y,"color":color}))

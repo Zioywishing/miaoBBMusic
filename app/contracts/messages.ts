@@ -31,7 +31,7 @@ export interface MessageItemProjection {
   readonly title: string;
   readonly summary: string;
   readonly avatarAsset: string;
-  readonly avatarFallback: string;
+  readonly actorName: string;
   readonly thumbAsset: string;
   readonly timeMs: number;
   readonly content: string;

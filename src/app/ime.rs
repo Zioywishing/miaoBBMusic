@@ -139,23 +139,33 @@ impl App {
         }
     }
 
-    fn ts_ime_geometry(
+    pub(super) fn ts_ime_geometry(
         &self,
         engine: &mut UiEngine,
         target: &crate::bindings::text_input::ActiveTextFieldTarget,
-    ) -> ImeGeometry {
-        if let Some(rect) = self.scene.bounds(engine, target.node_id) {
-            return ImeGeometry::new(InputRect::new(
-                rect.left,
-                rect.top,
-                rect.width().max(1.0),
-                rect.height().max(22.0),
-            ));
+    ) -> Option<ImeGeometry> {
+        let active = self.active_ts_text_target()?;
+        if (active.page_generation, active.controller_id, active.node_id)
+            != (target.page_generation, target.controller_id, target.node_id)
+        {
+            return None;
         }
-        let (x, y) = self.shortcuts.ime_position(self, engine);
-        ImeGeometry::new(InputRect::new(x, y, 1.0, 22.0))
+        let [x, y, w, h] = *engine.get_slot(active.caret?).ok()?;
+        if w <= 0. || h <= 0. {
+            return None;
+        }
+        let r = engine
+            .spatial_snapshot(self.scene.viewport)
+            .ok()?
+            .map_rect(Some(active.node_id), None, Rect::from_xywh(x, y, w, h))
+            .ok()?;
+        Some(ImeGeometry::new(InputRect::new(
+            r.left,
+            r.top,
+            r.width(),
+            r.height(),
+        )))
     }
-
     pub(super) fn emit_search_suggest_edit(&mut self, text: &str, composing: bool) {
         if self.screen.route.name != "search" || self.has_active_modal() {
             return;
@@ -259,7 +269,9 @@ impl App {
         {
             let _ = self.host_io.sync_ime_state(state);
             let geom = self.ts_ime_geometry(engine, &target);
-            let _ = self.host_io.set_ime_geometry(geom);
+            if let Some(geom) = geom {
+                let _ = self.host_io.set_ime_geometry(geom);
+            }
         } else {
             self.sync_ime_host(engine);
         }
@@ -569,7 +581,7 @@ impl App {
                 || self.host_io.active_ime_connection() != target.connection_id
                 || self.host_io.ime_session().config() != Some(&config);
             if need_open {
-                if let Ok(conn) = self.host_io.open_ime(config, state, Some(geom)) {
+                if let Ok(conn) = self.host_io.open_ime(config, state, geom) {
                     self.scene
                         .script
                         .text_input_bridge()
@@ -584,7 +596,9 @@ impl App {
                 if prog_dirty {
                     let _ = self.host_io.sync_ime_state(state);
                 }
-                let _ = self.host_io.set_ime_geometry(geom);
+                if let Some(geom) = geom {
+                    let _ = self.host_io.set_ime_geometry(geom);
+                }
             }
             return;
         }

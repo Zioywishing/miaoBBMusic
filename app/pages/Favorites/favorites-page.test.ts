@@ -243,7 +243,7 @@ function makeLocalProjection(
     ],
     activeFolderId: 'local-default',
     hasFolderParam: true,
-    selectedPath: '默认收藏夹',
+    ancestry: [{ id: 'local-default', name: '默认收藏夹' }],
     canCreate: true,
     canCreateChild: true,
     canExportJson: false,
@@ -803,6 +803,27 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 describe('createFavoritesStore', () => {
+  test('folder labels follow the selected ancestry and react to parent renames', () => {
+    const store = createFavoritesStore({ emitIntent: () => {}, queueVisible: () => true });
+    function show(root: string) {
+      store.sync(
+        makeProjection({
+          mode: 'local',
+          local: makeLocalProjection({
+            activeFolderId: 'local-music',
+            ancestry: [
+              { id: 'local-default', name: root },
+              { id: 'local-music', name: '精选音乐' },
+            ],
+          }),
+        }),
+      );
+    }
+    show('默认收藏夹');
+    expect(store.local()?.selectedPath).toBe('默认收藏夹 / 精选音乐');
+    show('新名字');
+    expect(store.local()?.selectedPath).toBe('新名字 / 精选音乐');
+  });
   test('filters and sorts local videos 100% in TS with zero Rust intents, passes ids on playAll/enqueueAll, and supports reset()', () => {
     const emitted: UiIntent[] = [];
     const queueVisibleSig = signal(true);

@@ -12,7 +12,6 @@ use regex::Regex;
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use skia_safe::Rect;
 
 use crate::{
     bindings::{Program, media_image::MediaImageStore, ui_intents::SearchActionOp},
@@ -426,44 +425,6 @@ fn selection(
             suggestion.ok_or_else(|| anyhow::anyhow!("stale search suggestion"))?,
         ),
     })
-}
-
-fn idle_padding(height: f32, top: f32) -> f32 {
-    (height * 0.24 - top).clamp(0., (height - top - 344.).max(0.))
-}
-
-/// Deterministic resting search bar input rect matching TS `Search/view.ts`
-/// so IME anchor geometry and `RectFlight` animations stay 1:1 synchronized.
-pub(crate) fn search_bar_rect(
-    layout_x: f32,
-    layout_y: f32,
-    layout_w: f32,
-    window_h: f32,
-    ime_h: f32,
-    safe_bottom: f32,
-    idle: bool,
-) -> Rect {
-    let eff_h = if ime_h > 0. {
-        (window_h - ime_h.max(safe_bottom)).max(1.)
-    } else {
-        window_h
-    };
-    let field_w = if layout_w.is_finite() {
-        layout_w.clamp(0., 640.)
-    } else {
-        0.
-    };
-    let field_x = layout_x + (layout_w - field_w) * 0.5;
-    let field_h = if idle { 52. } else { 48. };
-    let field_y = layout_y + if idle { idle_padding(eff_h, layout_y) } else { 0. };
-    let (leading, trailing, spacing) = if idle {
-        (0., 52., 12.)
-    } else {
-        (44., 0., 0.)
-    };
-    let input_x = field_x + leading;
-    let input_w = (field_w - leading - trailing - spacing).max(1.);
-    Rect::from_xywh(input_x, field_y, input_w, field_h)
 }
 
 fn filter_key_for_rail(rail: &str) -> &str {
@@ -1258,27 +1219,5 @@ mod tests {
             ),
             SearchResolution::Action(Action::None)
         ));
-    }
-
-    #[test]
-    fn search_bar_rect_matches_640dp_cap_and_narrow_lower_bound() {
-        // Wide viewport: bar caps at 640dp centered within layout_w.
-        let wide_idle = search_bar_rect(24., 24., 976., 768., 0., 0., true);
-        assert!((wide_idle.left - (24. + (976. - 640.) * 0.5)).abs() < 1e-4);
-        assert!((wide_idle.width() - (640. - 52. - 12.)).abs() < 1e-4);
-        assert!((wide_idle.height() - 52.).abs() < 1e-4);
-
-        let wide_results = search_bar_rect(24., 24., 976., 768., 0., 0., false);
-        assert!((wide_results.left - (24. + (976. - 640.) * 0.5 + 44.)).abs() < 1e-4);
-        assert!((wide_results.width() - (640. - 44.)).abs() < 1e-4);
-        assert!((wide_results.height() - 48.).abs() < 1e-4);
-
-        // Ultra-narrow viewport (120dp): preserves exact residual pill width down to 1dp.
-        let narrow_idle = search_bar_rect(16., 16., 120., 640., 0., 0., true);
-        assert!((narrow_idle.width() - 56.).abs() < 1e-4);
-        let narrow_results = search_bar_rect(16., 16., 120., 640., 0., 0., false);
-        assert!((narrow_results.width() - 76.).abs() < 1e-4);
-        let tiny_idle = search_bar_rect(16., 16., 40., 640., 0., 0., true);
-        assert!((tiny_idle.width() - 1.).abs() < 1e-4);
     }
 }

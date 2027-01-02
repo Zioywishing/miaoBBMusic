@@ -13,18 +13,6 @@ use super::{cover, decimal_id, first, list, num, s, video_id};
 
 const GB: u64 = 1024 * 1024 * 1024;
 
-fn task_title(item: &Value) -> String {
-    let title = s(&item["title"]);
-    let part = s(&item["partTitle"]);
-    if part.is_empty() || title.contains(part) {
-        title.into()
-    } else if title.is_empty() {
-        part.into()
-    } else {
-        format!("{title} \u{00b7} {part}")
-    }
-}
-
 fn extract_api_code(lower: &str) -> Option<i64> {
     let bytes = lower.as_bytes();
     let mut pos = 0;
@@ -190,14 +178,14 @@ pub(crate) fn resolve_download_action(op: &DownloadActionOp, page: &Page) -> Act
             .find(|item| decimal_id(&item["id"]) == id)
     };
     match op {
-        DownloadActionOp::Play { id } => {
-            let Some(item) = find_item(id) else {
+        DownloadActionOp::Play { id, title } => {
+            let Some(item) = find_item(id).filter(|item| item["status"] == "completed") else {
                 return Action::None;
             };
             Action::Play {
                 video_id: video_id(item).into(),
                 part_id: s(&item["partId"]).into(),
-                title: task_title(item),
+                title: title.clone(),
                 cover: cover(item).into(),
                 start_ms: 0,
             }
@@ -238,7 +226,12 @@ pub(crate) fn resolve_download_action(op: &DownloadActionOp, page: &Page) -> Act
             "downloads.setQuota",
             json!({"quotaBytes": quota_gb.saturating_mul(GB)}),
         ),
-        DownloadActionOp::PlayAll => {
+        DownloadActionOp::PlayAll { titles } => {
+            // Labels cannot add, omit or reorder items, or supply media identifiers.
+            let labels: std::collections::HashMap<_, _> = titles
+                .iter()
+                .map(|(id, title)| (id.as_str(), title.as_str()))
+                .collect();
             let queue: Vec<Value> = list(&page.extra["items"])
                 .iter()
                 .filter(|item| item["status"] == "completed")
@@ -248,7 +241,8 @@ pub(crate) fn resolve_download_action(op: &DownloadActionOp, page: &Page) -> Act
                     json!({
                         "videoId": video,
                         "partId": if part.is_empty() { format!("{video}-part-1") } else { part.to_owned() },
-                        "title": task_title(item),
+                        "title": labels.get(decimal_id(&item["id"]).as_str())
+                            .copied().unwrap_or_else(|| s(&item["title"])),
                         "authorName": first(item, &["authorName", "creator"]),
                         "authorId": item["authorId"],
                         "coverId": cover(item),
@@ -332,6 +326,44 @@ mod tests {
             sanitize_download_error("open C:\\Users\\alice\\a.mp4 failed"),
             (None, None, None)
         );
+    }
+
+    #[test]
+    fn playback_labels_do_not_authorize_or_reorder_tasks() {
+        let mut page = Page::default();
+        page.extra = json!({"items":[
+            {"id":"a","status":"completed","videoId":"BV1A","partId":"p1"},
+            {"id":"b","status":"failed","videoId":"BV1B"},
+            {"id":"c","status":"completed","videoId":"BV1C"}
+        ]});
+        let play = |id: &str| {
+            resolve_download_action(
+                &DownloadActionOp::Play {
+                    id: id.into(),
+                    title: "part".into(),
+                },
+                &page,
+            )
+        };
+        assert_eq!(play("b"), Action::None);
+        assert_eq!(play("missing"), Action::None);
+        assert!(
+            matches!(play("a"), Action::Play { video_id, part_id, title, .. }
+            if video_id == "BV1A" && part_id == "p1" && title == "part")
+        );
+        let op = DownloadActionOp::PlayAll {
+            titles: vec![
+                ("c".into(), "third".into()),
+                ("b".into(), "second".into()),
+                ("a".into(), "first".into()),
+            ],
+        };
+        let Action::Run("ui.playAll", queue) = resolve_download_action(&op, &page) else {
+            panic!("missing playback queue");
+        };
+        assert_eq!(list(&queue["items"]).len(), 2);
+        assert_eq!(queue["items"][0]["title"], "first");
+        assert_eq!(queue["items"][1]["title"], "third");
     }
 
     #[test]

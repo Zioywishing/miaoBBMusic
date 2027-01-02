@@ -1,9 +1,4 @@
-/**
- * Scope-managed wrapper for `globalThis.__lim_stage_surface` bridging the
- * native decoupled video/danmaku/subtitle stage (`src/bindings/stage_surface.rs`)
- * and zero-JS-reentry playback timeline slots to `PlayerStageView` & `PlayerTimeline`.
- */
-
+/** Retained native media facts, drag input and generic shaped text resources. */
 import type { NodeHandle, SlotHandle, SlotKind } from '@lim/ui-core';
 
 export type StageAspectMode = 'fit' | 'fill' | '16:9' | '4:3';
@@ -19,8 +14,6 @@ export type StageSafeInsetsTuple = readonly [
 export interface StageSurfaceNodes {
   readonly clipNode: NodeHandle;
   readonly videoNode: NodeHandle;
-  readonly danmakuNode: NodeHandle;
-  readonly subtitleNode: NodeHandle;
   readonly gestureNode: NodeHandle;
 }
 
@@ -30,8 +23,14 @@ export interface StageSurfaceSlots {
   readonly frameSlot: SlotHandle<SlotKind.Image>;
   readonly videoMatrixSlot: SlotHandle<SlotKind.Matrix>;
   readonly colorRevSlot: SlotHandle<SlotKind.Scalar>;
-  readonly danmakuMatrixSlot: SlotHandle<SlotKind.Matrix>;
-  readonly subtitleMatrixSlot: SlotHandle<SlotKind.Matrix>;
+  /** Media position, duration, buffered end and scrub override (-1 for none), in ms. */
+  readonly playbackSlot: SlotHandle<'vec4'>;
+  /** World origin, live media clock and reserved channel. */
+  readonly originSlot: SlotHandle<'vec4'>;
+  readonly gestureSlot: SlotHandle<'vec4'>;
+  readonly contact: SlotHandle<'vec4'>;
+  readonly initial: SlotHandle<'vec4'>;
+  readonly request: SlotHandle<'vec4'>;
   readonly barsAlphaSlot: SlotHandle<SlotKind.Scalar>;
   readonly flightClipRectSlot?: SlotHandle<SlotKind.Vec4> | undefined;
   readonly flightClipRadiusSlot?: SlotHandle<SlotKind.Scalar> | undefined;
@@ -46,7 +45,19 @@ export interface StageSurfaceSlots {
   readonly contentWidthDeltaSlot?: SlotHandle<SlotKind.Scalar> | undefined;
 }
 
+export interface GesturePolicy {
+  seekMs: number;
+  split: number;
+  brightnessMin: number;
+  boostSpeed: number;
+  volumeRight: boolean;
+  vertical: boolean;
+  rollback: boolean;
+  slop: number;
+}
 export interface StageSurfaceSpec {
+  readonly gesturePolicy: GesturePolicy;
+  readonly window: readonly [number, number, number, number];
   readonly stageRect: readonly [x: number, y: number, width: number, height: number];
   readonly radius: number;
   readonly aspect: StageAspectMode;
@@ -67,30 +78,18 @@ export interface StageSurfaceSpec {
   readonly bottomScrimHeight?: number | undefined;
 }
 
-export interface StageTimelineNodes {
-  readonly playedNode: NodeHandle;
-  readonly bufferedNode: NodeHandle;
-  readonly thumbNode: NodeHandle;
-  readonly timeLabelNode: NodeHandle;
+export interface GlyphRun {
+  text: string;
+  font: string;
+  weight: number;
+  size: number;
+  width: number;
+  lines: number;
+  color: number;
+  center: boolean;
+  stroke: number;
+  outline: number;
 }
-
-export interface StageTimelineSlots {
-  /** Position, duration and buffered milliseconds followed by a reserved component. */
-  readonly playbackSlot: SlotHandle<SlotKind.Vec4>;
-  readonly widthDeltaSlot: SlotHandle<SlotKind.Scalar>;
-}
-
-export interface StageTimelineSpec {
-  readonly trackWidth: number;
-  readonly thumbSize: number;
-  readonly labelWidth: number;
-  readonly labelHeight: number;
-  readonly fontSize?: number | undefined;
-  readonly showTotal: boolean;
-  readonly pip: boolean;
-  readonly durationMs: number;
-}
-
 export interface StageSurfaceBindResult {
   readonly id: number;
 }
@@ -103,13 +102,12 @@ export interface LimStageSurfaceGlobal {
   ): StageSurfaceBindResult;
   updateStage(id: number, spec: StageSurfaceSpec): void;
   unbindStage(id: number): boolean;
-  bindTimeline(
-    nodes: StageTimelineNodes,
-    slots: StageTimelineSlots,
-    spec: StageTimelineSpec,
-  ): StageSurfaceBindResult;
-  updateTimeline(id: number, spec: StageTimelineSpec): void;
-  unbindTimeline(id: number): boolean;
+  bindDrag(node: NodeHandle, slot: SlotHandle<'scalar'>): number;
+  unbindDrag(id: number): boolean;
+  measureRuns?(runs: readonly GlyphRun[]): number[];
+  attachRun?(node: NodeHandle, run: GlyphRun): void;
+  bindSample?(slot: SlotHandle<'vec4'>): number;
+  unbindSample?(id: number): boolean;
 }
 
 interface StageSurfaceGlobalScope {

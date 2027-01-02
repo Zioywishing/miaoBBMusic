@@ -117,10 +117,10 @@ function makeMessageItem(overrides: Partial<MessageItemProjection> = {}): Messag
     index,
     id: `msg-${index}`,
     system: false,
-    title: `用户${index}`,
+    title: '',
+    actorName: `用户${index}`,
     summary: '回复了你的评论',
     avatarAsset: `m:avatar-${index}`,
-    avatarFallback: '用',
     thumbAsset: `m:thumb-${index}`,
     timeMs: Date.now() - 180_000,
     content: `这是第 ${index} 条测试消息正文内容`,
@@ -142,7 +142,7 @@ function makeSystemItem(overrides: Partial<MessageItemProjection> = {}): Message
     title: `系统公告 ${index}`,
     summary: '',
     avatarAsset: '',
-    avatarFallback: '',
+    actorName: '',
     thumbAsset: `m:ignored-thumb-${index}`,
     timeMs: Date.now() - 86_400_000,
     content: '您的投稿已通过审核，现已发布上线。',
@@ -506,6 +506,24 @@ afterEach(() => {
     activeHarness.cleanup();
     activeHarness = null;
   }
+});
+
+test('message headings and Unicode avatar initials come from raw facts', () => {
+  const store = createMessagesStore(
+    undefined,
+    makeProjection({
+      items: [
+        makeMessageItem({ actorName: ' 🐱甲 ', title: 'ignored' }),
+        makeSystemItem({ index: 1, title: '' }),
+        makeMessageItem({ index: 2, actorName: '' }),
+      ],
+    }),
+  );
+  expect(store.items()[0]).toMatchObject({ title: '🐱甲', avatarFallback: '🐱' });
+  expect(store.items()[1]?.title).toBe('系统通知');
+  expect(store.items()[2]?.avatarFallback).toBe('B');
+  store.sync(makeProjection({ items: [makeMessageItem({ actorName: 'alice' })] }));
+  expect(store.items()[0]).toMatchObject({ title: 'alice', avatarFallback: 'A' });
 });
 
 describe('MessagesStore domain state, optimistic like, and semantic intents', () => {
@@ -1079,7 +1097,7 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
       makeProjection({
         authenticated: true,
         tab: 'reply',
-        items: [makeMessageItem({ index: 0, title: '不支持消息', bodyAction: 'unsupported' })],
+        items: [makeMessageItem({ index: 0, actorName: '不支持消息', bodyAction: 'unsupported' })],
       }),
     );
 
@@ -1269,7 +1287,7 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
       makeMessageItem({
         index: i,
         id: `bulk-${i}`,
-        title: `用户${i}`,
+        actorName: `用户${i}`,
         content:
           i % 2 === 0
             ? `较长的测试回复正文内容，用于验证变高估算函数第 ${i} 条消息。`
@@ -1405,9 +1423,8 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
       makeMessageItem({
         index: 0,
         id: 'm-0',
-        title: '小春',
+        actorName: '小春',
         summary: '回复了你的评论',
-        avatarFallback: '春',
         avatarAsset: 'm:avatar-0',
         thumbAsset: 'm:thumb-0',
         timeMs: Date.now() - 300_000,
@@ -1657,7 +1674,7 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
         authenticated: true,
         tab: 'reply',
         counts: { reply: 0, at: 2, like: 1, system: 0 },
-        items: [makeMessageItem({ index: 0, title: '测试UP' }), makeSystemItem({ index: 1 })],
+        items: [makeMessageItem({ index: 0, actorName: '测试UP' }), makeSystemItem({ index: 1 })],
       }),
     );
     address(loadedAddr);
@@ -1793,7 +1810,7 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
         authenticated: true,
         tab: 'reply',
         hasMore: true,
-        items: [makeMessageItem({ index: 0, title: '已加载消息' })],
+        items: [makeMessageItem({ index: 0, actorName: '已加载消息' })],
       }),
       { phase: 'refresh', message: '刷新消息失败', retryable: true },
     );
@@ -1825,7 +1842,7 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
         tab: 'reply',
         hasMore: false,
         appending: false,
-        items: [makeMessageItem({ index: 0, title: '已加载消息' })],
+        items: [makeMessageItem({ index: 0, actorName: '已加载消息' })],
       }),
       { phase: 'append', message: '加载更多消息失败', retryable: true },
     );

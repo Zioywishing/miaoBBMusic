@@ -1,6 +1,15 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, test } from 'bun:test';
 import { createStrictMockLimCore } from '../lim/bindings/js/signals-runtime/tests/mockLimCore';
-import { createShell, type Shell, type ShellState, type Transition } from './layouts/Shell';
+import type { ShellState, Transition } from './layouts/Shell';
+import {
+  disposeTransitionHarnesses,
+  createTransitionHarness as createShell,
+} from './layouts/transitionHarness';
+import { flushMockMappings } from './native/motionMapping';
+import { transitionInputs } from './native/transition';
+type Shell = ReturnType<typeof createShell>;
+
+afterEach(disposeTransitionHarnesses);
 
 // Chromium paused at exact animation times in reference/{size}/motion/*/trace.json.
 // Numbers below are measured logical pixels and computed opacities. Keep this
@@ -167,23 +176,24 @@ describe('recorded page and media motion', () => {
       const ui = createShell(from, true);
       for (const [ms, dx, oldDx, alpha, oldAlpha] of [
         [0, 18, 0, 0, 1],
-        [20, 9.29569, -5.80288, 0.483573, 0.516427],
-        [40, 4.18888, -9.20741, 0.767284, 0.232716],
-        [80, 0.97057, -11.353, 0.946079, 0.0539205],
-        [120, 0.160053, -11.8933, 0.991108, 0.00889181],
-        [159, 0.0000737539, -12, 0.999996, 0.00000409744],
+        [20, 9.2956905, -5.802873, 0.48357275, 0.5164273],
+        [40, 4.188881, -9.207413, 0.7672844, 0.2327156],
+        [80, 0.9705694, -11.352954, 0.9460795, 0.05392052],
+        [120, 0.16005263, -11.893298, 0.9911082, 0.008891813],
+        [159, 0.00007375755, -11.99995, 0.9999959, 0.000004097642],
       ] as const) {
         const m = seek(ui, to, move, ms);
         expect(m.kind).toBe('page');
-        expect(m.incomingDx).toBeCloseTo(dx, 4);
-        expect(m.outgoingDx).toBeCloseTo(oldDx, 4);
+        expect(m.incomingDx).toBeCloseTo(dx, 5);
+        expect(m.outgoingDx).toBeCloseTo(oldDx, 5);
         expect(m.incomingAlpha).toBeCloseTo(alpha, 6);
         expect(m.incomingFrameAlpha).toBeCloseTo(alpha, 6);
         expect(m.outgoingAlpha).toBeCloseTo(oldAlpha, 6);
         expect(m.outgoingFrameAlpha).toBe(1);
         expect(m.image).toBeNull();
       }
-      seek(ui, to, move, 160);
+      expect(seek(ui, to, move, 160).incomingAlpha).toBe(1);
+      seek(ui, to, off, 160);
       settled(ui);
     }
   });
@@ -258,7 +268,8 @@ describe('recorded page and media motion', () => {
         expect(ui.hiddenTarget()).toEqual({ rect: move.to, radius: move.toRadius });
         expect(ui.frame()).toBe(frame);
       }
-      seek(ui, target, move, 320);
+      expect(seek(ui, target, move, 320).rect).toEqual(move.to!);
+      seek(ui, target, off, 320);
       settled(ui);
     }
   });
@@ -347,7 +358,8 @@ describe('recorded page and media motion', () => {
         expect(ui.hiddenSource()).toBeNull();
         expect(ui.hiddenTarget()).toBeNull();
       }
-      seek(ui, target, move, 320);
+      expect(seek(ui, target, move, 320).rect).toEqual(move.to!);
+      seek(ui, target, off, 320);
       settled(ui);
     }
     const close = seek(ui, list, { ...shrink, from: to, to: from }, 80);
@@ -427,20 +439,25 @@ describe('Vue mediaTransition.ts visibility and cancellation', () => {
     settled(ui);
   });
 
-  test('DPR, viewport and reduced-motion changes cancel a cover through the remaining ticks', () => {
+  test('DPR and viewport changes keep the flight, reduced motion cancels immediately', () => {
     for (const change of [{ dpr: 2.25 }, { h: 700 }, { reduced: true }]) {
       const ui = createShell(detail, true);
       seek(ui, search, shrink, 40);
       const next = { ...search, ...change };
       seek(ui, next, shrink, 80);
-      settled(ui);
-      seek(ui, { ...next, reduced: false }, shrink, 160);
+      if ('reduced' in change) settled(ui);
+      else {
+        expect(ui.animation().kind).toBe('cover-out');
+        ui.step(1);
+        expect(ui.animation().rect).toEqual(card);
+      }
+      seek(ui, { ...next, reduced: false }, off, 320);
       settled(ui);
     }
   });
 });
 
-test('cached cover ticks only change the returned sample, keeping native slots and layout stable', async () => {
+test('cached cover advances by native slots alone, keeping layout and recorded pictures stable', async () => {
   // Count calls at the LIM boundary. No timing thresholds or native renderer
   // are required for this regression check.
   const mock = createStrictMockLimCore();
@@ -497,15 +514,23 @@ test('cached cover ticks only change the returned sample, keeping native slots a
       expect(sizes).toBe(1);
       matrices = 0;
       mock.trace.length = 0;
+      const pictures = mock.livePictureCount();
+      const nodes = mock.liveNodeCount();
+      const children = [first.body, first.outgoing].map((node) => [...engine.children(node)]);
       let width: number = card[2];
       for (let ms = 16; ms < 320; ms += 16) {
-        const frame = sample(ms);
-        expect(frame.body).toBe(first.body);
-        expect(frame.outgoing).toBe(first.outgoing);
-        expect(frame.motion.rect![2]).toBeGreaterThan(width);
-        width = frame.motion.rect![2];
+        engine.setSlot(transitionInputs().elapsed, [ms, 0]);
+        flushMockMappings();
+        expect(mock.livePictureCount()).toBe(pictures);
+        expect(mock.liveNodeCount()).toBe(nodes);
+        for (const [i, node] of [first.body, first.outgoing].entries()) {
+          expect(engine.containsNode(node)).toBeTrue();
+          expect(engine.children(node)).toEqual(children[i]!);
+        }
+        expect(engine.getSlot(first.motionSlots.rect)[2]).toBeGreaterThan(width);
+        width = engine.getSlot(first.motionSlots.rect)[2];
       }
-      expect(mock.trace).toEqual([]);
+      expect(mock.trace.filter((op) => !String(op).includes('setSlot'))).toEqual([]);
       expect(sizes).toBe(1);
       expect(matrices).toBe(0);
       update(detail, 320); // DPR changed. The viewport must be reconfigured.

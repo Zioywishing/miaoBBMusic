@@ -57,7 +57,10 @@ import {
 } from '../../contracts/window';
 import { clampGlassDpr, type GlassBackdropSlots } from '../../native/glass';
 import { observeWorldRect, type WorldRectSample } from '../../native/layoutMeasure';
-import { bindSearchGlassFlight, type SearchGlassFlightSpec } from '../../native/glassMotion';
+import {
+  bindSearchGlassFlight,
+  type SearchGlassFlightSpec,
+} from '../../features/search/searchFlight';
 import type { DomainStores } from '../../stores/domains';
 import {
   DEFAULT_SEARCH_PROJECTION,
@@ -295,14 +298,17 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
     return 'liquid';
   });
 
-  // Scope-managed active search glass flight slots driven directly by Rust (`__lim_glass_motion`).
+  // Scope-managed active search glass flight slots derived from the retained world-space flight.
   const initDest = untrack(destRect);
+  const world = untrack(props.store.flight.outputs);
   const searchShift = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
   const searchIconShift = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
-  const searchTextShift = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const searchTextShift =
+    world?.textShift ?? createSlot(scope, SlotKind.Matrix, skia().Matrix.identity()).handle;
   const searchBodyShift = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
   const searchBodyAlpha = createSlot(scope, SlotKind.Scalar, 1);
-  const searchChromeShift = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const searchChromeShift =
+    world?.chromeShift ?? createSlot(scope, SlotKind.Matrix, skia().Matrix.identity()).handle;
   const searchChromeAlpha = createSlot(scope, SlotKind.Scalar, 1);
   const pillTranslation = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
   const pillShapeRect = createSlot(scope, SlotKind.Vec4, [0, 0, initDest[2], initDest[3]]);
@@ -317,6 +323,7 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
 
   const flightSpec = computed<SearchGlassFlightSpec>(() => ({
     role: 'active',
+    mode: props.store.idle() ? 'idle' : 'results',
     destRect: destRect(),
     dpr: clampGlassDpr(dpr()),
     spaceScale: pillSpaceScaleSig(),
@@ -328,15 +335,16 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
       pillEffectiveModeSig() === 'performance' || requestedPillGlassMode() === 'performance',
   }));
 
-  const flightHandle = bindSearchGlassFlight(
+  bindSearchGlassFlight(
     scope,
+    props.store.flight,
     {
       searchShift: searchShift.handle,
       searchIconShift: searchIconShift.handle,
-      searchTextShift: searchTextShift.handle,
+      searchTextShift: searchTextShift,
       searchBodyShift: searchBodyShift.handle,
       searchBodyAlpha: searchBodyAlpha.handle,
-      searchChromeShift: searchChromeShift.handle,
+      searchChromeShift: searchChromeShift,
       searchChromeAlpha: searchChromeAlpha.handle,
       pillTranslation: pillTranslation.handle,
       pillShapeRect: pillShapeRect.handle,
@@ -344,7 +352,8 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
       toneAlpha: toneAlpha.handle,
       glassSlots: untrack(pillGlassSlotsSig),
     },
-    untrack(flightSpec),
+    flightSpec,
+    pillGlassSlotsSig,
   );
 
   const handlePillSlotsChange = (
@@ -352,7 +361,6 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
     info: GlassSurfaceDynamicInfo,
   ): void => {
     if (scope.disposed || scope.closing) {
-      flightHandle.update(untrack(flightSpec), null);
       return;
     }
     pillGlassSlotsSig(slots);
@@ -360,10 +368,13 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
     pillEffectiveModeSig(info.effectiveMode);
   };
 
+  const iconSize = signal<number>(SEARCH_MAGNIFIER_BAR_SIZE);
   effect(scope, () => {
-    const spec = flightSpec();
-    const glassSlots = pillGlassSlotsSig();
-    flightHandle.update(spec, glassSlots);
+    const sample = measured();
+    const c = constraints();
+    const size = iconSize();
+    if (sample?.constraints === c)
+      untrack(() => props.store.flight.measure(c.idle ? 'idle' : 'results', destRect(), size));
   });
 
   const filterDisclosure = createDisclosureMotion(scope, {
@@ -833,8 +844,8 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
         flightSlots: {
           searchShift: searchShift.handle,
           searchIconShift: searchIconShift.handle,
-          searchTextShift: searchTextShift.handle,
-          searchChromeShift: searchChromeShift.handle,
+          searchTextShift: searchTextShift,
+          searchChromeShift: searchChromeShift,
           searchChromeAlpha: searchChromeAlpha.handle,
           pillTranslation: pillTranslation.handle,
           pillShapeRect: pillShapeRect.handle,
@@ -842,6 +853,7 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
           toneAlpha: toneAlpha.handle,
         },
         pillWidth,
+        onIconSize: iconSize,
         onMountPill: (node) =>
           scope.onCleanup(
             observeWorldRect(node, (rect) => measured({ constraints: untrack(constraints), rect })),
@@ -865,7 +877,7 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
         palette,
         interactions: props.interactions,
         reduced: props.reduced,
-        searchChromeShift: searchChromeShift.handle,
+        searchChromeShift: searchChromeShift,
         searchChromeAlpha: searchChromeAlpha.handle,
       }),
     ),

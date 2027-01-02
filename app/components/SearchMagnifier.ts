@@ -1,3 +1,4 @@
+import { observeNodeLayout } from '../native/layoutMeasure';
 /**
  * Unified vector search magnifier (`SearchMagnifier`) shared 1:1 across `NavigationBar`,
  * `SearchBarSection`, and `SearchTransitionOverlay`.
@@ -83,6 +84,7 @@ half4 main(float2 coord) {
 `;
 
 export interface SearchMagnifierProps {
+  readonly onSize?: ((size: number) => void) | undefined;
   /** Base icon layout size in dp (`25` in NavigationBar / SearchTransitionOverlay, `20` in SearchBarSection). */
   readonly size: Prop<number>;
   /** Fixed ink color when `toneAlphaSlot` is omitted. */
@@ -267,6 +269,12 @@ export function SearchMagnifier(scope: Scope, props: SearchMagnifierProps): LimC
   });
 
   return LimNode({
+    ...(props.onSize
+      ? {
+          onMountNode: (node: import('@lim/ui-core').NodeHandle) =>
+            scope.onCleanup(observeNodeLayout(node, (box) => props.onSize!(box.width))),
+        }
+      : {}),
     style: nodeStyle,
     visual: nodeVisual,
   });

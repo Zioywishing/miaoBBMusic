@@ -33,7 +33,7 @@ import {
   type MotionMappingBuilder,
   type MotionValue,
 } from '../../native/motionMapping';
-import type { StageTimelineSlots } from '../../native/stageSurface';
+import { displayedMs } from './PlaybackTime';
 import { DURATION } from '../../theme/motion';
 import { HIT_TARGET_MIN, color4f } from '../../theme/tokens';
 
@@ -42,7 +42,9 @@ const cy = HIT_TARGET_MIN / 2;
 const CTA = '#edeef0';
 const BASE = '#0e0f12';
 
-interface TrackProps extends StageTimelineSlots {
+interface TrackProps {
+  readonly playbackSlot: SlotHandle<'vec4'>;
+  readonly widthDeltaSlot: SlotHandle<'scalar'>;
   readonly width: Accessor<number>;
   readonly stage: Accessor<
     Pick<PlayerStageProjection, 'coarse' | 'durationMs' | 'chapters' | 'loopA' | 'loopB' | 'pip'>
@@ -53,9 +55,9 @@ interface TrackProps extends StageTimelineSlots {
   readonly hitRect: SlotHandle<'vec4'>;
   readonly dpr?: Accessor<number> | undefined;
   readonly dark?: Accessor<boolean> | undefined;
-  readonly played: (node: NodeHandle | null) => void;
-  readonly buffered: (node: NodeHandle | null) => void;
-  readonly thumb: (node: NodeHandle | null) => void;
+  readonly played?: (node: NodeHandle | null) => void;
+  readonly buffered?: (node: NodeHandle | null) => void;
+  readonly thumb?: (node: NodeHandle | null) => void;
 }
 
 export function timelineWidth(
@@ -106,8 +108,7 @@ export function TimelineTrack(scope: Scope, p: TrackProps): LimChild {
     const w = width(m),
       amount = m.read(hover.handle);
     const r = m.add(1.5, amount);
-    const position = m.read(p.scrubSlot);
-    const progress = ratio(m, m.select(m.add(position, 1), position, m.read(p.playbackSlot)));
+    const progress = ratio(m, displayedMs(m, p.playbackSlot, p.scrubSlot));
     const top = m.sub(cy, r),
       h = m.mul(r, 2);
     m.write(p.hitRect, 0, 0, w, HIT_TARGET_MIN);
@@ -271,8 +272,8 @@ export function TimelineTrack(scope: Scope, p: TrackProps): LimChild {
           shape: { kind: 'SelfRRect', radius: THUMB_SIZE / 2 },
           content: [{ op: 'shape', paint: { color: color4f('#ffffff'), antiAlias: true } }],
         }),
-        onMountNode: p.thumb,
-        onUnmountNode: () => p.thumb(null),
+        onMountNode: (h) => p.thumb?.(h),
+        onUnmountNode: () => p.thumb?.(null),
       },
       ElevationShadow(scope, {
         level: fixed('thumb'),

@@ -363,7 +363,7 @@ export function MessagesView(scope: Scope, props: MessagesViewProps): LimChild {
                 if (cur.system || !cur.canOpenActor) return null;
                 return {
                   role: A11yRole.Button,
-                  label: `${cur.title || cur.avatarFallback || '用户'} 个人空间`,
+                  label: `${cur.title || '用户'} 个人空间`,
                 };
               },
             });

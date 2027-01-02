@@ -56,6 +56,9 @@ test('one navigation lens draws shade, directional shine and a single stroke sha
     expect(lensPaints).toHaveLength(2);
     expect(lensPaints.filter((p) => p.paint?.style === 'stroke')).toHaveLength(1);
     expect(lensPaints[1]?.uniforms?.['u_lift']).toBe(lensPaints[0]?.uniforms?.['u_lift']);
+    const shape = lensPaints[0]?.uniforms?.['u_lens'] as SlotHandle<'vec4'>;
+    expect(shape.kind).toBe('vec4');
+    expect(lensPaints[1]?.uniforms?.['u_lens']).toBe(shape);
     expect(mock.getNodeVisual(lens)?.layer).toBeUndefined();
     expect(mock.getNodeVisual(lens)?.content).toHaveLength(3);
     // A spatial translation shared by the track and its children must cancel,
@@ -81,6 +84,11 @@ test('one navigation lens draws shade, directional shine and a single stroke sha
     const transform = mock.getNodeVisual(lens)!.transform as SlotHandle<'matrix'>;
     const getCenter = () => {
       const m = eng.getSlot(transform);
+      const [x, y, rx, ry] = eng.getSlot(shape);
+      expect(rx).toBeCloseTo(m[0] * 24, 5);
+      expect(ry).toBeCloseTo(m[4] * 24, 5);
+      expect(x).toBeCloseTo(m[2] + rx, 5);
+      expect(y).toBeCloseTo(m[5] + ry, 5);
       return m[2] + m[0] * 24;
     };
     expect(getCenter()).toBeCloseTo(34.375, 5);

@@ -118,6 +118,16 @@ function countNewlyArrivedMessages(
   return nextMessages.length;
 }
 
+function roomPresentation<
+  T extends { isLive: boolean; liveStatus: number; areaName: string; cateName: string },
+>(room: T): T {
+  const areaName = room.areaName.trim() || room.cateName.trim();
+  const isLive = room.liveStatus === 1 || room.isLive;
+  return areaName === room.areaName && isLive === room.isLive
+    ? room
+    : { ...room, areaName, isLive };
+}
+
 export function createLiveStore(deps?: LiveStoreDeps): LiveStore {
   const emitIntent: UiIntentEmitter = deps?.emitIntent ?? emitUiIntent;
 
@@ -144,10 +154,14 @@ export function createLiveStore(deps?: LiveStoreDeps): LiveStore {
   const pending = computed<boolean>(() => projectionSig()?.pending === true);
   const coarse = computed<boolean>(() => projectionSig()?.coarse === true);
   const fullscreen = computed<boolean>(() => projectionSig()?.fullscreen === true);
-  const directory = computed<LiveDirectoryProjection | null>(
-    () => projectionSig()?.directory ?? null,
-  );
-  const room = computed<LiveRoomDetailProjection | null>(() => projectionSig()?.room ?? null);
+  const directory = computed<LiveDirectoryProjection | null>(() => {
+    const raw = projectionSig()?.directory;
+    return raw ? { ...raw, rooms: raw.rooms.map(roomPresentation) } : null;
+  });
+  const room = computed<LiveRoomDetailProjection | null>(() => {
+    const raw = projectionSig()?.room;
+    return raw ? roomPresentation(raw) : null;
+  });
   const stage = computed<PlayerStageProjection | null>(() => projectionSig()?.stage ?? null);
   const initialScrollY = computed<number>(() =>
     sanitizeNonNegative(projectionSig()?.initialScrollY),

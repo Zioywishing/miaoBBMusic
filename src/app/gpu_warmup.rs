@@ -247,13 +247,17 @@ impl App {
             {
                 let bg = self
                     .retained
-                    .map_or_else(|| super::canvas_bg(self.system_dark), |(bg, _, _)| bg);
+                    .map_or_else(|| self.scene.script.canvas, |(bg, _, _)| bg);
                 let source = page.image_snapshot();
+                let Some(filter) = self.backdrop_filter else {
+                    return;
+                };
                 *blurred = super::cover::soften_image_with_context(
                     Some(ctx),
                     source,
                     bg,
                     self.dpr,
+                    filter,
                 );
                 if ctx.flush_and_submit().is_err() {
                     *blurred = None;

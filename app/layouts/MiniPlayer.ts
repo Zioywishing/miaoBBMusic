@@ -4,8 +4,8 @@
  *
  * Key properties:
  * - Pure native `lim-motion` tweens + `ClockController` (zero per-frame JS `.sample(now)`):
- *   1. Outer layer drives 160ms fade-in/out + 16dp vertical travel via native Scalar + Matrix
- *      tweens, freezing the last rendered snapshot during exit until `onSettled` fires.
+ *   1. One native scalar drives the 160ms fade and the mapped 16dp vertical travel,
+ *      freezing the last rendered snapshot during exit until `onSettled` fires.
  *   2. Inner layer binds `navMiniShiftSlot` from `NavigationBar` for 1:1 lockstep vertical
  *      continuity with the phone bottom bar (zero 1-frame teleport).
  *   3. Horizontal swipe on the non-dormant main area tracks finger displacement via
@@ -107,8 +107,6 @@ const BUTTON_ICON_SIZE_DP = 17.6;
 const META_TITLE_H = 18.9;
 const META_SUB_H = 18;
 
-const SHOWN_MATRIX: Vec4 = [1, 1, 0, 0];
-const HIDDEN_MATRIX: Vec4 = [1, 1, 0, MINI_TRAVEL_DP];
 const IDENTITY_VEC4: Vec4 = [1, 1, 0, 0];
 
 const PULSE_RAIL_SKSL = `
@@ -351,12 +349,6 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
   const progressMatrixRef = createSlot(scope, SlotKind.Matrix, skia().Matrix.scale(0, 1));
   const pulsePhaseRef = createSlot(scope, SlotKind.Scalar, 0);
 
-  const miniMatrixTween = createMatrixTweenController(scope, miniMatrixRef.handle, {
-    pivot: [0, 0],
-    initial: initialWant ? SHOWN_MATRIX : HIDDEN_MATRIX,
-    curve: 'ease',
-    durationSecs: FADE_DURATION_SECS,
-  });
   const miniAlphaTween = createScalarTweenController(scope, miniAlphaRef.handle, {
     initial: initialWant ? 1 : 0,
     curve: 'ease',
@@ -370,6 +362,15 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
   });
   bindMotionMapping(scope, (m) => {
     const duration = m.read(playback.handle, 1);
+    m.write(
+      miniMatrixRef.handle,
+      1,
+      0,
+      0,
+      0,
+      1,
+      m.mul(MINI_TRAVEL_DP, m.sub(1, m.read(miniAlphaRef.handle))),
+    );
     const ratio = m.clamp(m.div(m.read(playback.handle), m.max(1, duration)), 0, 1);
     m.write(progressMatrixRef.handle, m.select(duration, ratio, 0), 0, 0, 0, 1, 0);
   });
@@ -473,13 +474,11 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
         initialized = true;
         if (visible && mini !== null) {
           fadePhase = 'shown';
-          miniMatrixTween.snap(SHOWN_MATRIX);
           miniAlphaTween.snap(1);
           displaySnapshotSig(buildMiniSnapshot(width, miniRect, mini, reduced));
           exitingSig(false);
         } else {
           fadePhase = 'hidden';
-          miniMatrixTween.snap(HIDDEN_MATRIX);
           miniAlphaTween.snap(0);
           displaySnapshotSig(null);
           exitingSig(false);
@@ -500,17 +499,10 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
 
         if (reduced) {
           fadePhase = 'shown';
-          miniMatrixTween.snap(SHOWN_MATRIX);
           miniAlphaTween.snap(1);
         } else if (fadePhase === 'hidden' || fadePhase === 'exiting') {
           const fromHidden = fadePhase === 'hidden';
           fadePhase = 'entering';
-          miniMatrixTween.start(SHOWN_MATRIX, {
-            durationSecs: FADE_DURATION_SECS,
-            curve: 'ease',
-            ...(fromHidden ? { from: HIDDEN_MATRIX } : {}),
-            reducedMotion: false,
-          });
           miniAlphaTween.start(
             1,
             {
@@ -544,7 +536,6 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
           exitingSig(false);
         });
         dragTween.snap(IDENTITY_VEC4);
-        miniMatrixTween.snap(HIDDEN_MATRIX);
         miniAlphaTween.snap(0);
         syncPulseClock();
         return;
@@ -555,11 +546,6 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
         fadePhase = 'exiting';
         exitingSig(true);
         releaseDrag(false);
-        miniMatrixTween.start(HIDDEN_MATRIX, {
-          durationSecs: FADE_DURATION_SECS,
-          curve: 'ease',
-          reducedMotion: false,
-        });
         miniAlphaTween.start(
           0,
           {
@@ -1245,7 +1231,6 @@ export function MiniPlayer(scope: Scope, props: MiniPlayerProps): MiniPlayerHand
       fadePhase === 'entering' ||
       fadePhase === 'exiting' ||
       miniAlphaTween.isActive() ||
-      miniMatrixTween.isActive() ||
       dragTween.isActive() ||
       pulseClock.isActive()
     );

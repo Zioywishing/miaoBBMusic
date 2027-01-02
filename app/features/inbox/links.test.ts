@@ -54,6 +54,7 @@ test('message tap, cover, actor and reply are separate intents', () => {
     summary: '等 4 人赞了你的内容',
     controls: [],
   });
-  expect(row({ kind: 'system' })).toMatchObject({ titleFallback: '系统通知', controls: [] });
+  expect(row({ kind: 'system' })).toMatchObject({ system: true, controls: [] });
+  expect(row({ kind: 'system' })).not.toHaveProperty('titleFallback');
   expect(() => messageBindings(Array.from({ length: 65 }, () => facts))).toThrow();
 });

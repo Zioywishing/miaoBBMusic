@@ -1,3 +1,4 @@
+import { PlaybackTime, displayedMs } from './PlaybackTime';
 /**
  * Pure TS Signals playback controls overlay (`PlayerControls`).
  *
@@ -84,6 +85,7 @@ export interface PlayerControlsProps {
   readonly height: Accessor<number>;
   readonly windowWidth?: Accessor<number> | undefined;
   readonly localSafeArea?: Accessor<WindowSafeInsets> | undefined;
+  readonly playbackSlot?: SlotHandle<'vec4'>;
   readonly flightSlots?: PlayerControlsFlightSlots | undefined;
   readonly onBarHeight?: ((bar: 'header' | 'footer', height: number) => void) | undefined;
   readonly onScrimHeightsChange?:
@@ -424,7 +426,16 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
       update(bar, 0);
     };
   };
-  const timeLabelHandleSig = signal<NodeHandle | null>(null);
+  const initialStage = untrack(props.stage);
+  const playback =
+    props.playbackSlot ??
+    createSlot(scope, SlotKind.Vec4, [
+      initialStage.positionMs,
+      initialStage.durationMs,
+      initialStage.bufferedMs,
+      -1,
+    ]).handle;
+  const scrub = createSlot(scope, SlotKind.Scalar, -1).handle;
   const labelWidth = signal(0);
   const extrasWidth = signal(0);
   const titleWidth = signal(0);
@@ -591,7 +602,7 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
     ([visible, isReduced]) => {
       const topTarget = visible ? REST_MATRIX : TOP_HIDDEN_MATRIX;
       const bottomTarget = visible ? REST_MATRIX : BOTTOM_HIDDEN_MATRIX;
-      if (isReduced) {
+      if (isReduced || props.controls.committingSurface) {
         topSlideTween.snap(topTarget, [0, 0]);
         bottomSlideTween.snap(bottomTarget, [0, 0]);
       } else {
@@ -1067,13 +1078,12 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
                     fallbackWidth: fallbackTrackWidth,
                     interactions: props.interactions,
                     reduced: props.reduced,
-                    timeLabelNode: timeLabelHandleSig,
-                    labelWidth,
+                    playbackSlot: playback,
+                    scrubSlot: scrub,
+                    widthDeltaSlot: props.flightSlots?.contentWidthDeltaSlot,
                     dpr: props.dpr,
                     dark: () => props.palette().dark,
                     stageWidth: stageW,
-                    labelHeight: fixed(20),
-                    showTotal: computed(() => stageW() > 319 || props.stage().pip),
                     onAction: props.onAction,
                   }),
                 ),
@@ -1125,27 +1135,30 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
                           size: { height: t.Dimension.length(20) },
                           padding: { left: t.LengthPercentage.length(4) },
                         }),
-                        // bindTimeline replaces the child's visual. Keep the clip on the Flex cell.
+                        // Clip the resident glyph columns to the remaining measured width.
                         visual: fixed<VisualSpec>({
                           hit: HitMode.IgnoreSubtree,
                           shape: { kind: 'SlotRRect', rect: timeClip.handle, radius: 0 },
                           clip: ClipScope.Children,
                         }),
                       },
-                      LimNode({
-                        style: fixed<TaffyStyle>({
-                          size: { width: t.Dimension.percent(1), height: t.Dimension.length(20) },
+                      LimNode(
+                        {
+                          style: fixed<TaffyStyle>({
+                            size: { width: t.Dimension.percent(1), height: t.Dimension.length(20) },
+                          }),
+                          visual: IGNORE_SUBTREE,
+                          onMountNode: (h) => {
+                            stopTime = observeNodeLayout(h, (box) => labelWidth(box.width));
+                          },
+                          onUnmountNode: () => stopTime?.(),
+                        },
+                        PlaybackTime(vs, (m) => displayedMs(m, playback, scrub), {
+                          total: playback,
+                          pip: () => props.stage().pip,
+                          showTotal: () => stageW() > 319 || props.stage().pip,
                         }),
-                        visual: IGNORE_SUBTREE,
-                        onMountNode: (h) => {
-                          stopTime = observeNodeLayout(h, (box) => labelWidth(box.width));
-                          timeLabelHandleSig(h);
-                        },
-                        onUnmountNode: () => {
-                          stopTime?.();
-                          timeLabelHandleSig(null);
-                        },
-                      }),
+                      ),
                     ),
                   ),
                   // Right group: Volume (+ 72dp slider >860), Danmaku, Subtitles (>639), borderless Speed, Fullscreen
@@ -1374,9 +1387,12 @@ export function PlayerControls(scope: Scope, props: PlayerControlsProps): LimChi
                           s,
                           () => {
                             const st = props.stage();
-                            return st.liveQualityLabel.length > 0
-                              ? st.liveQualityLabel
-                              : formatQualityLabel(st.liveQuality, true);
+                            return (
+                              st.liveQualityLabel ||
+                              st.qualityLabel ||
+                              st.liveQualities.find((q) => q.id === st.liveQuality)?.label ||
+                              formatQualityLabel(st.liveQuality, true)
+                            );
                           },
                           (a) => props.onOpenDrawer('quality', a),
                           {

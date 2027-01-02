@@ -590,6 +590,38 @@ afterEach(() => {
 });
 
 describe('DownloadsPageStore domain logic, batch state, quota presets & intents', () => {
+  test('single and queue actions use the same composed label, bounded by Unicode code points', () => {
+    const intents: UiIntent[] = [];
+    const items = [
+      { ...sampleItems()[0]!, title: '演唱会', partTitle: '返场' },
+      { ...sampleItems()[1]!, title: '专辑 · 序曲', partTitle: '序曲' },
+      { ...sampleItems()[1]!, id: 'empty-title', title: '', partTitle: '尾声' },
+      { ...sampleItems()[1]!, id: 'long-title', title: '\0' + '🐱'.repeat(513), partTitle: '' },
+    ];
+    const store = createDownloadsPageStore(
+      { emitIntent: (i) => intents.push(i), queueVisible: () => true },
+      makeProjection({ items }),
+    );
+    store.openItem(items[0]!);
+    store.playAll();
+    expect(intents).toEqual([
+      { kind: 'downloadAction', op: 'play', id: 'dl-done-1', title: '演唱会 · 返场' },
+      {
+        kind: 'downloadAction',
+        op: 'playAll',
+        titles: [
+          ['dl-done-1', '演唱会 · 返场'],
+          ['dl-done-2', '专辑 · 序曲'],
+          ['empty-title', '尾声'],
+          ['long-title', '🐱'.repeat(512)],
+        ],
+      },
+    ]);
+    store.sync(makeProjection({ items: [] }));
+    store.openItem(items[0]!);
+    expect(intents).toHaveLength(2);
+  });
+
   test('normalizes tabs, resolves quota presets, derives warning/playAll/empty copy', () => {
     expect(normalizeDownloadTab('completed')).toBe('completed');
     expect(normalizeDownloadTab('active')).toBe('active');
@@ -755,8 +787,15 @@ describe('DownloadsPageStore domain logic, batch state, quota presets & intents'
     expect(intents).toEqual([
       { kind: 'downloadAction', op: 'setQuota', quotaGb: 10 },
       { kind: 'downloadAction', op: 'clearAll' },
-      { kind: 'downloadAction', op: 'playAll' },
-      { kind: 'downloadAction', op: 'play', id: 'dl-done-1' },
+      {
+        kind: 'downloadAction',
+        op: 'playAll',
+        titles: [
+          ['dl-done-1', '已完成视频一 · 高清缓存'],
+          ['dl-done-2', '已完成音频二 · 仅音频'],
+        ],
+      },
+      { kind: 'downloadAction', op: 'play', id: 'dl-done-1', title: '已完成视频一 · 高清缓存' },
       { kind: 'downloadAction', op: 'detail', id: 'dl-active-3' },
       { kind: 'downloadAction', op: 'pause', id: 'dl-active-3' },
       { kind: 'downloadAction', op: 'resume', id: 'dl-paused-4' },
@@ -1080,8 +1119,15 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
     flushAll();
 
     expect(intents).toEqual([
-      { kind: 'downloadAction', op: 'playAll' },
-      { kind: 'downloadAction', op: 'play', id: 'dl-done-1' },
+      {
+        kind: 'downloadAction',
+        op: 'playAll',
+        titles: [
+          ['dl-done-1', '已完成视频一 · 高清缓存'],
+          ['dl-done-2', '已完成音频二 · 仅音频'],
+        ],
+      },
+      { kind: 'downloadAction', op: 'play', id: 'dl-done-1', title: '已完成视频一 · 高清缓存' },
       { kind: 'downloadAction', op: 'remove', id: 'dl-done-1' },
       { kind: 'downloadAction', op: 'detail', id: 'dl-active-3' },
       { kind: 'downloadAction', op: 'pause', id: 'dl-active-3' },
@@ -1400,7 +1446,9 @@ describe('DownloadsView pure TS rendering, VirtualList, interactions, themes & l
 
     // Click an item via mounted page -> hits global test intent sink
     const staleBtn = harness.clickButton('已完成视频一 · 高清缓存');
-    expect(intents).toEqual([{ kind: 'downloadAction', op: 'play', id: 'dl-done-1' }]);
+    expect(intents).toEqual([
+      { kind: 'downloadAction', op: 'play', id: 'dl-done-1', title: '已完成视频一 · 高清缓存' },
+    ]);
 
     // Expand quota presets and enter batch mode before unmounting to stress-test full cleanup
     harness.clickButton('上限 2 GB');

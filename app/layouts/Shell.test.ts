@@ -33,9 +33,11 @@ import {
 } from '../native/motion';
 import { easeCurve } from '../theme/motion';
 import { ActivityBar } from './ActivityBar';
-import { RouteSheets } from './RouteSheets';
-import { createShell, motion, type ShellState, type Transition } from './Shell';
-import { ToastLayer } from './ToastLayer';
+import {
+  disposeTransitionHarnesses,
+  createTransitionHarness as createShell,
+} from './transitionHarness';
+import { motion, type ShellState, type Transition } from './Shell';
 
 interface TestGlobals {
   __lim_core?: LimCoreGlobal | undefined;
@@ -60,6 +62,7 @@ function assertZeroLeaks(mock: ReturnType<typeof createStrictMockLimCore>) {
 }
 
 afterEach(() => {
+  disposeTransitionHarnesses();
   resetMockTweens();
   clearMotionSettledListeners();
   g.__lim_motion = undefined;
@@ -121,7 +124,10 @@ describe('native route selection', () => {
       const ui = createShell(state({ route, params: { id: 'a' } }), false);
       ui.update(state({ route, params: { id: 'a', draft: 'new' } }), 10);
       expect(ui.animating()).toBeFalse();
-      ui.update(state({ route, params: { id: 'b' } }), 20);
+      ui.update(
+        state({ route, params: { id: 'b' }, transition: { kind: 'page', elapsedMs: 0 } }),
+        20,
+      );
       expect(ui.animating()).toBeTrue();
     }
   });
@@ -461,7 +467,7 @@ describe('ActivityBar (native lim-motion)', () => {
 });
 
 describe('ToastLayer (native lim-motion)', () => {
-  test('animates 120ms ease fade + 8dp shift, freezes exit text until onSettled, and honors reducedMotion', () => {
+  test('animates 120ms ease fade + 8dp shift, freezes exit text until onSettled, and honors reducedMotion', async () => {
     const { mock, root } = setupMockCore(1280, 800);
     const specs: ParagraphSpec[] = [];
     let paraId = 1;
@@ -492,6 +498,7 @@ describe('ToastLayer (native lim-motion)', () => {
     const dark = signal(false);
     const reduced = signal(false);
 
+    const { ToastLayer } = await import('./ToastLayer');
     let toast!: ReturnType<typeof ToastLayer>;
     const app = mountLimApp(
       (s) => {
@@ -622,9 +629,10 @@ describe('ToastLayer (native lim-motion)', () => {
 });
 
 describe('RouteSheets sheetMotionMeta', () => {
-  test('reports active enter/leave gallery flags and viewport dimensions for native Rust slot driving', () => {
+  test('reports active enter/leave gallery flags and viewport dimensions for native mappings', async () => {
     const { mock, root } = setupMockCore(390, 844);
     const interactions = createAppInteractions();
+    const { RouteSheets } = await import('./RouteSheets');
     let sheets!: ReturnType<typeof RouteSheets>;
     const app = mountLimApp(
       (s) => {
@@ -689,28 +697,52 @@ describe('RouteSheets sheetMotionMeta', () => {
 });
 
 describe('navigation', () => {
+  test('omitted page requests start once and explicit pages release at the shared deadline', () => {
+    const ui = createShell(state(), false);
+    const resized = state({ w: 1280, h: 800, dpr: 2, route: 'history' });
+    ui.update(resized, 10);
+    const detail = { ...resized, route: 'detail' };
+    ui.update(detail, 20);
+    expect(ui.animation()).toMatchObject({
+      kind: 'page',
+      incomingDx: motion.distance,
+      outgoingAlpha: 1,
+    });
+    ui.update(detail, 40);
+    expect(ui.animation().incomingDx).toBeCloseTo(9.2957, 3);
+    ui.update(detail, 180);
+    expect(ui.animating()).toBeFalse();
+    ui.update({ ...resized, transition: { kind: 'page', elapsedMs: 20 } }, 200);
+    expect(ui.animation().back).toBeTrue();
+    ui.step(1);
+    expect(ui.animation()).toMatchObject({ kind: 'page', incomingAlpha: 1, outgoingAlpha: 0 });
+    ui.update({ ...resized, transition: { kind: 'page', elapsedMs: 160 } }, 340);
+    expect(ui.animation()).toMatchObject({ kind: 'none', incomingAlpha: 1, outgoingAlpha: 0 });
+    ui.update({ ...detail, transition: { kind: 'none', elapsedMs: 0 } }, 350);
+    expect(ui.animating()).toBeFalse();
+  });
   test('moves in route order, settles by the shared deadline and reverses on back', () => {
     const ui = createShell(state(), false);
     const search = state({ route: 'search' });
-    ui.update(search, 10);
-    expect(ui.shift()).toBe(motion.distance);
-    ui.update({ ...search, params: { query: 'LIM' } }, 10 + motion.duration / 2);
-    expect(ui.shift()).toBeGreaterThan(0);
-    expect(ui.shift()).toBeLessThan(motion.distance / 2);
+    ui.update({ ...search, transition: { kind: 'page', elapsedMs: 0 } }, 10);
+    expect(ui.animation().incomingDx).toBe(motion.distance);
+    ui.step(0.5);
+    expect(ui.animation().incomingDx).toBeGreaterThan(0);
+    expect(ui.animation().incomingDx).toBeLessThan(motion.distance / 2);
     ui.update(search, 10 + motion.duration);
     expect(ui.animating()).toBeFalse();
-    ui.update(state(), 20 + motion.duration);
-    expect(ui.shift()).toBe(-motion.distance);
+    ui.update(state({ transition: { kind: 'page', elapsedMs: 0 } }), 20 + motion.duration);
+    expect(ui.animation().incomingDx).toBe(-motion.distance);
   });
 
   test('rapid back, resize, fullscreen and reduced motion cancel the transform', () => {
     for (const change of [{ route: 'home' }, { h: 720 }, { fullscreen: true }, { reduced: true }]) {
       const ui = createShell(state(), true);
       const detail = state({ route: 'detail', params: { videoId: 'BV1' } });
-      ui.update(detail, 0);
+      ui.update({ ...detail, transition: { kind: 'page', elapsedMs: 0 } }, 0);
       expect(ui.animating()).toBeTrue();
       ui.update({ ...detail, ...change }, 30);
-      expect(ui.shift()).toBe(0);
+      expect(ui.animation().incomingDx).toBe(0);
       expect(ui.animating()).toBeFalse();
     }
   });
@@ -729,6 +761,7 @@ describe('reference motion', () => {
     toRadius: 0,
     to: entry,
     image: [640, 360],
+    coverImageSize: [640, 360],
     elapsedMs: 40,
   };
   const watch = state({ route: 'detail', params: { videoId: 'BV1' } });
@@ -789,6 +822,10 @@ describe('reference motion', () => {
     ui.update({ ...watch, transition: { ...shared, elapsedMs: 240 } }, 101);
     near(ui.animation().rect, [32.058, 114.1925, 813.9385, 430.9448]);
     ui.update({ ...watch, transition: { ...shared, elapsedMs: 320 } }, 102);
+    expect(ui.animating()).toBeTrue();
+    expect(ui.animation().rect).toEqual(entry);
+    expect(ui.hiddenTarget()).toEqual({ rect: entry, radius: 0 });
+    ui.update(watch, 103);
     expect(ui.animating()).toBeFalse();
     expect(ui.animation().rect).toBeNull();
     expect(ui.hiddenSource()).toBeNull();
@@ -864,6 +901,9 @@ describe('reference motion', () => {
       expect(ui.animation().decorAlpha).toBeCloseTo(opacity, 6);
     }
     ui.update(state({ transition: { ...leave, resume: null, elapsedMs: 320 } }), 640);
+    expect(ui.hiddenTarget()).toEqual({ rect: card, radius: 16 });
+    expect(ui.animation().decorAlpha).toBe(1);
+    ui.clearTransition();
     expect(ui.hiddenTarget()).toBeNull();
   });
 
@@ -960,16 +1000,19 @@ describe('reference motion', () => {
     expect(ui.animation().radius).toBeCloseTo((12 * (250.0365 - 120)) / 270, 4);
   });
 
-  test('resize and reduced motion cancel pending layers even if the old clock continues', () => {
+  test('resize rebases geometry and reduced motion releases both layers', () => {
     for (const change of [{ w: 1000 }, { reduced: true }]) {
       const ui = createShell(watch, false);
       ui.update({ ...watch, transition: shared }, 40);
       expect(ui.animating()).toBeTrue();
       ui.update({ ...watch, ...change, transition: { ...shared, elapsedMs: 80 } }, 80);
-      ui.update(
-        { ...watch, ...change, reduced: false, transition: { ...shared, elapsedMs: 90 } },
-        90,
-      );
+      if ('w' in change) {
+        expect(ui.animating()).toBeTrue();
+        expect(ui.animation().rect![2]).toBeGreaterThan(card[2]);
+        ui.step(1);
+        expect(ui.animation().rect).toEqual(entry);
+      }
+      ui.update({ ...watch, ...change, reduced: false }, 90);
       expect(ui.animation()).toMatchObject({
         kind: 'none',
         rect: null,

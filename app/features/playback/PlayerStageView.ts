@@ -1,15 +1,10 @@
-/**
- * Pure TS Signals native player stage (`PlayerStageView`).
- *
- * Binds decoupled video/poster/danmaku/subtitle/gesture nodes to Rust `StageSurfaceStore` via
- * `hostStageSurface().bindStage(...)` — both live video and poster artwork render inside the
- * single `video_node` + `flight_rect` pipeline (zero static-size TS poster snap on fullscreen
- * toggle), while safe-area insets (`fromSafe` / `toSafe`) interpolate smoothly across fullscreen
- * flights. Drives control-bar opacity, subtitle avoidance, 2.0x boost `▸▸` pulse, and 160 ms
- * HUD/status fades through native `lim-motion` Tweens (zero per-frame JS re-entry, strictly
- * respecting `reducedMotion`).
- */
-
+/** The native stage owns media facts and textures. All secondary motion
+ * consumes the same fullscreen rectangle, media clock and visibility slots. */
+import { bindFullscreenMotion } from './fullscreenMotion';
+import { createCommentLayer } from './DanmakuLayer';
+import { SubtitleLayer } from './SubtitleLayer';
+import { gesturePolicy, mapGesture } from '../../stores/player/controls';
+import { GestureReadout } from './PlaybackTime';
 import {
   ClipScope,
   HitMode,
@@ -22,6 +17,7 @@ import {
   type VisualSpec,
 } from '@lim/ui-core';
 import {
+  For,
   LimNode,
   NativeResourcePhase,
   Show,
@@ -61,12 +57,10 @@ import { emitUiIntent, type PlayerActionIntent } from '../../native/uiIntents';
 import type { PlayerControlsStore } from '../../stores/player/controls';
 import { DURATION } from '../../theme/motion';
 import { HIT_TARGET_MIN, RADIUS, color4f, type ThemePalette } from '../../theme/tokens';
-import { formatDurationMs } from '../../utils/format';
 import { GestureOverlay } from './GestureOverlay';
 import { formatLiveLineLabel } from './LiveOptions';
 import { PauseCenterBadge } from './PauseBadge';
 import { PlayerControls, type PlayerControlsFlightSlots } from './PlayerControls';
-import { resolveChapterTitle } from './PlayerTimeline';
 
 export interface PlayerStageViewProps {
   readonly stage: Accessor<PlayerStageProjection>;
@@ -116,15 +110,6 @@ function toSafeTuple(safe: WindowSafeInsets): StageSafeInsetsTuple {
   ];
 }
 
-function formatDeltaClock(deltaMs: number): string {
-  const secs = Math.round(deltaMs / 1000);
-  const abs = Math.abs(secs);
-  const sign = secs < 0 ? '-' : secs === 0 ? '±' : '+';
-  const mins = Math.floor(abs / 60);
-  const rem = abs % 60;
-  return `${sign}${mins < 10 ? '0' : ''}${mins}:${rem < 10 ? '0' : ''}${rem}`;
-}
-
 function darkCardVisual(
   radius: number,
   bgHex: string,
@@ -151,18 +136,6 @@ function darkCardVisual(
 }
 
 function formatGestureText(hud: GestureHudProjection, st: PlayerStageProjection): string {
-  if (hud.mode === 'seek') {
-    const target = Math.max(0, hud.targetMs ?? st.positionMs);
-    const delta = hud.deltaMs !== undefined ? ` (${formatDeltaClock(hud.deltaMs)})` : '';
-    return `${formatDurationMs(target)} / ${formatDurationMs(st.durationMs)}${delta}`;
-  }
-  if (hud.mode === 'volume') {
-    const pct = Math.round(Math.max(0, Math.min(1, hud.value ?? st.volume)) * 100);
-    return pct === 0 ? '音量 静音' : `音量 ${pct}%`;
-  }
-  if (hud.mode === 'brightness') {
-    return `亮度 ${Math.round(Math.max(0, Math.min(1, hud.value ?? 1)) * 100)}%`;
-  }
   if (hud.mode === 'doubleTapSeek') {
     const secs = Math.round((hud.deltaMs ?? 10_000) / 1000);
     return secs < 0 ? `快退 ${Math.abs(secs)} 秒` : `快进 ${secs} 秒`;
@@ -310,22 +283,38 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
     props.glassMode !== undefined ? props.glassMode() : 'liquid',
   );
 
-  const stageRectSlot = createSlot(scope, SlotKind.Vec4, [0, 0, untrack(stageW), untrack(stageH)]);
+  const media = untrack(props.stage);
+  const playbackSlot = createSlot(scope, SlotKind.Vec4, [
+    media.positionMs,
+    media.durationMs,
+    media.bufferedMs,
+    -1,
+  ]);
+  const gestureSlot = createSlot(scope, SlotKind.Vec4, [0, 0, 0, 0]);
+  const contact = createSlot(scope, SlotKind.Vec4, [0, 0, 0, 0]);
+  const initial = createSlot(scope, SlotKind.Vec4, [0, 0, 0, 0]);
+  const request = createSlot(scope, SlotKind.Vec4, [0, 0, 0, 0]);
+  bindMotionMapping(scope, (m) =>
+    mapGesture(
+      m,
+      gesturePolicy(props.stage(), props.controls.locked()),
+      contact.handle,
+      initial.handle,
+      request.handle,
+    ),
+  );
+  const originSlot = createSlot(scope, SlotKind.Vec4, [0, untrack(resolvedStageTopInset), 0, 0]);
   const stageRadiusSlot = createSlot(scope, SlotKind.Scalar, untrack(stageRadius));
   const frameSlot = createSlot(scope, SlotKind.Image, null);
   const videoMatrixSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
   const colorRevSlot = createSlot(scope, SlotKind.Scalar, 0);
-  const danmakuMatrixSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
-  const subtitleMatrixSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
-
-  // Fullscreen-sync slots driven directly by Rust `StageSurfaceStore` (zero per-frame JS re-entry).
   const flightClipRectSlot = createSlot(scope, SlotKind.Vec4, [
     0,
     0,
     untrack(stageW),
     untrack(stageH),
   ]);
-  const flightClipRadiusSlot = createSlot(scope, SlotKind.Scalar, untrack(stageRadius));
+  const flightClipRadiusSlot = stageRadiusSlot;
   const topScrimMatrixSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
   const bottomScrimMatrixSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
   const topStartShiftSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
@@ -345,7 +334,6 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
     const dw = m.sub(m.read(flightClipRectSlot.handle, 2), stageW());
     const dh = m.sub(m.read(flightClipRectSlot.handle, 3), stageH());
     const cx = m.add(x, m.mul(dw, 0.5));
-    m.write(centerShift.handle, 1, 0, cx, 0, 1, m.add(y, m.mul(dh, 0.5)));
     m.write(topCenterShift.handle, 1, 0, cx, 0, 1, y);
     m.write(bottomRightShift.handle, 1, 0, m.add(x, dw), 0, 1, m.add(y, dh));
   });
@@ -365,6 +353,21 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
   const bottomScrimHeightSig = signal<number>(112);
   const bottomBaseInsetSig = signal<number>(8);
 
+  bindFullscreenMotion(scope, {
+    ...flightSlots,
+    origin: originSlot.handle,
+    rect: flightClipRectSlot.handle,
+    radius: stageRadiusSlot.handle,
+    spinner: spinnerShiftSlot.handle,
+    width: stageW,
+    height: stageH,
+    restingRadius: stageRadius,
+    from: resolvedFromSafe,
+    to: resolvedToSafe,
+    topHeight: topScrimHeightSig,
+    bottomHeight: bottomScrimHeightSig,
+    bottomBase: bottomBaseInsetSig,
+  });
   const initialVisible = untrack(props.controls.controlsVisible);
   const barsAlphaSlot = createSlot(scope, SlotKind.Scalar, initialVisible ? 1 : 0);
   const barsAlphaTween = createScalarTweenController(scope, barsAlphaSlot.handle, {
@@ -380,14 +383,14 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
     ([visible, isReduced]) => {
       if (visible) {
         controlsMounted(true);
-        if (isReduced) barsAlphaTween.snap(1);
+        if (isReduced || props.controls.committingSurface) barsAlphaTween.snap(1);
         else
           barsAlphaTween.start(1, {
             durationSecs: STANDARD_FADE_SECS,
             curve: 'smooth',
             reducedMotion: false,
           });
-      } else if (isReduced) {
+      } else if (isReduced || props.controls.committingSurface) {
         barsAlphaTween.snap(0);
         controlsMounted(false);
       } else {
@@ -405,8 +408,16 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
 
   const clipNodeSig = signal<NodeHandle | null>(null);
   const videoNodeSig = signal<NodeHandle | null>(null);
-  const danmakuNodeSig = signal<NodeHandle | null>(null);
-  const subtitleNodeSig = signal<NodeHandle | null>(null);
+  const layers = {
+    stage: props.stage,
+    width: stageW,
+    height: stageH,
+    rect: flightClipRectSlot.handle,
+    playback: playbackSlot.handle,
+    origin: originSlot.handle,
+    bars: barsAlphaSlot.handle,
+  };
+  const comments = createCommentLayer(scope, layers);
   const gestureNodeSig = signal<NodeHandle | null>(null);
   let stageBindingId: number | null = null;
 
@@ -419,6 +430,8 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
     const st = untrack(props.stage);
     return {
       stageRect: [0, 0, untrack(stageW), untrack(stageH)],
+      gesturePolicy: gesturePolicy(st, untrack(props.controls.locked)),
+      window: untrack(comments.window),
       radius: untrack(stageRadius),
       aspect: st.aspectRatio,
       mirror: st.mirrorHorizontal,
@@ -449,16 +462,9 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
 
   watch(
     scope,
-    () =>
-      [
-        clipNodeSig(),
-        videoNodeSig(),
-        danmakuNodeSig(),
-        subtitleNodeSig(),
-        gestureNodeSig(),
-      ] as const,
-    ([clipNode, videoNode, danmakuNode, subtitleNode, gestureNode]) => {
-      if (!clipNode || !videoNode || !danmakuNode || !subtitleNode || !gestureNode) {
+    () => [clipNodeSig(), videoNodeSig(), gestureNodeSig()] as const,
+    ([clipNode, videoNode, gestureNode]) => {
+      if (!clipNode || !videoNode || !gestureNode) {
         unbindStage();
         return;
       }
@@ -466,15 +472,19 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
       const surface = hostStageSurface();
       if (surface === null) return;
       stageBindingId = surface.bindStage(
-        { clipNode, videoNode, danmakuNode, subtitleNode, gestureNode },
+        { clipNode, videoNode, gestureNode },
         {
-          stageRectSlot: stageRectSlot.handle,
+          stageRectSlot: flightClipRectSlot.handle,
           stageRadiusSlot: stageRadiusSlot.handle,
           frameSlot: frameSlot.handle,
           videoMatrixSlot: videoMatrixSlot.handle,
           colorRevSlot: colorRevSlot.handle,
-          danmakuMatrixSlot: danmakuMatrixSlot.handle,
-          subtitleMatrixSlot: subtitleMatrixSlot.handle,
+          playbackSlot: playbackSlot.handle,
+          gestureSlot: gestureSlot.handle,
+          contact: contact.handle,
+          initial: initial.handle,
+          request: request.handle,
+          originSlot: originSlot.handle,
           barsAlphaSlot: barsAlphaSlot.handle,
           flightClipRectSlot: flightClipRectSlot.handle,
           flightClipRadiusSlot: flightClipRadiusSlot.handle,
@@ -504,6 +514,8 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
         stageW(),
         stageH(),
         stageRadius(),
+        ...comments.window(),
+        ...Object.values(gesturePolicy(st, props.controls.locked())),
         st.aspectRatio,
         st.mirrorHorizontal,
         st.active,
@@ -538,6 +550,11 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
     if (props.onAction !== undefined) props.onAction(intent);
     else emitUiIntent(intent);
   };
+  scope.onCleanup(
+    props.controls.attachControls(() =>
+      dispatchAction({ kind: 'playerAction', op: 'setControlsVisible', visible: false }),
+    ),
+  );
   const handleBack = (): void => {
     if (props.onBack !== undefined) props.onBack();
     else emitUiIntent({ kind: 'back' });
@@ -636,7 +653,7 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
           (st.live ? '正在连接直播' : st.videoReady ? '正在缓冲' : '正在加载视频'),
       };
     },
-    props.reduced,
+    () => props.reduced() || props.controls.committingSurface === true,
   );
   const boostFade = createPresenceFade<true>(
     scope,
@@ -645,6 +662,19 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
   );
   const liveNoticeFade = createPresenceFade(scope, activeLiveNotice, props.reduced);
   const gestureHudFade = createPresenceFade(scope, activeGestureHud, props.reduced);
+  // A short symmetric recoil runs within the HUD fade. Read only native slots
+  // so a cancellation never requires another gesture event to finish.
+  bindMotionMapping(scope, (m) => {
+    const rect = flightClipRectSlot.handle;
+    const x = m.add(m.read(rect), m.mul(0.5, m.sub(m.read(rect, 2), stageW())));
+    const y = m.add(m.read(rect, 1), m.mul(0.5, m.sub(m.read(rect, 3), stageH())));
+    const t = m.read(gestureHudFade.opacitySlot);
+    const recoil = m.mul(
+      8,
+      m.sub(1, m.curve(m.mul(t, DURATION.standard / DURATION.micro), 'smooth')),
+    );
+    m.write(centerShift.handle, 1, 0, x, 0, 1, m.add(y, recoil));
+  });
   const autoNextFade = createPresenceFade(scope, activeAutoNext, props.reduced);
 
   return LimNode(
@@ -673,18 +703,9 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
         onMountNode: (h) => videoNodeSig(h),
         onUnmountNode: () => videoNodeSig(null),
       }),
-      LimNode({
-        style: absFillStyle,
-        visual: fixed({ hit: HitMode.IgnoreSubtree }),
-        onMountNode: (h) => danmakuNodeSig(h),
-        onUnmountNode: () => danmakuNodeSig(null),
-      }),
-      LimNode({
-        style: absFillStyle,
-        visual: fixed({ hit: HitMode.IgnoreSubtree }),
-        onMountNode: (h) => subtitleNodeSig(h),
-        onUnmountNode: () => subtitleNodeSig(null),
-      }),
+      comments.comments,
+      comments.controllers,
+      SubtitleLayer(layers),
     ),
     // 2. Gesture overlay (above video/poster, below controls)
     GestureOverlay(scope, {
@@ -994,31 +1015,25 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
                 padding: { top: 10, right: 16, bottom: 10, left: 16 },
                 visual: fixed(darkCardVisual(12, PANEL, 0.9)),
               },
-              Text(hs, {
-                text: () => formatGestureText(hud(), props.stage()),
-                color: fixed(color4f(INK)),
-                fontSize: fixed(14),
-                fontWeight: fixed(600),
-                maxLines: fixed(1),
-              }),
-              Show({
-                when: () => {
-                  const h = hud();
-                  if (h.mode !== 'seek') return null;
-                  const title = resolveChapterTitle(
-                    props.stage().chapters,
-                    h.targetMs ?? props.stage().positionMs,
-                  );
-                  return title.length > 0 ? title : null;
-                },
-                children: (cs, chTitle) =>
-                  Text(cs, {
-                    text: chTitle,
-                    color: fixed(color4f(INK, 0.72)),
-                    fontSize: fixed(12),
-                    maxLines: fixed(1),
-                    ellipsis: fixed(true),
-                  }),
+              For({
+                each: () => [hud()],
+                key: (entry) => entry.mode,
+                children: (owner, entry) =>
+                  untrack(entry).native
+                    ? GestureReadout(
+                        owner,
+                        gestureSlot.handle,
+                        playbackSlot.handle,
+                        entry,
+                        props.stage,
+                      )
+                    : Text(owner, {
+                        text: () => formatGestureText(entry(), props.stage()),
+                        color: fixed(color4f(INK)),
+                        fontSize: fixed(14),
+                        fontWeight: fixed(600),
+                        maxLines: fixed(1),
+                      }),
               }),
             ),
           ),
@@ -1038,6 +1053,7 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
             windowWidth,
             localSafeArea: localSafe,
             flightSlots,
+            playbackSlot: playbackSlot.handle,
             onBarHeight: (bar, height) => (bar === 'header' ? headerHeight : footerHeight)(height),
             onScrimHeightsChange: (topH, botH, baseBottom) => {
               topScrimHeightSig(topH);

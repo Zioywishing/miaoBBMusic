@@ -3,7 +3,8 @@ import { type LimCoreGlobal, type NodeHandle, HitMode } from '@lim/ui-core';
 import { flushAll, flushDeferredDisposals, mountLimApp, signal } from '@lim/signals-runtime';
 import { createStrictMockLimCore } from '../../../lim/bindings/js/signals-runtime/tests/mockLimCore';
 import { createAppInteractions } from '../../native/interactions';
-import { resetMockTweens, stepMockTweens } from '../../native/motion';
+import { flushMockMappings } from '../../native/motionMapping';
+import { hasActiveMockTweens, resetMockTweens, stepMockTweens } from '../../native/motion';
 import { color4f } from '../../theme/tokens';
 import { computePauseBadgeDiameter, PauseCenterBadge } from './PauseBadge';
 
@@ -70,14 +71,28 @@ test('no-frame pause plate has exact capsule stroke, solid bars, common anchor a
       expect(mock.getNodeVisual(bar)?.content).toMatchObject([
         { op: 'shape', paint: { color: color4f('#f2f3f5') } },
       ]);
+    // Reverse at 160 ms. The alpha has saturated but the spring is still active.
+    const opacity = mock.getNodeVisual(plate)!.layer!
+      .opacity as import('@lim/ui-core').SlotHandle<'scalar'>;
+    expect(hasActiveMockTweens()).toBe(true);
+    stepMockTweens(0.16);
+    flushMockMappings();
+    expect(eng.getSlot(opacity)).toBeCloseTo(1);
+    expect(hasActiveMockTweens()).toBe(true);
     interactions.bridge.dispatchNodeClick(hit);
     expect(ops).toEqual(['toggle']);
     visible(false);
     flushAll();
     stepMockTweens(0.1);
     expect(mock.getNodeVisual(hit)?.hit).toBe(HitMode.IgnoreSubtree);
+    flushMockMappings();
+    expect(eng.getSlot(opacity)).toBeGreaterThan(0);
+    expect(eng.getSlot(opacity)).toBeLessThan(1);
+    const sampled = eng.getSlot(opacity);
     visible(true);
     flushAll();
+    flushMockMappings();
+    expect(eng.getSlot(opacity)).toBeCloseTo(sampled);
     stepMockTweens(0.35);
     flushAll();
     expect(mock.getNodeVisual(hit)?.hit).toBe(HitMode.SelfOnly);
@@ -86,6 +101,31 @@ test('no-frame pause plate has exact capsule stroke, solid bars, common anchor a
     stepMockTweens(0.35);
     flushAll();
     expect(eng.containsNode(hit)).toBe(false);
+    expect(hasActiveMockTweens()).toBe(false);
+
+    // A reversal exactly halfway through the 320 ms spring must settle in 160 ms.
+    visible(true);
+    flushAll();
+    const second = walk(root).find(
+      (node) => mock.getNodeVisual(node)?.shape?.kind === 'SlotRRect',
+    )!;
+    const fade = mock.getNodeVisual(second)!.layer!
+      .opacity as import('@lim/ui-core').SlotHandle<'scalar'>;
+    stepMockTweens(0.16);
+    flushMockMappings();
+    expect(eng.getSlot(fade)).toBeCloseTo(1, 4);
+    expect(hasActiveMockTweens()).toBe(true);
+    visible(false);
+    flushAll();
+    stepMockTweens(0.159);
+    flushMockMappings();
+    expect(eng.getSlot(fade)).toBeGreaterThan(0);
+    expect(hasActiveMockTweens()).toBe(true);
+    stepMockTweens(0.001);
+    flushAll();
+    flushMockMappings();
+    expect(hasActiveMockTweens()).toBe(false);
+    expect(eng.containsNode(second)).toBe(false);
   } finally {
     app.unmount();
     flushDeferredDisposals();
