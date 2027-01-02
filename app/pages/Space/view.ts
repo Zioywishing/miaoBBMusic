@@ -8,6 +8,7 @@
  * - Obtains singleton `ctx.stores.space` from `NativePageContext.stores`.
  */
 
+import { contentFrame } from '../../components/ContentFrame';
 import {
   LimNode,
   Show,
@@ -327,7 +328,10 @@ function DynamicsSkeleton(scope: Scope, palette: Accessor<ThemePalette>): LimChi
 export function SpaceView(scope: Scope, props: SpaceViewProps): LimChild {
   const t = taffy();
   const palette = computed(() => resolvePalette(props.dark()));
-  const contentWidth = computed(() => Math.max(1, props.frame().width));
+  const frame = computed(() =>
+    contentFrame(props.width(), props.frame(), Infinity, props.safeInsets?.()),
+  );
+  const contentWidth = computed(() => frame().contentWidth);
   const isNarrow = computed(() => props.width() <= NARROW_BREAKPOINT);
   const clipMetrics = computed(() => computeSpaceClipMetrics(props.width(), contentWidth()));
 
@@ -461,10 +465,9 @@ export function SpaceView(scope: Scope, props: SpaceViewProps): LimChild {
   const gridPadding = computed(() => {
     const f = props.frame();
     const safe = props.safeInsets?.();
-    const rightPad = Math.max(0, props.width() - f.x - f.width, safe?.right ?? 0);
     return {
-      left: Math.max(0, f.x, safe?.left ?? 0),
-      right: rightPad,
+      left: frame().leftPad,
+      right: frame().rightPad,
       top: Math.max(0, f.y, safe?.top ?? 0),
       bottom: Math.max(0, f.bottom, safe?.bottom ?? 0) + 20,
     };

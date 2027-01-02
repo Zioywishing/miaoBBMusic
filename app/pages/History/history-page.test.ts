@@ -1061,6 +1061,12 @@ describe('HistoryView mounted UI and interactions', () => {
       (s) => s.role === A11yRole.Button && s.label === '清空历史',
     )[0]!;
     expect(h.a11yNodes.get(clearLocalDisabled)?.disabled).toBe(true);
+    const clearCell = h.mock.getNodeStyle(h.mock.core.engine.parent(clearLocalDisabled)!);
+    expect(dimLength(clearCell?.size?.height)).toBe(36);
+    expect(clearCell?.justifyContent).toBe(h.mock.core.taffy.JustifyContent.Center);
+    expect(
+      dimLength(h.mock.getNodeStyle(clearLocalDisabled)?.minSize?.height),
+    ).toBeGreaterThanOrEqual(44);
     h.interactions.dispatchClick(clearLocalDisabled);
     expect(intents).toEqual([]);
 
@@ -1115,6 +1121,12 @@ describe('HistoryView mounted UI and interactions', () => {
     const stackedInput = h.findA11yNodes((s) => s.role === A11yRole.TextInput)[0]!;
     const stackedStyle = h.mock.getNodeStyle(stackedInput);
     expect((stackedStyle?.size?.width as unknown as DimLike | undefined)?.tag).toBe('percent');
+    const touchClear = h.findA11yNodes(
+      (s) => s.role === A11yRole.Button && s.label === '清空历史',
+    )[0]!;
+    expect(
+      dimLength(h.mock.getNodeStyle(h.mock.core.engine.parent(touchClear)!)?.size?.height),
+    ).toBe(44);
 
     app.unmount();
     activeApps.pop();
@@ -1226,6 +1238,9 @@ describe('HistoryView mounted UI and interactions', () => {
       (s) => s.role === A11yRole.Button && s.label === '恢复记录',
     )[0]!;
     const resumeStyle = h.mock.getNodeStyle(resumeBtn);
+    expect(
+      dimLength(h.mock.getNodeStyle(h.mock.core.engine.parent(resumeBtn)!)?.size?.height),
+    ).toBe(32);
     expect(dimLength(resumeStyle?.minSize?.height)).toBeGreaterThanOrEqual(44);
     expect(dimLength(resumeStyle?.minSize?.width)).toBeGreaterThanOrEqual(44);
     h.interactions.dispatchClick(resumeBtn);
@@ -1237,6 +1252,9 @@ describe('HistoryView mounted UI and interactions', () => {
       (s) => s.role === A11yRole.Button && s.label === '清除搜索',
     )[0]!;
     const clearSearchStyle = h.mock.getNodeStyle(clearSearchBtn);
+    expect(
+      dimLength(h.mock.getNodeStyle(h.mock.core.engine.parent(clearSearchBtn)!)?.size?.height),
+    ).toBe(32);
     expect(dimLength(clearSearchStyle?.minSize?.height)).toBeGreaterThanOrEqual(44);
     expect(dimLength(clearSearchStyle?.minSize?.width)).toBeGreaterThanOrEqual(44);
     h.interactions.dispatchClick(clearSearchBtn);

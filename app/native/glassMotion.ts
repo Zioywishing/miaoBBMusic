@@ -6,7 +6,7 @@
  * retention (never nulls `bindingId` if `unbind*` throws).
  */
 
-import type { SlotHandle } from '@lim/ui-core';
+import type { NodeHandle, SlotHandle } from '@lim/ui-core';
 import { NativeResourcePhase } from '@lim/signals-runtime';
 import type { Scope } from '@lim/signals-runtime';
 import type { GlassBackdropSlots } from './glass';
@@ -21,9 +21,11 @@ export interface GlassLensMotionSlots {
 }
 
 export interface GlassLensMotionSpec {
+  readonly anchorNode?: NodeHandle | undefined;
   readonly stageWidth: number;
   readonly stageHeight: number;
   readonly diameter: number;
+  readonly mountedDiameter?: number | undefined;
   readonly dpr: number;
   readonly spaceScale: number;
   readonly performance: boolean;

@@ -42,6 +42,7 @@ export interface FlexProps {
   readonly gap?: MaybeProp<number | undefined> | undefined;
   readonly rowGap?: MaybeProp<number | undefined> | undefined;
   readonly columnGap?: MaybeProp<number | undefined> | undefined;
+  readonly alignSelf?: MaybeProp<FlexAlign | undefined> | undefined;
   readonly align?: MaybeProp<FlexAlign | undefined> | undefined;
   readonly justify?: MaybeProp<FlexJustify | undefined> | undefined;
   readonly wrap?: MaybeProp<FlexWrap | undefined> | undefined;
@@ -282,6 +283,8 @@ function buildFlexStyle(props: FlexProps, forcedDirection?: FlexDirection): Taff
   const rowGap = resolveMaybeProp(props.rowGap);
   if (rowGap !== undefined) st.gap.height = t.LengthPercentage.length(rowGap);
 
+  const self = resolveMaybeProp(props.alignSelf);
+  if (self !== undefined) st.alignSelf = mapAlignItems(self);
   const align = resolveMaybeProp(props.align);
   if (align !== undefined) st.alignItems = mapAlignItems(align);
 
@@ -327,6 +330,7 @@ function hasReactiveFlexStyle(props: FlexProps): boolean {
     isReactiveAccessor(props.gap) ||
     isReactiveAccessor(props.rowGap) ||
     isReactiveAccessor(props.columnGap) ||
+    isReactiveAccessor(props.alignSelf) ||
     isReactiveAccessor(props.align) ||
     isReactiveAccessor(props.justify) ||
     isReactiveAccessor(props.wrap) ||

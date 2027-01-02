@@ -10,11 +10,8 @@
  * - `'tint'`: Solid translucent fill (67% `#17191F` dark / 83% white light) with zero backdrop filters.
  *
  * Optical & elevation invariants:
- * - Optional GPU finite-support `<ElevationShadow>` (defaults to `'small'`, pass `shadow: false`
- *   to disable) mounts strictly BEFORE `backdropPlate` with `ClipScope.None` and `outside_mask`,
- *   ensuring outer shadows are never clipped and never contaminate internal glass refraction.
- * - Rim stroke traces the outer rounded rect center (`sw, sh, sr` / `SlotRRect` without inward
- *   `0.5 * spaceScale` inset), matching `0.4.0` stroke alignment.
+ * - Sample the backdrop before drawing the outside-only shadow and foreground controls.
+ * - Clip tint and stroke together. Only the pause circle uses a 2dp centered stroke.
  * - When `chrome` is provided without explicit `mode`, glass mode is resolved per-plate from the
  *   surface's true physical pixel area `width * height * dpr * dpr` (`<= 180,000 px²` blur,
  *   `> 180,000 px²` tint under software rendering).
@@ -36,6 +33,7 @@ import {
 import type {
   Color4f,
   DrawOp,
+  NodeHandle,
   NodeShape,
   ReactiveImageFilterHandle,
   ReactivePaintHandle,
@@ -66,18 +64,12 @@ import {
   watch,
 } from '@lim/signals-runtime';
 import type { LimChild, LimSlotRef, Prop, Scope } from '@lim/signals-runtime';
-import {
-  autoBounds,
-  backdropOp,
-  envelopeBounds,
-  makeVisual,
-  rrectShape,
-  shapeOp,
-} from '@lim/signals-widgets';
+import { autoBounds, backdropOp, envelopeBounds, rrectShape, shapeOp } from '@lim/signals-widgets';
 import { resolveGlassModeForArea, type WindowChromeConfig } from '../contracts/window';
 import {
   clampGlassDpr,
   computeGlassOptics,
+  glassRimShape,
   computeGlassSpaceMatrix,
   computeGlassSpaceScale,
   createGlassEffects,
@@ -198,6 +190,7 @@ export interface GlassSurfaceDynamicProps {
 }
 
 export interface GlassSurfaceProps {
+  readonly onMountNode?: ((node: NodeHandle) => void) | undefined;
   readonly mode?: Prop<GlassSurfaceMode | undefined> | undefined;
   /** Optional window chrome config used for per-plate physical-area glass mode decision when `mode` is omitted. */
   readonly chrome?: Prop<WindowChromeConfig | null | undefined> | undefined;
@@ -206,7 +199,7 @@ export interface GlassSurfaceProps {
   readonly height: Prop<number>;
   readonly radius: Prop<number>;
   readonly light: Prop<boolean>;
-  /** Optional theme dark flag for `<ElevationShadow>` opacity tokens (defaults to `!light`). */
+  /** Theme for elevation, independent of the glass material tone. */
   readonly dark?: Prop<boolean | undefined> | undefined;
   /** Outer GPU SDF elevation shadow preset (default `'small'`; pass `false` to disable). */
   readonly shadow?: Prop<boolean | ElevationLevel | undefined> | undefined;
@@ -265,7 +258,7 @@ function glassRimColor(light: boolean): Color4f {
 
 function resolveShadowLevel(raw: boolean | ElevationLevel | undefined): ElevationLevel | null {
   if (raw === false) return null;
-  if (raw === 'large') return 'large';
+  if (raw === 'large' || raw === 'thumb') return raw;
   return 'small';
 }
 
@@ -330,10 +323,7 @@ export function GlassSurface(
     dynamic !== undefined ? Math.max(0, readProp(dynamic.envelopeHeight)) : heightVal();
   const radiusVal = () => Math.max(0, readProp(props.radius));
   const lightVal = () => readProp(props.light);
-  const shadowDarkVal = (): boolean => {
-    const explicit = readProp(props.dark);
-    return explicit !== undefined ? explicit : !lightVal();
-  };
+  const shadowDarkVal = () => readPropOr(props.dark, false);
   const shadowLevelVal = (): ElevationLevel | null => resolveShadowLevel(readProp(props.shadow));
   const dprVal = () => clampGlassDpr(readPropOr(props.dpr, 1));
   const originVal = (): readonly [number, number] | undefined => readProp(props.viewportOrigin);
@@ -589,8 +579,7 @@ export function GlassSurface(
 
   // Optional 120Hz single-pass SkSL tint & rim interpolation when `dynamic.toneAlphaSlot` is supplied.
   let toneTintPaint: ReactivePaintHandle | null = null;
-  let activeToneRimPaint: ReactivePaintHandle | null = null;
-  const toneRimPaintSig = signal<ReactivePaintHandle | null>(null);
+  let toneRimPaintSig: () => ReactivePaintHandle | null = () => null;
 
   if (dynamic?.toneAlphaSlot !== undefined) {
     const toneSlot = dynamic.toneAlphaSlot;
@@ -621,7 +610,7 @@ export function GlassSurface(
       paint: { antiAlias: true },
     }).handle;
 
-    if (rimWidthDp > 0) {
+    if (rimWidthDp > 0 && rimWidthDp !== 2) {
       const fromRimSlot = createDerivedSlot(scope, SlotKind.Vec4, (): Vec4 =>
         glassRimColor(fromLightVal()),
       );
@@ -629,41 +618,11 @@ export function GlassSurface(
         glassRimColor(toLightVal()),
       );
 
-      scope.onResourceDispose(NativeResourcePhase.Reactive, () => {
-        if (activeToneRimPaint !== null) {
-          const prev = activeToneRimPaint;
-          skia().destroyReactive(prev);
-          activeToneRimPaint = null;
-          toneRimPaintSig(null);
-        }
-      });
-
-      watch(
-        scope,
-        () => rimWidthDp * plateSpaceScale(),
-        (strokeWidth) => {
-          const nextPaint = skia().bindShaderPaint({
-            effect: toneEffect.handle,
-            uniforms: {
-              u_tone: toneSlot,
-              u_from: fromRimSlot.handle,
-              u_to: toRimSlot.handle,
-            },
-            paint: {
-              style: PaintStyle.Stroke,
-              strokeWidth,
-              antiAlias: true,
-            },
-          });
-          const prev = activeToneRimPaint;
-          activeToneRimPaint = nextPaint;
-          toneRimPaintSig(nextPaint);
-          if (prev !== null) {
-            deferDisposeReactive(prev);
-          }
-        },
-        { immediate: true },
-      );
+      toneRimPaintSig = createShaderPaint(scope, plateSpaceScale, (scale) => ({
+        effect: toneEffect.handle,
+        uniforms: { u_tone: toneSlot, u_from: fromRimSlot.handle, u_to: toRimSlot.handle },
+        paint: { style: PaintStyle.Stroke, strokeWidth: rimWidthDp * scale, antiAlias: true },
+      }));
     }
   }
 
@@ -688,7 +647,7 @@ export function GlassSurface(
     return st;
   });
 
-  // Optional outer GPU finite-support elevation shadow mounted strictly BEFORE `backdropPlate`.
+  // The shadow is drawn after the sampling pass, outside its clip.
   const shadowNode = Show({
     when: () => shadowLevelVal() !== null,
     children: (shadowScope) => {
@@ -697,6 +656,7 @@ export function GlassSurface(
         return ElevationShadow(shadowScope, {
           level,
           dark: shadowDarkVal,
+          dpr: props.dpr,
           width: envWidthVal,
           height: envHeightVal,
           rectSlot: dynamic.shapeRectSlot,
@@ -709,6 +669,14 @@ export function GlassSurface(
       return ElevationShadow(shadowScope, {
         level,
         dark: shadowDarkVal,
+        dpr: props.dpr,
+        spaceScale: plateSpaceScale,
+        transform: () => {
+          const [x, y] = originVal() ?? [0, 0];
+          return plateSpaceScale() === 1
+            ? undefined
+            : computeGlassSpaceMatrix(x, y, plateSpaceScale());
+        },
         width: widthVal,
         height: heightVal,
         radius: () => Math.min(radiusVal(), widthVal() * 0.5, heightVal() * 0.5),
@@ -716,326 +684,87 @@ export function GlassSurface(
     },
   });
 
-  let backdropPlate: LimChild;
-  let rimPlate: LimChild = null;
-
-  if (dynamic !== undefined) {
-    const rimWidthDp = dynamic.rimWidthDp ?? 1;
-
-    if (dynamic.opacitySlot !== undefined) {
-      const opacitySlot = dynamic.opacitySlot;
-      const outerVisual = computed<VisualSpec>(() => ({
-        shape: buildSlotRRectShape(dynamic),
-        clip: ClipScope.Children,
-        hit: HitMode.IgnoreSubtree,
-        transform: dynamic.translationSlot,
-      }));
-
-      const innerVisual = computed<VisualSpec>(() => {
-        const envW = envWidthVal();
-        const envH = envHeightVal();
-        const light = lightVal();
-        const mode = effectiveMode();
-        const spaceScale = plateSpaceScale();
-
-        const liquidFilter = liquidFilterSig();
-        const activeFilter =
-          mode === 'liquid' || mode === 'performance'
-            ? liquidFilter
-            : mode === 'blur'
-              ? blurFilter()
-              : null;
-
-        const tint = glassTintColor(mode, light);
-
-        const content: DrawOp[] = [
-          shapeOp(toneTintPaint ?? { color: tint, antiAlias: true }, { bounds: autoBounds() }),
-        ];
-
-        const layer: SaveLayerSpec = {
-          opacity: opacitySlot,
-          ...(activeFilter !== null
-            ? {
-                backdrop: activeFilter,
-                backdropTileMode: TileMode.Clamp,
-                bounds: envelopeBounds([
-                  -BACKDROP_OUTSET_DP * spaceScale,
-                  -BACKDROP_OUTSET_DP * spaceScale,
-                  (envW + BACKDROP_OUTSET_DP) * spaceScale,
-                  (envH + BACKDROP_OUTSET_DP) * spaceScale,
-                ]),
-              }
-            : {}),
-        };
-
-        return {
-          shape: buildSlotRRectShape(dynamic),
-          clip: ClipScope.Content,
-          hit: HitMode.IgnoreSubtree,
-          layer,
-          content,
-        };
-      });
-
-      const innerPlate = LimNode({
-        style: plateStyle,
-        visual: innerVisual,
-      });
-
-      backdropPlate = LimNode(
+  const pause = dynamic?.rimWidthDp === 2;
+  const opacity = dynamic?.opacitySlot;
+  const wrapped = dynamic !== undefined && opacity !== undefined;
+  const plateVisual = computed<VisualSpec>(() => {
+    const mode = effectiveMode();
+    const filter = mode === 'blur' ? blurFilter() : mode === 'tint' ? null : liquidFilterSig();
+    const scale = plateSpaceScale();
+    const sw = envWidthVal() * scale;
+    const sh = envHeightVal() * scale;
+    const sr = Math.min(radiusVal() * scale, sw / 2, sh / 2);
+    const shape = dynamic ? buildSlotRRectShape(dynamic) : rrectShape(sw, sh, sr);
+    const content: DrawOp[] = [
+      shapeOp(toneTintPaint ?? { color: glassTintColor(mode, lightVal()), antiAlias: true }, {
+        bounds: autoBounds(),
+      }),
+    ];
+    const rimWidth = dynamic?.rimWidthDp ?? 1;
+    if (rimWidth > 0 && sw > scale && sh > scale) {
+      const inset = 0.5 * scale;
+      const geometry: NodeShape | undefined = pause
+        ? undefined
+        : dynamic
+          ? {
+              kind: NodeShapeKind.SlotRRect,
+              rect: dynamic.shapeRectSlot,
+              ...(dynamic.radiusSlot !== undefined ? { radius: dynamic.radiusSlot } : {}),
+              inset,
+            }
+          : glassRimShape(sw, sh, sr, scale);
+      const paint = pause ? null : toneRimPaintSig();
+      content.push(
+        shapeOp(
+          paint ?? {
+            color: glassRimColor(!pause && lightVal()),
+            style: PaintStyle.Stroke,
+            strokeWidth: rimWidth * scale,
+            antiAlias: true,
+          },
+          { geometry, bounds: autoBounds() },
+        ),
+      );
+    }
+    const pad = BACKDROP_OUTSET_DP * scale;
+    const bounds = envelopeBounds([-pad, -pad, sw + pad, sh + pad]);
+    const base = { shape, clip: ClipScope.Content, hit: HitMode.IgnoreSubtree, content };
+    if (opacity !== undefined) {
+      const layer: SaveLayerSpec = {
+        opacity,
+        bounds,
+        ...(filter ? { backdrop: filter, backdropTileMode: TileMode.Clamp } : {}),
+      };
+      return { ...base, layer };
+    }
+    const [x, y] = originVal() ?? [0, 0];
+    const transform =
+      dynamic?.translationSlot ?? (scale !== 1 ? computeGlassSpaceMatrix(x, y, scale) : undefined);
+    return {
+      ...base,
+      ...(transform ? { transform } : {}),
+      ...(filter ? { underlay: [backdropOp(filter, bounds, TileMode.Clamp)] } : {}),
+    };
+  });
+  const plate = LimNode({ style: plateStyle, visual: plateVisual });
+  const backdropPlate = wrapped
+    ? LimNode(
         {
           style: plateStyle,
-          visual: outerVisual,
+          visual: () => ({
+            shape: buildSlotRRectShape(dynamic),
+            clip: ClipScope.Children,
+            hit: HitMode.IgnoreSubtree,
+            transform: dynamic.translationSlot,
+          }),
         },
-        innerPlate,
-      );
-
-      if (rimWidthDp > 0) {
-        const dynamicOpacityRimVisual = computed<VisualSpec>(() => {
-          const light = lightVal();
-          const spaceScale = plateSpaceScale();
-          const rim = glassRimColor(light);
-          const rimPaint = toneRimPaintSig();
-
-          return {
-            shape: buildSlotRRectShape(dynamic),
-            clip: ClipScope.None,
-            hit: HitMode.IgnoreSubtree,
-            transform: dynamic.translationSlot,
-            layer: { opacity: opacitySlot },
-            content: [
-              shapeOp(
-                rimPaint ?? {
-                  color: rim,
-                  style: PaintStyle.Stroke,
-                  strokeWidth: rimWidthDp * spaceScale,
-                  antiAlias: true,
-                },
-                {
-                  geometry: buildSlotRRectShape(dynamic),
-                  bounds: autoBounds(),
-                },
-              ),
-            ],
-          };
-        });
-
-        rimPlate = LimNode({
-          style: plateStyle,
-          visual: dynamicOpacityRimVisual,
-        });
-      }
-    } else {
-      const dynamicPlateVisual = computed<VisualSpec>(() => {
-        const envW = envWidthVal();
-        const envH = envHeightVal();
-        const light = lightVal();
-        const mode = effectiveMode();
-        const spaceScale = plateSpaceScale();
-
-        const liquidFilter = liquidFilterSig();
-        const activeFilter =
-          mode === 'liquid' || mode === 'performance'
-            ? liquidFilter
-            : mode === 'blur'
-              ? blurFilter()
-              : null;
-
-        const tint = glassTintColor(mode, light);
-
-        const content: DrawOp[] = [
-          shapeOp(toneTintPaint ?? { color: tint, antiAlias: true }, { bounds: autoBounds() }),
-        ];
-
-        const underlay: DrawOp[] | undefined =
-          activeFilter !== null
-            ? [
-                backdropOp(
-                  activeFilter,
-                  envelopeBounds([
-                    -BACKDROP_OUTSET_DP * spaceScale,
-                    -BACKDROP_OUTSET_DP * spaceScale,
-                    (envW + BACKDROP_OUTSET_DP) * spaceScale,
-                    (envH + BACKDROP_OUTSET_DP) * spaceScale,
-                  ]),
-                  TileMode.Clamp,
-                ),
-              ]
-            : undefined;
-
-        return {
-          shape: buildSlotRRectShape(dynamic),
-          clip: ClipScope.Content,
-          hit: HitMode.IgnoreSubtree,
-          transform: dynamic.translationSlot,
-          ...(underlay !== undefined ? { underlay } : {}),
-          content,
-        };
-      });
-
-      backdropPlate = LimNode({
-        style: plateStyle,
-        visual: dynamicPlateVisual,
-      });
-
-      if (rimWidthDp > 0) {
-        const dynamicRimVisual = computed<VisualSpec>(() => {
-          const light = lightVal();
-          const spaceScale = plateSpaceScale();
-          const rim = glassRimColor(light);
-          const rimPaint = toneRimPaintSig();
-
-          return {
-            shape: buildSlotRRectShape(dynamic),
-            clip: ClipScope.None,
-            hit: HitMode.IgnoreSubtree,
-            transform: dynamic.translationSlot,
-            content: [
-              shapeOp(
-                rimPaint ?? {
-                  color: rim,
-                  style: PaintStyle.Stroke,
-                  strokeWidth: rimWidthDp * spaceScale,
-                  antiAlias: true,
-                },
-                {
-                  geometry: buildSlotRRectShape(dynamic),
-                  bounds: autoBounds(),
-                },
-              ),
-            ],
-          };
-        });
-
-        rimPlate = LimNode({
-          style: plateStyle,
-          visual: dynamicRimVisual,
-        });
-      }
-    }
-  } else {
-    const plateVisual = computed<VisualSpec>(() => {
-      const w = widthVal();
-      const h = heightVal();
-      const r = Math.min(radiusVal(), w * 0.5, h * 0.5);
-      const light = lightVal();
-      const mode = effectiveMode();
-      const origin = originVal();
-      const ox = origin !== undefined && Number.isFinite(origin[0]) ? origin[0] : 0;
-      const oy = origin !== undefined && Number.isFinite(origin[1]) ? origin[1] : 0;
-
-      const liquidFilter = liquidFilterSig();
-      const activeFilter =
-        mode === 'liquid' || mode === 'performance'
-          ? liquidFilter
-          : mode === 'blur'
-            ? blurFilter()
-            : null;
-
-      // Quality mode samples in physical pixel coordinates (`GlassSpace`), keeping layout and
-      // child coordinates in logical dp without downscaling and upscaling the backdrop.
-      const spaceScale = plateSpaceScale();
-      const sw = w * spaceScale;
-      const sh = h * spaceScale;
-      const sr = r * spaceScale;
-
-      const tint = glassTintColor(mode, light);
-      const outerShape: NodeShape =
-        sr > 0 ? rrectShape(sw, sh, sr) : { kind: NodeShapeKind.SelfBox };
-
-      const content: DrawOp[] = [
-        shapeOp({ color: tint, antiAlias: true }, { bounds: autoBounds() }),
-      ];
-
-      const underlay: DrawOp[] | undefined =
-        activeFilter !== null
-          ? [
-              backdropOp(
-                activeFilter,
-                envelopeBounds([
-                  -BACKDROP_OUTSET_DP * spaceScale,
-                  -BACKDROP_OUTSET_DP * spaceScale,
-                  (w + BACKDROP_OUTSET_DP) * spaceScale,
-                  (h + BACKDROP_OUTSET_DP) * spaceScale,
-                ]),
-                TileMode.Clamp,
-              ),
-            ]
-          : undefined;
-
-      return makeVisual({
-        shape: outerShape,
-        clip: ClipScope.Content,
-        hit: HitMode.IgnoreSubtree,
-        ...(spaceScale !== 1 ? { transform: computeGlassSpaceMatrix(ox, oy, spaceScale) } : {}),
-        ...(underlay !== undefined ? { underlay } : {}),
-        content,
-      });
-    });
-
-    const staticRimVisual = computed<VisualSpec>(() => {
-      const w = widthVal();
-      const h = heightVal();
-      const r = Math.min(radiusVal(), w * 0.5, h * 0.5);
-      const light = lightVal();
-      const origin = originVal();
-      const ox = origin !== undefined && Number.isFinite(origin[0]) ? origin[0] : 0;
-      const oy = origin !== undefined && Number.isFinite(origin[1]) ? origin[1] : 0;
-
-      const spaceScale = plateSpaceScale();
-      const sw = w * spaceScale;
-      const sh = h * spaceScale;
-      const sr = r * spaceScale;
-
-      const rim = glassRimColor(light);
-      const outerShape: NodeShape =
-        sr > 0 ? rrectShape(sw, sh, sr) : { kind: NodeShapeKind.SelfBox };
-
-      const content: DrawOp[] =
-        w > 1 && h > 1
-          ? [
-              shapeOp(
-                {
-                  color: rim,
-                  style: PaintStyle.Stroke,
-                  strokeWidth: spaceScale,
-                  antiAlias: true,
-                },
-                {
-                  geometry: outerShape,
-                  bounds: autoBounds(),
-                },
-              ),
-            ]
-          : [];
-
-      return makeVisual({
-        shape: outerShape,
-        clip: ClipScope.None,
-        hit: HitMode.IgnoreSubtree,
-        ...(spaceScale !== 1 ? { transform: computeGlassSpaceMatrix(ox, oy, spaceScale) } : {}),
-        ...(content.length > 0 ? { content } : {}),
-      });
-    });
-
-    backdropPlate = LimNode({
-      style: plateStyle,
-      visual: plateVisual,
-    });
-
-    rimPlate = LimNode({
-      style: plateStyle,
-      visual: staticRimVisual,
-    });
-  }
-
+        plate,
+      )
+    : plate;
   return LimNode(
-    {
-      style: containerStyle,
-    },
-    shadowNode,
+    { style: containerStyle, onMountNode: props.onMountNode },
     backdropPlate,
-    rimPlate,
+    shadowNode,
     ...children,
   );
 }

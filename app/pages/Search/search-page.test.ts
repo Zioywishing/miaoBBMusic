@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import {
+  createSlot,
   flushAll,
   flushDeferredDisposals,
   mountLimApp,
@@ -60,7 +61,7 @@ import type {
   SearchGlassFlightSlots,
   SearchGlassFlightSpec,
 } from '../../native/glassMotion';
-import { observedLayoutCount } from '../../native/layoutMeasure';
+import { observedLayoutCount, syncObservedLayouts } from '../../native/layoutMeasure';
 import type { LimMediaImageGlobal } from '../../native/mediaImage';
 import {
   clearMotionSettledListeners,
@@ -2954,10 +2955,13 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     const addressSig = signal<SearchPageAddress>(makeAddr());
     const dark = signal(false);
     const reduced = signal(false);
+    let hide!: SlotHandle<'matrix'>;
     let mountedSync: ((addr: SearchPageAddress) => void) | null = null;
 
     activeApp = mountLimApp(
       (scope) => {
+        hide = createSlot(scope, SlotKind.Matrix, h.mock.core.skia.Matrix.identity()).handle;
+        scope.onCleanup(store.bindHeaderHideSlot(hide));
         const mounted = mountSearchPage(scope, {
           address: addressSig,
           dark,
@@ -2993,6 +2997,32 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     expect(flight.spec.destRect[2]).toBeCloseTo(expectedIdlePillW, 2);
     expect(flight.spec.destRect[3]).toBe(SEARCH_BAR_IDLE_HEIGHT);
 
+    const tree = h.walkSubtree(h.root);
+    const head = tree.find((n) => h.mock.getNodeVisual(n)?.transform === hide)!;
+    expect(head).toBeDefined();
+    const headerNodes = h.walkSubtree(head);
+    const plate = headerNodes.find(
+      (n) => h.mock.getNodeVisual(n)?.transform === flight.slots.pillTranslation,
+    )!;
+    const pill = h.mock.core.engine.parent(plate)!;
+    expect(headerNodes).toContain(h.findA11yNodes((s) => s.label === '取消搜索')[0]!);
+    expect(
+      headerNodes.some((n) => h.mock.getNodeVisual(n)?.transform === flight.slots.searchBodyShift),
+    ).toBe(false);
+    expect(h.mock.getNodeStyle(pill)?.flexGrow).toBe(1);
+    const eng = h.mock.core.engine;
+    const withSpatial = eng.withSpatial.bind(eng);
+    eng.withSpatial = (vp, cb) =>
+      withSpatial(vp, (snap) =>
+        cb({
+          ...snap,
+          worldRect: (n) =>
+            n === pill ? { x: 191.5, y: 139.25, width: 575.5, height: 52 } : snap.worldRect(n),
+        }),
+      );
+    syncObservedLayouts(1, true);
+    expect(flight.spec.destRect).toEqual([191.5, 139.25, 575.5, 52]);
+    eng.withSpatial = withSpatial;
     // Zero +8dp entrance shift: zero entrance elastic/spring events on mount, body starts at identity + alpha=1.
     expect(h.elasticEvents.length).toBe(0);
     expect(h.springEvents.length).toBe(0);
@@ -3038,6 +3068,7 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     expect(flight.spec.destRect[2]).toBeCloseTo(expectedBarW - 44, 2);
     expect(flight.spec.destRect[3]).toBe(SEARCH_BAR_RESULTS_HEIGHT);
 
+    expect(h.walkSubtree(head)).toContain(h.findA11yNodes((s) => s.label === '返回')[0]!);
     // Still zero +8dp entrance shift after idle -> results switch: body remains at identity + alpha=1.
     expect(h.elasticEvents.filter((e) => Math.abs(e.ty) >= 7.5)).toEqual([]);
     expect(h.mock.core.engine.getSlot(flight.slots.searchBodyShift)).toEqual([
@@ -3319,7 +3350,9 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     const idleQueryBox = findQueryContainer('离开关键词');
     const idleStyle = h.mock.getNodeStyle(idleQueryBox);
     const idleVisual = h.mock.getNodeVisual(idleQueryBox);
-    expect(lpLength(idleStyle?.inset?.left)).toBe(314 + 44);
+    expect(lpLength(idleStyle?.inset?.left)).toBe(314);
+    expect(lpLength(idleStyle?.padding?.left)).toBe(44);
+    expect(dimLength(idleStyle?.size?.width)).toBe(294);
     expect(lpLength(idleStyle?.inset?.top)).toBe(748);
     expect(dimLength(idleStyle?.size?.height)).toBe(60);
     expect(idleVisual?.transform).toBe(slots.searchTextShift);
@@ -3359,7 +3392,9 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     const resultsQueryBox = findQueryContainer('现场');
     const resultsStyle = h.mock.getNodeStyle(resultsQueryBox);
     const resultsVisual = h.mock.getNodeVisual(resultsQueryBox);
-    expect(lpLength(resultsStyle?.inset?.left)).toBe(24 + 44);
+    expect(lpLength(resultsStyle?.inset?.left)).toBe(24);
+    expect(lpLength(resultsStyle?.padding?.left)).toBe(44);
+    expect(resultsStyle?.alignItems).toBe(h.mock.core.taffy.AlignItems.Center);
     expect(lpLength(resultsStyle?.inset?.top)).toBe(160);
     expect(dimLength(resultsStyle?.size?.height)).toBe(44);
     expect(resultsVisual?.transform).toBe(slots.searchTextShift);
@@ -3509,9 +3544,12 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     // Results back button wrapper sits at `fieldX - 6` (`SEARCH_BAR_BACK_OFFSET_X`).
     const backBtn = h.findA11yNodes((s) => s.label === '返回')[0]!;
     const backWrapper = h.mock.core.engine.parent(backBtn)!;
-    expect(lpLength(h.mock.getNodeStyle(backWrapper)?.inset?.left)).toBeCloseTo(
-      expectedFieldX - 6,
-      2,
+    expect(h.mock.getNodeStyle(backWrapper)?.position).toBe(h.mock.core.taffy.Position.Relative);
+    expect(lpLength(h.mock.getNodeStyle(backWrapper)?.inset?.left)).toBe(-6);
+    const companionRow = h.mock.core.engine.parent(backWrapper)!;
+    expect(dimLength(h.mock.getNodeStyle(companionRow)?.size?.width)).toBe(640);
+    expect(h.mock.getNodeStyle(companionRow)?.justifyContent).toBe(
+      h.mock.core.taffy.JustifyContent.FlexStart,
     );
 
     // Input text uses 16dp font size.
@@ -3537,8 +3575,9 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     activeApp = null;
     h.assertZeroLeaks();
 
+    let bodyImage!: SlotHandle<'image'>;
     // 2) SearchTransitionOverlay: Idle close retains 16dp placeholder, right × glass button + shadow,
-    //    leavingDiscovery snapshot, and zero left back button; Results close retains left ← back at -6dp
+    //    captured body, and zero left back button; Results close retains left ← back at -6dp
     //    and NEVER renders right × glass button!
     boundFlights.clear();
     nextId = 1;
@@ -3569,10 +3608,6 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
         query: '',
         draft: '',
         placeholder: SEARCH_PLACEHOLDER,
-        leavingDiscovery: {
-          history: ['离场历史项'],
-          hot: [{ rank: 1, keyword: '离场热搜一', showName: '离场热搜一' }],
-        },
       },
       nowMs: 16,
     });
@@ -3589,6 +3624,11 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
           navSearchHideSlot: navHandle.searchShiftSlot,
           interactions: h.interactions,
         });
+        bodyImage = overlay.leavingSnapshotSlot;
+        h.mock.core.engine.setSlot(
+          bodyImage,
+          Object.freeze({ __limBrand: 'ImageHandle' as const }) as ImageHandle,
+        );
         return [navHandle.node, overlay.node];
       },
       { viewport: 1, root: h.root },
@@ -3606,8 +3646,14 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     // Idle exit displays 16dp placeholder + leaving history & hot discovery snapshot!
     const idleTexts = h.collectTexts();
     expect(idleTexts).toContain(SEARCH_PLACEHOLDER);
-    expect(idleTexts).toContain('离场历史项');
-    expect(idleTexts).toContain('离场热搜一');
+    const frozenBody = () =>
+      h
+        .walkSubtree(h.root)
+        .flatMap((n) => h.mock.getNodeVisual(n)?.content ?? [])
+        .filter((op) => op.op === DrawOpKind.Image);
+    expect(frozenBody()).toHaveLength(1);
+    expect(frozenBody()[0]).toMatchObject({ source: bodyImage, dst: { width: 390, height: 844 } });
+    expect(idleTexts).toEqual([SEARCH_PLACEHOLDER, SEARCH_PLACEHOLDER]); // recorded text and its accessibility label
     expect(h.findDrawTextFontSize(SEARCH_PLACEHOLDER)).toBe(16);
 
     // Idle exit has right × glass button at x = 16 + 294 + 12 = 322, NO left ← back button at x = 16 - 50!
@@ -3621,7 +3667,7 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     );
 
     // Switch returningSearch to Results mode: renders left ← back at lr.x - 50 (-6dp offset),
-    // real 16dp query, leavingResultsSummary, and NEVER renders right × button at lr.x + lr.w + 12!
+    // real 16dp query, captured results, and NEVER renders right × button at lr.x + lr.w + 12!
     chromeStore.sync({
       width: 390,
       height: 844,
@@ -3647,14 +3693,6 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
         leavingRect: [60, 60, 314, 48],
         light: false,
         query: '结果离场词',
-        leavingResultsSummary: {
-          activeTab: 'video',
-          tabs: [
-            { id: 'video', label: '视频', active: true },
-            { id: 'user', label: 'UP 主', active: false },
-          ],
-          statusText: '42 个结果',
-        },
       },
       nowMs: 32,
     });
@@ -3662,7 +3700,9 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
 
     const resultsTexts = h.collectTexts();
     expect(resultsTexts).toContain('结果离场词');
-    expect(resultsTexts).toContain('42 个结果');
+    expect(frozenBody()).toHaveLength(1);
+    expect(frozenBody()[0]).toMatchObject({ source: bodyImage, dst: { width: 390, height: 844 } });
+    expect(resultsTexts).toEqual(['结果离场词', '结果离场词']); // recorded text and its accessibility label
     expect(resultsTexts).not.toContain('离场历史项');
 
     const resultsNodes = h.walkSubtree(overlayRoot);
@@ -3766,6 +3806,12 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     expect(overlayHandle.leavingSnapshotSlot.kind).toBe(SlotKind.Image);
     expect(h.mock.core.engine.getSlot(overlayHandle.leavingSnapshotSlot)).toBeNull();
 
+    expect(overlayHandle.searchHeaderHideSlot?.kind).toBe(SlotKind.Matrix);
+    expect(h.mock.core.engine.getSlot(overlayHandle.searchHeaderHideSlot)).toEqual([
+      1, 0, 0, 0, 1, 0, 0, 0, 1,
+    ]);
+    expect(searchStore.headerHideSlot()).toBe(overlayHandle.searchHeaderHideSlot);
+
     // Populate a frozen snapshot image handle before activating Idle returning flight.
     const fakeSnapshot = Object.freeze({ __limBrand: 'ImageHandle' as const }) as ImageHandle;
     h.mock.core.engine.setSlot(overlayHandle.leavingSnapshotSlot, fakeSnapshot);
@@ -3796,8 +3842,6 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
         light: false,
         query: '',
         draft: '',
-        // Even if legacy leavingDiscovery is supplied, frozen snapshot MUST take precedence (no double draw).
-        leavingDiscovery: { history: ['不应双画的旧快照'] },
       },
       nowMs: 16,
     });
@@ -3810,7 +3854,7 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     // Idle pill reads live draft from searchStore when current().draft is empty, and avoids legacy double-draw.
     const idleTexts = h.collectTexts();
     expect(idleTexts).toContain('实时草稿关键词');
-    expect(idleTexts).not.toContain('不应双画的旧快照');
+    expect(idleTexts).toEqual(['实时草稿关键词', '实时草稿关键词']); // recorded text and its accessibility label
     expect(h.findDrawTextFontSize('实时草稿关键词')).toBe(16);
 
     // Idle frozen snapshot node clips below leavingRect bottom (200 + 52 = 252) with searchBodyShift + searchBodyAlpha.
@@ -3927,6 +3971,7 @@ describe('Search bidirectional glass flight, zero +8dp shift & returning overlay
     expect(h.mock.core.engine.getSlot(overlayHandle.leavingSnapshotSlot)).toBe(fakeSnapshot);
 
     activeApp.unmount();
+    expect(searchStore.headerHideSlot()).toBeNull();
     activeApp = null;
     h.assertZeroLeaks();
   });

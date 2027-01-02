@@ -29,6 +29,7 @@ export interface PlayerStageProjection {
   readonly paused: boolean;
   readonly ended: boolean;
   readonly loading: boolean;
+  readonly waitingReason?: string | undefined;
   readonly error: string | null;
   readonly audioOnly: boolean;
   readonly audioFocus: boolean;

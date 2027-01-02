@@ -1,3 +1,4 @@
+import { contentFrame } from '../../components/ContentFrame';
 import {
   Show,
   computed,
@@ -103,13 +104,11 @@ export function PluginDetailView(scope: Scope, props: PluginDetailViewProps): Li
   const pageContentStyle = computed<TaffyStyle>(() => {
     const f = props.frame();
     const w = props.width();
-    const available = Math.max(1, f.width);
-    const colW = Math.min(available, PLUGIN_DETAIL_MAX_CONTENT_WIDTH);
-    const leftPad = f.x + Math.max(0, (available - colW) * 0.5);
-    const rightPad = Math.max(0, w - leftPad - colW);
+    const { leftPad, rightPad } = contentFrame(w, f, PLUGIN_DETAIL_MAX_CONTENT_WIDTH);
     const topPad = f.y + 8;
     const bottomPad = f.bottom + edgeMargin(w);
     return {
+      alignItems: t.AlignItems.Center,
       padding: {
         left: t.LengthPercentage.length(leftPad),
         right: t.LengthPercentage.length(rightPad),

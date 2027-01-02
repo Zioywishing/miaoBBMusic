@@ -43,7 +43,7 @@ export interface StageSurfaceSlots {
   readonly bottomEndShiftSlot?: SlotHandle<SlotKind.Matrix> | undefined;
   readonly leftCenterShiftSlot?: SlotHandle<SlotKind.Matrix> | undefined;
   readonly spinnerShiftSlot?: SlotHandle<SlotKind.Matrix> | undefined;
-  readonly titleClipRectSlot?: SlotHandle<SlotKind.Vec4> | undefined;
+  readonly contentWidthDeltaSlot?: SlotHandle<SlotKind.Scalar> | undefined;
 }
 
 export interface StageSurfaceSpec {
@@ -65,8 +65,6 @@ export interface StageSurfaceSpec {
   readonly bottomBaseInset?: number | undefined;
   readonly topScrimHeight?: number | undefined;
   readonly bottomScrimHeight?: number | undefined;
-  readonly topRightToolsWidth?: number | undefined;
-  readonly topLeftReserveWidth?: number | undefined;
 }
 
 export interface StageTimelineNodes {
@@ -77,10 +75,9 @@ export interface StageTimelineNodes {
 }
 
 export interface StageTimelineSlots {
-  readonly playedMatrixSlot: SlotHandle<SlotKind.Matrix>;
-  readonly bufferedMatrixSlot: SlotHandle<SlotKind.Matrix>;
-  readonly thumbMatrixSlot: SlotHandle<SlotKind.Matrix>;
-  readonly trackMatrixSlot?: SlotHandle<SlotKind.Matrix> | undefined;
+  /** Position, duration and buffered milliseconds followed by a reserved component. */
+  readonly playbackSlot: SlotHandle<SlotKind.Vec4>;
+  readonly widthDeltaSlot: SlotHandle<SlotKind.Scalar>;
 }
 
 export interface StageTimelineSpec {

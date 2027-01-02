@@ -32,6 +32,7 @@ import type {
 } from '../../contracts/live';
 import type { LoadFailure } from '../../contracts/loadFailure';
 import type { PageFrame } from '../../contracts/page';
+import { syncObservedLayouts } from '../../native/layoutMeasure';
 import type { LimMediaImageGlobal } from '../../native/mediaImage';
 import { resetMockTweens, type LimMotionGlobal } from '../../native/motion';
 import {
@@ -1273,11 +1274,24 @@ describe('Live room & real-time chat panel', () => {
         (s) => s.role === A11yRole.Button && s.label === '切换直播画质',
       );
       expect(qualityBtns.length).toBe(1);
+      const eng = h.mock.core.engine;
+      const spatial = eng.withSpatial.bind(eng);
+      eng.withSpatial = (vp, cb) =>
+        spatial(vp, (snap) =>
+          cb({
+            ...snap,
+            worldRect: (node) =>
+              node === qualityBtns[0]
+                ? { x: 212.25, y: 202, width: 68, height: 44 }
+                : { x: 140, y: 202, width: 70, height: 44 },
+          }),
+        );
+      syncObservedLayouts(1, true);
       h.clickNode(qualityBtns[0]!);
       const qualityIntent = intents.find(
         (i) => i.kind === 'playerAction' && i.op === 'openDrawer' && i.section === 'quality',
       );
-      expect(qualityIntent).toBeDefined();
+      expect(qualityIntent).toMatchObject({ anchor: [212.25, 202, 68, 44] });
       expect(
         qualityIntent &&
           qualityIntent.kind === 'playerAction' &&
@@ -1292,7 +1306,7 @@ describe('Live room & real-time chat panel', () => {
       const lineIntent = intents.find(
         (i) => i.kind === 'playerAction' && i.op === 'openDrawer' && i.section === 'line',
       );
-      expect(lineIntent).toBeDefined();
+      expect(lineIntent).toMatchObject({ anchor: [140, 202, 70, 44] });
       expect(
         lineIntent &&
           lineIntent.kind === 'playerAction' &&
@@ -1403,7 +1417,7 @@ describe('Live room & real-time chat panel', () => {
       });
       expect(h.mock.getNodeVisual(stageWrapper)?.clip).toBe('None');
 
-      // Narrow mode (390x844, safeTop = 44): Stage wrapper STILL after Chat rail, Position.Absolute top=44, ClipScope.None, ZERO reparenting
+      // Narrow mode (390x844, safeTop = 44): Stage wrapper STILL after Chat rail, Grid rows 44 / stage / reading, ClipScope.None, ZERO reparenting
       const narrowAddr: LivePageAddress = {
         ...makeAddress(roomProj, 390, 844),
         safeInsets: { top: 44, right: 0, bottom: 34, left: 0 },
@@ -1419,8 +1433,18 @@ describe('Live room & real-time chat panel', () => {
       expect(narrowStageIdx).toBe(narrowSiblings.length - 1);
       expect(narrowStageIdx).toBeGreaterThan(0);
       const narrowStageStyle = h.mock.getNodeStyle(stageWrapper)!;
-      expect(narrowStageStyle.position).toBe(t.Position.Absolute);
-      expect(narrowStageStyle.inset?.top).toEqual(t.LengthPercentageAuto.length(44));
+      const grid = h.mock.getNodeStyle(mainContainer)!;
+      expect(grid.display).toBe(t.Display.Grid);
+      expect(grid.gridTemplateRows).toEqual([
+        t.TrackSizing.length(44),
+        t.TrackSizing.length(219.375),
+        t.TrackSizing.fr(1),
+      ]);
+      expect(narrowStageStyle.position).toBe(t.Position.Relative);
+      expect(narrowStageStyle.gridRow?.start).toEqual(t.GridPlacement.line(2));
+      const lower = h.mock.getNodeStyle(narrowSiblings[narrowStageIdx - 1]!)!;
+      expect(lower.gridRow?.start).toEqual(t.GridPlacement.line(3));
+      expect(lower.margin?.top).not.toEqual(t.LengthPercentageAuto.length(219.375));
       expect(h.mock.getNodeVisual(stageWrapper)?.clip).toBe('None');
     } finally {
       gAny.__lim_stage_surface = undefined;

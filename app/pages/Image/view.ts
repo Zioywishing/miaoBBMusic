@@ -115,13 +115,16 @@ export function mountImagePage(scope: Scope, ctx: ImagePageContext): MountedImag
 
   const safeInsets = computed(() => {
     const addr = ctx.address();
-    const raw = resolveWindowSafeInsets(addr);
-    const frame = resolveImageFrame(addr);
+    const safe = resolveWindowSafeInsets(addr);
+    const frame = addr.snapshot?.frame;
+    if (!frame) return safe;
     return {
-      top: addr.safeInsets?.top ?? (raw.top > 0 ? raw.top : frame.top),
-      right: raw.right,
-      bottom: addr.safeInsets?.bottom ?? (raw.bottom > 0 ? raw.bottom : frame.bottom),
-      left: raw.left,
+      ...safe,
+      top: addr.safeInsets?.top !== undefined || safe.top > 0 ? safe.top : Math.max(0, frame.top),
+      bottom:
+        addr.safeInsets?.bottom !== undefined || safe.bottom > 0
+          ? safe.bottom
+          : Math.max(0, frame.bottom),
     };
   });
 

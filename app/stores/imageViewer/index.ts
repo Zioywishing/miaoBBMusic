@@ -44,10 +44,9 @@ export function createImageViewerStore(deps: ImageViewerStoreDeps): ImageViewerS
 
   function step(delta: -1 | 1): void {
     const cur = untrack(data);
-    if (cur !== null) {
-      const nextIndex = cur.index + delta;
-      if (nextIndex < 0 || nextIndex >= cur.count) return;
-    }
+    if (cur === null) return;
+    const nextIndex = cur.index + delta;
+    if (nextIndex < 0 || nextIndex >= cur.count) return;
     deps.emitIntent({ kind: 'imageViewerAction', op: 'step', delta });
   }
 

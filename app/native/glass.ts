@@ -7,6 +7,7 @@
 
 import type {
   Matrix3,
+  NodeShape,
   ReactiveImageFilterHandle,
   ReactivePaintHandle,
   RectTuple,
@@ -131,6 +132,18 @@ export function computeGlassSpaceMatrix(
   const tx = rawTx === 0 ? 0 : rawTx;
   const ty = rawTy === 0 ? 0 : rawTy;
   return [inv, 0, tx, 0, inv, ty, 0, 0, 1];
+}
+
+// All arguments except scale are already in the local sampling space.
+export function glassRimShape(
+  width: number,
+  height: number,
+  radius: number,
+  scale: number,
+): NodeShape {
+  const inset = scale / 2;
+  const r = Math.max(0, radius - inset);
+  return { kind: 'RRect', rect: [inset, inset, width - inset, height - inset], rx: r, ry: r };
 }
 
 export function computeGlassOptics(

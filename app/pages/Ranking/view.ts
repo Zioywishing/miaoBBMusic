@@ -66,6 +66,7 @@ export function mountRankingPage(scope: Scope, ctx: RankingPageContext): Mounted
   });
   const node = FeedGridView(scope, {
     width: () => ctx.address().w,
+    dpr: () => ctx.address().dpr,
     height: () => ctx.address().h,
     viewportHeight: () => ctx.address().viewportHeight,
     frame: () => readFeedFrame(ctx.address(), true),

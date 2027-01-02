@@ -151,8 +151,33 @@ impl Viewer {
         engine.set_slot(self.pose, values)?;
         Ok(())
     }
-    pub fn mount(&mut self, stage: Rect, index: usize, count: usize, reduced: bool) {
-        if self.stage != stage || self.index.is_some_and(|old| old != index) {
+    pub fn mount(
+        &mut self,
+        stage: Rect,
+        index: usize,
+        count: usize,
+        reduced: bool,
+        intrinsic: [f32; 2],
+    ) {
+        if self.index == Some(index) && self.stage != stage {
+            let old = Frame {
+                stage: self.stage,
+                intrinsic,
+            }
+            .bounds(None);
+            let new = Frame { stage, intrinsic }.bounds(None);
+            let z = self.zoom();
+            for (i, from, to, available) in [
+                (1, old.width(), new.width(), stage.width()),
+                (2, old.height(), new.height(), stage.height()),
+            ] {
+                let limit = (to * z - available).max(0.) * 0.5;
+                let pan = self.motion[i].value * to / from.max(f32::EPSILON);
+                self.motion[i].snap(pan.clamp(-limit, limit));
+            }
+            self.motion[3].snap(0.);
+            self.gesture = Gesture::new();
+        } else if self.index != Some(index) {
             let old = self.index;
             let dx = self.motion[3].value;
             self.motion = IDENTITY.map(ScalarMotion::at);
@@ -425,6 +450,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn image_viewer_safe_area_preserves_zoom() -> anyhow::Result<()> {
+        let mut engine = UiEngine::new();
+        let mut viewer = Viewer::new(&mut engine);
+        let stage = Rect::from_xywh(0., 66., 390., 762.);
+        viewer.mount(stage, 0, 2, true, [1200., 1800.]);
+        viewer.transform(stage, 2., [175., 450.], [0.; 2], true);
+        let before = viewer.pose_value();
+        viewer.mount(stage, 0, 2, true, [1200., 1800.]);
+        assert_eq!(before, viewer.pose_value());
+        viewer.mount(
+            Rect::from_xywh(16., 83., 362., 723.),
+            0,
+            2,
+            true,
+            [1200., 1800.],
+        );
+        assert_eq!(viewer.zoom(), 2., "safe inset changes must preserve zoom");
+        viewer.teardown(&mut engine)
+    }
+
+    #[test]
     fn fit_zoom_and_origin_crop_keep_pixel_aspect() {
         let frame = Frame {
             stage: Rect::from_xywh(0., 64., 1280., 712.),
@@ -489,7 +535,7 @@ mod tests {
         let mut engine = UiEngine::new();
         let mut viewer = Viewer::new(&mut engine);
         let stage = Rect::from_wh(400., 700.);
-        viewer.mount(stage, 0, 3, false);
+        viewer.mount(stage, 0, 3, false, [1200., 1800.]);
         let input = |v: &mut Viewer, kind, x| {
             v.input(
                 PointerSample {
@@ -514,7 +560,7 @@ mod tests {
         input(&mut viewer, Kind::Move, 90.);
         assert_eq!(viewer.motion[3].value, -190.);
         assert_eq!(input(&mut viewer, Kind::Up, 90.), Intent::Step(1));
-        viewer.mount(stage, 1, 3, false);
+        viewer.mount(stage, 1, 3, false, [1200., 1800.]);
         assert_eq!(viewer.motion[3].value, 210.);
         assert_eq!(viewer.motion[3].target, 0.);
         viewer.cancel(true);

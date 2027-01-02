@@ -251,7 +251,66 @@ describe('SearchMagnifier (P1-02)', () => {
 });
 
 describe('GlassSurface P1-01 / P1-09 alignment', () => {
-  test('mounts ElevationShadow before backdropPlate across all 3 branches, respects shadow=false, and uses center-aligned stroke without 0.5*spaceScale inset', () => {
+  test('pause circle uses one clipped backdrop opacity layer and a 2dp white edge at fractional DPR', () => {
+    const { mock, root } = setupMockCore(390, 844, 2.25);
+    const glass = installMockLiquidGlass(mock);
+    const owner = createScope();
+    const translate = createSlot(owner, SlotKind.Matrix, mock.core.skia.Matrix.identity());
+    const rect = createSlot(owner, SlotKind.Vec4, [9, 9, 108, 108]);
+    const opacity = createSlot(owner, SlotKind.Scalar, 0.5);
+    const radius = createSlot(owner, SlotKind.Scalar, 54);
+    const app = mountLimApp(
+      (s) =>
+        GlassSurface(s, {
+          mode: fixed('liquid'),
+          width: fixed(56),
+          height: fixed(56),
+          radius: fixed(24),
+          light: fixed(false),
+          dpr: fixed(2.25),
+          shadow: fixed(false),
+          dynamic: {
+            shapeRectSlot: rect.handle,
+            radiusSlot: radius.handle,
+            opacitySlot: opacity.handle,
+            translationSlot: translate.handle,
+            envelopeWidth: fixed(56),
+            envelopeHeight: fixed(56),
+            rimWidthDp: 2,
+          },
+        }),
+      { viewport: 0, root },
+    );
+    flushAll();
+    const children = mock.core.engine.children(mock.core.engine.children(root)[0]!);
+    expect(children).toHaveLength(1);
+    const outer = mock.getNodeVisual(children[0]!)!;
+    expect(outer.clip).toBe(ClipScope.Children);
+    expect(outer.transform).toBe(translate.handle);
+    expect(outer.shape).toEqual({
+      kind: NodeShapeKind.SlotRRect,
+      rect: rect.handle,
+      radius: radius.handle,
+    });
+    const inner = mock.getNodeVisual(mock.core.engine.children(children[0]!)[0]!)!;
+    expect(inner.clip).toBe(ClipScope.Content);
+    expect(inner.shape).toEqual(outer.shape);
+    expect(inner.layer?.opacity).toBe(opacity.handle);
+    expect(inner.layer?.backdrop).toBeDefined();
+    expect(inner.content).toHaveLength(2);
+    expect(inner.content?.[1]).toMatchObject({
+      op: 'shape',
+      paint: { style: 'stroke', strokeWidth: 4.5, color: [1, 1, 1, 110 / 255] },
+    });
+    expect(inner.content?.[1]).not.toHaveProperty('geometry');
+    app.unmount();
+    flushDeferredDisposals();
+    owner.dispose();
+    expect(glass.liveEffects()).toBe(0);
+    assertZeroLeaks(mock);
+  });
+
+  test('samples before shadows and clips static, dynamic and fading close-button strokes', () => {
     const { mock, root } = setupMockCore(390, 844, 2);
     const glass = installMockLiquidGlass(mock);
 
@@ -266,7 +325,7 @@ describe('GlassSurface P1-01 / P1-09 alignment', () => {
     const toneSlot = createSlot(parentScope, SlotKind.Scalar, 0.5);
     const shadowToggle = signal<boolean | 'small' | 'large'>('small');
 
-    // 1. Static branch: shadow before plate, center-aligned stroke (sw, sh, sr) with NO 0.5*s inset
+    // 1. Static branch: inset 0.5 dp
     const staticApp = mountLimApp(
       (s) =>
         GlassSurface(s, {
@@ -285,36 +344,34 @@ describe('GlassSurface P1-01 / P1-09 alignment', () => {
 
     const staticContainer = mock.core.engine.children(root)[0]!;
     const staticChildren = mock.core.engine.children(staticContainer);
-    expect(staticChildren).toHaveLength(3);
-    const [staticShadow, staticPlate, staticRimPlate] = staticChildren;
+    expect(staticChildren).toHaveLength(2);
+    const [staticPlate, staticShadow] = staticChildren;
     expect(mock.getNodeVisual(staticShadow!)?.clip).toBe(ClipScope.None);
     expect(mock.getNodeVisual(staticShadow!)?.underlay?.[0]?.op).toBe(DrawOpKind.Shape);
 
     const staticPlateVis = mock.getNodeVisual(staticPlate!)!;
     expect(staticPlateVis.underlay?.[0]?.op).toBe(DrawOpKind.Backdrop);
-    expect(staticPlateVis.content?.length).toBe(1);
-    const staticRimVis = mock.getNodeVisual(staticRimPlate!)!;
-    expect(staticRimVis.clip).toBe(ClipScope.None);
-    const staticRim = staticRimVis.content?.[0];
+    expect(staticPlateVis.content).toHaveLength(2);
+    expect(staticPlateVis.clip).toBe(ClipScope.Content);
+    const staticRim = staticPlateVis.content?.[1];
     expect(staticRim?.op).toBe(DrawOpKind.Shape);
     if (staticRim?.op === DrawOpKind.Shape) {
-      // Exact outer bounds (sw=480, sh=120, sr=60), zero 0.5*spaceScale inset!
       expect(staticRim.geometry).toEqual({
         kind: NodeShapeKind.RRect,
-        rect: [0, 0, 480, 120],
-        rx: 60,
-        ry: 60,
+        rect: [1, 1, 479, 119],
+        rx: 59,
+        ry: 59,
       });
     }
 
     // Disabling shadow cleanly unmounts ElevationShadow node.
     shadowToggle(false);
     flushAll();
-    expect(mock.core.engine.children(staticContainer)).toHaveLength(2);
+    expect(mock.core.engine.children(staticContainer)).toHaveLength(1);
     staticApp.unmount();
     flushDeferredDisposals();
 
-    // 2. Dynamic normal branch (pill with toneAlphaSlot): shadow before plate, zero SlotRRect inset
+    // 2. Dynamic normal branch (pill with toneAlphaSlot): inset SlotRRect
     const dynNormalApp = mountLimApp(
       (s) =>
         GlassSurface(s, {
@@ -340,25 +397,25 @@ describe('GlassSurface P1-01 / P1-09 alignment', () => {
     flushAll();
 
     const dynNormalContainer = mock.core.engine.children(root)[0]!;
-    const [dynNormalShadow, dynNormalPlate, dynNormalRimPlate] =
-      mock.core.engine.children(dynNormalContainer);
+    const [dynNormalPlate, dynNormalShadow] = mock.core.engine.children(dynNormalContainer);
     expect(mock.getNodeVisual(dynNormalShadow!)?.clip).toBe(ClipScope.None);
     expect(mock.getNodeVisual(dynNormalShadow!)?.transform).toBe(translationSlot.handle);
-    expect(mock.getNodeVisual(dynNormalPlate!)?.content?.length).toBe(1);
-    const dynNormalRimVis = mock.getNodeVisual(dynNormalRimPlate!)!;
-    expect(dynNormalRimVis.clip).toBe(ClipScope.None);
-    const dynNormalRim = dynNormalRimVis.content?.[0];
+    const dynNormalVis = mock.getNodeVisual(dynNormalPlate!)!;
+    expect(dynNormalVis.clip).toBe(ClipScope.Content);
+    expect(dynNormalVis.content).toHaveLength(2);
+    const dynNormalRim = dynNormalVis.content?.[1];
     expect(dynNormalRim?.op).toBe(DrawOpKind.Shape);
     if (dynNormalRim?.op === DrawOpKind.Shape) {
       expect(dynNormalRim.geometry).toEqual({
         kind: NodeShapeKind.SlotRRect,
         rect: shapeRectSlot.handle,
+        inset: 1,
       });
     }
     dynNormalApp.unmount();
     flushDeferredDisposals();
 
-    // 3. Dynamic opacity branch: shadow shares opacitySlot & translationSlot before outerPlate, zero SlotRRect inset
+    // 3. Dynamic opacity branch: shadow shares opacitySlot & translationSlot after outerPlate, inset SlotRRect
     const dynOpacityApp = mountLimApp(
       (s) =>
         GlassSurface(s, {
@@ -382,20 +439,20 @@ describe('GlassSurface P1-01 / P1-09 alignment', () => {
     flushAll();
 
     const dynOpacityContainer = mock.core.engine.children(root)[0]!;
-    const [dynOpacityShadow, dynOpacityOuter, dynOpacityRimPlate] =
-      mock.core.engine.children(dynOpacityContainer);
+    const [dynOpacityOuter, dynOpacityShadow] = mock.core.engine.children(dynOpacityContainer);
     expect(mock.getNodeVisual(dynOpacityShadow!)?.clip).toBe(ClipScope.None);
     expect(mock.getNodeVisual(dynOpacityShadow!)?.transform).toBe(translationSlot.handle);
     const dynOpacityInner = mock.core.engine.children(dynOpacityOuter!)[0]!;
-    expect(mock.getNodeVisual(dynOpacityInner)?.content?.length).toBe(1);
-    const dynOpacityRimVis = mock.getNodeVisual(dynOpacityRimPlate!)!;
-    expect(dynOpacityRimVis.clip).toBe(ClipScope.None);
-    const dynOpacityRim = dynOpacityRimVis.content?.[0];
+    const dynOpacityVis = mock.getNodeVisual(dynOpacityInner!)!;
+    expect(dynOpacityVis.clip).toBe(ClipScope.Content);
+    expect(dynOpacityVis.content).toHaveLength(2);
+    const dynOpacityRim = dynOpacityVis.content?.[1];
     expect(dynOpacityRim?.op).toBe(DrawOpKind.Shape);
     if (dynOpacityRim?.op === DrawOpKind.Shape) {
       expect(dynOpacityRim.geometry).toEqual({
         kind: NodeShapeKind.SlotRRect,
         rect: shapeRectSlot.handle,
+        inset: 1,
       });
     }
     dynOpacityApp.unmount();

@@ -162,7 +162,7 @@ fn motion_adapter_springs_liquid_lens_hero_clock_zero_layout_zero_recompile() {
         })
         .expect("verify final slots");
 
-    // Pause clock, snap spring, destroy all controllers via JS
+    // Stop clock, snap spring, destroy all controllers via JS
     let ok: bool = rt
         .eval(&format!(
             r#"

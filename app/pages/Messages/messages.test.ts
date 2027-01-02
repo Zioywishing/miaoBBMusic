@@ -1,3 +1,4 @@
+import { syncObservedLayouts } from '../../native/layoutMeasure';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { flushAll, mountLimApp, signal, type MountedLimApp } from '@lim/signals-runtime';
 import type {
@@ -190,6 +191,10 @@ interface TestHarness {
   readonly interactions: InteractionRegistry;
   readonly a11yNodes: Map<NodeHandle, LimA11yNodeSpec>;
   readonly activeScrolls: Set<number>;
+  readonly rectTweens: Map<number, SlotHandle<'vec4'>>;
+  readonly rectEvents: { kind: 'snap' | 'target'; x: number }[];
+  readonly fadeEvents: SpringEvent[];
+  readonly scalarTweens: Map<number, SlotHandle<'scalar'>>;
   readonly activeElastics: Set<number>;
   readonly activeSprings: Set<number>;
   readonly activeMediaBindings: Map<number, { readonly assetKey: string; readonly role: string }>;
@@ -313,7 +318,47 @@ function setupHarness(width = 390, height = 844): TestHarness {
     mock.core.engine.setSlot(rec.slot, mat);
   }
 
+  const rectTweens = new Map<number, SlotHandle<'vec4'>>();
+  const rectEvents: { kind: 'snap' | 'target'; x: number }[] = [];
+  const fadeEvents: SpringEvent[] = [];
+  const scalarTweens = new Map<number, SlotHandle<'scalar'>>();
+  let nextTweenId = 1;
   g.__lim_motion = {
+    createVec4Tween(slot) {
+      const id = nextTweenId++;
+      rectTweens.set(id, slot);
+      return id;
+    },
+    startVec4Tween(id, value) {
+      rectEvents.push({ kind: 'target', x: value[0] });
+      mock.core.engine.setSlot(rectTweens.get(id)!, value);
+      return 1;
+    },
+    snapVec4Tween(id, value) {
+      rectEvents.push({ kind: 'snap', x: value[0] });
+      mock.core.engine.setSlot(rectTweens.get(id)!, value);
+    },
+    createScalarTween(slot) {
+      const id = nextTweenId++;
+      scalarTweens.set(id, slot);
+      return id;
+    },
+    startScalarTween(id, target, options) {
+      if (options?.from !== undefined) fadeEvents.push({ kind: 'snap', value: options.from, id });
+      fadeEvents.push({ kind: 'target', value: target, id });
+      mock.core.engine.setSlot(scalarTweens.get(id)!, target);
+      return 1;
+    },
+    snapScalarTween(id, value) {
+      fadeEvents.push({ kind: 'snap', value, id });
+      mock.core.engine.setSlot(scalarTweens.get(id)!, value);
+    },
+    cancelTween() {},
+    destroyTween(id) {
+      rectTweens.delete(id);
+      scalarTweens.delete(id);
+    },
+
     createSpring(slot, params) {
       const id = nextSpringId++;
       activeSprings.add(id);
@@ -432,6 +477,10 @@ function setupHarness(width = 390, height = 844): TestHarness {
     interactions,
     a11yNodes,
     activeScrolls,
+    rectTweens,
+    rectEvents,
+    fadeEvents,
+    scalarTweens,
     activeElastics,
     activeSprings,
     activeMediaBindings,
@@ -954,8 +1003,12 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     expect(intents).toEqual([{ kind: 'replace', route: 'messages', params: { tab: 'at' } }]);
 
     // Host syncs new tab with reducedMotion = false -> fade dips 0.45 -> 1.0 & indicator animates
-    harness.springEvents.length = 0;
-    harness.elasticEvents.length = 0;
+    const measuredTab = tabByLabel('@我的');
+    const layout = harness.mock.core.engine.layout.bind(harness.mock.core.engine);
+    harness.mock.core.engine.layout = (n) => ({ ...layout(n), x: n === measuredTab ? 108 : 0 });
+    syncObservedLayouts(1, true);
+    harness.fadeEvents.length = 0;
+    harness.rectEvents.length = 0;
     store.sync(
       makeProjection({
         authenticated: true,
@@ -967,13 +1020,13 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     );
     flushAll();
 
-    expect(harness.springEvents).toContainEqual(
+    expect(harness.fadeEvents).toContainEqual(
       expect.objectContaining({ kind: 'snap', value: 0.45 }),
     );
-    expect(harness.springEvents).toContainEqual(
+    expect(harness.fadeEvents).toContainEqual(
       expect.objectContaining({ kind: 'target', value: 1.0 }),
     );
-    expect(harness.elasticEvents.some((e) => e.kind === 'target')).toBeTrue();
+    expect(harness.rectEvents.some((e) => e.kind === 'target')).toBeTrue();
 
     // Now '回复我的' shows red dot and '@我的' hides red dot
     expect(hasDotBadge(tabByLabel('回复我的'))).toBeTrue();
@@ -982,8 +1035,8 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     // Enable reducedMotion -> tab switch snaps straight to 1.0 and snaps elastic indicator
     reduced(true);
     flushAll();
-    harness.springEvents.length = 0;
-    harness.elasticEvents.length = 0;
+    harness.fadeEvents.length = 0;
+    harness.rectEvents.length = 0;
     store.sync(
       makeProjection({
         authenticated: true,
@@ -995,10 +1048,10 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     );
     flushAll();
 
-    expect(harness.springEvents.some((e) => e.value === 0.45)).toBeFalse();
-    expect(harness.springEvents.some((e) => e.kind === 'snap' && e.value === 1.0)).toBeTrue();
-    expect(harness.elasticEvents.some((e) => e.kind === 'snap')).toBeTrue();
-    expect(harness.elasticEvents.some((e) => e.kind === 'target')).toBeFalse();
+    expect(harness.fadeEvents.some((e) => e.value === 0.45)).toBeFalse();
+    expect(harness.fadeEvents.some((e) => e.kind === 'snap' && e.value === 1.0)).toBeTrue();
+    expect(harness.rectEvents.some((e) => e.kind === 'snap')).toBeTrue();
+    expect(harness.rectEvents.some((e) => e.kind === 'target')).toBeFalse();
 
     // Dark theme switches sticky header background to DARK_PALETTE.bg
     dark(true);
@@ -1277,6 +1330,15 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     const hWithQuote = estimateMessageRowHeight(viewItems[0]!, 0, 358, 390, false);
     const hWithoutQuote = estimateMessageRowHeight(viewItems[1]!, 1, 358, 390, false);
     expect(hWithQuote).toBeGreaterThan(hWithoutQuote);
+    expect(
+      estimateMessageRowHeight(
+        { ...viewItems[0]!, content: '中😀'.repeat(300) },
+        0,
+        358,
+        390,
+        false,
+      ),
+    ).toBe(hWithQuote);
 
     // Scroll into the middle via native scroll offset observer -> window slides & topSpacer grows
     const scrollId = listCtrl!.nativeController()!.id!;
@@ -1603,8 +1665,8 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     flushAll();
 
     expect(harness.activeScrolls.size).toBe(1);
-    expect(harness.activeElastics.size).toBe(1);
-    expect(harness.activeSprings.size).toBe(1);
+    expect(harness.rectTweens.size).toBe(1);
+    expect(harness.scalarTweens.size).toBe(1);
     expect(harness.activeMediaBindings.size).toBe(2);
 
     const actorBtn = harness.findA11yNodes(
@@ -1624,7 +1686,9 @@ describe('MessagesView pure TS Signals UI, VirtualList, themes & lifecycle', () 
     expect(harness.mock.liveEffectCount()).toBe(0);
     expect(harness.mock.liveReactiveCount()).toBe(0);
     expect(harness.activeScrolls.size).toBe(0);
+    expect(harness.rectTweens.size).toBe(0);
     expect(harness.activeElastics.size).toBe(0);
+    expect(harness.scalarTweens.size).toBe(0);
     expect(harness.activeSprings.size).toBe(0);
     expect(harness.activeMediaBindings.size).toBe(0);
     expect(harness.activeCapabilities.size).toBe(0);

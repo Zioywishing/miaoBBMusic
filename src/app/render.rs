@@ -687,7 +687,7 @@ impl App {
                     fullscreen: full,
                     viewport_w: w,
                     viewport_h: h,
-                    stage_rect: self.media.rect.unwrap_or([0., 0., w, h]),
+                    stage_rect: self.media.rect.unwrap_or([0.; 4]),
                     anchor_rect: self.drawer_anchor,
                     pending: self.mutation.is_some() && self.optimistic.is_none(),
                     coarse: self.coarse,
@@ -821,13 +821,6 @@ impl App {
             .map(|(_, at)| crate::motion::elapsed(at).as_secs_f64() * 1000.);
         let viewer_anchored = self.scene.viewer.anchored();
         let mut sheets = Vec::new();
-        let gallery_stage = {
-            let top_in = st.max(14.0);
-            let bottom_in = sb.max(16.0);
-            let toolbar = top_in + 44.0 + 8.0;
-            Rect::from_xywh(0.0, toolbar, w.max(1.0), (h - toolbar - bottom_in).max(1.0))
-        };
-        let mut active_gallery_mount: Option<(usize, usize)> = None;
         self.scene
             .script
             .media_images()
@@ -868,11 +861,6 @@ impl App {
                 let orig_failed = mount_info
                     .as_ref()
                     .is_some_and(|(_, _, url)| self.images.original_failed(url));
-                if let Some((idx, cnt, _)) = &mount_info
-                    && matches!(phase, "current" | "enter")
-                {
-                    active_gallery_mount = Some((*idx, *cnt));
-                }
                 let mut store = self.scene.script.media_images().borrow_mut();
                 entry["imageViewerData"] =
                     crate::projections::image_viewer::image_viewer_projection(
@@ -911,11 +899,6 @@ impl App {
             .media_images()
             .borrow_mut()
             .end_lease_scope();
-        if let Some((idx, cnt)) = active_gallery_mount {
-            self.scene
-                .viewer
-                .mount(gallery_stage, idx, cnt, self.reduced);
-        }
         let returning_search = primary
             && !full
             && self
@@ -1402,11 +1385,6 @@ impl App {
                 let orig_failed = mount_info
                     .as_ref()
                     .is_some_and(|(_, _, url)| self.images.original_failed(url));
-                if let Some((idx, cnt, _)) = &mount_info {
-                    self.scene
-                        .viewer
-                        .mount(gallery_stage, *idx, *cnt, self.reduced);
-                }
                 let mut store = self.scene.script.media_images().borrow_mut();
                 crate::projections::image_viewer::image_viewer_projection(
                     &route,
@@ -2180,7 +2158,11 @@ impl App {
             );
             self.rebuild = false;
             self.scan = true;
-            self.last_mini_progress_ratio = -1.0;
+            self.scene.script.gallery_surface().borrow().mount_active(
+                engine,
+                &mut self.scene.viewer,
+                self.reduced,
+            );
             self.scene.script.refresh_shell_motion_state(engine);
         }
         self.retained = Some((bg, dark, top));
@@ -2544,7 +2526,7 @@ impl App {
                         engine,
                         &media_images,
                         &mut self.images,
-                        &mut self.scene.viewer,
+                        &self.scene.viewer,
                         self.dpr,
                         self.reduced,
                     )
@@ -2561,10 +2543,6 @@ impl App {
             self.sync_stage_surface(engine)?;
         }
         {
-            let stage_origin = self
-                .media
-                .stage
-                .map_or((0.0, 0.0), |[sx, sy, _, _]| (sx, sy));
             let flight = self
                 .animation
                 .as_ref()
@@ -2572,26 +2550,37 @@ impl App {
             self.scene.script.glass_motion().borrow_mut().sync_lenses(
                 engine,
                 crate::motion::now(),
-                stage_origin,
                 flight,
             )?;
         }
         if self.scene.script.mini_visible()
-            && self.media.playing()
             && !self.in_stage()
-            && let Some(slot) = self.scene.script.mini_progress_slot()
+            && let Some(slot) = self.scene.script.mini_playback_slot()
         {
-            let dur = self.player.status.duration_ms;
-            let ratio = if dur > 0 {
-                (self.player.status.position_ms as f64 / dur as f64).clamp(0.0, 1.0) as f32
+            // A dormant queue entry has no live position. Never carry a previous
+            // session's fraction across the persistent chrome binding.
+            let playback = if self.media.playing() {
+                let status = &self.player.status;
+                let buffered = status.stream_info["bufferedMs"]
+                    .as_u64()
+                    .or_else(|| status.stream_info["buffered_ms"].as_u64())
+                    .unwrap_or(0);
+                [
+                    status.position_ms as f32,
+                    status.duration_ms as f32,
+                    buffered as f32,
+                    1.,
+                ]
             } else {
-                0.0
+                [0.; 4]
             };
-            if (self.last_mini_progress_ratio - ratio).abs() > 1e-5 {
-                self.last_mini_progress_ratio = ratio;
-                engine.set_slot(slot, sk::Matrix::scale((ratio.max(0.0001), 1.0)))?;
-            }
+            engine.set_slot(slot, playback)?;
         }
+        self.scene
+            .script
+            .motion_store()
+            .borrow_mut()
+            .sync_mappings(engine)?;
         let is_composite = self
             .animation
             .as_ref()
@@ -2676,6 +2665,11 @@ impl App {
         if let Some(frame) = self.pending_external_video.take() {
             self.media.frame = Some(frame);
             self.sync_stage_surface(engine)?;
+            self.scene
+                .script
+                .motion_store()
+                .borrow_mut()
+                .sync_mappings(engine)?;
             if matches!(self.media.transition, Some(Transition::Cover { .. })) {
                 let has_modal = self.has_active_modal();
                 let live_frame = (self.player.status.video_ready && !self.player.status.audio_only)

@@ -1,3 +1,4 @@
+import { contentFrame } from '../../components/ContentFrame';
 import {
   For,
   LimNode,
@@ -66,7 +67,6 @@ import {
   HIT_TARGET_MIN,
   NARROW_BREAKPOINT,
   RADIUS,
-  WIDE_BREAKPOINT,
   color4f,
   edgeMargin,
   type ThemePalette,
@@ -140,9 +140,11 @@ export function computeFavoritesContentGeometry(
   width: number,
   frame: PageFrame,
 ): FavoritesContentGeometry {
-  const contentWidth = Math.max(1, Math.min(frame.width, FAVORITES_MAX_WIDTH));
-  const paddingLeft = Math.max(0, frame.x + (frame.width - contentWidth) * 0.5);
-  const paddingRight = Math.max(0, width - paddingLeft - contentWidth);
+  const {
+    contentWidth,
+    leftPad: paddingLeft,
+    rightPad: paddingRight,
+  } = contentFrame(width, frame, FAVORITES_MAX_WIDTH);
   return {
     contentWidth,
     paddingLeft,
@@ -212,10 +214,8 @@ export function readFavoritesFrame(address: PageInput): PageFrame {
   const rail = address.w > NARROW_BREAKPOINT ? 60 + margin : 0;
   const left = margin + rail + (address.safeLeft ?? 0);
   const right = margin + (address.safeRight ?? 0);
-  const available = Math.max(1, address.w - left - right);
-  const limit = address.w < WIDE_BREAKPOINT ? available : Math.min(available, FAVORITES_MAX_WIDTH);
-  const width = Math.min(available, limit);
-  const x = left + (available - width) * 0.5;
+  const width = Math.max(1, address.w - left - right);
+  const x = left;
   const y = address.top + margin;
   return {
     x,
@@ -368,6 +368,7 @@ export function FavoritesGateBranch(
       contentStyle: () => {
         const g = props.geometry();
         return {
+          alignItems: t.AlignItems.Center,
           padding: {
             top: t.LengthPercentage.length(g.paddingTop),
             right: t.LengthPercentage.length(g.paddingRight),

@@ -112,14 +112,6 @@ export function isDiscussionClosed(data: DiscussionProjection | null): boolean {
  * trimmed message body is empty (`message.trim().length === 0`).
  */
 export function estimateCommentListItemHeight(item: CommentItemProjection, width: number): number {
-  if (item.message.trim().length === 0) {
-    const lineH = item.emotes.some((e) => e.size > 1 && !e.isText) ? 30 : 22;
-    const base =
-      item.message.length === 0
-        ? estimateCommentRowHeight(item, width)
-        : estimateCommentRowHeight({ ...item, message: '' }, width);
-    return Math.max(0, base - lineH);
-  }
   return estimateCommentRowHeight(item, width);
 }
 
@@ -431,7 +423,7 @@ export function CommentListPanel(scope: Scope, props: CommentListPanelProps): Li
     if (props.narrow()) return SPACING.lg;
     return props.width() < 400 ? 20 : SPACING.xxl;
   });
-  const innerWidth = computed(() => Math.max(180, props.width() - horizontalPad() * 2));
+  const innerWidth = computed(() => Math.max(1, props.width() - horizontalPad() * 2));
 
   const pinnedComment = computed<CommentItemProjection | null>(() => {
     const d = data();
@@ -629,7 +621,7 @@ export function CommentListPanel(scope: Scope, props: CommentListPanelProps): Li
               children: (rootScope, rootItem) =>
                 CommentRow(rootScope, {
                   item: rootItem,
-                  width: () => Math.max(120, innerWidth() - 24),
+                  width: () => Math.max(1, innerWidth() - 24),
                   showBadges,
                   pending,
                   palette: props.palette,

@@ -471,6 +471,7 @@ export function GroupsMembersSection(scope: Scope, props: GroupsMembersSectionPr
   const initialOffset = untrack(props.store.initialScrollY);
 
   return VirtualList<SpaceRelationUser>(scope, {
+    contentWidth: props.contentWidth,
     items: visibleMembers,
     keyOf: (user) => user.mid,
     fixedItemHeight: MEMBER_ROW_HEIGHT,

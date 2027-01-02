@@ -38,6 +38,20 @@ import {
 const CLOUD_SEARCH_DESKTOP_WIDTH = 256;
 const LOCAL_SEARCH_MAX_WIDTH = 288;
 
+/** Keep the full touch target centered in the visual row without clipping it. */
+function toolbarCell(scope: Scope, height: number | Accessor<number>, control: LimChild): LimChild {
+  return Column(
+    scope,
+    {
+      height,
+      justify: 'center',
+      shrink: 0,
+      visual: fixed({ hit: HitMode.PassThroughSelf }),
+    },
+    control,
+  );
+}
+
 export interface HistoryTopTabsProps {
   readonly width: Accessor<number>;
   readonly frameY: Accessor<number>;
@@ -57,6 +71,7 @@ export function HistoryTopTabsBar(scope: Scope, props: HistoryTopTabsProps): Lim
     scope,
     {
       width: props.width,
+      align: 'center',
       shrink: 0,
       padding: computed(() => ({
         top: props.frameY(),
@@ -111,17 +126,8 @@ export function HistoryLocalToolbar(_scope: Scope, props: HistoryLocalToolbarPro
   const stacked = computed(
     () => props.width() <= HISTORY_LOCAL_STACK_BREAKPOINT && props.store.showSearch(),
   );
-  const controlHeight = computed(() => (props.isTouch() ? HIT_TARGET_MIN : 36));
   const fieldHeight = computed(() => (props.isMobile() ? 42 : 38));
-  const inlineFieldWidth = computed(() => {
-    const avail = props.contentWidth() - 180;
-    return Math.max(120, Math.min(LOCAL_SEARCH_MAX_WIDTH, avail));
-  });
-
-  const buildLocalSearchInput = (
-    inputScope: Scope,
-    widthProp: number | '100%' | Accessor<number>,
-  ): LimChild =>
+  const buildLocalSearchInput = (inputScope: Scope, widthProp: number | '100%'): LimChild =>
     TextInput(inputScope, {
       value: props.draftQuery,
       onChange: props.onSearchChange,
@@ -133,6 +139,7 @@ export function HistoryLocalToolbar(_scope: Scope, props: HistoryLocalToolbarPro
       clearable: fixed(true),
       fontSize: fixed(TYPOGRAPHY.caption),
       width: widthProp,
+      style: fixed({ flexShrink: 1, minSize: { width: t.Dimension.length(0) } }),
       height: fieldHeight,
       radius: 21,
       variant: 'filled',
@@ -144,44 +151,38 @@ export function HistoryLocalToolbar(_scope: Scope, props: HistoryLocalToolbarPro
     });
 
   const buildClearLocalButton = (btnScope: Scope): LimChild =>
-    Button(btnScope, {
-      variant: 'ghost',
-      icon: fixed('trash'),
-      label: fixed('清空历史'),
-      fontSize: fixed(TYPOGRAPHY.caption),
-      fontWeight: fixed(500),
-      iconSize: fixed(15),
-      minHitHeight: HIT_TARGET_MIN,
-      color: () => props.palette().muted,
-      disabled: () => !props.store.canClearLocal() || props.store.pending(),
-      palette: props.palette,
-      interactions: props.interactions,
-      reduced: props.reduced,
-      pressInScroll: true,
-      onClick: () => props.store.clearLocal(),
-      style: computed<TaffyStyle>(() => {
-        const padY = Math.max(0, (HIT_TARGET_MIN - controlHeight()) * 0.5);
-        return {
+    toolbarCell(
+      btnScope,
+      () => (props.isTouch() ? HIT_TARGET_MIN : 36),
+      Button(btnScope, {
+        variant: 'ghost',
+        icon: fixed('trash'),
+        label: fixed('清空历史'),
+        fontSize: fixed(TYPOGRAPHY.caption),
+        fontWeight: fixed(500),
+        iconSize: fixed(15),
+        minHitHeight: HIT_TARGET_MIN,
+        color: () => props.palette().muted,
+        disabled: () => !props.store.canClearLocal() || props.store.pending(),
+        palette: props.palette,
+        interactions: props.interactions,
+        reduced: props.reduced,
+        pressInScroll: true,
+        onClick: () => props.store.clearLocal(),
+        style: fixed<TaffyStyle>({
+          flexShrink: 0,
           minSize: {
             width: t.Dimension.length(HIT_TARGET_MIN),
             height: t.Dimension.length(HIT_TARGET_MIN),
           },
-          ...(padY > 0
-            ? {
-                margin: {
-                  top: t.LengthPercentageAuto.length(-padY),
-                  bottom: t.LengthPercentageAuto.length(-padY),
-                },
-              }
-            : {}),
           padding: {
             left: t.LengthPercentage.length(10),
             right: t.LengthPercentage.length(10),
           },
           gap: { width: t.LengthPercentage.length(6) },
-        };
+        }),
       }),
-    });
+    );
 
   return Show({
     when: stacked,
@@ -206,7 +207,7 @@ export function HistoryLocalToolbar(_scope: Scope, props: HistoryLocalToolbarPro
         Spacer({ grow: 1 }),
         Show({
           when: props.store.showSearch,
-          children: (searchScope) => buildLocalSearchInput(searchScope, inlineFieldWidth),
+          children: (searchScope) => buildLocalSearchInput(searchScope, LOCAL_SEARCH_MAX_WIDTH),
         }),
         buildClearLocalButton(inlineScope),
       ),
@@ -318,12 +319,6 @@ export function HistoryCloudToolbar(scope: Scope, props: HistoryCloudToolbarProp
       palette: props.palette,
       interactions: props.interactions,
       reduced: props.reduced,
-      style: fixed({
-        margin: {
-          top: t.LengthPercentageAuto.length(-4),
-          bottom: t.LengthPercentageAuto.length(-4),
-        },
-      }),
     });
 
   const buildCloudMenuButton = (btnScope: Scope): LimChild =>
@@ -406,28 +401,26 @@ export function HistoryCloudToolbar(scope: Scope, props: HistoryCloudToolbarProp
               }),
             }),
           ),
-          PillButton(bannerScope, {
-            label: props.store.resumeLabel,
-            variant: fixed('outlined'),
-            height: fixed(32),
-            hitHeight: fixed(HIT_TARGET_MIN),
-            minWidth: fixed(HIT_TARGET_MIN),
-            paddingX: fixed(14),
-            fontSize: fixed(TYPOGRAPHY.micro),
-            fontWeight: fixed(500),
-            disabled: props.store.pending,
-            palette: props.palette,
-            interactions: props.interactions,
-            reduced: props.reduced,
-            pressInScroll: true,
-            style: fixed({
-              margin: {
-                top: t.LengthPercentageAuto.length(-6),
-                bottom: t.LengthPercentageAuto.length(-6),
-              },
+          toolbarCell(
+            bannerScope,
+            32,
+            PillButton(bannerScope, {
+              label: props.store.resumeLabel,
+              variant: fixed('outlined'),
+              height: fixed(32),
+              hitHeight: fixed(HIT_TARGET_MIN),
+              minWidth: fixed(HIT_TARGET_MIN),
+              paddingX: fixed(14),
+              fontSize: fixed(TYPOGRAPHY.micro),
+              fontWeight: fixed(500),
+              disabled: props.store.pending,
+              palette: props.palette,
+              interactions: props.interactions,
+              reduced: props.reduced,
+              pressInScroll: true,
+              onClick: () => props.store.resumeCloudHistory(),
             }),
-            onClick: () => props.store.resumeCloudHistory(),
-          }),
+          ),
         ),
       ),
     );
@@ -471,33 +464,33 @@ export function HistoryCloudToolbar(scope: Scope, props: HistoryCloudToolbarProp
           minSize: { width: t.Dimension.length(0) },
         }),
       }),
-      Button(bannerScope, {
-        variant: 'ghost',
-        label: fixed('清除搜索'),
-        fontSize: fixed(TYPOGRAPHY.micro),
-        fontWeight: fixed(500),
-        minHitHeight: HIT_TARGET_MIN,
-        color: () => props.palette().ink,
-        palette: props.palette,
-        interactions: props.interactions,
-        reduced: props.reduced,
-        pressInScroll: true,
-        onClick: () => props.store.clearSearch(),
-        style: fixed({
-          minSize: {
-            width: t.Dimension.length(HIT_TARGET_MIN),
-            height: t.Dimension.length(HIT_TARGET_MIN),
-          },
-          margin: {
-            top: t.LengthPercentageAuto.length(-6),
-            bottom: t.LengthPercentageAuto.length(-6),
-          },
-          padding: {
-            left: t.LengthPercentage.length(8),
-            right: t.LengthPercentage.length(4),
-          },
+      toolbarCell(
+        bannerScope,
+        32,
+        Button(bannerScope, {
+          variant: 'ghost',
+          label: fixed('清除搜索'),
+          fontSize: fixed(TYPOGRAPHY.micro),
+          fontWeight: fixed(500),
+          minHitHeight: HIT_TARGET_MIN,
+          color: () => props.palette().ink,
+          palette: props.palette,
+          interactions: props.interactions,
+          reduced: props.reduced,
+          pressInScroll: true,
+          onClick: () => props.store.clearSearch(),
+          style: fixed({
+            minSize: {
+              width: t.Dimension.length(HIT_TARGET_MIN),
+              height: t.Dimension.length(HIT_TARGET_MIN),
+            },
+            padding: {
+              left: t.LengthPercentage.length(8),
+              right: t.LengthPercentage.length(4),
+            },
+          }),
         }),
-      }),
+      ),
     );
   };
 

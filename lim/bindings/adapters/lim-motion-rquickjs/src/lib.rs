@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+mod mapping;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -571,6 +572,7 @@ impl MotionStepReport {
 /// Retained motion controller store shared between the 120Hz Rust frame loop and QuickJS.
 #[derive(Debug, Default)]
 pub struct MotionAdapterStore {
+    mappings: Vec<mapping::Binding>,
     springs: HashMap<u32, SpringSlotController>,
     lenses: HashMap<u32, LiquidLensController>,
     heroes: HashMap<u32, HeroTransitionController>,
@@ -587,6 +589,7 @@ impl MotionAdapterStore {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            mappings: Vec::new(),
             springs: HashMap::new(),
             lenses: HashMap::new(),
             heroes: HashMap::new(),
@@ -811,6 +814,7 @@ impl MotionAdapterStore {
             self.settled_events[settled_start..].sort_by_key(|e| (e.run_id, e.controller_id));
         }
 
+        changed |= self.sync_mappings(engine)?;
         Ok(MotionStepReport {
             animations_active,
             clocks_active,
@@ -1349,6 +1353,8 @@ pub fn install<'js>(
 ) -> lim_rquickjs::rquickjs::Result<()> {
     let ns = Object::new(ctx.clone())?;
 
+    mapping::install(ctx, &ns, engine.clone(), Rc::clone(&store))?;
+
     // createSpring(slot, params) -> number
     {
         let eng = engine.clone();
@@ -1362,6 +1368,7 @@ pub fn install<'js>(
                       params_val: Value<'js>|
                       -> lim_rquickjs::rquickjs::Result<u32> {
                     let slot = to_js_binding(&ctx, eng.extract_slot_scalar(&slot_val))?;
+                    mapping::check_target(&ctx, &st, slot.erase())?;
                     let Some(obj) = params_val.as_object() else {
                         return Err(throw_js(
                             &ctx,
@@ -1589,6 +1596,10 @@ pub fn install<'js>(
                         } else {
                             Some(to_js_binding(&ctx, eng.extract_slot_vec4(&deform_slot_val))?)
                         };
+                    mapping::check_target(&ctx, &st, geom_slot.erase())?;
+                    if let Some(s) = deform_slot {
+                        mapping::check_target(&ctx, &st, s.erase())?;
+                    }
 
                     let spring = Spring::new(stiffness, damping, 1.0)
                         .map_err(|e| throw_js(&ctx, format!("MotionError: {e}")))?;
@@ -1855,6 +1866,10 @@ pub fn install<'js>(
                         } else {
                             Some(to_js_binding(&ctx, eng.extract_slot_scalar(&alpha_slot_val))?)
                         };
+                    mapping::check_target(&ctx, &st, matrix_slot.erase())?;
+                    if let Some(s) = alpha_slot {
+                        mapping::check_target(&ctx, &st, s.erase())?;
+                    }
                     let Some(obj) = params_val.as_object() else {
                         return Err(throw_js(
                             &ctx,
@@ -2049,6 +2064,10 @@ pub fn install<'js>(
                                 eng.extract_slot_scalar(&energy_slot_val),
                             )?)
                         };
+                    mapping::check_target(&ctx, &st, matrix_slot.erase())?;
+                    if let Some(s) = energy_slot {
+                        mapping::check_target(&ctx, &st, s.erase())?;
+                    }
                     let Some(obj) = params_val.as_object() else {
                         return Err(throw_js(
                             &ctx,
@@ -2335,6 +2354,7 @@ pub fn install<'js>(
                       speed_val: Opt<Value<'js>>|
                       -> lim_rquickjs::rquickjs::Result<u32> {
                     let slot = to_js_binding(&ctx, eng.extract_slot_scalar(&slot_val))?;
+                    mapping::check_target(&ctx, &st, slot.erase())?;
                     let speed = match speed_val.0 {
                         None => 1.0,
                         Some(v) if v.is_undefined() || v.is_null() => 1.0,
@@ -2424,6 +2444,7 @@ pub fn install<'js>(
                       params_val: Opt<Value<'js>>|
                       -> lim_rquickjs::rquickjs::Result<u32> {
                     let slot = to_js_binding(&ctx, eng.extract_slot_scalar(&slot_val))?;
+                    mapping::check_target(&ctx, &st, slot.erase())?;
                     let params = opt_object(&params_val.0, "createScalarTween params")
                         .map_err(|m| throw_js(&ctx, m))?;
                     let initial = match params {
@@ -2488,6 +2509,7 @@ pub fn install<'js>(
                       params_val: Opt<Value<'js>>|
                       -> lim_rquickjs::rquickjs::Result<u32> {
                     let slot = to_js_binding(&ctx, eng.extract_slot_vec4(&slot_val))?;
+                    mapping::check_target(&ctx, &st, slot.erase())?;
                     let params = opt_object(&params_val.0, "createVec4Tween params")
                         .map_err(|m| throw_js(&ctx, m))?;
                     let initial = match params {
@@ -2552,6 +2574,7 @@ pub fn install<'js>(
                       params_val: Opt<Value<'js>>|
                       -> lim_rquickjs::rquickjs::Result<u32> {
                     let slot = to_js_binding(&ctx, eng.extract_slot_matrix(&slot_val))?;
+                    mapping::check_target(&ctx, &st, slot.erase())?;
                     let params = opt_object(&params_val.0, "createMatrixTween params")
                         .map_err(|m| throw_js(&ctx, m))?;
                     let pivot = match params {
@@ -3890,7 +3913,7 @@ mod tests {
     }
 
     #[test]
-    fn clock_only_drives_scheduling_closure_and_stops_cleanly_on_pause_or_destroy() {
+    fn clock_only_drives_scheduling_closure_and_stops_cleanly_on_stop_or_destroy() {
         let (engine, rt, store) = setup();
 
         let clock_id: u32 = rt
@@ -3927,15 +3950,15 @@ mod tests {
 
         // Pausing the clock immediately clears has_active_clocks and wants_next_frame.
         rt.eval::<()>(&format!("__lim_motion.setClockRunning({clock_id}, false);"))
-            .expect("pause clock");
+            .expect("stop clock");
         assert!(!store.borrow().has_active_clocks());
         assert!(!store.borrow().wants_next_frame());
-        let paused_report = engine
+        let stopped_report = engine
             .with_engine(|e| Ok(store.borrow_mut().step_all_detailed(e, 0.05).expect("step")))
-            .expect("step paused clock");
-        assert!(!paused_report.clocks_active);
-        assert!(!paused_report.changed);
-        assert!(!paused_report.wants_next_frame());
+            .expect("step stopped clock");
+        assert!(!stopped_report.clocks_active);
+        assert!(!stopped_report.changed);
+        assert!(!stopped_report.wants_next_frame());
 
         // Resume, then destroy: has_active_clocks and wants_next_frame must drop to false immediately.
         rt.eval::<()>(&format!(

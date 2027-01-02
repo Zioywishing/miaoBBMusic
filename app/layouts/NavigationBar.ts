@@ -10,13 +10,12 @@
  *   with a single shared SkSL tone-mix shader paint driven by `toneAlphaRef`, eliminating
  *   mid-transition dual-layer alpha dips while keeping 120Hz zero JS re-entry.
  * - Track pill and independent search button mount GPU finite-support `<ElevationShadow level="small">`
- *   strictly before their backdrop plates so shadows move 1:1 with `navShift`/`searchShift`
+ *   after their backdrop plates so shadows move 1:1 with `navShift`/`searchShift`
  *   and never contaminate internal glass refraction.
  * - Zero Taffy layout style mutations during lens drag or tab switching; the 4 tab hit
  *   targets inside the track are laid out by Taffy Flexbox (zero hand-calculated offsets).
- * - Zero mid-animation `setVisual` calls (踩坑备忘 #12): offscreen hiding snaps `navShift`
- *   to `HIDDEN_OFFSET_X` inside `onSettled` without toggling reactive visual flags, and
- *   0-frame immediate hides snap directly to `0` (`P1-08`).
+ * - One visibility slot moves both the navigation and the mini player, including
+ *   immediate reversals and offscreen hiding, without changing the visual tree.
  * - Supports `lim-liquid-glass-rquickjs` (`bindDeviceBackdrop` in physical pixels for quality,
  *   `bindBackdrop` for performance), per-plate area-aware Gaussian blur fallback, and translucent
  *   tint tier, with independent retry-safe `Reactive` disposers for track & search filters (P1-07)
@@ -42,7 +41,7 @@ import {
   type ReactiveImageFilterHandle,
   type SlotHandle,
   type TaffyStyle,
-  type Vec2,
+  type NodeHandle,
   type Vec4,
   type VisualSpec,
 } from '@lim/ui-core';
@@ -86,27 +85,26 @@ import { SEARCH_MAGNIFIER_NAV_SIZE, SearchMagnifier } from '../components/Search
 import {
   clampGlassDpr,
   computeGlassOptics,
+  computeGlassSpaceMatrix,
+  glassRimShape,
   createGlassEffects,
   hostLiquidGlass,
   type GlassBackdropSlots,
   type GlassEffectsHandle,
   type GlassTier,
 } from '../native/glass';
-import {
-  createLiquidLensController,
-  createMatrixTweenController,
-  createScalarTweenController,
-  createSpringController,
-  createVec4TweenController,
-  type LiquidLensControllerHandle,
-  type MatrixTweenControllerHandle,
-  type ScalarTweenControllerHandle,
-  type SpringControllerHandle,
-  type Vec4TweenControllerHandle,
-} from '../native/motion';
+import { createScalarTweenController } from '../native/motion';
+import { bindMotionMapping } from '../native/motionMapping';
+import { observeWorldRect, type WorldRectSample } from '../native/layoutMeasure';
 import { emitUiIntent } from '../native/uiIntents';
-import type { ChromeStore, DockGeometry, DockRect, NavInspectSnapshot } from '../stores/chrome';
-import { DURATION, SPRING_PRESETS, smoothCurve } from '../theme/motion';
+import {
+  navPosition,
+  type ChromeStore,
+  type DockGeometry,
+  type DockRect,
+  type NavInspectSnapshot,
+} from '../stores/chrome';
+import { DURATION } from '../theme/motion';
 import { NARROW_BREAKPOINT, color4f, edgeMargin } from '../theme/tokens';
 import { destinations } from './Chrome';
 
@@ -151,9 +149,6 @@ interface TabMotionState {
   readonly outlineAlphaSlot: LimSlotRef<SlotKind.Scalar>;
   readonly solidAlphaSlot: LimSlotRef<SlotKind.Scalar>;
   readonly iconScaleSlot: LimSlotRef<SlotKind.Matrix>;
-  readonly outlineAlphaTween: ScalarTweenControllerHandle;
-  readonly solidAlphaTween: ScalarTweenControllerHandle;
-  readonly iconScaleTween: MatrixTweenControllerHandle;
 }
 
 const POSITION_DURATION_SECS = (DURATION.standard * 1.5) / 1000; // 0.24 s
@@ -165,9 +160,6 @@ const BLUR_SIGMA_DP = 9;
 const HIDDEN_OFFSET_X = -32768;
 const PILL_RADIUS = 9999;
 const ICON_BOX_SIZE = 24;
-const ICON_PIVOT: Vec2 = [12, 12];
-const IDENTITY_VEC4: Vec4 = [1, 1, 0, 0];
-const OFFSCREEN_VEC4: Vec4 = [1, 1, HIDDEN_OFFSET_X, 0];
 const SHADOW_MATRIX: Matrix3 = [1, 0, 0, 0, 1, 0.42, 0, 0, 1];
 const ZERO_COLOR: Vec4 = [0, 0, 0, 0];
 
@@ -184,14 +176,24 @@ const DARK_RIM_COLOR: Color4f = [1, 1, 1, 110 / 255];
 const LIGHT_RIM_COLOR: Color4f = [1, 1, 1, 202 / 255];
 const DARK_LENS_FILL: Color4f = [1, 1, 1, 0x2b / 255];
 const LIGHT_LENS_FILL: Color4f = [0x10 / 255, 0x13 / 255, 0x19 / 255, 0x12 / 255];
-const LENS_BASE_RIM_COLOR: Color4f = [1, 1, 1, 70 / 255];
-const LENS_LIFT_FILL_COLOR: Color4f = [1, 1, 1, 56 / 255];
-const LENS_LIFT_RIM_COLOR: Color4f = [1, 1, 1, 172 / 255];
+// The oval is drawn in a fixed 48dp circle and transformed once. Project in final
+// ellipse coordinates so the highlight follows the actual stretched radii.
+export const LENS_SHINE_SKSL = `
+uniform float u_lift;
+uniform float2 u_radii;
+uniform float u_edge;
+half4 main(float2 coord) {
+  float2 axis = u_radii * float2(0.48, 0.87);
+  float2 p = (coord / 24.0 - 1.0) * u_radii;
+  float t = clamp(0.5 + 0.5 * dot(p,axis) / max(dot(axis,axis),0.0001), 0.0, 1.0);
+  float4 stops = u_edge > 0.0 ? float4(255.0,110.0,54.0,224.0) : float4(100.0,8.0,0.0,32.0);
+  float shine = t < 0.32 ? mix(stops.x,stops.y,t/0.32)
+    : t < 0.72 ? mix(stops.y,stops.z,(t-0.32)/0.40) : mix(stops.z,stops.w,(t-0.72)/0.28);
+  float alpha = u_edge > 0.0 ? floor(70.0+172.0*u_lift) * (u_lift > 0.0 ? shine/255.0 : 1.0) : shine*u_lift;
+  return half4(half(alpha/255.0));
+}
+`;
 
-/**
- * Single-pass premultiplied RGBA linear tone mixer matching `0.4.0`'s `mix(dark, light, tone)`.
- * Eliminates mid-transition coverage loss and double-layer alpha error with zero SaveLayers.
- */
 const NAV_TONE_MIX_SKSL = `
 uniform float u_tone;
 uniform float4 u_from;
@@ -246,12 +248,6 @@ const ME_OUTLINE_SVG =
   'M3.93 19.57 C4.22 16.16 7.44 14.03 12 14.03 C16.61 14.03 19.78 16.16 20.07 19.57 ' +
   'Q20.19 21.15 18.21 21.15 L5.79 21.15 Q3.79 21.15 3.93 19.57Z';
 
-function clampUnit(v: number): number {
-  if (v <= 0) return 0;
-  if (v >= 1) return 1;
-  return v;
-}
-
 function sameRect(a: DockRect, b: DockRect): boolean {
   return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
 }
@@ -286,54 +282,6 @@ export function lensGeometry(
   return dock.phone ? [x, y, along, across] : [x, y, across, along];
 }
 
-function lensTransformVec(
-  dock: Pick<DockGeometry, 'track' | 'buttons' | 'phone'>,
-  pos: number,
-  lift: number,
-): { readonly vec: Vec4; readonly pivot: Vec2 } {
-  const [lx, ly, rx, ry] = lensGeometry(dock, pos, lift);
-  const baseR = lensBaseRadius(dock);
-  return {
-    vec: [rx / baseR, ry / baseR, lx - baseR, ly - baseR],
-    pivot: [baseR, baseR],
-  };
-}
-
-function positionFromLensVec(
-  dock: Pick<DockGeometry, 'track' | 'buttons' | 'phone'>,
-  vec: Vec4,
-): number {
-  const baseR = lensBaseRadius(dock);
-  const first = dock.buttons[0];
-  const other = dock.buttons[1];
-  if (dock.phone) {
-    const firstCx = first.x + first.width * 0.5;
-    const otherCx = other.x + other.width * 0.5;
-    const step = otherCx - firstCx;
-    if (Math.abs(step) <= 1e-6) return 0;
-    const lx = vec[2] + baseR;
-    return (lx - (firstCx - dock.track.x)) / step;
-  }
-  const firstCy = first.y + first.height * 0.5;
-  const otherCy = other.y + other.height * 0.5;
-  const step = otherCy - firstCy;
-  if (Math.abs(step) <= 1e-6) return 0;
-  const ly = vec[3] + baseR;
-  return (ly - (firstCy - dock.track.y)) / step;
-}
-
-function tabIconTargets(
-  tabIndex: number,
-  pos: number,
-  lift: number,
-): readonly [number, number, number] {
-  const weight = clampUnit(1 - Math.abs(pos - tabIndex));
-  const solid = smoothCurve(clampUnit((weight - 0.18) / 0.64));
-  const outline = 1 - solid;
-  const size = (23 - weight * 1.5) * (1 + 0.1 * lift * weight);
-  return [outline, solid, size / ICON_BOX_SIZE];
-}
-
 function glassTintColor(mode: GlassSurfaceMode, light: boolean): Color4f {
   if (light) {
     const a = mode === 'tint' ? 212 / 255 : mode === 'blur' ? 148 / 255 : 120 / 255;
@@ -348,14 +296,6 @@ function hiddenTravelVec(width: number, safe: readonly [number, number, number, 
     return [1, 1, 0, 104 + safe[2]];
   }
   return [1, 1, -(edgeMargin(width) + 84 + safe[3]), 0];
-}
-
-function computeGlassSpaceMatrix(rect: DockRect, spaceScale: number): Matrix3 | undefined {
-  if (spaceScale === 1) return undefined;
-  const inv = 1 / spaceScale;
-  const tx = Math.round(rect.x * spaceScale) / spaceScale - rect.x;
-  const ty = Math.round(rect.y * spaceScale) / spaceScale - rect.y;
-  return [inv, 0, tx, 0, inv, ty, 0, 0, 1];
 }
 
 function allocatePlateGlassSlots(
@@ -422,7 +362,7 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
 
   // Native visual slots for lens oval, press lift overlay, and single-source tone mix (`0=dark, 1=light`).
   const lensMatrixRef = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
-  const lensLiftAlphaRef = createSlot(scope, SlotKind.Scalar, 0);
+  const liftRef = createSlot(scope, SlotKind.Scalar, 0);
   const toneAlphaRef = createSlot(scope, SlotKind.Scalar, initialTone);
 
   // Structural nav dock layout: ignores `mini` changes on primary <-> secondary transitions and
@@ -448,36 +388,56 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
     };
   });
 
-  const initialDock = untrack(navDock);
-  const initialLens = lensTransformVec(initialDock, initialSelected, 0);
-
+  // Subtract samples from the same layout pass to cancel the common animated nav shift.
+  const measurements = Array.from({ length: 5 }, () => signal<WorldRectSample | null>(null));
+  const measure = (index: number) => (node: NodeHandle) => {
+    const write = measurements[index]!;
+    scope.onCleanup(observeWorldRect(node, write));
+  };
+  const measuredDock = computed<NavDockLayout>((prev) => {
+    const dock = navDock();
+    const [track, ...tabs] = measurements.map((read) => read());
+    if (
+      !track ||
+      tabs.some((b) => !b || b.epoch !== track.epoch) ||
+      Math.abs(track.width - dock.track.width) > 1 ||
+      Math.abs(track.height - dock.track.height) > 1
+    )
+      return dock;
+    const button = (i: number): DockRect => {
+      const b = tabs[i]!;
+      return {
+        x: dock.track.x + b.x - track.x,
+        y: dock.track.y + b.y - track.y,
+        width: b.width,
+        height: b.height,
+      };
+    };
+    const buttons: NavDockLayout['buttons'] = [button(0), button(1), button(2), button(3)];
+    if (prev && prev.track === dock.track && buttons.every((b, i) => sameRect(b, prev.buttons[i]!)))
+      return prev;
+    return { ...dock, buttons };
+  });
+  const positionRef = createSlot(scope, SlotKind.Scalar, initialSelected);
+  const radiiRef = createSlot(scope, SlotKind.Vec2, [24, 24]);
+  const shownRef = createSlot(scope, SlotKind.Scalar, initialEnabled ? 1 : 0);
   let navVisibilityPhase: VisibilityPhase = initialEnabled ? 'shown' : 'hidden';
-  let navTravel: Vec4 = hiddenTravelVec(untrack(store.width), untrack(store.safeInsets));
-  let lastDock: NavDockLayout = initialDock;
   let lastTargetPos = initialSelected;
   let lastTargetLift = 0;
   let lastToneTarget = initialTone;
 
   // Native lim-motion tween controllers (zero per-frame JS re-entry).
-  const navShiftTween = createMatrixTweenController(scope, navShiftRef.handle, {
-    pivot: [0, 0],
-    initial: initialEnabled ? IDENTITY_VEC4 : OFFSCREEN_VEC4,
+  const visibilityTween = createScalarTweenController(scope, shownRef.handle, {
+    initial: initialEnabled ? 1 : 0,
     curve: 'ease',
     durationSecs: VISIBILITY_DURATION_SECS,
   });
-  const miniShiftTween = createMatrixTweenController(scope, miniShiftRef.handle, {
-    pivot: [0, 0],
-    initial: IDENTITY_VEC4,
-    curve: 'ease',
-    durationSecs: VISIBILITY_DURATION_SECS,
-  });
-  const lensMatrixTween = createMatrixTweenController(scope, lensMatrixRef.handle, {
-    pivot: initialLens.pivot,
-    initial: initialLens.vec,
+  const positionTween = createScalarTweenController(scope, positionRef.handle, {
+    initial: initialSelected,
     curve: 'springCurve',
     durationSecs: POSITION_DURATION_SECS,
   });
-  const lensLiftAlphaTween = createScalarTweenController(scope, lensLiftAlphaRef.handle, {
+  const liftTween = createScalarTweenController(scope, liftRef.handle, {
     initial: 0,
     curve: 'ease',
     durationSecs: PRESS_DURATION_SECS,
@@ -488,72 +448,92 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
     durationSecs: CONTRAST_DURATION_SECS,
   });
 
-  // Per-tab icon dual-state (outline/solid) tweens.
-  const tabMotions: TabMotionState[] = [];
-  for (let i = 0; i < 4; i++) {
-    const [initOutline, initSolid, initScale] = tabIconTargets(i, initialSelected, 0);
-    const outlineAlphaSlot = createSlot(scope, SlotKind.Scalar, initOutline);
-    const solidAlphaSlot = createSlot(scope, SlotKind.Scalar, initSolid);
-    const iconScaleSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const tabMotions: TabMotionState[] = destinations.map(() => ({
+    outlineAlphaSlot: createSlot(scope, SlotKind.Scalar, 0),
+    solidAlphaSlot: createSlot(scope, SlotKind.Scalar, 0),
+    iconScaleSlot: createSlot(scope, SlotKind.Matrix, skia().Matrix.identity()),
+  }));
 
-    const outlineAlphaTween = createScalarTweenController(scope, outlineAlphaSlot.handle, {
-      initial: initOutline,
-      curve: 'ease',
-      durationSecs: POSITION_DURATION_SECS,
-    });
-    const solidAlphaTween = createScalarTweenController(scope, solidAlphaSlot.handle, {
-      initial: initSolid,
-      curve: 'ease',
-      durationSecs: POSITION_DURATION_SECS,
-    });
-    const iconScaleTween = createMatrixTweenController(scope, iconScaleSlot.handle, {
-      pivot: ICON_PIVOT,
-      initial: [initScale, initScale, 0, 0],
-      curve: 'ease',
-      durationSecs: POSITION_DURATION_SECS,
-    });
-
-    tabMotions.push({
-      outlineAlphaSlot,
-      solidAlphaSlot,
-      iconScaleSlot,
-      outlineAlphaTween,
-      solidAlphaTween,
-      iconScaleTween,
-    });
-  }
-
-  // Native 120Hz liquid-glass lens/lift spring controllers.
-  const [initLx, initLy, initRx, initRy] = lensGeometry(initialDock, initialSelected, 0);
-  const initFactor = 1 + 0.14 * 0.28;
-  const lensCtrl: LiquidLensControllerHandle = createLiquidLensController(
-    scope,
-    lensGeomRef.handle,
-    {
-      stiffness: SPRING_PRESETS.lens.stiffness,
-      damping: SPRING_PRESETS.lens.damping,
-      stretchFactor: SPRING_PRESETS.lens.stretchFactor,
-      x: initLx,
-      y: initLy,
-      width: (2 * initRx) / initFactor,
-      height: (2 * initRy) / initFactor,
-    },
-  );
-  const liftCtrl: SpringControllerHandle = createSpringController(scope, lensLiftRef.handle, {
-    stiffness: SPRING_PRESETS.tactile.stiffness,
-    damping: SPRING_PRESETS.tactile.damping,
-    mass: SPRING_PRESETS.tactile.mass,
-    initial: 0.28,
+  bindMotionMapping(scope, (m) => {
+    const shown = m.read(shownRef.handle);
+    const travel = hiddenTravelVec(store.width(), store.safeInsets());
+    const hidden = m.sub(1, shown);
+    const dock = navDock();
+    m.write(
+      navShiftRef.handle,
+      1,
+      0,
+      m.select(shown, m.mul(travel[2], hidden), HIDDEN_OFFSET_X),
+      0,
+      1,
+      m.select(shown, m.mul(travel[3], hidden), 0),
+    );
+    const dy = dock.phone
+      ? m.mul(dock.track.height + 12, m.sub(store.navEnabled() ? 1 : 0, shown))
+      : 0;
+    m.write(miniShiftRef.handle, 1, 0, 0, 0, 1, dy);
   });
 
   // Liquid-glass effects & per-plate backdrop filters with P1-07 independent retryable disposal.
   let effectsHandle: GlassEffectsHandle | null = null;
   let trackGlassSlots: PlateGlassSlots | null = null;
   let searchGlassSlots: PlateGlassSlots | null = null;
-  let trackViewportTween: Vec4TweenControllerHandle | null = null;
-  let searchViewportTween: Vec4TweenControllerHandle | null = null;
-  let trackLensStateTween: Vec4TweenControllerHandle | null = null;
-  let trackPointerLightTween: Vec4TweenControllerHandle | null = null;
+  const opticalSlots = signal<{ track: PlateGlassSlots; search: PlateGlassSlots } | null>(null);
+  bindMotionMapping(scope, (m) => {
+    const d = measuredDock();
+    const pos = m.read(positionRef.handle);
+    const lift = m.read(liftRef.handle);
+    const t = m.clamp(pos, -0.055, 3.055);
+    const [first, second] = d.buttons;
+    const x = m.lerp(
+      first.x + first.width / 2 - d.track.x,
+      second.x + second.width / 2 - d.track.x,
+      t,
+    );
+    const y = m.lerp(
+      first.y + first.height / 2 - d.track.y,
+      second.y + second.height / 2 - d.track.y,
+      t,
+    );
+    const stretch = m.mul(2, m.abs(m.sub(t, m.round(t))));
+    const base = m.add(1, m.mul(0.1, lift));
+    const r = lensBaseRadius(d);
+    const along = m.mul(r, m.add(base, m.mul(0.15, stretch)));
+    const across = m.mul(r, m.sub(base, m.mul(0.04, stretch)));
+    const [rx, ry] = d.phone ? ([along, across] as const) : ([across, along] as const);
+    m.write(radiiRef.handle, rx, ry);
+    m.write(lensMatrixRef.handle, m.div(rx, 24), 0, m.sub(x, rx), 0, m.div(ry, 24), m.sub(y, ry));
+    const opticalLift = m.lerp(0.28, 1, lift);
+    const factor = m.add(1, m.mul(0.14, opticalLift));
+    m.write(lensGeomRef.handle, x, y, m.div(rx, factor), m.div(ry, factor));
+    m.write(lensLiftRef.handle, opticalLift);
+    const slots = opticalSlots();
+    if (slots) {
+      const tone = m.read(toneAlphaRef.handle);
+      m.write(slots.track.viewportMeta.handle, d.track.x, d.track.y, 0, tone);
+      m.write(slots.search.viewportMeta.handle, d.search.x, d.search.y, 0, tone);
+      m.write(slots.track.lensState.handle, 0.28, m.mul(lift, 0.65), 8, 0);
+      m.write(
+        slots.track.pointerLight.handle,
+        m.add(d.track.x, m.lerp(24, x, lift)),
+        m.add(d.track.y + 4, m.mul(m.sub(y, 12), lift)),
+        m.lerp(0.36, 0.84, lift),
+        0,
+      );
+    }
+    tabMotions.forEach((tab, i) => {
+      const weight = m.clamp(m.sub(1, m.abs(m.sub(pos, i))), 0, 1);
+      const selected = m.curve(m.clamp(m.div(m.sub(weight, 0.18), 0.64), 0, 1), 'smooth');
+      const scale = m.div(
+        m.mul(m.lerp(23, 21.5, weight), m.add(1, m.mul(0.1, m.mul(lift, weight)))),
+        ICON_BOX_SIZE,
+      );
+      const offset = m.mul(ICON_BOX_SIZE / 2, m.sub(1, scale));
+      m.write(tab.outlineAlphaSlot.handle, m.sub(1, selected));
+      m.write(tab.solidAlphaSlot.handle, selected);
+      m.write(tab.iconScaleSlot.handle, scale, 0, offset, 0, scale, offset);
+    });
+  });
 
   let activeTrackFilter: ReactiveImageFilterHandle | null = null;
   let activeSearchFilter: ReactiveImageFilterHandle | null = null;
@@ -574,31 +554,10 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
     if (effectsHandle.id === null) return null;
     if (trackGlassSlots === null) {
       trackGlassSlots = allocatePlateGlassSlots(scope, lensGeomRef, lensLiftRef);
-      trackViewportTween = createVec4TweenController(scope, trackGlassSlots.viewportMeta.handle, {
-        curve: 'ease',
-        durationSecs: CONTRAST_DURATION_SECS,
-      });
-      trackLensStateTween = createVec4TweenController(scope, trackGlassSlots.lensState.handle, {
-        initial: [0.28, 0, 8, 0],
-        curve: 'ease',
-        durationSecs: PRESS_DURATION_SECS,
-      });
-      trackPointerLightTween = createVec4TweenController(
-        scope,
-        trackGlassSlots.pointerLight.handle,
-        {
-          curve: 'ease',
-          durationSecs: PRESS_DURATION_SECS,
-        },
-      );
-    }
-    if (searchGlassSlots === null) {
       searchGlassSlots = allocatePlateGlassSlots(scope);
-      searchViewportTween = createVec4TweenController(scope, searchGlassSlots.viewportMeta.handle, {
-        curve: 'ease',
-        durationSecs: CONTRAST_DURATION_SECS,
-      });
+      opticalSlots({ track: trackGlassSlots, search: searchGlassSlots });
     }
+    if (!searchGlassSlots) return null;
     return {
       effectsId: effectsHandle.id,
       trackSlots: trackGlassSlots,
@@ -734,15 +693,15 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
     },
     paint: { antiAlias: true },
   });
-  const plateRimPaint = createShaderPaint(scope, {
-    effect: toneMixEffect.handle,
-    uniforms: {
-      u_tone: toneAlphaRef.handle,
-      u_from: DARK_RIM_COLOR,
-      u_to: LIGHT_RIM_COLOR,
-    },
-    paint: { style: PaintStyle.Stroke, strokeWidth: 1, antiAlias: true },
-  });
+  const shineEffect = createRuntimeShader(scope, LENS_SHINE_SKSL);
+  const shinePaint = (edge: boolean) =>
+    createShaderPaint(scope, {
+      effect: shineEffect.handle,
+      uniforms: { u_lift: liftRef.handle, u_radii: radiiRef.handle, u_edge: edge ? 1 : 0 },
+      paint: { antiAlias: true, ...(edge ? { style: PaintStyle.Stroke, strokeWidth: 1 } : {}) },
+    });
+  const lensShine = shinePaint(false);
+  const lensEdge = shinePaint(true);
   const lensFillPaint = createShaderPaint(scope, {
     effect: toneMixEffect.handle,
     uniforms: {
@@ -831,25 +790,7 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
     },
   });
 
-  function currentShownFraction(): number {
-    if (navVisibilityPhase === 'hidden') return 0;
-    if (navVisibilityPhase === 'shown') return 1;
-    const cur = navShiftTween.current();
-    if (navTravel[3] > 1e-4) {
-      return clampUnit(1 - cur[3] / navTravel[3]);
-    }
-    if (navTravel[2] < -1e-4) {
-      return clampUnit(1 - cur[2] / navTravel[2]);
-    }
-    return navVisibilityPhase === 'showing' ? 1 : 0;
-  }
-
-  function syncPlateOptics(
-    slots: PlateGlassSlots,
-    rect: DockRect,
-    mode: GlassSurfaceMode,
-    tone: number,
-  ): void {
+  function syncPlateOptics(slots: PlateGlassSlots, rect: DockRect, mode: GlassSurfaceMode): void {
     const halfW = rect.width * 0.5;
     const halfH = rect.height * 0.5;
     const innerR = Math.max(0.5, Math.min(halfW, halfH) - 0.45);
@@ -857,182 +798,28 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
     const { opticsA, opticsB } = computeGlassOptics('clear', innerR, tier, 0);
     const clampedDispersion = Math.min(opticsA[2], 0.62);
 
-    slots.viewportMeta.set([rect.x, rect.y, 0, tone]);
     slots.trackGeom.set([halfW, halfH, Math.max(0.5, halfW - 0.45), Math.max(0.5, halfH - 0.45)]);
     slots.opticsA.set([opticsA[0], opticsA[1], clampedDispersion, opticsA[3]]);
     slots.opticsB.set(opticsB);
-    slots.pointerLight.set([rect.x + 24, rect.y + 4, 0.36, 0]);
+    if (slots === searchGlassSlots) slots.pointerLight.set([rect.x + 24, rect.y + 4, 0.36, 0]);
   }
 
-  function syncNativeLensTargets(
-    dock: NavDockLayout,
-    snap: boolean,
-    pos: number,
-    lift: number,
-  ): void {
-    const [lx, ly, rx, ry] = lensGeometry(dock, pos, lift);
-    const effectiveLift = 0.28 + 0.72 * lift;
-    const factor = 1 + 0.14 * effectiveLift;
-    if (lensCtrl.id !== null) {
-      const w = (2 * rx) / factor;
-      const h = (2 * ry) / factor;
-      if (snap) {
-        lensCtrl.snap(lx, ly, w, h);
-      } else {
-        lensCtrl.setTarget(lx, ly, w, h);
-      }
-    } else {
-      lensGeomRef.set([lx, ly, rx / factor, ry / factor]);
-    }
-    if (liftCtrl.id !== null) {
-      if (snap) {
-        liftCtrl.snap(effectiveLift);
-      } else {
-        liftCtrl.setTarget(effectiveLift);
-      }
-    } else {
-      lensLiftRef.set(effectiveLift);
-    }
-
-    const lensStateTarget: Vec4 = [0.28, lift * 0.65, 8, 0];
-    const pointerLightTarget: Vec4 = [
-      dock.track.x + 24 + (lx - 24) * lift,
-      dock.track.y + 4 + (ly - 12) * lift,
-      0.36 + lift * 0.48,
-      0,
-    ];
-    if (trackLensStateTween !== null) {
-      if (snap) trackLensStateTween.snap(lensStateTarget);
-      else
-        trackLensStateTween.start(lensStateTarget, {
-          durationSecs: PRESS_DURATION_SECS,
-          curve: 'ease',
-          reducedMotion: false,
-        });
-    }
-    if (trackPointerLightTween !== null) {
-      if (snap) trackPointerLightTween.snap(pointerLightTarget);
-      else
-        trackPointerLightTween.start(pointerLightTarget, {
-          durationSecs: PRESS_DURATION_SECS,
-          curve: 'ease',
-          reducedMotion: false,
-        });
-    }
-  }
-
-  function syncContrast(dock: NavDockLayout, nextTone: number, snap: boolean): void {
-    const toneChanged = Math.abs(nextTone - lastToneTarget) > 1e-5;
+  function syncContrast(nextTone: number, snap: boolean): void {
+    if (snap) toneTween.snap(nextTone);
+    else if (lastToneTarget !== nextTone)
+      toneTween.start(nextTone, { durationSecs: CONTRAST_DURATION_SECS, curve: 'ease' });
     lastToneTarget = nextTone;
-    if (snap) {
-      toneTween.snap(nextTone);
-      trackViewportTween?.snap([dock.track.x, dock.track.y, 0, nextTone]);
-      searchViewportTween?.snap([dock.search.x, dock.search.y, 0, nextTone]);
-      return;
-    }
-    if (!toneChanged) {
-      return;
-    }
-    toneTween.start(nextTone, {
-      durationSecs: CONTRAST_DURATION_SECS,
-      curve: 'ease',
-      reducedMotion: false,
-    });
-    trackViewportTween?.start([dock.track.x, dock.track.y, 0, nextTone], {
-      durationSecs: CONTRAST_DURATION_SECS,
-      curve: 'ease',
-      reducedMotion: false,
-    });
-    searchViewportTween?.start([dock.search.x, dock.search.y, 0, nextTone], {
-      durationSecs: CONTRAST_DURATION_SECS,
-      curve: 'ease',
-      reducedMotion: false,
-    });
   }
 
-  function syncLensAndIcons(
-    dock: NavDockLayout,
-    pos: number,
-    lift: number,
-    live: boolean,
-    reduced: boolean,
-    forceSnap: boolean,
-  ): void {
-    const dockChanged = dock !== lastDock;
-    const { vec, pivot } = lensTransformVec(dock, pos, lift);
-
-    if (forceSnap || reduced || dockChanged || live) {
-      lensMatrixTween.snap(vec, pivot);
-      if (live && !reduced && !forceSnap) {
-        if (Math.abs(lift - lastTargetLift) > 1e-5) {
-          lensLiftAlphaTween.start(lift, {
-            durationSecs: PRESS_DURATION_SECS,
-            curve: 'ease',
-            reducedMotion: false,
-          });
-        }
-      } else {
-        lensLiftAlphaTween.snap(lift);
-      }
-      for (let i = 0; i < 4; i++) {
-        const [outline, solid, scale] = tabIconTargets(i, pos, lift);
-        const tm = tabMotions[i]!;
-        tm.outlineAlphaTween.snap(outline);
-        tm.solidAlphaTween.snap(solid);
-        tm.iconScaleTween.snap([scale, scale, 0, 0], ICON_PIVOT);
-      }
-      syncNativeLensTargets(dock, true, pos, lift);
-      lastTargetPos = pos;
-      lastTargetLift = lift;
-      lastDock = dock;
-      return;
-    }
-
-    const posChanged = Math.abs(pos - lastTargetPos) > 1e-5;
-    const liftChanged = Math.abs(lift - lastTargetLift) > 1e-5;
-    if (!posChanged && !liftChanged) {
-      return;
-    }
-
-    const dur = posChanged ? POSITION_DURATION_SECS : PRESS_DURATION_SECS;
-    const curve = posChanged ? 'springCurve' : 'ease';
-    lensMatrixTween.start(vec, {
-      durationSecs: dur,
-      curve,
-      pivot,
-      reducedMotion: false,
-    });
-    if (liftChanged) {
-      lensLiftAlphaTween.start(lift, {
-        durationSecs: PRESS_DURATION_SECS,
-        curve: 'ease',
-        reducedMotion: false,
-      });
-    }
-    for (let i = 0; i < 4; i++) {
-      const [outline, solid, scale] = tabIconTargets(i, pos, lift);
-      const tm = tabMotions[i]!;
-      tm.outlineAlphaTween.start(outline, {
-        durationSecs: dur,
-        curve: 'ease',
-        reducedMotion: false,
-      });
-      tm.solidAlphaTween.start(solid, {
-        durationSecs: dur,
-        curve: 'ease',
-        reducedMotion: false,
-      });
-      tm.iconScaleTween.start([scale, scale, 0, 0], {
-        durationSecs: dur,
-        curve: 'ease',
-        pivot: ICON_PIVOT,
-        reducedMotion: false,
-      });
-    }
-    syncNativeLensTargets(dock, false, pos, lift);
+  function syncLens(pos: number, lift: number, live: boolean, snap: boolean): void {
+    if (snap || live) positionTween.snap(pos);
+    else if (pos !== lastTargetPos)
+      positionTween.start(pos, { durationSecs: POSITION_DURATION_SECS, curve: 'springCurve' });
+    if (snap) liftTween.snap(lift);
+    else if (lift !== lastTargetLift)
+      liftTween.start(lift, { durationSecs: PRESS_DURATION_SECS, curve: 'ease' });
     lastTargetPos = pos;
     lastTargetLift = lift;
-    lastDock = dock;
   }
 
   function syncSearchShift(sepSearch: boolean): void {
@@ -1040,21 +827,6 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
       sepSearch ? skia().Matrix.translate(HIDDEN_OFFSET_X, 0) : skia().Matrix.identity(),
     );
   }
-
-  const handleShowSettled = (): void => {
-    if (scope.disposed || scope.closing) return;
-    if (navVisibilityPhase === 'showing') {
-      navVisibilityPhase = 'shown';
-    }
-  };
-
-  const handleHideSettled = (): void => {
-    if (scope.disposed || scope.closing) return;
-    if (navVisibilityPhase !== 'hiding') return;
-    navVisibilityPhase = 'hidden';
-    // Zero-recompile offscreen hiding (踩坑备忘 #12): snap slot offscreen without touching visuals.
-    navShiftTween.snap(OFFSCREEN_VEC4);
-  };
 
   // Rebuild liquid-glass ReactiveImageFilters strictly on structural changes (mode, dock geometry, dpr).
   watch(
@@ -1113,13 +885,10 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
         return;
       }
 
-      const tone = toneTween.current();
       const trackRect: DockRect = { x: tx, y: ty, width: tw, height: th };
       const searchRect: DockRect = { x: sx, y: sy, width: sw, height: sh };
-      syncPlateOptics(res.trackSlots, trackRect, trackMode, tone);
-      syncPlateOptics(res.searchSlots, searchRect, searchMode, tone);
-      trackViewportTween?.snap([tx, ty, 0, tone]);
-      searchViewportTween?.snap([sx, sy, 0, tone]);
+      syncPlateOptics(res.trackSlots, trackRect, trackMode);
+      syncPlateOptics(res.searchSlots, searchRect, searchMode);
       res.searchSlots.lensGeom.set([0, 0, 0, 0]);
       res.searchSlots.lensLift.set(0);
 
@@ -1179,7 +948,6 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
       searchLiquidFilterSig(nextSearch);
       if (prevTrack !== null) deferDisposeReactive(prevTrack);
       if (prevSearch !== null) deferDisposeReactive(prevSearch);
-      syncNativeLensTargets(untrack(navDock), true, lastTargetPos, lastTargetLift);
     },
     { immediate: true, equals: shallowArrayEqual },
   );
@@ -1196,164 +964,37 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
         store.navLight(),
         store.separateSearch(),
         store.reduced(),
-        store.width(),
-        store.safeBottom(),
-        store.safeLeft(),
-        navDock(),
       ] as const,
-    ([synced, enabled, full, selected, light, sepSearch, reduced, width, _sb, _sl, dock]) => {
-      const safe = untrack(store.safeInsets);
-      const tone = light ? 1 : 0;
-
-      if (!initialized) {
-        if (synced) {
-          initialized = true;
-          navVisibilityPhase = enabled ? 'shown' : 'hidden';
-          navTravel = hiddenTravelVec(width, safe);
-          navShiftTween.snap(enabled ? IDENTITY_VEC4 : OFFSCREEN_VEC4);
-          miniShiftTween.snap(IDENTITY_VEC4);
-          syncSearchShift(sepSearch);
-          syncContrast(dock, tone, true);
-          syncLensAndIcons(dock, selected, 0, false, true, true);
-        }
-        return;
-      }
-
+    ([synced, enabled, full, selected, light, sepSearch, reduced]) => {
+      if (!synced) return;
       syncSearchShift(sepSearch);
-
-      // Visibility & synchronized phone MiniPlayer vertical offset.
-      if (full || reduced) {
-        navVisibilityPhase = enabled ? 'shown' : 'hidden';
-        navTravel = hiddenTravelVec(width, safe);
-        navShiftTween.snap(enabled ? IDENTITY_VEC4 : OFFSCREEN_VEC4);
-        miniShiftTween.snap(IDENTITY_VEC4);
-      } else {
-        const travel = hiddenTravelVec(width, safe);
-        if (enabled) {
-          if (navVisibilityPhase === 'hidden') {
-            navVisibilityPhase = 'showing';
-            navTravel = travel;
-            navShiftTween.start(
-              IDENTITY_VEC4,
-              {
-                durationSecs: VISIBILITY_DURATION_SECS,
-                curve: 'ease',
-                from: travel,
-                reducedMotion: false,
-              },
-              handleShowSettled,
-            );
-            if (dock.phone) {
-              const lift = dock.track.height + 12;
-              miniShiftTween.start(IDENTITY_VEC4, {
-                durationSecs: VISIBILITY_DURATION_SECS,
-                curve: 'ease',
-                from: [1, 1, 0, lift],
-                reducedMotion: false,
-              });
-            } else {
-              miniShiftTween.snap(IDENTITY_VEC4);
-            }
-          } else if (navVisibilityPhase === 'hiding') {
-            const curShown = currentShownFraction();
-            navVisibilityPhase = 'showing';
-            navTravel = travel;
-            const fromNav: Vec4 = [1, 1, travel[2] * (1 - curShown), travel[3] * (1 - curShown)];
-            navShiftTween.start(
-              IDENTITY_VEC4,
-              {
-                durationSecs: VISIBILITY_DURATION_SECS,
-                curve: 'ease',
-                from: fromNav,
-                reducedMotion: false,
-              },
-              handleShowSettled,
-            );
-            if (dock.phone) {
-              const lift = dock.track.height + 12;
-              miniShiftTween.start(IDENTITY_VEC4, {
-                durationSecs: VISIBILITY_DURATION_SECS,
-                curve: 'ease',
-                from: [1, 1, 0, lift * (1 - curShown)],
-                reducedMotion: false,
-              });
-            } else {
-              miniShiftTween.snap(IDENTITY_VEC4);
-            }
-          } else if (!dock.phone) {
-            miniShiftTween.snap(IDENTITY_VEC4);
-          }
-        } else {
-          if (navVisibilityPhase === 'shown') {
-            navVisibilityPhase = 'hiding';
-            navTravel = travel;
-            navShiftTween.start(
-              travel,
-              {
-                durationSecs: VISIBILITY_DURATION_SECS,
-                curve: 'ease',
-                from: IDENTITY_VEC4,
-                reducedMotion: false,
-              },
-              handleHideSettled,
-            );
-            if (dock.phone) {
-              const lift = dock.track.height + 12;
-              miniShiftTween.start(IDENTITY_VEC4, {
-                durationSecs: VISIBILITY_DURATION_SECS,
-                curve: 'ease',
-                from: [1, 1, 0, -lift],
-                reducedMotion: false,
-              });
-            } else {
-              miniShiftTween.snap(IDENTITY_VEC4);
-            }
-          } else if (navVisibilityPhase === 'showing') {
-            const curShown = currentShownFraction();
-            if (curShown <= 1e-4) {
-              // P1-08: 0-frame immediate hide snaps directly to 0 / hidden without a synthetic jump.
-              navVisibilityPhase = 'hidden';
-              navTravel = travel;
-              navShiftTween.snap(OFFSCREEN_VEC4);
-              miniShiftTween.snap(IDENTITY_VEC4);
-            } else {
-              navVisibilityPhase = 'hiding';
-              navTravel = travel;
-              const fromNav: Vec4 = [1, 1, travel[2] * (1 - curShown), travel[3] * (1 - curShown)];
-              navShiftTween.start(
-                travel,
-                {
-                  durationSecs: VISIBILITY_DURATION_SECS,
-                  curve: 'ease',
-                  from: fromNav,
-                  reducedMotion: false,
-                },
-                handleHideSettled,
-              );
-              if (dock.phone) {
-                const lift = dock.track.height + 12;
-                miniShiftTween.start(IDENTITY_VEC4, {
-                  durationSecs: VISIBILITY_DURATION_SECS,
-                  curve: 'ease',
-                  from: [1, 1, 0, -lift * curShown],
-                  reducedMotion: false,
-                });
-              } else {
-                miniShiftTween.snap(IDENTITY_VEC4);
-              }
-            }
-          } else if (!dock.phone) {
-            miniShiftTween.snap(IDENTITY_VEC4);
-          }
-        }
+      const snap = !initialized || full || reduced;
+      initialized = true;
+      const target = enabled ? 1 : 0;
+      const end = enabled ? 'shown' : 'hidden';
+      const pending = enabled ? 'showing' : 'hiding';
+      if (
+        snap ||
+        (!enabled && navVisibilityPhase === 'showing' && visibilityTween.current() <= 1e-4)
+      ) {
+        visibilityTween.snap(target);
+        navVisibilityPhase = end;
+      } else if (navVisibilityPhase !== end && navVisibilityPhase !== pending) {
+        navVisibilityPhase = pending;
+        visibilityTween.start(
+          target,
+          { durationSecs: VISIBILITY_DURATION_SECS, curve: 'ease' },
+          () => {
+            if (!scope.closing && !scope.disposed && navVisibilityPhase === pending)
+              navVisibilityPhase = end;
+          },
+        );
       }
-
-      // Snap contrast immediately when already settled hidden to avoid invisible animations.
-      const hiddenAndSettled = !enabled && navVisibilityPhase === 'hidden';
-      syncContrast(dock, tone, reduced || hiddenAndSettled);
-
-      if (!untrack(store.navTracking)) {
-        syncLensAndIcons(dock, selected, 0, false, reduced, false);
+      syncContrast(light ? 1 : 0, snap || navVisibilityPhase === 'hidden');
+      if (!untrack(store.navTracking)) syncLens(selected, 0, false, snap);
+      else if (reduced) {
+        const g = untrack(store.navGesture);
+        syncLens(g.livePosition ?? g.targetPosition, g.targetLift, g.livePosition !== null, true);
       }
     },
     { equals: shallowArrayEqual },
@@ -1364,19 +1005,17 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
     scope,
     () => store.navGesture(),
     (g) => {
-      const reduced = untrack(store.reduced);
-      const dock = untrack(navDock);
-      if (g.livePosition !== null) {
-        syncLensAndIcons(dock, g.livePosition, g.targetLift, true, reduced, false);
-      } else {
-        syncLensAndIcons(dock, g.targetPosition, g.targetLift, false, reduced, false);
-      }
+      syncLens(
+        g.livePosition ?? g.targetPosition,
+        g.targetLift,
+        g.livePosition !== null,
+        untrack(store.reduced),
+      );
     },
   );
 
   // Sync initial search visibility & liquid-glass uniform snapshot.
   syncSearchShift(untrack(store.separateSearch));
-  syncNativeLensTargets(initialDock, true, initialSelected, 0);
 
   // Guard against double navigation when a host emits both DragPhase.Up and Click on tap.
   let suppressNextTrackClick = false;
@@ -1392,7 +1031,6 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
   const trackInteractive = useInteractive(scope, interactions, {
     onDragEvent: (ev) => {
       if (!untrack(store.navEnabled)) return;
-      const d = untrack(navDock);
       if (ev.phase === DragPhase.Cancel) {
         suppressNextTrackClick = false;
         store.cancelNavDrag();
@@ -1408,7 +1046,7 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
       const [vx, vy] = pos;
       if (ev.phase === DragPhase.Down) {
         suppressNextTrackClick = false;
-        store.beginNavDrag(null, vx, vy, d.track, d.phone);
+        store.beginNavDrag(null, vx, vy, untrack(measuredDock));
       } else if (ev.phase === DragPhase.Move) {
         store.moveNavDrag(vx, vy);
       } else if (ev.phase === DragPhase.Up) {
@@ -1426,13 +1064,10 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
         return;
       }
       if (!untrack(store.navEnabled)) return;
-      const d = untrack(navDock);
+      const d = untrack(measuredDock);
       const local = pointer?.localPos;
       if (local !== null && local !== undefined) {
-        const span = d.phone ? d.track.width : d.track.height;
-        const axis = d.phone ? local[0] : local[1];
-        const step = Math.max(1, (span - 12) / 4);
-        const idx = Math.max(0, Math.min(3, Math.round((axis - 6) / step - 0.5)));
+        const idx = Math.round(navPosition(d, d.track.x + local[0], d.track.y + local[1]));
         const dest = destinations[idx];
         if (dest !== undefined) {
           emitUiIntent({ kind: 'go', route: dest });
@@ -1600,6 +1235,7 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
         style: tabItemStyle,
         visual: tabVisual,
         attach: tabInteractive.attach,
+        onMountNode: measure(idx + 1),
       },
       LimNode(
         {
@@ -1657,52 +1293,37 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
   });
 
   // Styles & visuals for persistent tree.
-  const rootStyle = computed<TaffyStyle>(() => ({
-    position: t.Position.Absolute,
-    inset: {
-      left: t.LengthPercentageAuto.length(0),
-      top: t.LengthPercentageAuto.length(0),
-    },
-    size: {
-      width: t.Dimension.length(store.width()),
-      height: t.Dimension.length(store.height()),
-    },
-  }));
+  const rootStyle = computed<TaffyStyle>(() => {
+    const { phone, track, search } = navDock();
+    return {
+      position: t.Position.Absolute,
+      inset: {
+        left: t.LengthPercentageAuto.length(track.x),
+        top: t.LengthPercentageAuto.length(track.y),
+      },
+      display: t.Display.Flex,
+      flexDirection: phone ? t.FlexDirection.Row : t.FlexDirection.Column,
+      justifyContent: t.JustifyContent.SpaceBetween,
+      size: {
+        width: t.Dimension.length(search.x + search.width - track.x),
+        height: t.Dimension.length(search.y + search.height - track.y),
+      },
+    };
+  });
 
   const rootVisual = fixed<VisualSpec>({
     hit: HitMode.PassThroughSelf,
     transform: navShiftRef.handle,
   });
 
-  const trackWrapperStyle = computed<TaffyStyle>(() => {
-    const r = navDock().track;
-    return {
-      position: t.Position.Absolute,
-      inset: {
-        left: t.LengthPercentageAuto.length(r.x),
-        top: t.LengthPercentageAuto.length(r.y),
-      },
-      size: {
-        width: t.Dimension.length(r.width),
-        height: t.Dimension.length(r.height),
-      },
-    };
+  const wrapperStyle = (rect: DockRect): TaffyStyle => ({
+    display: t.Display.Flex,
+    position: t.Position.Relative,
+    flexShrink: 0,
+    size: { width: t.Dimension.length(rect.width), height: t.Dimension.length(rect.height) },
   });
-
-  const trackLocalFillStyle = computed<TaffyStyle>(() => {
-    const r = navDock().track;
-    return {
-      position: t.Position.Absolute,
-      inset: {
-        left: t.LengthPercentageAuto.length(0),
-        top: t.LengthPercentageAuto.length(0),
-      },
-      size: {
-        width: t.Dimension.length(r.width),
-        height: t.Dimension.length(r.height),
-      },
-    };
-  });
+  const trackWrapperStyle = computed(() => wrapperStyle(navDock().track));
+  const searchWrapperStyle = computed(() => wrapperStyle(navDock().search));
 
   const trackFaceStyle = computed<TaffyStyle>(() => {
     const d = navDock();
@@ -1710,16 +1331,12 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
       display: t.Display.Flex,
       flexDirection: d.phone ? t.FlexDirection.Row : t.FlexDirection.Column,
       alignItems: t.AlignItems.Stretch,
-      position: t.Position.Absolute,
-      inset: {
-        left: t.LengthPercentageAuto.length(0),
-        top: t.LengthPercentageAuto.length(0),
-      },
+      position: t.Position.Relative,
       padding: {
-        left: t.LengthPercentage.length(6),
-        right: t.LengthPercentage.length(6),
-        top: t.LengthPercentage.length(6),
-        bottom: t.LengthPercentage.length(6),
+        left: t.LengthPercentage.length(d.phone ? 6 : 0),
+        right: t.LengthPercentage.length(d.phone ? 6 : 0),
+        top: t.LengthPercentage.length(d.phone ? 0 : 6),
+        bottom: t.LengthPercentage.length(d.phone ? 0 : 6),
       },
       size: {
         width: t.Dimension.length(d.track.width),
@@ -1728,147 +1345,85 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
     };
   });
 
-  const trackBackdropVisual = computed<VisualSpec>(() => {
-    const rect = navDock().track;
-    const mode = effectiveTrackGlassMode();
-    const dpr = clampGlassDpr(store.dpr());
-    const activeFilter =
-      mode === 'liquid' || mode === 'performance'
-        ? trackLiquidFilterSig()
-        : mode === 'blur'
-          ? blurFilter()
-          : null;
-
-    const spaceScale = mode === 'liquid' && activeFilter !== null ? dpr : 1;
-    const sw = rect.width * spaceScale;
-    const sh = rect.height * spaceScale;
-    const sr = Math.min(sw, sh) * 0.5;
-    const transform = computeGlassSpaceMatrix(rect, spaceScale);
-
-    const underlay: DrawOp[] | undefined =
-      activeFilter !== null
-        ? [
-            backdropOp(
-              activeFilter,
-              envelopeBounds([
-                -BACKDROP_OUTSET_DP * spaceScale,
-                -BACKDROP_OUTSET_DP * spaceScale,
-                (rect.width + BACKDROP_OUTSET_DP) * spaceScale,
-                (rect.height + BACKDROP_OUTSET_DP) * spaceScale,
-              ]),
-              TileMode.Clamp,
-            ),
-          ]
-        : undefined;
-
-    return makeVisual({
-      shape: sr > 0 ? rrectShape(sw, sh, sr) : { kind: NodeShapeKind.SelfBox },
-      clip: ClipScope.Content,
-      hit: HitMode.IgnoreSubtree,
-      ...(transform !== undefined ? { transform } : {}),
-      ...(underlay !== undefined ? { underlay } : {}),
+  function plate(button: boolean) {
+    const mode = button ? effectiveSearchGlassMode : effectiveTrackGlassMode;
+    const liquid = button ? searchLiquidFilterSig : trackLiquidFilterSig;
+    const tint = button ? searchTintPaint : trackTintPaint;
+    const filter = computed(() =>
+      mode() === 'blur' ? blurFilter() : mode() === 'tint' ? null : liquid(),
+    );
+    const scale = computed(() =>
+      mode() === 'liquid' && filter() ? clampGlassDpr(store.dpr()) : 1,
+    );
+    const rim = createShaderPaint(scope, scale, (strokeWidth) => ({
+      effect: toneMixEffect.handle,
+      uniforms: { u_tone: toneAlphaRef.handle, u_from: DARK_RIM_COLOR, u_to: LIGHT_RIM_COLOR },
+      paint: { style: PaintStyle.Stroke, strokeWidth, antiAlias: true },
+    }));
+    const box = () => (button ? navDock().search : navDock().track);
+    const matrix = computed(() =>
+      scale() === 1 ? undefined : computeGlassSpaceMatrix(box().x, box().y, scale()),
+    );
+    const shadow = ElevationShadow(scope, {
+      transform: matrix,
+      spaceScale: scale,
+      level: fixed('small'),
+      dark: store.dark,
+      dpr: store.dpr,
+      width: () => box().width,
+      height: () => box().height,
+      radius: () => Math.min(box().width, box().height) / 2,
     });
-  });
-
-  // Single-pass tone-mixed plate tint & rim (0 SaveLayers, constant mid-transition coverage).
-  const trackPlateVisual = fixed<VisualSpec>(
-    makeVisual({
-      hit: HitMode.IgnoreSubtree,
-      shape: { kind: NodeShapeKind.SelfRRect, radius: PILL_RADIUS },
-      underlay: [shapeOp(trackTintPaint.handle, { bounds: autoBounds() })],
-      overlay: [
-        shapeOp(plateRimPaint.handle, {
-          geometry: { kind: NodeShapeKind.SelfRRect, radius: PILL_RADIUS, inset: 0.5 },
-          bounds: autoBounds(),
-        }),
-      ],
-    }),
-  );
-
-  const searchPlateVisual = fixed<VisualSpec>(
-    makeVisual({
-      hit: HitMode.IgnoreSubtree,
-      shape: { kind: NodeShapeKind.SelfRRect, radius: PILL_RADIUS },
-      underlay: [shapeOp(searchTintPaint.handle, { bounds: autoBounds() })],
-      overlay: [
-        shapeOp(plateRimPaint.handle, {
-          geometry: { kind: NodeShapeKind.SelfRRect, radius: PILL_RADIUS, inset: 0.5 },
-          bounds: autoBounds(),
-        }),
-      ],
-    }),
-  );
-
-  const lensBaseBoxStyle = computed<TaffyStyle>(() => {
-    const diameter = lensBaseRadius(navDock()) * 2;
-    return {
+    const visual = computed<VisualSpec>(() => {
+      const rect = box();
+      const s = scale();
+      const w = rect.width * s,
+        h = rect.height * s,
+        r = Math.min(w, h) / 2;
+      const pad = BACKDROP_OUTSET_DP * s;
+      const transform = matrix();
+      const backdrop = filter();
+      const stroke = rim();
+      const inset = s / 2;
+      const content: DrawOp[] = [shapeOp(tint.handle)];
+      if (stroke && r > inset)
+        content.push(shapeOp(stroke, { geometry: glassRimShape(w, h, r, s) }));
+      return makeVisual({
+        shape: rrectShape(w, h, r),
+        clip: ClipScope.Content,
+        hit: HitMode.IgnoreSubtree,
+        ...(transform ? { transform } : {}),
+        ...(backdrop
+          ? {
+              underlay: [
+                backdropOp(
+                  backdrop,
+                  envelopeBounds([-pad, -pad, w + pad, h + pad]),
+                  TileMode.Clamp,
+                ),
+              ],
+            }
+          : {}),
+        content,
+      });
+    });
+    return { visual, shadow };
+  }
+  const { visual: trackBackdropVisual, shadow: trackShadow } = plate(false);
+  const { visual: searchBackdropVisual, shadow: searchShadow } = plate(true);
+  const lensLayerNode = LimNode({
+    style: fixed({
       position: t.Position.Absolute,
-      inset: {
-        left: t.LengthPercentageAuto.length(0),
-        top: t.LengthPercentageAuto.length(0),
-      },
-      size: {
-        width: t.Dimension.length(diameter),
-        height: t.Dimension.length(diameter),
-      },
-    };
+      inset: { left: t.LengthPercentageAuto.length(0), top: t.LengthPercentageAuto.length(0) },
+      size: { width: t.Dimension.length(48), height: t.Dimension.length(48) },
+    }),
+    visual: fixed<VisualSpec>({
+      hit: HitMode.IgnoreSubtree,
+      transform: lensMatrixRef.handle,
+      shape: { kind: NodeShapeKind.SelfRRect, radius: PILL_RADIUS },
+      content: [shapeOp(lensFillPaint.handle), shapeOp(lensShine.handle), shapeOp(lensEdge.handle)],
+    }),
   });
-
-  const lensLayerNode = LimNode(
-    {
-      style: lensBaseBoxStyle,
-      visual: fixed<VisualSpec>({
-        hit: HitMode.IgnoreSubtree,
-        transform: lensMatrixRef.handle,
-      }),
-    },
-    // Single-pass tone-mixed translucent lens fill (0 SaveLayers, exact linear mix).
-    LimNode({
-      style: fillAbsStyle,
-      visual: fixed<VisualSpec>({
-        hit: HitMode.IgnoreSubtree,
-        shape: { kind: NodeShapeKind.SelfRRect, radius: PILL_RADIUS },
-        content: [shapeOp(lensFillPaint.handle, { bounds: autoBounds() })],
-      }),
-    }),
-    // Base lens rim stroke (rest alpha)
-    LimNode({
-      style: fillAbsStyle,
-      visual: fixed<VisualSpec>({
-        hit: HitMode.IgnoreSubtree,
-        content: [
-          {
-            op: 'shape',
-            geometry: { kind: NodeShapeKind.SelfRRect, radius: PILL_RADIUS, inset: 0.5 },
-            paint: { color: LENS_BASE_RIM_COLOR, style: 'stroke', strokeWidth: 1, antiAlias: true },
-            bounds: autoBounds(),
-          },
-        ],
-      }),
-    }),
-    // Pressed/dragged lift specular highlight + intensified rim (0-draw skip when lift === 0)
-    LimNode({
-      style: fillAbsStyle,
-      visual: fixed<VisualSpec>({
-        hit: HitMode.IgnoreSubtree,
-        shape: { kind: NodeShapeKind.SelfRRect, radius: PILL_RADIUS },
-        layer: { opacity: lensLiftAlphaRef.handle },
-        content: [
-          {
-            op: 'shape',
-            paint: { color: LENS_LIFT_FILL_COLOR, style: 'fill', antiAlias: true },
-            bounds: autoBounds(),
-          },
-          {
-            op: 'shape',
-            geometry: { kind: NodeShapeKind.SelfRRect, radius: PILL_RADIUS, inset: 0.5 },
-            paint: { color: LENS_LIFT_RIM_COLOR, style: 'stroke', strokeWidth: 1, antiAlias: true },
-            bounds: autoBounds(),
-          },
-        ],
-      }),
-    }),
-  );
 
   const trackFaceVisual = computed<VisualSpec>(() =>
     makeVisual({
@@ -1876,99 +1431,16 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
     }),
   );
 
-  const searchWrapperStyle = computed<TaffyStyle>(() => {
-    const r = navDock().search;
-    return {
-      position: t.Position.Absolute,
-      inset: {
-        left: t.LengthPercentageAuto.length(r.x),
-        top: t.LengthPercentageAuto.length(r.y),
-      },
-      size: {
-        width: t.Dimension.length(r.width),
-        height: t.Dimension.length(r.height),
-      },
-    };
-  });
-
   const searchWrapperVisual = fixed<VisualSpec>({
     hit: HitMode.PassThroughSelf,
     transform: searchShiftRef.handle,
   });
 
-  const searchLocalFillStyle = computed<TaffyStyle>(() => {
-    const r = navDock().search;
-    return {
-      position: t.Position.Absolute,
-      inset: {
-        left: t.LengthPercentageAuto.length(0),
-        top: t.LengthPercentageAuto.length(0),
-      },
-      size: {
-        width: t.Dimension.length(r.width),
-        height: t.Dimension.length(r.height),
-      },
-    };
-  });
-
-  const searchFaceStyle = computed<TaffyStyle>(() => {
-    const r = navDock().search;
-    return {
-      display: t.Display.Flex,
-      alignItems: t.AlignItems.Center,
-      justifyContent: t.JustifyContent.Center,
-      position: t.Position.Absolute,
-      inset: {
-        left: t.LengthPercentageAuto.length(0),
-        top: t.LengthPercentageAuto.length(0),
-      },
-      size: {
-        width: t.Dimension.length(r.width),
-        height: t.Dimension.length(r.height),
-      },
-    };
-  });
-
-  const searchBackdropVisual = computed<VisualSpec>(() => {
-    const rect = navDock().search;
-    const mode = effectiveSearchGlassMode();
-    const dpr = clampGlassDpr(store.dpr());
-    const activeFilter =
-      mode === 'liquid' || mode === 'performance'
-        ? searchLiquidFilterSig()
-        : mode === 'blur'
-          ? blurFilter()
-          : null;
-
-    const spaceScale = mode === 'liquid' && activeFilter !== null ? dpr : 1;
-    const sw = rect.width * spaceScale;
-    const sh = rect.height * spaceScale;
-    const sr = Math.min(sw, sh) * 0.5;
-    const transform = computeGlassSpaceMatrix(rect, spaceScale);
-
-    const underlay: DrawOp[] | undefined =
-      activeFilter !== null
-        ? [
-            backdropOp(
-              activeFilter,
-              envelopeBounds([
-                -BACKDROP_OUTSET_DP * spaceScale,
-                -BACKDROP_OUTSET_DP * spaceScale,
-                (rect.width + BACKDROP_OUTSET_DP) * spaceScale,
-                (rect.height + BACKDROP_OUTSET_DP) * spaceScale,
-              ]),
-              TileMode.Clamp,
-            ),
-          ]
-        : undefined;
-
-    return makeVisual({
-      shape: sr > 0 ? rrectShape(sw, sh, sr) : { kind: NodeShapeKind.SelfBox },
-      clip: ClipScope.Content,
-      hit: HitMode.IgnoreSubtree,
-      ...(transform !== undefined ? { transform } : {}),
-      ...(underlay !== undefined ? { underlay } : {}),
-    });
+  const searchFaceStyle = fixed<TaffyStyle>({
+    display: t.Display.Flex,
+    alignItems: t.AlignItems.Center,
+    justifyContent: t.JustifyContent.Center,
+    size: { width: t.Dimension.percent(1), height: t.Dimension.percent(1) },
   });
 
   const searchFaceVisual = computed<VisualSpec>(() =>
@@ -1976,22 +1448,6 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
       hit: store.navEnabled() && !store.separateSearch() ? HitMode.Auto : HitMode.IgnoreSubtree,
     }),
   );
-
-  const trackShadow = ElevationShadow(scope, {
-    level: fixed('small'),
-    dark: store.dark,
-    width: () => navDock().track.width,
-    height: () => navDock().track.height,
-    radius: () => Math.min(navDock().track.width, navDock().track.height) * 0.5,
-  });
-
-  const searchShadow = ElevationShadow(scope, {
-    level: fixed('small'),
-    dark: store.dark,
-    width: () => navDock().search.width,
-    height: () => navDock().search.height,
-    radius: () => Math.min(navDock().search.width, navDock().search.height) * 0.5,
-  });
 
   const node = LimNode(
     {
@@ -2003,21 +1459,18 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
         style: trackWrapperStyle,
         visual: fixed({ hit: HitMode.PassThroughSelf }),
       },
-      trackShadow,
       LimNode({
-        style: trackLocalFillStyle,
+        style: fillAbsStyle,
         visual: trackBackdropVisual,
       }),
-      LimNode({
-        style: trackLocalFillStyle,
-        visual: trackPlateVisual,
-      }),
+      trackShadow,
       lensLayerNode,
       LimNode(
         {
           style: trackFaceStyle,
           visual: trackFaceVisual,
           attach: trackInteractive.attach,
+          onMountNode: measure(0),
         },
         ...tabHitChildren,
       ),
@@ -2027,15 +1480,11 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
         style: searchWrapperStyle,
         visual: searchWrapperVisual,
       },
-      searchShadow,
       LimNode({
-        style: searchLocalFillStyle,
+        style: fillAbsStyle,
         visual: searchBackdropVisual,
       }),
-      LimNode({
-        style: searchLocalFillStyle,
-        visual: searchPlateVisual,
-      }),
+      searchShadow,
       LimNode(
         {
           style: searchFaceStyle,
@@ -2058,39 +1507,21 @@ export function NavigationBar(scope: Scope, props: NavigationBarProps): Navigati
     if (untrack(store.reduced)) {
       return false;
     }
-    if (
-      navVisibilityPhase === 'showing' ||
-      navVisibilityPhase === 'hiding' ||
-      navShiftTween.isActive() ||
-      miniShiftTween.isActive() ||
-      lensMatrixTween.isActive() ||
-      lensLiftAlphaTween.isActive() ||
-      toneTween.isActive() ||
-      lensCtrl.isActive() ||
-      liftCtrl.isActive()
-    ) {
-      return true;
-    }
-    for (let i = 0; i < tabMotions.length; i++) {
-      const tm = tabMotions[i]!;
-      if (
-        tm.outlineAlphaTween.isActive() ||
-        tm.solidAlphaTween.isActive() ||
-        tm.iconScaleTween.isActive()
-      ) {
-        return true;
-      }
-    }
-    return false;
+    return (
+      visibilityTween.isActive() ||
+      positionTween.isActive() ||
+      liftTween.isActive() ||
+      toneTween.isActive()
+    );
   }
 
   function inspect(): NavInspectSnapshot {
     return {
       tracking: untrack(store.navTracking),
       selection: untrack(store.selectedIndex),
-      position: positionFromLensVec(untrack(navDock), lensMatrixTween.current()),
-      lift: lensLiftAlphaTween.current(),
-      shown: currentShownFraction(),
+      position: positionTween.current(),
+      lift: liftTween.current(),
+      shown: visibilityTween.current(),
     };
   }
 

@@ -2338,6 +2338,11 @@ describe('W7-A VirtualList externalScroll & native Pull-to-Refresh + PullRefresh
     ]);
     flushAll();
     expect(mock.core.engine.children(root)).toHaveLength(2);
+    const indicatorRow = mock.core.engine.children(root)[1]!;
+    const indicatorStyle = mock.getNodeStyle(indicatorRow)!;
+    expect(indicatorStyle.justifyContent).toBe(mock.core.taffy.JustifyContent.Center);
+    expect(indicatorStyle.inset?.left).toEqual(mock.core.taffy.LengthPercentageAuto.length(0));
+    expect(indicatorStyle.inset?.right).toEqual(mock.core.taffy.LengthPercentageAuto.length(0));
     const picsAfterMount = mock.livePictureCount();
 
     // 6. Edge flip `pullArmed: true` cross-fades dual static refresh icons with ZERO Picture re-recording
@@ -2564,6 +2569,9 @@ describe('W7-A VirtualList externalScroll & native Pull-to-Refresh + PullRefresh
 
     expect(listCtrl).not.toBeNull();
     const withOneLineTextH = listCtrl!.window().totalHeight;
+    discussion.sync(makeProj('👩‍💻中'.repeat(120)));
+    flushAll();
+    expect(listCtrl!.window().totalHeight).toBe(withOneLineTextH);
 
     // Pure-image comment (`message: ''` or whitespace) must NOT add a phantom 22dp text line!
     discussion.sync(makeProj(''));

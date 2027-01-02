@@ -220,32 +220,6 @@ export function renderDownloadRow(
   const thumbRadius = computed(() => (isSmall() ? 8 : 10));
   const actionGap = computed(() => (isSmall() ? 3 : 4));
 
-  const estimatedActionsWidth = computed(() => {
-    if (ctx.store.batchMode()) return 0;
-    const hitW = Math.max(HIT_TARGET_MIN, ctlHeight());
-    const g = actionGap();
-    if (completed()) return hitW;
-    if (failed()) return hitW + g + 78;
-    return hitW * 2 + g;
-  });
-
-  const copyMaxWidth = computed(() => {
-    const inner = Math.max(80, ctx.contentWidth() - padX() * 2);
-    const batchW = ctx.store.batchMode() ? ctlHeight() + 10 : 0;
-    if (isSmall()) {
-      return Math.max(60, inner - batchW - thumbW() - 10);
-    }
-    const actW = estimatedActionsWidth();
-    return Math.max(60, inner - batchW - thumbW() - 14 - actW - (actW > 0 ? 12 : 0));
-  });
-
-  const statusMaxWidth = computed(() => {
-    if (!isSmall()) return copyMaxWidth();
-    const inner = Math.max(80, ctx.contentWidth() - padX() * 2);
-    const actW = estimatedActionsWidth();
-    return Math.max(60, inner - actW - (actW > 0 ? 10 : 0));
-  });
-
   const bodyInteractive = useInteractive(itemScope, ctx.interactions, {
     onClick: () => ctx.store.openItem(item()),
     trackPress: true,
@@ -422,43 +396,57 @@ export function renderDownloadRow(
           const badgeSize = computed(() => (isCompletedHovered() ? 26 : 22));
           return LimNode(
             {
-              style: () => {
-                const sz = badgeSize();
-                return {
-                  display: t.Display.Flex,
-                  position: t.Position.Absolute,
-                  alignItems: t.AlignItems.Center,
-                  justifyContent: t.JustifyContent.Center,
-                  inset: {
-                    left: t.LengthPercentageAuto.length((thumbW() - sz) * 0.5),
-                    top: t.LengthPercentageAuto.length((thumbH() - sz) * 0.5),
-                  },
-                  size: {
-                    width: t.Dimension.length(sz),
-                    height: t.Dimension.length(sz),
-                  },
-                };
-              },
-              visual: (): VisualSpec => {
-                const sz = badgeSize();
-                const alpha = isCompletedHovered() ? PLAY_BADGE_ALPHA_HOVER : PLAY_BADGE_ALPHA_IDLE;
-                return {
-                  shape: { kind: 'SelfRRect', radius: sz * 0.5 },
-                  hit: HitMode.IgnoreSubtree,
-                  underlay: [
-                    {
-                      op: 'shape',
-                      paint: { color: color4f(PLAY_BADGE_BG_HEX, alpha), antiAlias: true },
-                    },
-                  ],
-                };
-              },
+              style: fixed({
+                position: t.Position.Absolute,
+                inset: {
+                  left: t.LengthPercentageAuto.length(0),
+                  right: t.LengthPercentageAuto.length(0),
+                  top: t.LengthPercentageAuto.length(0),
+                  bottom: t.LengthPercentageAuto.length(0),
+                },
+                display: t.Display.Flex,
+                alignItems: t.AlignItems.Center,
+                justifyContent: t.JustifyContent.Center,
+              }),
+              visual: fixed({ hit: HitMode.IgnoreSubtree }),
             },
-            Icon(badgeScope, {
-              name: fixed('play'),
-              size: fixed(12),
-              color: fixed(color4f('#ffffff')),
-            }),
+            LimNode(
+              {
+                style: () => {
+                  const sz = badgeSize();
+                  return {
+                    display: t.Display.Flex,
+                    alignItems: t.AlignItems.Center,
+                    justifyContent: t.JustifyContent.Center,
+                    size: {
+                      width: t.Dimension.length(sz),
+                      height: t.Dimension.length(sz),
+                    },
+                  };
+                },
+                visual: (): VisualSpec => {
+                  const sz = badgeSize();
+                  const alpha = isCompletedHovered()
+                    ? PLAY_BADGE_ALPHA_HOVER
+                    : PLAY_BADGE_ALPHA_IDLE;
+                  return {
+                    shape: { kind: 'SelfRRect', radius: sz * 0.5 },
+                    hit: HitMode.IgnoreSubtree,
+                    underlay: [
+                      {
+                        op: 'shape',
+                        paint: { color: color4f(PLAY_BADGE_BG_HEX, alpha), antiAlias: true },
+                      },
+                    ],
+                  };
+                },
+              },
+              Icon(badgeScope, {
+                name: fixed('play'),
+                size: fixed(12),
+                color: fixed(color4f('#ffffff')),
+              }),
+            ),
           );
         },
       }),
@@ -472,7 +460,7 @@ export function renderDownloadRow(
       lineHeight: fixed(20),
       color: () => color4f(ctx.palette().ink),
       maxLines: fixed(2),
-      maxWidth: copyMaxWidth,
+      style: fixed({ minSize: { width: t.Dimension.length(0) }, flexShrink: 1 }),
       ellipsis: fixed(true),
     });
 
@@ -493,7 +481,7 @@ export function renderDownloadRow(
         lineHeight: fixed(17),
         color: () => color4f(failed() ? ctx.palette().danger : ctx.palette().muted),
         maxLines: () => (failed() ? 2 : 1),
-        maxWidth: statusMaxWidth,
+        style: fixed({ minSize: { width: t.Dimension.length(0) } }),
         ellipsis: fixed(true),
       }),
       Show({
@@ -505,7 +493,7 @@ export function renderDownloadRow(
             radius: fixed(1.5),
             fillColor: () => color4f(ctx.palette().cta),
             palette: ctx.palette,
-            width: statusMaxWidth,
+            width: fixed('100%'),
           }),
       }),
     );

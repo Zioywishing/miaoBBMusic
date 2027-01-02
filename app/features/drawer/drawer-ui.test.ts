@@ -1,3 +1,5 @@
+import { createPlayerControlsStore } from '../../stores/player/controls';
+import { liveOptionsLayout } from '../playback/LiveOptions';
 import { afterEach, describe, expect, test } from 'bun:test';
 import {
   batch,
@@ -114,6 +116,14 @@ const makePointer = (x: number, y = 22): PointerDetail => ({
   shift: false,
   secondary: false,
 });
+
+const readLen = (dim: unknown): number | null => {
+  if (dim !== null && typeof dim === 'object' && 'tag' in dim && 'value' in dim) {
+    const d = dim as { readonly tag?: unknown; readonly value?: unknown };
+    if (d.tag === 'length' && typeof d.value === 'number') return d.value;
+  }
+  return null;
+};
 
 function setupHarness(width = 1280, height = 800): TestHarness {
   const mock = createStrictMockLimCore();
@@ -848,7 +858,13 @@ describe('PlayerDrawerHost 4 layout modes & navigation', () => {
       }),
     );
     flushAll();
-    expect(resolveDrawerLayoutMode(drawer.projection())).toBe('livePopup');
+    expect(
+      resolveDrawerLayoutMode(
+        drawer.projection(),
+        liveOptionsLayout(vw(), vh(), [0, 0, 0, 0], drawer.projection()!.anchorRect, 2, false)
+          .placement,
+      ),
+    ).toBe('livePopup');
     expect(h.findScrimNodes().length).toBe(0);
     h.interactions.dispatchClick(h.findButtons('蓝光')[0]!);
     expect(intents.slice(-2)).toEqual([
@@ -1333,6 +1349,18 @@ describe('Wave 6 Stage 2C: layout, safe area, exit preservation & 0.4.0 parity',
     });
     expect(computeBottomSheetHeight(600, tightStageProj)).toBe(156); // strictly <= 600 - 444
 
+    expect(
+      computeDockedDrawerWidth(
+        1138,
+        sampleProjection({
+          fullscreen: false,
+          split: false,
+          embedded: true,
+          stageRect: [12, 0, 690.5, 711],
+        }),
+      ),
+    ).toBe(435.5);
+
     // Wide embedded width aligns to reading rail (416 at >= 1280, 368 at < 1280)
     expect(
       computeDockedDrawerWidth(
@@ -1400,13 +1428,7 @@ describe('Wave 6 Stage 2C: layout, safe area, exit preservation & 0.4.0 parity',
       for (const c of h.mock.core.engine.children(n)) out.push(...walk(c));
       return out;
     };
-    const readLen = (dim: unknown): number | null => {
-      if (dim !== null && typeof dim === 'object' && 'tag' in dim && 'value' in dim) {
-        const d = dim as { readonly tag?: unknown; readonly value?: unknown };
-        if (d.tag === 'length' && typeof d.value === 'number') return d.value;
-      }
-      return null;
-    };
+
     const allNodes = walk(h.root);
     // Verify bottom-sheet frame is positioned at top === 280 (stageBottom) and height === 560
     const sheetFrame = allNodes.find((n) => {
@@ -1560,17 +1582,11 @@ describe('Wave 6 Stage 2C: layout, safe area, exit preservation & 0.4.0 parity',
       for (const c of h.mock.core.engine.children(n)) out.push(...walk(c));
       return out;
     };
-    const readLen = (dim: unknown): number | null => {
-      if (dim !== null && typeof dim === 'object' && 'tag' in dim && 'value' in dim) {
-        const d = dim as { readonly tag?: unknown; readonly value?: unknown };
-        if (d.tag === 'length' && typeof d.value === 'number') return d.value;
-      }
-      return null;
-    };
+
     const popPanel = walk(h.root).find((n) => {
       const st = h.mock.getNodeStyle(n);
       return (
-        readLen(st?.size?.width) === 160 &&
+        readLen(st?.size?.width) === 96 &&
         readLen(st?.inset?.left) !== null &&
         readLen(st?.inset?.top) !== null
       );
@@ -1580,8 +1596,8 @@ describe('Wave 6 Stage 2C: layout, safe area, exit preservation & 0.4.0 parity',
     const left = readLen(st.inset?.left) ?? -1;
     const top = readLen(st.inset?.top) ?? -1;
     const height = readLen(st.size?.height) ?? 0;
-    // Right edge clamped inside vw - (safeRight + 8) = 1280 - 40 = 1240 => left <= 1080
-    expect(left).toBeLessThanOrEqual(1280 - 32 - 8 - 160);
+    // Right edge clamped inside vw - (safeRight + 8) = 1280 - 40 = 1240 => left <= 1144
+    expect(left).toBeLessThanOrEqual(1280 - 32 - 8 - 96);
     expect(left).toBeGreaterThanOrEqual(16 + 8);
     expect(top).toBeGreaterThanOrEqual(24 + 8);
     expect(top + height).toBeLessThanOrEqual(800 - 28 - 8);
@@ -1844,7 +1860,9 @@ describe('Wave 6 Stage 2C: layout, safe area, exit preservation & 0.4.0 parity',
       resolveDrawerSectionTitle(sampleProjection({ section: 'quality', livePopup: false })),
     ).toBe('画质');
     expect(
-      resolveDrawerSectionTitle(sampleProjection({ section: 'quality', livePopup: true })),
+      resolveDrawerSectionTitle(
+        sampleProjection({ section: 'quality', live: true, livePopup: true }),
+      ),
     ).toBe('直播画质');
     expect(resolveDrawerSectionTitle(sampleProjection({ section: 'loop' }))).toBe('区间循环与书签');
     expect(resolveDrawerSectionTitle(sampleProjection({ section: 'subtitles' }))).toBe('字幕');
@@ -2217,4 +2235,97 @@ describe('Wave 6 Stage 2C: layout, safe area, exit preservation & 0.4.0 parity',
 
     unmountAndAssertZeroLeaks(h);
   });
+});
+
+test('open live selector follows the mounted trigger through resize, loss and reattachment, with one selection path', () => {
+  const h = setupHarness(900, 800);
+  activeHarness = h;
+  const intents: UiIntent[] = [];
+  const drawer = createDrawerStore({ emitIntent: (i) => intents.push(i) });
+  const controls = createPlayerControlsStore();
+  const downloads = createDownloadsPageStore((i) => intents.push(i));
+  const overlay = createTsOverlayStore((i) => intents.push(i));
+  const width = signal(600);
+  const quality = controls.registerRect('quality');
+  quality.update([320, 350, 68, 44]);
+  drawer.sync(
+    sampleProjection({
+      live: true,
+      livePopup: true,
+      section: 'quality',
+      coarse: true,
+      split: false,
+      dockedRight: true,
+      anchorRect: [150, 720, 80, 44],
+      videoQualities: [
+        { id: 10000, label: '原画' },
+        { id: 400, label: '蓝光' },
+      ],
+    }),
+  );
+  activeApp = mountLimApp(
+    (scope) =>
+      PlayerDrawerHost(scope, {
+        drawer,
+        controls,
+        downloads,
+        overlay,
+        viewportWidth: width,
+        viewportHeight: () => 800,
+        safeArea: () => [24, 0, 34, 0],
+        dark: () => true,
+        reduced: () => true,
+        interactions: h.interactions,
+      }),
+    { viewport: 1, root: h.root },
+  );
+  flushAll();
+  const t = h.mock.core.taffy;
+  const walk = (node: NodeHandle): NodeHandle[] => [
+    node,
+    ...h.mock.core.engine.children(node).flatMap(walk),
+  ];
+  const panels = (w: number) =>
+    walk(h.root)
+      .map((n) => h.mock.getNodeStyle(n))
+      .filter((s) => s?.position === t.Position.Absolute && readLen(s.size?.width) === w);
+  expect(h.findScrimNodes()).toHaveLength(1);
+  expect(h.findButtons('蓝光')).toHaveLength(1);
+  width(601);
+  flushAll();
+  expect(h.findScrimNodes()).toHaveLength(0);
+  expect(panels(96).some((s) => readLen(s?.inset?.left) === 292)).toBe(true);
+  quality.update([407, 320, 102, 44]);
+  flushAll();
+  expect(panels(114).some((s) => readLen(s?.inset?.left) === 395)).toBe(true);
+  quality.release();
+  flushAll();
+  expect(h.findScrimNodes()).toHaveLength(1);
+  expect(h.findButtons('蓝光')).toHaveLength(1);
+  h.interactions.dispatchClick(h.findButtons('蓝光')[0]!);
+  expect(intents).toEqual([
+    { kind: 'playerAction', op: 'setQuality', quality: 400 },
+    { kind: 'drawerAction', op: 'close' },
+  ]);
+  const reading = controls.registerRect('reading');
+  reading.update([488, 32, 412, 768]);
+  batch(() => {
+    width(900);
+    drawer.sync(
+      sampleProjection({
+        fullscreen: false,
+        stageRect: [0, 0, 0, 0],
+        split: false,
+        embedded: true,
+        section: 'display',
+      }),
+    );
+  });
+  flushAll();
+  expect(panels(412).some((s) => readLen(s?.inset?.top) === 32)).toBe(true);
+  reading.update([520, 48, 380, 752]);
+  flushAll();
+  expect(panels(380).some((s) => readLen(s?.inset?.top) === 48)).toBe(true);
+  reading.release();
+  unmountAndAssertZeroLeaks(h);
 });

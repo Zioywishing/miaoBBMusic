@@ -52,45 +52,13 @@ export interface MiniPlayerProjection {
   readonly sleepLabel?: string | undefined;
   readonly sleepRemainingMinutes?: number | null | undefined;
   readonly sleepFading: boolean;
+  readonly bufferedMs?: number | undefined;
   readonly positionMs: number;
   readonly durationMs: number;
   readonly coarse: boolean;
 }
 
 export type ReturningSearchMode = 'idle' | 'results';
-
-export interface ReturningSearchHotItem {
-  readonly rank: number;
-  readonly keyword: string;
-  readonly showName?: string | undefined;
-}
-
-export interface ReturningSearchDiscoverySnapshot {
-  readonly history?: readonly string[] | undefined;
-  readonly hot?: readonly ReturningSearchHotItem[] | undefined;
-  readonly suggestions?: readonly string[] | undefined;
-  readonly barWidth?: number | undefined;
-  readonly bodyTop?: number | undefined;
-  readonly bodyLeft?: number | undefined;
-  readonly bodyWidth?: number | undefined;
-}
-
-export interface ReturningSearchResultTabSnapshot {
-  readonly id: string;
-  readonly label: string;
-  readonly active: boolean;
-}
-
-export interface ReturningSearchResultsSummary {
-  readonly activeTab?: string | undefined;
-  readonly tabs?: readonly ReturningSearchResultTabSnapshot[] | undefined;
-  readonly statusText?: string | undefined;
-  readonly total?: number | undefined;
-  readonly barWidth?: number | undefined;
-  readonly bodyTop?: number | undefined;
-  readonly bodyLeft?: number | undefined;
-  readonly bodyWidth?: number | undefined;
-}
 
 export interface ReturningSearchProjection {
   readonly active: boolean;
@@ -101,8 +69,6 @@ export interface ReturningSearchProjection {
   readonly mode?: ReturningSearchMode | undefined;
   readonly draft?: string | undefined;
   readonly placeholder?: string | undefined;
-  readonly leavingDiscovery?: ReturningSearchDiscoverySnapshot | null | undefined;
-  readonly leavingResultsSummary?: ReturningSearchResultsSummary | null | undefined;
 }
 
 export interface ChromeSyncInput {
@@ -190,8 +156,7 @@ export interface ChromeStore {
     tabIndex: number | null,
     x: number,
     y: number,
-    trackRect: DockRect,
-    phone: boolean,
+    dock: Pick<DockGeometry, 'track' | 'phone' | 'buttons'>,
   ): void;
   moveNavDrag(x: number, y: number): void;
   endNavDrag(x: number, y: number, isTap: boolean): Dest | null;
@@ -301,9 +266,7 @@ export function resolveGlassMode(
   }
 }
 
-interface NavGrab {
-  readonly track: DockRect;
-  readonly phone: boolean;
+interface NavGrab extends Pick<DockGeometry, 'track' | 'phone' | 'buttons'> {
   readonly originX: number;
   readonly originY: number;
   readonly index: number;
@@ -314,10 +277,18 @@ function grabAxis(track: DockRect, phone: boolean, x: number, y: number): number
   return phone ? x - track.x : y - track.y;
 }
 
-function grabPosition(track: DockRect, phone: boolean, x: number, y: number): number {
-  const length = phone ? track.width : track.height;
-  const step = Math.max(1, (length - 2 * TRACK_PAD_DP) / 4);
-  return clamp((grabAxis(track, phone, x, y) - TRACK_PAD_DP) / step - 0.5, 0, 3);
+export function navPosition(
+  dock: Pick<DockGeometry, 'phone' | 'buttons'>,
+  x: number,
+  y: number,
+): number {
+  const [first, second] = dock.buttons;
+  const center = (b: DockRect) => (dock.phone ? b.x + b.width / 2 : b.y + b.height / 2);
+  return clamp(
+    ((dock.phone ? x : y) - center(first)) / Math.max(1, center(second) - center(first)),
+    0,
+    3,
+  );
 }
 
 function grabContains(track: DockRect, phone: boolean, x: number, y: number): boolean {
@@ -380,85 +351,6 @@ function sameRectTuple(
   return a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
 }
 
-function sameStringArray(
-  a: readonly string[] | undefined,
-  b: readonly string[] | undefined,
-): boolean {
-  if (a === b) return true;
-  if (a === undefined || b === undefined || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
-function sameHotList(
-  a: readonly ReturningSearchHotItem[] | undefined,
-  b: readonly ReturningSearchHotItem[] | undefined,
-): boolean {
-  if (a === b) return true;
-  if (a === undefined || b === undefined || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const ai = a[i]!;
-    const bi = b[i]!;
-    if (ai.rank !== bi.rank || ai.keyword !== bi.keyword || ai.showName !== bi.showName) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function sameDiscoverySnapshot(
-  a: ReturningSearchDiscoverySnapshot | null | undefined,
-  b: ReturningSearchDiscoverySnapshot | null | undefined,
-): boolean {
-  if (a === b) return true;
-  if (a == null || b == null) return false;
-  return (
-    a.barWidth === b.barWidth &&
-    a.bodyTop === b.bodyTop &&
-    a.bodyLeft === b.bodyLeft &&
-    a.bodyWidth === b.bodyWidth &&
-    sameStringArray(a.history, b.history) &&
-    sameHotList(a.hot, b.hot) &&
-    sameStringArray(a.suggestions, b.suggestions)
-  );
-}
-
-function sameResultTabs(
-  a: readonly ReturningSearchResultTabSnapshot[] | undefined,
-  b: readonly ReturningSearchResultTabSnapshot[] | undefined,
-): boolean {
-  if (a === b) return true;
-  if (a === undefined || b === undefined || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const ai = a[i]!;
-    const bi = b[i]!;
-    if (ai.id !== bi.id || ai.label !== bi.label || ai.active !== bi.active) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function sameResultsSummary(
-  a: ReturningSearchResultsSummary | null | undefined,
-  b: ReturningSearchResultsSummary | null | undefined,
-): boolean {
-  if (a === b) return true;
-  if (a == null || b == null) return false;
-  return (
-    a.activeTab === b.activeTab &&
-    a.statusText === b.statusText &&
-    a.total === b.total &&
-    a.barWidth === b.barWidth &&
-    a.bodyTop === b.bodyTop &&
-    a.bodyLeft === b.bodyLeft &&
-    a.bodyWidth === b.bodyWidth &&
-    sameResultTabs(a.tabs, b.tabs)
-  );
-}
-
 function sameReturningSearch(
   a: ReturningSearchProjection | null,
   b: ReturningSearchProjection | null,
@@ -473,9 +365,7 @@ function sameReturningSearch(
     a.draft === b.draft &&
     a.placeholder === b.placeholder &&
     sameRectTuple(a.rect, b.rect) &&
-    sameRectTuple(a.leavingRect, b.leavingRect) &&
-    sameDiscoverySnapshot(a.leavingDiscovery, b.leavingDiscovery) &&
-    sameResultsSummary(a.leavingResultsSummary, b.leavingResultsSummary)
+    sameRectTuple(a.leavingRect, b.leavingRect)
   );
 }
 
@@ -665,18 +555,18 @@ export function createChromeStore(
     tabIndex: number | null,
     x: number,
     y: number,
-    trackRect: DockRect,
-    phone: boolean,
+    dock: Pick<DockGeometry, 'track' | 'phone' | 'buttons'>,
   ): void {
     if (!untrack(navEnabled)) return;
-    const computedIdx = clamp(Math.round(grabPosition(trackRect, phone, x, y)), 0, 3);
+    const computedIdx = clamp(Math.round(navPosition(dock, x, y)), 0, 3);
     const resolvedIdx =
       tabIndex !== null && Number.isInteger(tabIndex) && tabIndex >= 0 && tabIndex <= 3
         ? tabIndex
         : computedIdx;
     grab = {
-      track: trackRect,
-      phone,
+      track: dock.track,
+      phone: dock.phone,
+      buttons: dock.buttons,
       originX: x,
       originY: y,
       index: resolvedIdx,
@@ -714,7 +604,7 @@ export function createChromeStore(
       grab.dragging = true;
     }
     if (grab.dragging) {
-      const pos = grabPosition(grab.track, grab.phone, x, y);
+      const pos = navPosition(grab, x, y);
       publishGesture({
         tracking: true,
         dragging: true,
@@ -742,9 +632,7 @@ export function createChromeStore(
 
     const selected = untrack(selectedSig);
     const enabled = untrack(navEnabled);
-    const targetIdx = isTap
-      ? g.index
-      : clamp(Math.round(grabPosition(g.track, g.phone, x, y)), 0, 3);
+    const targetIdx = isTap ? g.index : clamp(Math.round(navPosition(g, x, y)), 0, 3);
     const inside = grabContains(g.track, g.phone, x, y);
     const valid = enabled && inside && (isTap || (g.dragging && targetIdx !== selected));
 

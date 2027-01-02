@@ -63,6 +63,7 @@ export function mountHomePage(scope: Scope, ctx: HomePageContext): MountedHomePa
   });
   const node = FeedGridView(scope, {
     width: () => ctx.address().w,
+    dpr: () => ctx.address().dpr,
     height: () => ctx.address().h,
     viewportHeight: () => ctx.address().viewportHeight,
     frame: () => readFeedFrame(ctx.address(), false),

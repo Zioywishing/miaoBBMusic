@@ -1,9 +1,9 @@
 /**
  * Reactive store for player stage controls visibility, lock state, scrubbing,
- * gesture HUD, pause badge trigger, and live quality/line popovers.
+ * gesture HUD, and pause badge trigger.
  *
  * Visibility rules follow `docs/ui-guidelines.md`:
- * - Paused, ended, VOD error, audio-only, open drawer, active scrub, or open live popover
+ * - Paused, ended, VOD error, audio-only, open drawer, or active scrub
  *   keep controls persistently visible unless locked.
  * - Normal playback follows host `controlsVisible` (auto-hides after 2.4s VOD / 2.5s live).
  * - Buffering (`loading`) NEVER forces controls to pop up — only the independent spinner shows.
@@ -11,11 +11,16 @@
  */
 
 import { batch, computed, signal, untrack, type Accessor, type Signal } from '@lim/signals-runtime';
-import type { GestureHudProjection, PlayerStageProjection } from '../../contracts/player';
+import type {
+  GestureHudProjection,
+  PlayerStageProjection,
+  StageRectTuple,
+} from '../../contracts/player';
 
-export type LivePopoverKind = 'quality' | 'line' | null;
-
+export type PlayerRectKey = 'reading' | 'quality' | 'line';
 export interface PlayerControlsStore {
+  rect(key: PlayerRectKey): StageRectTuple | null;
+  registerRect(key: PlayerRectKey): { update: (rect: StageRectTuple) => void; release: () => void };
   readonly stage: Accessor<PlayerStageProjection | null>;
   readonly controlsVisible: Accessor<boolean>;
   readonly locked: Accessor<boolean>;
@@ -23,7 +28,6 @@ export interface PlayerControlsStore {
   readonly gestureHud: Accessor<GestureHudProjection | null>;
   readonly pauseBadgeActive: Accessor<boolean>;
   readonly pauseBadgeSeq: Accessor<number>;
-  readonly activeLivePopover: Accessor<LivePopoverKind>;
   readonly barsAlpha: Accessor<number>;
   readonly boostActive: Accessor<boolean>;
   sync(projection: PlayerStageProjection | null): void;
@@ -36,7 +40,6 @@ export interface PlayerControlsStore {
   updateScrub(ms: number): void;
   commitScrub(ms: number): void;
   cancelScrub(): void;
-  setActiveLivePopover(kind: LivePopoverKind): void;
   setGestureHud(hud: GestureHudProjection | null): void;
   setLocalBoost(active: boolean): void;
   setBarsAlpha(alpha: number): void;
@@ -55,7 +58,6 @@ function computeEffectiveControlsVisible(
   rawVisible: boolean,
   isLocked: boolean,
   scrub: number | null,
-  popover: LivePopoverKind,
 ): boolean {
   if (stage === null) {
     return rawVisible;
@@ -70,8 +72,7 @@ function computeEffectiveControlsVisible(
     (!stage.live && hasError) ||
     stage.audioOnly ||
     stage.drawerOpen ||
-    scrub !== null ||
-    popover !== null
+    scrub !== null
   ) {
     return true;
   }
@@ -80,13 +81,24 @@ function computeEffectiveControlsVisible(
 }
 
 export function createPlayerControlsStore(): PlayerControlsStore {
+  const boxes = {
+    reading: signal<StageRectTuple | null>(null),
+    quality: signal<StageRectTuple | null>(null),
+    line: signal<StageRectTuple | null>(null),
+  };
+  const owners = new Map<PlayerRectKey, object>();
+  const clearBoxes = () => {
+    owners.clear();
+    boxes.reading(null);
+    boxes.quality(null);
+    boxes.line(null);
+  };
   const stageSig: Signal<PlayerStageProjection | null> = signal<PlayerStageProjection | null>(null);
   const rawVisibleSig = signal(true);
   const lockedSig = signal(false);
   const scrubMsSig = signal<number | null>(null);
   const gestureHudSig = signal<GestureHudProjection | null>(null);
   const pauseBadgeSeqSig = signal(0);
-  const activeLivePopoverSig = signal<LivePopoverKind>(null);
   const localBoostSig = signal(false);
   const barsAlphaOverrideSig = signal<number | null>(null);
 
@@ -108,13 +120,7 @@ export function createPlayerControlsStore(): PlayerControlsStore {
   });
 
   const controlsVisible = computed<boolean>(() =>
-    computeEffectiveControlsVisible(
-      stageSig(),
-      rawVisibleSig(),
-      lockedSig(),
-      scrubMsSig(),
-      activeLivePopoverSig(),
-    ),
+    computeEffectiveControlsVisible(stageSig(), rawVisibleSig(), lockedSig(), scrubMsSig()),
   );
 
   const barsAlpha = computed<number>(() => {
@@ -134,6 +140,25 @@ export function createPlayerControlsStore(): PlayerControlsStore {
   let lastHostGestureHud: GestureHudProjection | null = null;
 
   return {
+    rect: (key) => boxes[key](),
+    registerRect(key) {
+      const lease = {};
+      owners.set(key, lease);
+      const box = boxes[key];
+      box(null);
+      return {
+        update(next) {
+          if (owners.get(key) !== lease) return;
+          const prev = untrack(box);
+          if (!prev || next.some((v, i) => v !== prev[i])) box(next);
+        },
+        release() {
+          if (owners.get(key) !== lease) return;
+          owners.delete(key);
+          box(null);
+        },
+      };
+    },
     stage: stageSig,
     controlsVisible,
     locked: lockedSig,
@@ -141,18 +166,17 @@ export function createPlayerControlsStore(): PlayerControlsStore {
     gestureHud: gestureHudSig,
     pauseBadgeActive,
     pauseBadgeSeq: pauseBadgeSeqSig,
-    activeLivePopover: activeLivePopoverSig,
     barsAlpha,
     boostActive,
     sync(projection) {
       batch(() => {
         const wasBadgeActive = untrack(pauseBadgeActive);
         if (projection === null) {
+          clearBoxes();
           stageSig(null);
           lockedSig(false);
           scrubMsSig(null);
           gestureHudSig(null);
-          activeLivePopoverSig(null);
           localBoostSig(false);
           barsAlphaOverrideSig(null);
           lastHostControlsVisible = null;
@@ -199,9 +223,6 @@ export function createPlayerControlsStore(): PlayerControlsStore {
           scrubMsSig(null);
           localBoostSig(false);
         }
-        if (!projection.live || untrack(lockedSig)) {
-          activeLivePopoverSig(null);
-        }
       });
     },
     showControls() {
@@ -209,14 +230,10 @@ export function createPlayerControlsStore(): PlayerControlsStore {
     },
     hideControls() {
       rawVisibleSig(false);
-      activeLivePopoverSig(null);
     },
     toggleControls() {
       const next = !untrack(controlsVisible);
       rawVisibleSig(next);
-      if (!next) {
-        activeLivePopoverSig(null);
-      }
     },
     setLocked(next) {
       const st = untrack(stageSig);
@@ -227,7 +244,6 @@ export function createPlayerControlsStore(): PlayerControlsStore {
       batch(() => {
         lockedSig(next);
         if (next) {
-          activeLivePopoverSig(null);
           scrubMsSig(null);
           localBoostSig(false);
           rawVisibleSig(true);
@@ -244,7 +260,6 @@ export function createPlayerControlsStore(): PlayerControlsStore {
       batch(() => {
         lockedSig(next);
         if (next) {
-          activeLivePopoverSig(null);
           scrubMsSig(null);
           localBoostSig(false);
           rawVisibleSig(true);
@@ -270,18 +285,6 @@ export function createPlayerControlsStore(): PlayerControlsStore {
     cancelScrub() {
       scrubMsSig(null);
     },
-    setActiveLivePopover(kind) {
-      const st = untrack(stageSig);
-      if (kind !== null && (untrack(lockedSig) || (st !== null && !st.live))) {
-        return;
-      }
-      batch(() => {
-        activeLivePopoverSig(kind);
-        if (kind !== null) {
-          rawVisibleSig(true);
-        }
-      });
-    },
     setGestureHud(hud) {
       gestureHudSig(hud);
     },
@@ -298,13 +301,13 @@ export function createPlayerControlsStore(): PlayerControlsStore {
     },
     reset() {
       batch(() => {
+        clearBoxes();
         stageSig(null);
         rawVisibleSig(true);
         lockedSig(false);
         scrubMsSig(null);
         gestureHudSig(null);
         pauseBadgeSeqSig(0);
-        activeLivePopoverSig(null);
         localBoostSig(false);
         barsAlphaOverrideSig(null);
         lastHostControlsVisible = null;

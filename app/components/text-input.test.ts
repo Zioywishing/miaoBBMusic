@@ -76,6 +76,49 @@ function assertZeroLeaks(mock: ReturnType<typeof createStrictMockLimCore>) {
   expect(mock.livePictureCount()).toBe(0);
 }
 
+function installParagraphGeometry(
+  mock: ReturnType<typeof createStrictMockLimCore>,
+  recorded: string[] = [],
+) {
+  let width = 0;
+  const render = (text: string) => {
+    recorded.push(text);
+    width = text.length > 24 ? 672 : 56;
+    return {
+      width,
+      height: 20,
+      picture: mock.core.skia.recordPicture([]) as unknown as ReturnType<
+        LimTextGlobal['bindParagraph']
+      >['picture'],
+    };
+  };
+  g.__lim_text = {
+    bindParagraph(_node, spec) {
+      return { id: 1, ...render(spec.text) };
+    },
+    updateParagraph(_id, _node, spec) {
+      return render(spec.text);
+    },
+    destroyParagraph() {},
+    measureMetrics() {
+      return {
+        width,
+        height: 20,
+        maxIntrinsicWidth: width,
+        minIntrinsicWidth: 10,
+        alphabeticBaseline: 16,
+        lineCount: 1,
+      };
+    },
+    selectionRects() {
+      return [[8, 0, 52, 20]];
+    },
+    caretRect() {
+      return [width, 0, width + 1, 20];
+    },
+  };
+}
+
 function collectTree(core: LimCoreGlobal, node: NodeHandle): NodeHandle[] {
   const out: NodeHandle[] = [node];
   for (const child of core.engine.children(node)) {
@@ -517,6 +560,7 @@ describe('<TextInput>', () => {
     const { mock, root } = setupMockCore();
     const interactions = createAppInteractions();
 
+    installParagraphGeometry(mock);
     const valueSig = signal('你好世界');
     const paletteSig = signal<ThemePalette>(DARK_PALETTE);
     const reducedSig = signal(false);
@@ -683,14 +727,7 @@ describe('<TextInput>', () => {
     let instance: TextInputInstance | null = null;
 
     const recordedTexts: string[] = [];
-    mock.setOnRecordPictureHook((cmds: readonly NativePictureCmd[]) => {
-      for (const cmd of cmds) {
-        if (cmd.op === PictureCmdOp.DrawText) {
-          recordedTexts.push(cmd.text);
-        }
-      }
-    });
-
+    installParagraphGeometry(mock, recordedTexts);
     const app = mountLimApp(
       (s) =>
         TextInput(s, {
@@ -1584,6 +1621,7 @@ describe('TextInput host focus/IME bridge', () => {
 
   test('programmatic value update and clear button while focused trigger notifyProgrammaticSync once and sync selection + scroll', () => {
     const { mock, root } = setupMockCore();
+    installParagraphGeometry(mock);
     const host = createMockHostTextInput(20);
     g.__lim_text_input = host.api;
     const interactions = createAppInteractions();
@@ -1857,6 +1895,94 @@ describe('TextInput host focus/IME bridge', () => {
 
     app.unmount();
     flushDeferredDisposals();
+    assertZeroLeaks(mock);
+  });
+
+  test('password Paragraph maps bullet hits, caret, composing and selection across astral UTF-16', () => {
+    const { mock, root } = setupMockCore();
+    const host = createMockHostTextInput(50);
+    g.__lim_text_input = host.api;
+    const interactions = createAppInteractions();
+    const ranges: number[][] = [];
+    const carets: number[] = [];
+    const texts: string[] = [];
+    const picture = mock.core.skia.recordPicture([]) as unknown as ReturnType<
+      LimTextGlobal['bindParagraph']
+    >['picture'];
+    g.__lim_text = {
+      bindParagraph(_node, spec) {
+        texts.push(spec.text);
+        return { id: 1, picture, width: 57, height: 20 };
+      },
+      updateParagraph(_id, _node, spec) {
+        texts.push(spec.text);
+        return { picture, width: 57, height: 20 };
+      },
+      destroyParagraph() {},
+      hitTestPosition() {
+        return { offset: 2, affinity: WidgetTextAffinity.Upstream };
+      },
+      caretRect(_id, offset) {
+        carets.push(offset);
+        return [37, 0, 38, 20];
+      },
+      selectionRects(_id, start, end) {
+        ranges.push([start, end]);
+        return [[11, 0, 37, 20]];
+      },
+    };
+    let field!: TextInputInstance;
+    const app = mountLimApp(
+      (s) =>
+        TextInput(s, {
+          value: signal('A😀文'),
+          onChange: () => {},
+          obscure: true,
+          width: 240,
+          palette: () => LIGHT_PALETTE,
+          interactions: interactions.registry,
+          reduced: () => true,
+          onController: (h) => {
+            field = h;
+          },
+        }),
+      { viewport: 0, root },
+    );
+    try {
+      const container = mock.core.engine.children(root)[0]!;
+      interactions.bridge.dispatchNodeClick(container, {
+        pointerId: 1,
+        device: 'mouse',
+        phase: 'up',
+        viewportPos: [1, 10],
+        downPos: [1, 10],
+        localPos: [1, 10],
+        timestampSecs: 1,
+        shift: false,
+        secondary: false,
+      });
+      flushAll();
+      expect(texts).toContain('•••');
+      expect(texts).not.toContain('A😀文');
+      const id = field.controller.id!;
+      expect(host.selectPositionCalls).toEqual([
+        { id, offset: 3, affinity: 'upstream', extend: false },
+      ]);
+      expect(carets).toContain(2);
+      host.setHostSnapshot(id, {
+        selectionBase: 3,
+        selectionExtent: 1,
+        composingStart: 3,
+        composingEnd: 4,
+      });
+      dispatchTextInputHostEvent({ kind: 'imeSync', controllerId: id });
+      flushAll();
+      expect(ranges).toContainEqual([1, 2]);
+      expect(ranges).toContainEqual([2, 3]);
+    } finally {
+      app.unmount();
+      flushDeferredDisposals();
+    }
     assertZeroLeaks(mock);
   });
 

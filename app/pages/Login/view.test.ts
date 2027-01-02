@@ -785,9 +785,12 @@ describe('LoginView pure TS Signals QR states, Image(role="qr"), signed-in UI & 
     expect(errorLabelNodes).toHaveLength(1);
     const errorBannerNodes = harness.walkSubtree(harness.root).filter((n) => {
       const vis = harness.mock.getNodeVisual(n);
-      return vis?.shape?.kind === 'RRect' && 'radius' in vis.shape && vis.shape.radius === 10;
+      return vis?.shape?.kind === 'SelfRRect' && 'radius' in vis.shape && vis.shape.radius === 10;
     });
     expect(errorBannerNodes).toHaveLength(1);
+    expect(
+      dimLength(harness.mock.getNodeStyle(errorBannerNodes[0]!)?.size?.height),
+    ).toBeUndefined();
     expect(harness.mock.getNodeVisual(errorBannerNodes[0]!)?.underlay?.[0]).toMatchObject({
       op: 'shape',
       paint: { color: color4f(LIGHT_PALETTE.danger, 0.09) },
@@ -1122,7 +1125,7 @@ describe('LoginView pure TS Signals QR states, Image(role="qr"), signed-in UI & 
     });
     const errorBanner = harness.walkSubtree(qrCardCompact).find((n) => {
       const vis = harness.mock.getNodeVisual(n);
-      return vis?.shape?.kind === 'RRect' && 'radius' in vis.shape && vis.shape.radius === 10;
+      return vis?.shape?.kind === 'SelfRRect' && 'radius' in vis.shape && vis.shape.radius === 10;
     })!;
     expect(harness.mock.getNodeVisual(errorBanner)?.underlay?.[0]).toMatchObject({
       op: 'shape',

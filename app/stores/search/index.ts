@@ -1,3 +1,4 @@
+import type { SlotHandle } from '@lim/ui-core';
 import { batch, computed, signal, untrack, type Accessor } from '@lim/signals-runtime';
 import {
   normalizeLoadFailure,
@@ -204,6 +205,8 @@ export const DEFAULT_SEARCH_PROJECTION: SearchProjection = Object.freeze({
 });
 
 export interface SearchStore {
+  readonly headerHideSlot: Accessor<SlotHandle<'matrix'> | null>;
+  bindHeaderHideSlot(slot: SlotHandle<'matrix'>): () => void;
   readonly idle: Accessor<boolean>;
   readonly linkPage: Accessor<boolean>;
   readonly fallback: Accessor<boolean>;
@@ -734,6 +737,7 @@ export function createSearchStore(
   const overlay = resolved.overlay;
   const readQueueVisible = resolved.queueVisible;
 
+  const headerHideSlot = signal<SlotHandle<'matrix'> | null>(null);
   const rawLiteral = signal<boolean>(DEFAULT_SEARCH_PROJECTION.literal);
   const rawLinkFlag = signal<boolean>(DEFAULT_SEARCH_PROJECTION.linkFlag);
   const rawResultTab = signal<SearchTabId | ''>(
@@ -1514,6 +1518,13 @@ export function createSearchStore(
   }
 
   return {
+    headerHideSlot: () => headerHideSlot(),
+    bindHeaderHideSlot(slot) {
+      headerHideSlot(slot);
+      return () => {
+        if (untrack(headerHideSlot) === slot) headerHideSlot(null);
+      };
+    },
     idle,
     linkPage,
     fallback,

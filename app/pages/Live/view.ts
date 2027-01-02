@@ -6,6 +6,7 @@
  * `LiveStore`, `PlayerControlsStore`, and `TsOverlayStore` without any local store creation.
  */
 
+import { feedPageFrame } from '../../components/ContentFrame';
 import {
   Show,
   batch,
@@ -36,7 +37,7 @@ import {
 import type { LiveStore } from '../../stores/live';
 import type { TsOverlayStore } from '../../stores/overlay';
 import type { PlayerControlsStore } from '../../stores/player/controls';
-import { NARROW_BREAKPOINT, WIDE_BREAKPOINT, edgeMargin, resolvePalette } from '../../theme/tokens';
+import { resolvePalette } from '../../theme/tokens';
 import { sanitizeNonNegative } from '../../utils/collections';
 import { LiveDirectoryView } from './directoryView';
 import { LiveRoomView } from './roomView';
@@ -131,31 +132,7 @@ export function readLiveFrame(address: LivePageAddress): PageFrame {
       bottom: projectedFrame.bottom,
     };
   }
-  const w = Math.max(1, sanitizeNonNegative(address.w, 1));
-  const h = Math.max(1, sanitizeNonNegative(address.h, 1));
-  const safe = resolveWindowSafeInsets(address);
-  const edge = edgeMargin(w);
-  const rail = w > NARROW_BREAKPOINT && !address.fullscreen ? 60 + edge : 0;
-  const left = Math.min(w * 0.5, edge + rail + safe.left);
-  const right = Math.min(w * 0.5, edge + safe.right);
-  const available = Math.max(1, w - left - right);
-  const limit = w < WIDE_BREAKPOINT ? 1032 : 1248;
-  const contentWidth = Math.min(available, limit);
-  const x = left + (available - contentWidth) * 0.5;
-  const top = safe.top;
-  const y = Math.min(h, top + edge);
-  return {
-    x,
-    y,
-    width: contentWidth,
-    height: Math.max(1, h - y),
-    top,
-    bottom: Math.min(
-      Math.max(0, h - y),
-      Math.max(sanitizeNonNegative(address.bottom), safe.bottom) +
-        sanitizeNonNegative(address.mini),
-    ),
-  };
+  return feedPageFrame(address);
 }
 
 export function toLiveProjection(address: LivePageAddress): LiveProjection {

@@ -7,6 +7,7 @@
  * spacers and releasing offscreen item `Scope` trees cleanly.
  */
 
+import { ContentFrame } from './ContentFrame';
 import { HitMode, taffy } from '@lim/ui-core';
 import type { TaffyStyle, TaffyStyleFull } from '@lim/ui-core';
 import { For, LimNode, computed, fixed, signal, untrack, watch } from '@lim/signals-runtime';
@@ -46,6 +47,7 @@ export interface ComputeGridWindowOptions {
 }
 
 export interface VirtualGridProps<T> {
+  readonly contentWidth?: Accessor<number> | undefined;
   readonly items: Accessor<readonly T[]>;
   readonly keyOf: (item: T, index: number) => string | number;
   readonly columns: Accessor<number>;
@@ -428,6 +430,31 @@ export function VirtualGrid<T>(scope: Scope, props: VirtualGridProps<T>): LimChi
         )
       : null;
 
+  const children: LimChild[] = [
+    headerNode,
+    Spacer({ height: () => windowAcc().topSpacer }),
+    Grid(
+      scope,
+      {
+        columns: safeColumns,
+        ...(props.columnGap !== undefined ? { columnGap: props.columnGap } : {}),
+        ...(props.rowGap !== undefined ? { rowGap: props.rowGap } : {}),
+        width: '100%',
+        style: fixed({ flexShrink: 0 }),
+      },
+      For({
+        each: visibleSlice,
+        key: (entry) => entry.key,
+        children: (itemScope, entry) => {
+          const itemAccessor = computed(() => entry().item);
+          const indexAccessor = computed(() => entry().index);
+          return props.renderItem(itemScope, itemAccessor, indexAccessor);
+        },
+      }),
+    ),
+    Spacer({ height: () => windowAcc().bottomSpacer }),
+    props.footer !== undefined ? props.footer(scope) : null,
+  ];
   return ScrollView(
     scope,
     {
@@ -456,28 +483,6 @@ export function VirtualGrid<T>(scope: Scope, props: VirtualGridProps<T>): LimChi
         }
       },
     },
-    headerNode,
-    Spacer({ height: () => windowAcc().topSpacer }),
-    Grid(
-      scope,
-      {
-        columns: safeColumns,
-        ...(props.columnGap !== undefined ? { columnGap: props.columnGap } : {}),
-        ...(props.rowGap !== undefined ? { rowGap: props.rowGap } : {}),
-        width: '100%',
-        style: fixed({ flexShrink: 0 }),
-      },
-      For({
-        each: visibleSlice,
-        key: (entry) => entry.key,
-        children: (itemScope, entry) => {
-          const itemAccessor = computed(() => entry().item);
-          const indexAccessor = computed(() => entry().index);
-          return props.renderItem(itemScope, itemAccessor, indexAccessor);
-        },
-      }),
-    ),
-    Spacer({ height: () => windowAcc().bottomSpacer }),
-    props.footer !== undefined ? props.footer(scope) : null,
+    ...(props.contentWidth ? [ContentFrame(scope, props.contentWidth, ...children)] : children),
   );
 }

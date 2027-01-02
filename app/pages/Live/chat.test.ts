@@ -1,6 +1,24 @@
 import { expect, test } from 'bun:test';
 import { PageScopes } from '../../router/scopes';
 import { chatPanel } from './chat';
+import { estimateChatMessageHeight } from './chatPanel';
+
+test('直播消息窗口以消息类型起步，换行交给实测行高', () => {
+  const msg = {
+    id: 'a',
+    uid: '1',
+    kind: 'danmaku' as const,
+    uname: 'u',
+    text: 'a',
+    color: '',
+    price: 0,
+    isSelf: false,
+    timestampMs: 0,
+  };
+  const seed = estimateChatMessageHeight(msg, 260);
+  expect(estimateChatMessageHeight({ ...msg, text: '👩‍💻中文'.repeat(100) }, 260)).toBe(seed);
+  expect(estimateChatMessageHeight({ ...msg, kind: 'superchat' }, 260)).toBeGreaterThan(seed);
+});
 
 test('房间开合与回到底部只属于入栈的页面，离页和切账号后无法写入', () => {
   const scope = new PageScopes();

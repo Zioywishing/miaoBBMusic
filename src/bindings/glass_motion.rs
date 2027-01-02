@@ -21,7 +21,7 @@ use lim_rquickjs::{
     rquickjs::{self, Ctx, Exception, Function, Object, Value as JsValue, function::Opt},
 };
 use lim_ui_core::{
-    Slot, UiEngine,
+    NodeId, Slot, UiEngine,
     skia_safe::{Matrix, Rect},
 };
 
@@ -96,6 +96,7 @@ struct LensSlots {
 
 #[derive(Clone, Copy, Debug)]
 struct LensSpec {
+    anchor: Option<NodeId>,
     stage_width: f32,
     stage_height: f32,
     diameter: f32,
@@ -211,7 +212,7 @@ impl GlassLensBinding {
         &mut self,
         engine: &mut UiEngine,
         now: Instant,
-        stage_origin: (f32, f32),
+        anchor: Option<Rect>,
         flight: Option<crate::script::FullscreenFrame>,
     ) -> std::result::Result<(), lim_ui_core::EngineError> {
         let dpr = clamp_glass_dpr(self.spec.dpr);
@@ -231,50 +232,34 @@ impl GlassLensBinding {
         });
         let a = if self.shown { t } else { 1.0 - t };
 
-        let rest_cx = self.spec.stage_width * 0.5;
-        let rest_cy = self.spec.stage_height * 0.5;
+        // The untransformed Taffy cell defines the common pivot. An initial
+        // sample may precede node attachment, in which case only local values matter.
+        let cell = anchor.unwrap_or_else(|| Rect::from_wh(side, side));
+        let (rest_cx, rest_cy) = (cell.center_x(), cell.center_y());
         let (cx, cy, size_ratio) = if self.spec.follow_stage_flight
             && let Some(frame) = flight
         {
-            let [fx, fy, fw, fh] = frame.rect;
-            let local_cx = fx + fw * 0.5 - stage_origin.0;
-            let local_cy = fy + fh * 0.5 - stage_origin.1;
-            let ratio = self.size_interp.sample(frame.progress);
-            (local_cx, local_cy, ratio)
+            let [x, y, w, h] = frame.rect;
+            (
+                x + w * 0.5,
+                y + h * 0.5,
+                self.size_interp.sample(frame.progress),
+            )
         } else {
-            let ratio = self.size_interp.sample(1.0);
-            (rest_cx, rest_cy, ratio)
+            (rest_cx, rest_cy, self.size_interp.sample(1.0))
         };
-
-        let spring_scale = lens_scale(a);
-        let total_scale = (size_ratio * spring_scale).max(0.01);
+        let total_scale = (size_ratio * lens_scale(a)).max(0.01);
         let alpha = lens_alpha(a);
-
-        let anchor = (
-            (self.spec.stage_width - side) * 0.5,
-            (self.spec.stage_height - side) * 0.5,
-        );
-        let field_local = (cx - half, cy - half);
-        let field_win = (stage_origin.0 + field_local.0, stage_origin.1 + field_local.1);
-
-        let translation = if (s - 1.0).abs() <= 1e-4 {
-            Matrix::translate((field_local.0 - anchor.0, field_local.1 - anchor.1))
-        } else {
-            let mut m = Matrix::new_identity();
-            m.set_scale_translate(
-                (s.recip(), s.recip()),
-                (
-                    (field_win.0 * s).round() / s - (stage_origin.0 + anchor.0),
-                    (field_win.1 * s).round() / s - (stage_origin.1 + anchor.1),
-                ),
-            );
-            m
-        };
-
+        let align = |origin: f32| if s > 1.0 { (origin * s).round() / s } else { origin };
+        let field_win = (align(cx - half), align(cy - half));
+        let translation = glass_space_transform(s, (cell.left, cell.top), field_win);
+        // Compensate sample-grid snapping inside the field. The drawn circle,
+        // refractive geometry and foreground still share the exact logical pivot.
+        let local = (cx - field_win.0, cy - field_win.1);
         let rad = mounted_d * 0.5 * total_scale;
         let shape_rect = [
-            (half - rad) * s,
-            (half - rad) * s,
+            (local.0 - rad) * s,
+            (local.1 - rad) * s,
             2.0 * rad * s,
             2.0 * rad * s,
         ];
@@ -313,7 +298,7 @@ impl GlassLensBinding {
                 gs.pointer_light,
                 [field_win.0 + 24.0, field_win.1 + 4.0, 0.36, 0.0],
             )?;
-            engine.set_slot(gs.track_geom, [half, half, r, r])?;
+            engine.set_slot(gs.track_geom, [local.0, local.1, r, r])?;
             engine.set_slot(gs.optics_a, oa)?;
             engine.set_slot(gs.optics_b, ob)?;
         }
@@ -661,14 +646,27 @@ impl GlassMotionStore {
         &mut self,
         engine: &mut UiEngine,
         now: Instant,
-        stage_origin: (f32, f32),
         flight: Option<crate::script::FullscreenFrame>,
     ) -> Result<()> {
         if self.lenses.is_empty() {
             return Ok(());
         }
         for binding in self.lenses.values_mut() {
-            binding.sample(engine, now, stage_origin, flight)?;
+            let anchor = if let Some(node) = binding.spec.anchor {
+                if !engine.contains_node(node) {
+                    continue;
+                }
+                let vp = engine.node_viewport(node)?;
+                let size = engine.layout(node)?.size;
+                Some(engine.spatial_snapshot(vp)?.map_rect(
+                    Some(node),
+                    None,
+                    Rect::from_wh(size.width, size.height),
+                )?)
+            } else {
+                None
+            };
+            binding.sample(engine, now, anchor, flight)?;
         }
         Ok(())
     }
@@ -824,7 +822,7 @@ fn parse_optional_glass_slots<'js>(
     parse_glass_slots_val(ctx, eng, &val)
 }
 
-fn parse_lens_spec(val: &JsValue<'_>) -> std::result::Result<LensSpec, String> {
+fn parse_lens_spec(eng: &EngineHandle, val: &JsValue<'_>) -> std::result::Result<LensSpec, String> {
     let Some(obj) = val.as_object() else {
         return Err("TypeMismatch: expected lens spec object".to_owned());
     };
@@ -836,7 +834,13 @@ fn parse_lens_spec(val: &JsValue<'_>) -> std::result::Result<LensSpec, String> {
     } else {
         Some(parse_f32(&md_val, "mountedDiameter")?.max(1.0))
     };
+    let node: Option<JsValue<'_>> = obj.get("anchorNode").map_err(|e| e.to_string())?;
+    let anchor = node
+        .filter(|v| !v.is_null() && !v.is_undefined())
+        .map(|v| eng.extract_node_id(&v).map_err(|e| e.to_string()))
+        .transpose()?;
     Ok(LensSpec {
+        anchor,
         stage_width: parse_opt_f32(&obj, "stageWidth", 0.0)?.max(0.0),
         stage_height: parse_opt_f32(&obj, "stageHeight", 0.0)?.max(0.0),
         diameter: parse_opt_f32(&obj, "diameter", 64.0)?.max(1.0),
@@ -972,13 +976,13 @@ pub(crate) fn install<'js>(
                         )?,
                         glass: parse_optional_glass_slots(&ctx, &eng, &sobj)?,
                     };
-                    let spec = parse_lens_spec(&spec_val).map_err(|e| throw_js(&ctx, e))?;
+                    let spec = parse_lens_spec(&eng, &spec_val).map_err(|e| throw_js(&ctx, e))?;
                     let now = crate::motion::now();
                     let mut binding = GlassLensBinding::new(slots, spec, now);
 
                     to_js_binding(
                         &ctx,
-                        eng.with_engine(|engine| binding.sample(engine, now, (0.0, 0.0), None)),
+                        eng.with_engine(|engine| binding.sample(engine, now, None, None)),
                     )?;
 
                     let mut guard = st.borrow_mut();
@@ -1006,7 +1010,7 @@ pub(crate) fn install<'js>(
                       glass_slots_val: Opt<JsValue<'js>>|
                       -> rquickjs::Result<bool> {
                     let id = parse_u32(&id_val, "id").map_err(|e| throw_js(&ctx, e))?;
-                    let spec = parse_lens_spec(&spec_val).map_err(|e| throw_js(&ctx, e))?;
+                    let spec = parse_lens_spec(&eng, &spec_val).map_err(|e| throw_js(&ctx, e))?;
                     let next_glass = match glass_slots_val.0 {
                         Some(val) if !val.is_undefined() => {
                             Some(parse_glass_slots_val(&ctx, &eng, &val)?)
@@ -1181,6 +1185,7 @@ mod tests {
         };
         let t0 = Instant::now();
         let spec = LensSpec {
+            anchor: None,
             stage_width: 640.0,
             stage_height: 360.0,
             diameter: 64.0,
@@ -1200,7 +1205,7 @@ mod tests {
         assert!(store.has_active_animations());
 
         // Mid-flight at 160ms: alpha saturated, scale approaching 1, still animating.
-        store.sync_lenses(&mut engine, t0 + Duration::from_millis(160), (0.0, 0.0), None)?;
+        store.sync_lenses(&mut engine, t0 + Duration::from_millis(160), None)?;
         assert!(store.has_active_animations());
         assert!((*engine.get_slot(slots.opacity)? - 1.0).abs() < 1e-4);
 
@@ -1212,7 +1217,7 @@ mod tests {
             .get_mut(&id)
             .unwrap()
             .update(hide, t0 + Duration::from_millis(160), false);
-        store.sync_lenses(&mut engine, t0 + Duration::from_millis(320), (0.0, 0.0), None)?;
+        store.sync_lenses(&mut engine, t0 + Duration::from_millis(320), None)?;
         assert!(!store.has_active_animations());
         assert!(*engine.get_slot(slots.opacity)? <= 1e-4);
         assert_eq!(store.lens_len(), 1);

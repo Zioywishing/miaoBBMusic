@@ -376,34 +376,44 @@ impl GallerySurfaceStore {
         Ok(dirty)
     }
 
-    /// Mounts the active gallery binding into `viewer` and drives progressive
-    /// image decoding (center = `ImageRole::Viewer` original; ±1 = `Thumbnail`).
+    /// Commit the current measured stage once after the TS layout transaction.
+    /// Texture scans and upgrades never own or reinitialize input state.
+    pub(crate) fn mount_active(&self, engine: &UiEngine, viewer: &mut Viewer, reduced: bool) {
+        if let Some((_, b)) = self
+            .bindings
+            .iter()
+            .filter(|(_, b)| engine.contains_node(b.node) && engine.contains_node(b.clip_node))
+            .max_by_key(|(id, _)| **id)
+            && let Some(slide) = b.slides.get(b.index)
+            && !b.stage.is_empty()
+        {
+            viewer.mount(
+                b.stage,
+                b.index,
+                b.slides.len(),
+                reduced || b.reduced,
+                slide.intrinsic,
+            );
+        }
+    }
+
+    /// Resolve the current full image and adjacent previews.
     pub(crate) fn scan_slides(
         &mut self,
         engine: &mut UiEngine,
         media_images: &MediaImageStore,
         images: &mut Images,
-        viewer: &mut Viewer,
+        viewer: &Viewer,
         dpr: f32,
         reduced: bool,
     ) -> Result<bool> {
         if self.bindings.is_empty() {
             return Ok(false);
         }
-        let active_id = self.bindings.keys().copied().max();
         let mut dirty = false;
-        for (&id, binding) in &mut self.bindings {
+        for binding in self.bindings.values_mut() {
             if !engine.contains_node(binding.node) || !engine.contains_node(binding.clip_node) {
                 continue;
-            }
-            let is_active = Some(id) == active_id;
-            if is_active && !binding.slides.is_empty() {
-                viewer.mount(
-                    binding.stage,
-                    binding.index,
-                    binding.slides.len(),
-                    reduced || binding.reduced,
-                );
             }
             let anchor = viewer.anchor_rect();
             let prev_idx = binding.index.checked_sub(1);
@@ -1227,7 +1237,7 @@ mod tests {
 
         let rt = tokio::runtime::Builder::new_current_thread().build()?;
         let mut images = Images::new(rt.handle().clone())?;
-        let mut viewer = handle.with_engine(|engine| Ok(Viewer::new(engine)))?;
+        let viewer = handle.with_engine(|engine| Ok(Viewer::new(engine)))?;
 
         // Run production `scan_slides` once to initialize `render_cfg`, viewer mount, and awaiting state.
         let _ = handle.with_engine(|engine| {
@@ -1235,7 +1245,7 @@ mod tests {
                 engine,
                 &media_images,
                 &mut images,
-                &mut viewer,
+                &viewer,
                 1.0,
                 false,
             ))

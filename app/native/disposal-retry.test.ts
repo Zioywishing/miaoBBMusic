@@ -1260,7 +1260,7 @@ describe('P1-07 disposal failure retry & idempotency', () => {
             opacitySlot: opacitySlot.handle,
             envelopeWidth: fixed(72),
             envelopeHeight: fixed(72),
-            rimWidthDp: 1.5,
+            rimWidthDp: 2,
             onSlotsChange(slots, info) {
               slotChanges.push({ hasSlots: slots !== null, info });
             },
@@ -1272,14 +1272,13 @@ describe('P1-07 disposal failure retry & idempotency', () => {
 
     const container1 = mock.core.engine.children(root)[0]!;
     const container1Children = mock.core.engine.children(container1);
-    const shadowNode1 = container1Children[0]!;
-    const outerPlate = container1Children[1]!;
-    const rimPlate1 = container1Children[2]!;
+    expect(container1Children).toHaveLength(2);
+    const outerPlate = container1Children[0]!;
+    const shadowNode1 = container1Children[1]!;
     const innerPlate = mock.core.engine.children(outerPlate)[0]!;
     const shadowVisual1 = mock.getNodeVisual(shadowNode1)!;
     const outerVisual = mock.getNodeVisual(outerPlate)!;
     const innerVisual = mock.getNodeVisual(innerPlate)!;
-    const rimVisual1 = mock.getNodeVisual(rimPlate1)!;
 
     expect(shadowVisual1.clip).toBe(ClipScope.None);
     expect(outerVisual.clip).toBe(ClipScope.Children);
@@ -1289,14 +1288,12 @@ describe('P1-07 disposal failure retry & idempotency', () => {
     expect(innerVisual.shape).toMatchObject({ kind: NodeShapeKind.SlotRRect });
     expect(innerVisual.layer?.backdrop).toBeDefined();
     expect(innerVisual.layer?.opacity).toBeDefined();
-    expect(innerVisual.content?.length).toBe(1);
-    expect(rimVisual1.clip).toBe(ClipScope.None);
-    expect(rimVisual1.layer?.opacity).toBeDefined();
-    const rimOp = rimVisual1.content?.[0];
+    expect(innerVisual.content).toHaveLength(2);
+    const rimOp = innerVisual.content?.[1];
     expect(rimOp?.op).toBe(DrawOpKind.Shape);
     if (rimOp?.op === DrawOpKind.Shape) {
-      expect(rimOp.geometry).toMatchObject({ kind: NodeShapeKind.SlotRRect });
-      expect(rimOp.paint).toMatchObject({ strokeWidth: 3 });
+      expect(rimOp.geometry).toBeUndefined();
+      expect(rimOp.paint).toMatchObject({ strokeWidth: 4, color: [1, 1, 1, 110 / 255] });
     }
     expect(slotChanges[slotChanges.length - 1]).toEqual({
       hasSlots: true,
@@ -1356,18 +1353,20 @@ describe('P1-07 disposal failure retry & idempotency', () => {
 
     const container2 = mock.core.engine.children(root)[0]!;
     const container2Children = mock.core.engine.children(container2);
-    expect(mock.getNodeVisual(container2Children[0]!)?.clip).toBe(ClipScope.None);
-    const singlePlate = container2Children[1]!;
-    const singleRimPlate = container2Children[2]!;
+    expect(container2Children).toHaveLength(2);
+    expect(mock.getNodeVisual(container2Children[1]!)?.clip).toBe(ClipScope.None);
+    const singlePlate = container2Children[0]!;
     expect(mock.core.engine.children(singlePlate).length).toBe(0);
     const singleVisual = mock.getNodeVisual(singlePlate)!;
-    const singleRimVisual = mock.getNodeVisual(singleRimPlate)!;
     expect(singleVisual.clip).toBe(ClipScope.Content);
     expect(singleVisual.shape).toMatchObject({ kind: NodeShapeKind.SlotRRect });
     expect(singleVisual.underlay?.[0]?.op).toBe(DrawOpKind.Backdrop);
-    expect(singleVisual.content?.length).toBe(1);
-    expect(singleRimVisual.clip).toBe(ClipScope.None);
-    expect(singleRimVisual.content?.length).toBe(1);
+    expect(singleVisual.content).toHaveLength(2);
+    expect(singleVisual.content?.[1]).toMatchObject({
+      op: DrawOpKind.Shape,
+      geometry: { kind: NodeShapeKind.SlotRRect, inset: 1 },
+      paint: { strokeWidth: 2 },
+    });
     expect(pillSlotsLog[pillSlotsLog.length - 1]).toEqual({
       hasSlots: true,
       info: { spaceScale: 2, effectiveMode: 'liquid', dpr: 2 },

@@ -103,72 +103,6 @@ const QR_ACTION_TOP_MARGIN = 4;
 const QR_LATER_TOP_MARGIN = 24;
 const SPINNER_SIZE = 16;
 
-function isWideCodePoint(cp: number): boolean {
-  return (
-    (cp >= 0x1100 && cp <= 0x115f) ||
-    (cp >= 0x2e80 && cp <= 0x303e) ||
-    (cp >= 0x3040 && cp <= 0x33ff) ||
-    (cp >= 0x3400 && cp <= 0x4dbf) ||
-    (cp >= 0x4e00 && cp <= 0xa4cf) ||
-    (cp >= 0xac00 && cp <= 0xd7a3) ||
-    (cp >= 0xf900 && cp <= 0xfaff) ||
-    (cp >= 0xfe10 && cp <= 0xfe6f) ||
-    (cp >= 0xff00 && cp <= 0xff60) ||
-    (cp >= 0xffe0 && cp <= 0xffe6) ||
-    (cp >= 0x1f000 && cp <= 0x1fbff)
-  );
-}
-
-function estimateCharWidth(ch: string, fontSize: number): number {
-  const cp = ch.codePointAt(0);
-  if (cp === undefined || cp === 0x0a || cp === 0x0d) return 0;
-  return isWideCodePoint(cp) ? fontSize * 1.0 : fontSize * 0.62;
-}
-
-interface ErrorBannerMetrics {
-  readonly text: string;
-  readonly width: number;
-  readonly height: number;
-}
-
-function measureErrorBanner(text: string, maxInnerWidth: number): ErrorBannerMetrics {
-  const fontSize = TYPOGRAPHY.micro;
-  const maxTextWidth = Math.max(1, maxInnerWidth - QR_ERROR_PAD_H * 2);
-  let longestSingleLine = 0;
-  let lineCount = 1;
-  let curLineWidth = 0;
-
-  for (const ch of Array.from(text)) {
-    if (ch === '\r') continue;
-    if (ch === '\n') {
-      longestSingleLine = Math.max(longestSingleLine, curLineWidth);
-      lineCount += 1;
-      curLineWidth = 0;
-      continue;
-    }
-    const w = estimateCharWidth(ch, fontSize);
-    if (curLineWidth > 0 && curLineWidth + w > maxTextWidth) {
-      longestSingleLine = Math.max(longestSingleLine, curLineWidth);
-      lineCount += 1;
-      curLineWidth = w;
-    } else {
-      curLineWidth += w;
-    }
-  }
-  longestSingleLine = Math.max(longestSingleLine, curLineWidth);
-
-  const clampedLines = Math.min(QR_ERROR_MAX_LINES, Math.max(1, lineCount));
-  const width =
-    clampedLines > 1
-      ? maxInnerWidth
-      : Math.min(
-          maxInnerWidth,
-          Math.max(Math.min(maxInnerWidth, 120), Math.ceil(longestSingleLine) + QR_ERROR_PAD_H * 2),
-        );
-  const height = Math.ceil(QR_ERROR_PAD_V * 2 + clampedLines * QR_ERROR_LINE_HEIGHT);
-  return { text, width, height };
-}
-
 function toLoginStoreInput(address: LoginPageAddress): LoginProjection {
   const data = address.snapshot?.loginData;
   if (data !== null && data !== undefined) {
@@ -230,40 +164,7 @@ export function LoginView(scope: Scope, props: LoginViewProps): LimChild {
     return color4f(p.danger, p.dark ? 0.13 : 0.09);
   });
 
-  const errorBannerMetrics = computed<ErrorBannerMetrics | null>((prev) => {
-    if (!props.store.showError()) return null;
-    const next = measureErrorBanner(props.store.error(), qrInnerWidth());
-    if (
-      prev !== null &&
-      prev !== undefined &&
-      prev.text === next.text &&
-      prev.width === next.width &&
-      prev.height === next.height
-    ) {
-      return prev;
-    }
-    return next;
-  });
-
-  const qrCardHeight = computed<number>(() => {
-    const btnH = buttonHeight();
-    const err = errorBannerMetrics();
-    return (
-      qrPadTop() +
-      QR_TITLE_HEIGHT +
-      QR_HINT_TOP_MARGIN +
-      QR_HINT_HEIGHT +
-      QR_BOX_TOP_MARGIN +
-      LOGIN_QR_BOX_SIZE +
-      QR_BOX_BOTTOM_MARGIN +
-      (err !== null ? err.height + QR_ERROR_BOTTOM_MARGIN : 0) +
-      QR_ACTION_TOP_MARGIN +
-      btnH +
-      QR_LATER_TOP_MARGIN +
-      btnH +
-      qrPadBottom()
-    );
-  });
+  const errorBanner = computed(() => (props.store.showError() ? props.store.error() : null));
 
   const scrollContentStyle = computed<TaffyStyle>(() => {
     const f = props.frame();
@@ -623,7 +524,6 @@ export function LoginView(scope: Scope, props: LoginViewProps): LimChild {
       {
         palette,
         width: qrCardWidth,
-        height: qrCardHeight,
         radius: RADIUS.card,
         outlined: true,
         padding: () => ({
@@ -712,41 +612,31 @@ export function LoginView(scope: Scope, props: LoginViewProps): LimChild {
         }),
       ),
       Show({
-        when: errorBannerMetrics,
-        children: (errScope, metrics) =>
+        when: errorBanner,
+        children: (errScope, errorText) =>
           LimNode(
             {
-              style: () => {
-                const m = metrics();
-                return {
-                  display: t.Display.Flex,
-                  flexDirection: t.FlexDirection.Row,
-                  alignItems: t.AlignItems.Center,
-                  justifyContent: t.JustifyContent.Center,
-                  flexShrink: 0,
-                  size: {
-                    width: t.Dimension.length(m.width),
-                    height: t.Dimension.length(m.height),
-                  },
-                  padding: {
-                    left: t.LengthPercentage.length(QR_ERROR_PAD_H),
-                    right: t.LengthPercentage.length(QR_ERROR_PAD_H),
-                    top: t.LengthPercentage.length(QR_ERROR_PAD_V),
-                    bottom: t.LengthPercentage.length(QR_ERROR_PAD_V),
-                  },
-                  margin: {
-                    bottom: t.LengthPercentageAuto.length(QR_ERROR_BOTTOM_MARGIN),
-                  },
-                };
-              },
+              style: () => ({
+                display: t.Display.Flex,
+                flexDirection: t.FlexDirection.Row,
+                alignItems: t.AlignItems.Center,
+                justifyContent: t.JustifyContent.Center,
+                flexShrink: 0,
+                minSize: { width: t.Dimension.length(Math.min(120, qrInnerWidth())) },
+                maxSize: { width: t.Dimension.percent(1) },
+                padding: {
+                  left: t.LengthPercentage.length(QR_ERROR_PAD_H),
+                  right: t.LengthPercentage.length(QR_ERROR_PAD_H),
+                  top: t.LengthPercentage.length(QR_ERROR_PAD_V),
+                  bottom: t.LengthPercentage.length(QR_ERROR_PAD_V),
+                },
+                margin: {
+                  bottom: t.LengthPercentageAuto.length(QR_ERROR_BOTTOM_MARGIN),
+                },
+              }),
               visual: () => {
-                const m = metrics();
                 return {
-                  shape: {
-                    kind: 'RRect',
-                    rect: { x: 0, y: 0, width: m.width, height: m.height },
-                    radius: 10,
-                  },
+                  shape: { kind: 'SelfRRect', radius: 10 },
                   hit: HitMode.IgnoreSubtree,
                   underlay: [
                     {
@@ -758,13 +648,13 @@ export function LoginView(scope: Scope, props: LoginViewProps): LimChild {
               },
             },
             Text(errScope, {
-              text: () => metrics().text,
+              text: errorText,
               fontSize: fixed(TYPOGRAPHY.micro),
               fontWeight: fixed(400),
               lineHeight: fixed(QR_ERROR_LINE_HEIGHT),
               color: () => color4f(palette().danger),
               align: fixed('center'),
-              maxWidth: () => Math.max(1, metrics().width - QR_ERROR_PAD_H * 2),
+              maxWidth: () => Math.max(1, qrInnerWidth() - QR_ERROR_PAD_H * 2),
               maxLines: fixed(QR_ERROR_MAX_LINES),
               ellipsis: fixed(true),
             }),

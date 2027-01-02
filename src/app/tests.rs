@@ -12379,6 +12379,8 @@ fn w6fix_c203_fullscreen_flight_companion_controls_and_mobile_roundtrip() {
         {
             let _f = crate::motion::Frame::at(in_start);
             b.app.set_fullscreen(true);
+            // Keep the toolbar interactive throughout this hit-test probe.
+            b.app.media.visible = true;
             b.draw_at(in_start);
         }
 
@@ -12484,25 +12486,9 @@ fn w6fix_c203_fullscreen_flight_companion_controls_and_mobile_roundtrip() {
                 "C203(@{ms}ms): buffering spinner must track flight_rect center_x={expected_cx}, got {spinner_rect:?} (flight={flight:?})"
             );
 
-            // 3) Timeline hit bounds must match scaled visual track during fullscreen flight.
-            let (timeline_node, timeline_hit_rect) =
-                find_ts_clickable_by_label(&mut b, "播放进度").expect("C203: timeline slider node");
-            let track_child = b
-                .engine
-                .children(timeline_node)
-                .ok()
-                .and_then(|c| c.first().copied())
-                .expect("C203: timeline visual track child");
-            let scaled_track_rect = b
-                .app
-                .scene
-                .bounds(&mut b.engine, track_child)
-                .expect("C203: scaled track bounds");
-            assert!(
-                (timeline_hit_rect.width() - scaled_track_rect.width()).abs() <= 4.0
-                    && timeline_hit_rect.right <= flight[0] + flight[2] + 1.0,
-                "C203(@{ms}ms): timeline hit rect {timeline_hit_rect:?} must match scaled track {scaled_track_rect:?} inside flight {flight:?}"
-            );
+            // The Taffy allocation stays fixed. Probe both edges of the actual hit shape
+            // and rasterized rail instead of assuming an affine transform of the layout box.
+            player_layout::assert_track_edges(&mut b, flight, 1280, 1.0);
         }
         b.app.teardown(&mut b.engine);
     }
@@ -16184,3 +16170,6 @@ fn wave7_p110_eight_overlays_zero_frame_cancel_gate() {
     );
     b.app.teardown(&mut b.engine);
 }
+
+mod glass;
+mod player_layout;

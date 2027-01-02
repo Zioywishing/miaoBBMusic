@@ -7,6 +7,7 @@
  * `NativePageContext.stores`.
  */
 
+import { contentFrame } from '../../components/ContentFrame';
 import {
   For,
   LimNode,
@@ -277,17 +278,12 @@ export function GroupsView(scope: Scope, props: GroupsViewProps): LimChild {
   const palette = computed(() => resolvePalette(props.dark()));
   const coarse = computed(() => props.coarse?.() === true || props.store.coarse());
   const narrow = computed(() => props.width() <= GROUPS_NARROW_BREAKPOINT);
-  const contentWidth = computed(() => Math.max(1, Math.min(GROUPS_MAX_WIDTH, props.frame().width)));
-  const leftPad = computed(() =>
-    Math.max(
-      0,
-      props.safeInsets?.().left ?? 0,
-      props.frame().x + (props.frame().width - contentWidth()) * 0.5,
-    ),
+  const frame = computed(() =>
+    contentFrame(props.width(), props.frame(), GROUPS_MAX_WIDTH, props.safeInsets?.()),
   );
-  const rightPad = computed(() =>
-    Math.max(0, props.safeInsets?.().right ?? 0, props.width() - leftPad() - contentWidth()),
-  );
+  const contentWidth = computed(() => frame().contentWidth);
+  const leftPad = computed(() => frame().leftPad);
+  const rightPad = computed(() => frame().rightPad);
 
   const initialFailure = computed<LoadFailure | null>(() => {
     const f = props.store.loadFailure();
@@ -406,6 +402,7 @@ export function GroupsView(scope: Scope, props: GroupsViewProps): LimChild {
         scrollScope,
         {
           width: props.width,
+          align: 'center',
           padding: computed(() => {
             const safe = props.safeInsets?.();
             return {

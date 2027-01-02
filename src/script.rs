@@ -294,8 +294,9 @@ pub struct Script {
     nav_shift_slot: Option<Slot<Matrix>>,
     mini_shift_slot: Option<Slot<Matrix>>,
     mini_matrix_slot: Option<Slot<Matrix>>,
-    mini_progress_slot: Option<Slot<Matrix>>,
+    mini_playback_slot: Option<Slot<[f32; 4]>>,
     capture_hide_slot: Option<Slot<Matrix>>,
+    search_header_hide_slot: Option<Slot<Matrix>>,
     page_backdrop_hide_slot: Option<Slot<Matrix>>,
     cover_overlay_slots: Option<CoverOverlaySlots>,
     search_leaving_snapshot_slot: Option<Slot<Option<lim_ui_core::skia_safe::Image>>>,
@@ -523,8 +524,9 @@ impl Script {
             nav_shift_slot: None,
             mini_shift_slot: None,
             mini_matrix_slot: None,
-            mini_progress_slot: None,
+            mini_playback_slot: None,
             capture_hide_slot: None,
+            search_header_hide_slot: None,
             page_backdrop_hide_slot: None,
             cover_overlay_slots: None,
             search_leaving_snapshot_slot: None,
@@ -990,12 +992,16 @@ impl Script {
         self.mini_matrix_slot
     }
 
-    pub(crate) fn mini_progress_slot(&self) -> Option<Slot<Matrix>> {
-        self.mini_progress_slot
+    pub(crate) fn mini_playback_slot(&self) -> Option<Slot<[f32; 4]>> {
+        self.mini_playback_slot
     }
 
     pub(crate) fn capture_hide_slot(&self) -> Option<Slot<Matrix>> {
         self.capture_hide_slot
+    }
+
+    pub(crate) fn search_header_hide_slot(&self) -> Option<Slot<Matrix>> {
+        self.search_header_hide_slot
     }
 
     pub(crate) fn cover_overlay_slots(&self) -> Option<CoverOverlaySlots> {
@@ -1386,8 +1392,9 @@ impl Script {
             nav_shift_slot: Slot<Matrix>,
             mini_shift_slot: Slot<Matrix>,
             mini_matrix_slot: Slot<Matrix>,
-            mini_progress_slot: Option<Slot<Matrix>>,
+            mini_playback_slot: Option<Slot<[f32; 4]>>,
             capture_hide_slot: Option<Slot<Matrix>>,
+            search_header_hide_slot: Option<Slot<Matrix>>,
             page_backdrop_hide_slot: Option<Slot<Matrix>>,
             cover_overlay_slots: Option<CoverOverlaySlots>,
             search_leaving_snapshot_slot: Option<Slot<Option<lim_ui_core::skia_safe::Image>>>,
@@ -1444,14 +1451,20 @@ impl Script {
             let mini_matrix_slot = handle
                 .extract_slot_matrix(&result.get("miniMatrixSlot")?)
                 .map_err(|e| Exception::throw_message(ctx, &e.to_string()))?;
-            let mini_progress_slot = result
-                .get::<_, Option<rquickjs::Value>>("miniProgressSlot")
+            let mini_playback_slot = result
+                .get::<_, Option<rquickjs::Value>>("miniPlaybackSlot")
+                .ok()
+                .flatten()
+                .filter(|v| !v.is_null() && !v.is_undefined())
+                .and_then(|v| handle.extract_slot_vec4(&v).ok());
+            let capture_hide_slot = result
+                .get::<_, Option<rquickjs::Value>>("captureHideSlot")
                 .ok()
                 .flatten()
                 .filter(|v| !v.is_null() && !v.is_undefined())
                 .and_then(|v| handle.extract_slot_matrix(&v).ok());
-            let capture_hide_slot = result
-                .get::<_, Option<rquickjs::Value>>("captureHideSlot")
+            let search_header_hide_slot = result
+                .get::<_, Option<rquickjs::Value>>("searchHeaderHideSlot")
                 .ok()
                 .flatten()
                 .filter(|v| !v.is_null() && !v.is_undefined())
@@ -1593,8 +1606,9 @@ impl Script {
                 nav_shift_slot,
                 mini_shift_slot,
                 mini_matrix_slot,
-                mini_progress_slot,
+                mini_playback_slot,
                 capture_hide_slot,
+                search_header_hide_slot,
                 page_backdrop_hide_slot,
                 cover_overlay_slots,
                 search_leaving_snapshot_slot,
@@ -1644,8 +1658,9 @@ impl Script {
         self.nav_shift_slot = Some(sync.nav_shift_slot);
         self.mini_shift_slot = Some(sync.mini_shift_slot);
         self.mini_matrix_slot = Some(sync.mini_matrix_slot);
-        self.mini_progress_slot = sync.mini_progress_slot;
+        self.mini_playback_slot = sync.mini_playback_slot;
         self.capture_hide_slot = sync.capture_hide_slot;
+        self.search_header_hide_slot = sync.search_header_hide_slot;
         self.page_backdrop_hide_slot = sync.page_backdrop_hide_slot;
         self.cover_overlay_slots = sync.cover_overlay_slots;
         self.search_leaving_snapshot_slot = sync.search_leaving_snapshot_slot;
@@ -1708,8 +1723,9 @@ impl Script {
         self.nav_shift_slot = None;
         self.mini_shift_slot = None;
         self.mini_matrix_slot = None;
-        self.mini_progress_slot = None;
+        self.mini_playback_slot = None;
         self.capture_hide_slot = None;
+        self.search_header_hide_slot = None;
         self.page_backdrop_hide_slot = None;
         self.cover_overlay_slots = None;
         self.search_leaving_snapshot_slot = None;

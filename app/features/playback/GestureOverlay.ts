@@ -127,12 +127,6 @@ export function GestureOverlay(scope: Scope, props: GestureOverlayProps): LimChi
         return;
       }
 
-      // Close any open live popover on stage tap.
-      if (untrack(props.controls.activeLivePopover) !== null) {
-        props.controls.setActiveLivePopover(null);
-        return;
-      }
-
       const now = readNowMs(pointer);
       const w = Math.max(1, untrack(props.width));
       const localX = pointer?.localPos?.[0] ?? w * 0.5;

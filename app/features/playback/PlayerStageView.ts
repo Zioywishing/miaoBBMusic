@@ -50,6 +50,7 @@ import type { DrawerSectionId } from '../../contracts/drawer';
 import type { GestureHudProjection, PlayerStageProjection } from '../../contracts/player';
 import type { WindowSafeInsets } from '../../contracts/window';
 import { observeNodeLayout } from '../../native/layoutMeasure';
+import { bindMotionMapping } from '../../native/motionMapping';
 import { createScalarTweenController } from '../../native/motion';
 import {
   hostStageSurface,
@@ -62,12 +63,9 @@ import { DURATION } from '../../theme/motion';
 import { HIT_TARGET_MIN, RADIUS, color4f, type ThemePalette } from '../../theme/tokens';
 import { formatDurationMs } from '../../utils/format';
 import { GestureOverlay } from './GestureOverlay';
-import {
-  PauseCenterBadge,
-  PlayerControls,
-  formatLiveLineLabel,
-  type PlayerControlsFlightSlots,
-} from './PlayerControls';
+import { formatLiveLineLabel } from './LiveOptions';
+import { PauseCenterBadge } from './PauseBadge';
+import { PlayerControls, type PlayerControlsFlightSlots } from './PlayerControls';
 import { resolveChapterTitle } from './PlayerTimeline';
 
 export interface PlayerStageViewProps {
@@ -336,12 +334,21 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
   const bottomEndShiftSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
   const leftCenterShiftSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
   const spinnerShiftSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
-  const titleClipRectSlot = createSlot(scope, SlotKind.Vec4, [
-    0,
-    0,
-    untrack(stageW),
-    HIT_TARGET_MIN,
-  ]);
+  const contentWidthDeltaSlot = createSlot(scope, SlotKind.Scalar, 0);
+
+  const centerShift = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const topCenterShift = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  const bottomRightShift = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
+  bindMotionMapping(scope, (m) => {
+    const x = m.read(flightClipRectSlot.handle, 0),
+      y = m.read(flightClipRectSlot.handle, 1);
+    const dw = m.sub(m.read(flightClipRectSlot.handle, 2), stageW());
+    const dh = m.sub(m.read(flightClipRectSlot.handle, 3), stageH());
+    const cx = m.add(x, m.mul(dw, 0.5));
+    m.write(centerShift.handle, 1, 0, cx, 0, 1, m.add(y, m.mul(dh, 0.5)));
+    m.write(topCenterShift.handle, 1, 0, cx, 0, 1, y);
+    m.write(bottomRightShift.handle, 1, 0, m.add(x, dw), 0, 1, m.add(y, dh));
+  });
 
   const flightSlots: PlayerControlsFlightSlots = {
     topScrimMatrixSlot: topScrimMatrixSlot.handle,
@@ -351,14 +358,12 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
     bottomStartShiftSlot: bottomStartShiftSlot.handle,
     bottomEndShiftSlot: bottomEndShiftSlot.handle,
     leftCenterShiftSlot: leftCenterShiftSlot.handle,
-    titleClipRectSlot: titleClipRectSlot.handle,
+    contentWidthDeltaSlot: contentWidthDeltaSlot.handle,
   };
 
   const topScrimHeightSig = signal<number>(80);
   const bottomScrimHeightSig = signal<number>(112);
   const bottomBaseInsetSig = signal<number>(8);
-  const topLeftReserveWidthSig = signal<number>(56);
-  const topRightToolsWidthSig = signal<number>(56);
 
   const initialVisible = untrack(props.controls.controlsVisible);
   const barsAlphaSlot = createSlot(scope, SlotKind.Scalar, initialVisible ? 1 : 0);
@@ -426,8 +431,6 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
       bottomBaseInset: untrack(bottomBaseInsetSig),
       topScrimHeight: untrack(topScrimHeightSig),
       bottomScrimHeight: untrack(bottomScrimHeightSig),
-      topRightToolsWidth: untrack(topRightToolsWidthSig),
-      topLeftReserveWidth: untrack(topLeftReserveWidthSig),
     };
   };
 
@@ -483,7 +486,7 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
           bottomEndShiftSlot: bottomEndShiftSlot.handle,
           leftCenterShiftSlot: leftCenterShiftSlot.handle,
           spinnerShiftSlot: spinnerShiftSlot.handle,
-          titleClipRectSlot: titleClipRectSlot.handle,
+          contentWidthDeltaSlot: contentWidthDeltaSlot.handle,
         },
         buildStageSpec(),
       ).id;
@@ -518,39 +521,14 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
         bottomBaseInsetSig(),
         topScrimHeightSig(),
         bottomScrimHeightSig(),
-        topLeftReserveWidthSig(),
-        topRightToolsWidthSig(),
       ] as const;
     },
-    ([
-      w,
-      h,
-      r,
-      _asp,
-      _mir,
-      _act,
-      _ao,
-      _pa,
-      _ft,
-      _fr,
-      _fb,
-      _fl,
-      _tt,
-      _tr,
-      _tb,
-      _tl,
-      _sti,
-      _bbi,
-      _th,
-      _bh,
-      leftRes,
-      rightTools,
-    ]) => {
-      flightClipRectSlot.set([0, 0, w, h]);
-      flightClipRadiusSlot.set(r);
-      titleClipRectSlot.set([0, 0, Math.max(0, w - leftRes - rightTools), HIT_TARGET_MIN]);
+    ([w, h, r]) => {
       if (stageBindingId !== null) {
         hostStageSurface()?.updateStage(stageBindingId, buildStageSpec());
+      } else {
+        flightClipRectSlot.set([0, 0, w, h]);
+        flightClipRadiusSlot.set(r);
       }
     },
     { equals: shallowArrayEqual },
@@ -620,21 +598,44 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
   const activeLiveNotice = computed(() =>
     !props.controls.locked() && props.stage().live ? props.stage().liveNotice : null,
   );
+  const actionsWidth = signal(0);
+  const headerHeight = signal(0);
+  const footerHeight = signal(0);
+  const cardHeight = 52;
+  const cardBottom = computed(() => Math.max(localSafe().bottom, footerHeight()));
+  const nextAvailable = computed(() =>
+    Math.max(0, stageW() - localSafe().left - localSafe().right - 36),
+  );
+  const nextFits = computed(
+    () =>
+      nextAvailable() >= actionsWidth() + 34.8 &&
+      stageH() - Math.max(headerHeight(), localSafe().top) - cardBottom() >= cardHeight,
+  );
   const activeAutoNext = computed(() => {
     const st = props.stage();
     return !st.live &&
       !st.pip &&
       !props.controls.locked() &&
       st.autoNext !== null &&
+      st.autoNext.title.trim().length > 0 &&
       st.autoNext.seconds > 0
       ? st.autoNext
       : null;
   });
 
   // 160 ms fade-in / fade-out presence controllers for transient floating HUDs & status widgets.
-  const spinnerFade = createPresenceFade<true>(
+  const spinnerFade = createPresenceFade(
     scope,
-    () => (showSpinner() ? true : null),
+    () => {
+      if (!showSpinner()) return null;
+      const st = props.stage();
+      return {
+        live: st.live,
+        reason:
+          st.waitingReason?.trim() ||
+          (st.live ? '正在连接直播' : st.videoReady ? '正在缓冲' : '正在加载视频'),
+      };
+    },
     props.reduced,
   );
   const boostFade = createPresenceFade<true>(
@@ -751,11 +752,12 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
       // 4. Independent buffering spinner (160 ms fade; NEVER flashes controls)
       Show({
         when: spinnerFade.mounted,
-        children: (spinScope) =>
+        children: (spinScope, status) =>
           Column(
             spinScope,
             {
               align: 'center',
+              gap: 13.6,
               style: topBandStyle(() => Math.max(12, Math.min(40, stageH() * 0.1))),
               visual: fixed({
                 hit: HitMode.IgnoreSubtree,
@@ -764,12 +766,21 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
               }),
             },
             Spinner(spinScope, {
-              size: fixed(24),
-              strokeWidth: fixed(2.2),
-              color: fixed(color4f(INK, 0.88)),
+              size: () => (status().live ? 22.4 : 24),
+              strokeWidth: fixed(2),
+              color: () => color4f(INK, status().live ? 1 : 0.82),
               palette: props.palette,
               active: showSpinner,
               reduced: props.reduced,
+            }),
+            Text(spinScope, {
+              text: () => status().reason,
+              color: fixed(color4f(INK, 0.84)),
+              fontSize: fixed(14),
+              fontWeight: fixed(400),
+              maxLines: fixed(1),
+              ellipsis: fixed(true),
+              align: fixed('center'),
             }),
           ),
       }),
@@ -834,6 +845,7 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
               style: topBandStyle(() => Math.max(14, localSafe().top + 14)),
               visual: fixed({
                 hit: HitMode.IgnoreSubtree,
+                transform: topCenterShift.handle,
                 layer: { opacity: boostFade.opacitySlot },
               }),
             },
@@ -859,7 +871,8 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
               },
               ElevationShadow(boostScope, {
                 level: fixed('small'),
-                dark: fixed(true),
+                dark: () => props.palette().dark,
+                dpr,
                 width: boostW,
                 height: boostH,
                 radius: fixed(16),
@@ -935,6 +948,7 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
               style: topBandStyle(() => Math.max(12, localSafe().top + 10)),
               visual: fixed({
                 hit: HitMode.IgnoreSubtree,
+                transform: topCenterShift.handle,
                 layer: { opacity: liveNoticeFade.opacitySlot },
               }),
             },
@@ -964,9 +978,11 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
             hs,
             {
               justify: 'center',
-              style: topBandStyle(() => Math.max(48, stageH() * 0.28)),
+              align: 'center',
+              style: absFillStyle,
               visual: fixed({
                 hit: HitMode.IgnoreSubtree,
+                transform: centerShift.handle,
                 layer: { opacity: gestureHudFade.opacitySlot },
               }),
             },
@@ -1022,15 +1038,13 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
             windowWidth,
             localSafeArea: localSafe,
             flightSlots,
+            onBarHeight: (bar, height) => (bar === 'header' ? headerHeight : footerHeight)(height),
             onScrimHeightsChange: (topH, botH, baseBottom) => {
               topScrimHeightSig(topH);
               bottomScrimHeightSig(botH);
               bottomBaseInsetSig(baseBottom);
             },
-            onHeaderMetricsChange: (leftRes, rightTools) => {
-              topLeftReserveWidthSig(leftRes);
-              topRightToolsWidthSig(rightTools);
-            },
+            dpr,
             barsAlphaSlot: barsAlphaSlot.handle,
             interactive: props.controls.controlsVisible,
             onBack: handleBack,
@@ -1040,10 +1054,12 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
       }),
       // 10. Auto-next countdown floating card (160 ms fade-in/out)
       Show({
-        when: autoNextFade.mounted,
+        when: () => (nextFits() ? autoNextFade.mounted() : null),
         children: (ns, nextInfo) => {
-          const autoNextW = signal<number>(Math.min(340, Math.max(220, untrack(stageW) - 32)));
-          const autoNextH = signal<number>(60);
+          const autoNextW = signal<number>(0);
+          const autoNextH = signal<number>(cardHeight);
+          let stopActions: (() => void) | undefined;
+          ns.onCleanup(() => stopActions?.());
           let unobserveAutoNext: (() => void) | undefined;
           const cleanupAutoNextObserver = (): void => {
             unobserveAutoNext?.();
@@ -1056,14 +1072,15 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
               style: computed<TaffyStyle>(() => ({
                 position: t.Position.Absolute,
                 inset: {
-                  right: t.LengthPercentageAuto.length(Math.max(16, localSafe().right + 16)),
-                  bottom: t.LengthPercentageAuto.length(Math.max(116, localSafe().bottom + 116)),
+                  right: t.LengthPercentageAuto.length(localSafe().right + 18),
+                  bottom: t.LengthPercentageAuto.length(cardBottom()),
                 },
-                maxSize: { width: t.Dimension.length(Math.max(220, stageW() - 32)) },
+                maxSize: { width: t.Dimension.length(nextAvailable()) },
               })),
               visual: () => ({
                 hit: activeAutoNext() !== null ? HitMode.PassThroughSelf : HitMode.IgnoreSubtree,
                 clip: ClipScope.None,
+                transform: bottomRightShift.handle,
                 layer: { opacity: autoNextFade.opacitySlot },
               }),
               onMountNode: (handle) => {
@@ -1081,7 +1098,8 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
             },
             ElevationShadow(ns, {
               level: fixed('large'),
-              dark: fixed(true),
+              dark: () => props.palette().dark,
+              dpr,
               width: autoNextW,
               height: autoNextH,
               radius: fixed(12),
@@ -1090,17 +1108,18 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
               ns,
               {
                 align: 'center',
-                gap: 10,
-                padding: { top: 8, right: 12, bottom: 8, left: 14 },
+                height: cardHeight,
+                gap: 8,
+                padding: { right: 11.4, left: 15.4 },
                 style: computed<TaffyStyle>(() => ({
-                  maxSize: { width: t.Dimension.length(Math.max(220, stageW() - 32)) },
+                  maxSize: { width: t.Dimension.length(nextAvailable()) },
                 })),
                 visual: () =>
                   darkCardVisual(
                     12,
                     PANEL,
                     0.95,
-                    activeAutoNext() !== null ? HitMode.SelfOnly : HitMode.IgnoreSubtree,
+                    activeAutoNext() !== null ? HitMode.PassThroughSelf : HitMode.IgnoreSubtree,
                   ),
               },
               Text(ns, {
@@ -1111,24 +1130,40 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
                 ellipsis: fixed(true),
                 style: fixed({ flexShrink: 1, minSize: { width: t.Dimension.length(0) } }),
               }),
-              Button(ns, {
-                variant: 'primary',
-                label: fixed('立即播放'),
-                minHitHeight: HIT_TARGET_MIN,
-                palette: props.palette,
-                interactions: props.interactions,
-                reduced: props.reduced,
-                onClick: () => dispatchAction({ kind: 'playerAction', op: 'confirmAutoNext' }),
-              }),
-              Button(ns, {
-                variant: 'secondary',
-                label: fixed('取消'),
-                minHitHeight: HIT_TARGET_MIN,
-                palette: props.palette,
-                interactions: props.interactions,
-                reduced: props.reduced,
-                onClick: () => dispatchAction({ kind: 'playerAction', op: 'cancelAutoNext' }),
-              }),
+              LimNode(
+                {
+                  style: fixed<TaffyStyle>({
+                    display: t.Display.Flex,
+                    flexDirection: t.FlexDirection.Row,
+                    alignItems: t.AlignItems.Center,
+                    flexShrink: 0,
+                    gap: { width: t.LengthPercentage.length(8) },
+                  }),
+                  onMountNode: (h) => {
+                    stopActions = observeNodeLayout(h, (box) => actionsWidth(box.width));
+                  },
+                  onUnmountNode: () => stopActions?.(),
+                  visual: fixed({ hit: HitMode.PassThroughSelf }),
+                },
+                Button(ns, {
+                  variant: 'primary',
+                  label: fixed('立即播放'),
+                  minHitHeight: HIT_TARGET_MIN,
+                  palette: props.palette,
+                  interactions: props.interactions,
+                  reduced: props.reduced,
+                  onClick: () => dispatchAction({ kind: 'playerAction', op: 'confirmAutoNext' }),
+                }),
+                Button(ns, {
+                  variant: 'secondary',
+                  label: fixed('取消'),
+                  minHitHeight: HIT_TARGET_MIN,
+                  palette: props.palette,
+                  interactions: props.interactions,
+                  reduced: props.reduced,
+                  onClick: () => dispatchAction({ kind: 'playerAction', op: 'cancelAutoNext' }),
+                }),
+              ),
             ),
           );
         },
@@ -1136,6 +1171,7 @@ export function PlayerStageView(scope: Scope, props: PlayerStageViewProps): LimC
     ),
     // 8. Pause center glass badge (universal GlassSurface + native bindGlassLensMotion; un-isolated)
     PauseCenterBadge(scope, {
+      dark: () => props.palette().dark,
       stage: props.stage,
       controls: props.controls,
       width: stageW,

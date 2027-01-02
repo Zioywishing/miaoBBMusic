@@ -2,8 +2,7 @@
  * Native Taffy Grid layout primitive (`Grid`).
  *
  * Uses Taffy `Display.Grid` exclusively. Numeric `columns` automatically generates equal-width
- * tracks using `minmax(0, 1fr)` when supported by the native Taffy binding (falling back to
- * `fr(1)` in minimal mocks) so wide children never blow out equal-column grids.
+ * tracks using `minmax(0, 1fr)` so wide children never blow out equal-column grids.
  */
 
 import { taffy } from '@lim/ui-core';
@@ -29,6 +28,7 @@ export interface GridProps {
   readonly columnGap?: MaybeProp<number | undefined> | undefined;
   readonly rowGap?: MaybeProp<number | undefined> | undefined;
   readonly padding?: MaybeProp<SpacingInput | undefined> | undefined;
+  readonly alignSelf?: MaybeProp<FlexAlign | undefined> | undefined;
   readonly align?: MaybeProp<FlexAlign | undefined> | undefined;
   readonly justify?: MaybeProp<FlexJustify | undefined> | undefined;
   readonly width?: MaybeProp<DimensionInput | undefined> | undefined;
@@ -43,17 +43,9 @@ export interface GridProps {
   readonly attach?: AttachInput | undefined;
 }
 
-interface TrackSizingWithMinmax {
-  minmax?(min: Track, max: Track): Track;
-}
-
 function makeEqualColumnTrack(): Track {
-  const t = taffy();
-  const ts = t.TrackSizing as typeof t.TrackSizing & TrackSizingWithMinmax;
-  if (typeof ts.minmax === 'function') {
-    return ts.minmax(t.TrackSizing.length(0), t.TrackSizing.fr(1));
-  }
-  return t.TrackSizing.fr(1);
+  const { TrackSizing } = taffy();
+  return TrackSizing.minmax(TrackSizing.length(0), TrackSizing.fr(1));
 }
 
 function buildGridStyle(props: GridProps): TaffyStyleFull {
@@ -98,6 +90,8 @@ function buildGridStyle(props: GridProps): TaffyStyleFull {
   const padding = resolveMaybeProp(props.padding);
   if (padding !== undefined) applyPadding(st, padding);
 
+  const self = resolveMaybeProp(props.alignSelf);
+  if (self !== undefined) st.alignSelf = mapAlignItems(self);
   const align = resolveMaybeProp(props.align);
   if (align !== undefined) st.alignItems = mapAlignItems(align);
 
@@ -133,6 +127,7 @@ function hasReactiveGridStyle(props: GridProps): boolean {
     isReactiveAccessor(props.columnGap) ||
     isReactiveAccessor(props.rowGap) ||
     isReactiveAccessor(props.padding) ||
+    isReactiveAccessor(props.alignSelf) ||
     isReactiveAccessor(props.align) ||
     isReactiveAccessor(props.justify) ||
     isReactiveAccessor(props.width) ||

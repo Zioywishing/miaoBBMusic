@@ -10,6 +10,7 @@
  * - Repeat Home tap scroll-to-top via `scrollResetToken` without refreshing when already at top.
  */
 
+import { feedPageFrame, feedContentFrame } from '../../components/ContentFrame';
 import {
   For,
   LimNode,
@@ -55,13 +56,10 @@ import {
   NARROW_BREAKPOINT,
   RADIUS,
   TYPOGRAPHY,
-  WIDE_BREAKPOINT,
   color4f,
-  edgeMargin,
   resolvePalette,
   type ThemePalette,
 } from '../../theme/tokens';
-import { sanitizeNonNegative } from '../../utils/collections';
 import {
   HOME_STRIP_DESKTOP_HEIGHT,
   HOME_STRIP_TOUCH_HEIGHT,
@@ -103,6 +101,7 @@ export interface MountedFeedPage {
 }
 
 export interface FeedGridViewProps {
+  readonly dpr?: Accessor<number> | undefined;
   readonly width: Accessor<number>;
   readonly height: Accessor<number>;
   readonly viewportHeight: Accessor<number>;
@@ -131,29 +130,7 @@ export function readFeedFrame(address: FeedPageAddress, ranked: boolean): PageFr
       bottom: f.bottom,
     };
   }
-  const w = Math.max(1, sanitizeNonNegative(address.w, 1));
-  const h = Math.max(1, sanitizeNonNegative(address.h, 1));
-  const edge = edgeMargin(w);
-  const rail = !ranked && w > NARROW_BREAKPOINT && !address.fullscreen ? 60 + edge : 0;
-  const left = Math.min(w * 0.5, edge + rail + sanitizeNonNegative(address.safeLeft));
-  const right = Math.min(w * 0.5, edge + sanitizeNonNegative(address.safeRight));
-  const available = Math.max(1, w - left - right);
-  const limit = w < WIDE_BREAKPOINT ? 1032 : 1248;
-  const contentWidth = Math.min(available, limit);
-  const x = left + (available - contentWidth) * 0.5;
-  const top = sanitizeNonNegative(address.top);
-  const y = Math.min(h, top + edge);
-  return {
-    x,
-    y,
-    width: contentWidth,
-    height: Math.max(1, h - y),
-    top,
-    bottom: Math.min(
-      Math.max(0, h - y),
-      sanitizeNonNegative(address.bottom) + sanitizeNonNegative(address.mini),
-    ),
-  };
+  return feedPageFrame(address, ranked);
 }
 
 // ---------------------------------------------------------------------------
@@ -264,7 +241,8 @@ export function FeedGridView(scope: Scope, props: FeedGridViewProps): LimChild {
   const pullEnabled = props.enablePullToRefresh ?? !isRanking;
 
   const palette = computed(() => resolvePalette(props.dark()));
-  const contentWidth = computed(() => Math.max(1, props.frame().width));
+  const frame = computed(() => feedContentFrame(props.width(), props.frame()));
+  const contentWidth = computed(() => frame().contentWidth);
   const isMobile = computed(() => props.width() <= NARROW_BREAKPOINT);
   const largeControls = computed(() => props.width() <= NARROW_BREAKPOINT || props.store.coarse());
 
@@ -319,10 +297,9 @@ export function FeedGridView(scope: Scope, props: FeedGridViewProps): LimChild {
 
   const gridPadding = computed(() => {
     const f = props.frame();
-    const rightPad = Math.max(0, props.width() - f.x - f.width);
     return {
-      left: Math.max(0, f.x),
-      right: rightPad,
+      left: frame().leftPad,
+      right: frame().rightPad,
       top: Math.max(0, f.y),
       bottom: Math.max(0, f.bottom) + 20,
     };
@@ -377,6 +354,7 @@ export function FeedGridView(scope: Scope, props: FeedGridViewProps): LimChild {
       visual: fixed({ hit: HitMode.PassThroughSelf }),
     },
     VirtualGrid(scope, {
+      contentWidth,
       items: gridItems,
       keyOf: (card) =>
         card.mediaKey.length > 0 ? `${card.mediaKey}:${card.index}` : `idx:${card.index}`,
@@ -670,6 +648,7 @@ export function FeedGridView(scope: Scope, props: FeedGridViewProps): LimChild {
       ? [
           PullRefreshIndicator(scope, {
             controller: nativeScrollCtrlSig,
+            dpr: props.dpr,
             width: props.width,
             topOffset: () => props.frame().top,
             palette,

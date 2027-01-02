@@ -1,24 +1,12 @@
-/**
- * Shared Search bar layout metrics and minimal legacy leaving discovery fallback.
- *
- * Production Search exit (`SearchTransitionOverlay`) renders the real frozen viewport frame via
- * `leavingSnapshotSlot` (`DrawOp::Image`); `LeavingDiscoverySnapshotView` is retained solely as
- * a lightweight fallback when legacy unit tests omit a frozen snapshot image.
- */
-
+import { LimNode, type Accessor, type LimChild, type Scope } from '@lim/signals-runtime';
 import {
-  For,
-  Show,
-  computed,
-  fixed,
-  type Accessor,
-  type LimChild,
-  type Scope,
-} from '@lim/signals-runtime';
-import { HitMode, taffy } from '@lim/ui-core';
-import { Column, Text } from '../../components';
-import type { ReturningSearchDiscoverySnapshot } from '../../stores/chrome';
-import { color4f, type ThemePalette } from '../../theme/tokens';
+  ClipScope,
+  HitMode,
+  NodeShapeKind,
+  type SlotHandle,
+  type TaffyStyle,
+  type VisualSpec,
+} from '@lim/ui-core';
 
 export const SEARCH_BAR_MAX_WIDTH = 640;
 export const SEARCH_BAR_IDLE_HEIGHT = 52;
@@ -33,101 +21,47 @@ export const SEARCH_HISTORY_CLEAR = '清空';
 export const SEARCH_HOT_HEADING = '热门搜索';
 
 export interface LeavingDiscoverySnapshotViewProps {
-  readonly snapshot: Accessor<ReturningSearchDiscoverySnapshot>;
+  readonly source: SlotHandle<'image'>;
   readonly viewportWidth: Accessor<number>;
-  readonly barWidth: Accessor<number>;
-  readonly palette: Accessor<ThemePalette>;
+  readonly viewportHeight: Accessor<number>;
+  readonly clipTop: Accessor<number>;
+  readonly style: Accessor<TaffyStyle>;
+  readonly shift?: SlotHandle<'matrix'>;
+  readonly opacity?: SlotHandle<'scalar'>;
 }
 
-/**
- * Minimal non-interactive fallback rendered only when `leavingSnapshotSlot` is null and a
- * legacy `leavingDiscovery` payload is provided.
- */
+// The capture already excludes the entire header. Keep the original viewport
+// scale and crop only the body so its first row survives the return transition.
 export function LeavingDiscoverySnapshotView(
-  scope: Scope,
+  _scope: Scope,
   props: LeavingDiscoverySnapshotViewProps,
 ): LimChild {
-  const t = taffy();
-  const suggestions = computed<readonly string[]>(() =>
-    (props.snapshot().suggestions ?? []).slice(0, 5),
-  );
-  const history = computed<readonly string[]>(() => (props.snapshot().history ?? []).slice(0, 6));
-  const hot = computed(() => (props.snapshot().hot ?? []).slice(0, 10));
-
-  const showSuggestions = computed(() => suggestions().length > 0);
-  const showHistory = computed(() => !showSuggestions() && history().length > 0);
-  const showHot = computed(() => !showSuggestions() && hot().length > 0);
-
-  return Column(
-    scope,
-    {
-      width: props.barWidth,
-      gap: 8,
-      shrink: 0,
-      visual: fixed({ hit: HitMode.IgnoreSubtree }),
+  return LimNode({
+    style: props.style,
+    visual: (): VisualSpec => {
+      const width = Math.max(1, props.viewportWidth()),
+        height = Math.max(1, props.viewportHeight());
+      const dst = { x: 0, y: 0, width, height };
+      const y = props.clipTop();
+      return {
+        hit: HitMode.IgnoreSubtree,
+        clip: ClipScope.Content,
+        ...(props.shift ? { transform: props.shift } : {}),
+        ...(props.opacity ? { layer: { opacity: props.opacity } } : {}),
+        shape: {
+          kind: NodeShapeKind.Rect,
+          rect: { x: 0, y, width, height: Math.max(0, height - y) },
+        },
+        content: [
+          {
+            op: 'image',
+            source: props.source,
+            dst,
+            sampling: 'linear',
+            bounds: { kind: 'Envelope', rect: dst },
+          },
+        ],
+      };
     },
-    Show({
-      when: showSuggestions,
-      children: (sugScope) =>
-        Column(
-          sugScope,
-          { width: '100%', gap: 4, shrink: 0, visual: fixed({ hit: HitMode.IgnoreSubtree }) },
-          For({
-            each: () => suggestions().map((term, idx) => ({ idx, term })),
-            key: (entry) => `leaving-sug:${entry.idx}:${entry.term}`,
-            children: (rowScope, entry) =>
-              Text(rowScope, {
-                text: () => entry().term,
-                fontSize: fixed(13.76),
-                color: () => color4f(props.palette().ink),
-                maxLines: fixed(1),
-                ellipsis: fixed(true),
-                style: fixed({ size: { width: t.Dimension.percent(1) } }),
-              }),
-          }),
-        ),
-    }),
-    Show({
-      when: showHistory,
-      children: (histScope) =>
-        Column(
-          histScope,
-          { width: '100%', gap: 4, shrink: 0, visual: fixed({ hit: HitMode.IgnoreSubtree }) },
-          For({
-            each: () => history().map((term, idx) => ({ idx, term })),
-            key: (entry) => `leaving-hist:${entry.idx}:${entry.term}`,
-            children: (rowScope, entry) =>
-              Text(rowScope, {
-                text: () => entry().term,
-                fontSize: fixed(15),
-                color: () => color4f(props.palette().ink),
-                maxLines: fixed(1),
-                ellipsis: fixed(true),
-                style: fixed({ size: { width: t.Dimension.percent(1) } }),
-              }),
-          }),
-        ),
-    }),
-    Show({
-      when: showHot,
-      children: (hotScope) =>
-        Column(
-          hotScope,
-          { width: '100%', gap: 4, shrink: 0, visual: fixed({ hit: HitMode.IgnoreSubtree }) },
-          For({
-            each: hot,
-            key: (item) => `leaving-hot:${item.rank}:${item.keyword}`,
-            children: (itemScope, item) =>
-              Text(itemScope, {
-                text: () => item().showName || item().keyword,
-                fontSize: fixed(13.5),
-                color: () => color4f(props.palette().ink),
-                maxLines: fixed(1),
-                ellipsis: fixed(true),
-                style: fixed({ size: { width: t.Dimension.percent(1) } }),
-              }),
-          }),
-        ),
-    }),
-  );
+  });
 }

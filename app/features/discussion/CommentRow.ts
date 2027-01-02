@@ -78,19 +78,11 @@ export function estimateCommentRowHeight(
   width: number,
   isThreadReply = false,
 ): number {
-  const bodyW = Math.max(120, width - COMMENT_AVATAR_COL_WIDTH);
-  const charsPerLine = Math.max(12, Math.floor(bodyW / 14.5));
-  const raw = item.message;
-  const paragraphs = raw.length > 0 ? raw.split(/\r?\n/u) : [''];
-  let msgLines = 0;
-  for (let i = 0; i < paragraphs.length; i++) {
-    const segLen = paragraphs[i]!.length;
-    msgLines += Math.max(1, Math.ceil(Math.max(1, segLen) / charsPerLine));
-  }
+  const bodyW = Math.max(1, width - COMMENT_AVATAR_COL_WIDTH);
   const hasLargeEmote = item.emotes.some((e) => e.size > 1 && !e.isText);
   const lineH = hasLargeEmote ? 30 : 22;
   // Padding (16) + author header (24) + message body + vertical gaps (12) + footer (44) + divider (2)
-  let h = 98 + Math.max(1, msgLines) * lineH;
+  let h = 98 + (item.message.trim() ? lineH : 0);
   if (item.pictures.length > 0) {
     const thumbLayout = layoutCommentThumbnails(item.pictures, bodyW);
     if (thumbLayout.height > 0) {
@@ -100,16 +92,7 @@ export function estimateCommentRowHeight(
   if (item.upLiked) h += 28;
   if (!isThreadReply && (item.replyCount > 0 || item.repliesPreview.length > 0)) {
     const previewItems = item.repliesPreview.slice(0, 2);
-    const previewW = Math.max(100, bodyW - 12);
-    const previewCharsPerLine = Math.max(10, Math.floor(previewW / 13.5));
-    let previewH = 6;
-    for (let i = 0; i < previewItems.length; i++) {
-      const r = previewItems[i]!;
-      const body = r.message.replace(/[\r\n]+/g, ' ').trim() || (r.hasPictures ? '[图片]' : '');
-      const textLen = r.memberName.length + 2 + body.length;
-      const lines = Math.min(2, Math.max(1, Math.ceil(textLen / previewCharsPerLine)));
-      previewH += lines * 20 + 4;
-    }
+    let previewH = 6 + previewItems.length * 24;
     const totalReplies = Math.max(item.replyCount, item.repliesPreview.length);
     if (totalReplies > previewItems.length) {
       previewH += 26;
@@ -193,7 +176,7 @@ export function CommentRow(scope: Scope, props: CommentRowProps): LimChild {
   const isHighlighted = computed<boolean>(() => props.highlighted?.() === true);
   const linkColor = computed(() => color4f(props.palette().dark ? DARK_LINK_HEX : LIGHT_LINK_HEX));
   const bodyWidth = computed(() =>
-    Math.max(120, props.width() - (isHighlighted() ? 18 : 0) - COMMENT_AVATAR_COL_WIDTH),
+    Math.max(1, props.width() - (isHighlighted() ? 18 : 0) - COMMENT_AVATAR_COL_WIDTH),
   );
 
   const handleLinkClick = (target: RichLinkTarget): void => {

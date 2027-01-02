@@ -55,11 +55,8 @@ import {
   resolveWindowSafeInsets,
   type WindowChromeConfig,
 } from '../../contracts/window';
-import {
-  clampGlassDpr,
-  computeGlassSpaceMatrix,
-  type GlassBackdropSlots,
-} from '../../native/glass';
+import { clampGlassDpr, type GlassBackdropSlots } from '../../native/glass';
+import { observeWorldRect, type WorldRectSample } from '../../native/layoutMeasure';
 import { bindSearchGlassFlight, type SearchGlassFlightSpec } from '../../native/glassMotion';
 import type { DomainStores } from '../../stores/domains';
 import {
@@ -255,24 +252,35 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
       : frameY;
   });
 
-  // Deterministic resting pill geometry matching `src/projections/search.rs::search_bar_rect`.
-  const fieldX = computed<number>(() => leftPad() + (contentWidth() - barWidth()) * 0.5);
-  const barHeight = computed<number>(() =>
-    props.store.idle() ? SEARCH_BAR_IDLE_HEIGHT : SEARCH_BAR_RESULTS_HEIGHT,
-  );
-  const pillWidth = computed<number>(() =>
-    computeSearchBarPillWidth(barWidth(), props.store.idle()),
-  );
-  const barX = computed<number>(() =>
-    props.store.idle() ? fieldX() : fieldX() + SEARCH_BAR_BACK_WIDTH,
-  );
-  const barY = idleTopPadding;
-  const destRect = computed<readonly [number, number, number, number]>(() => [
-    barX(),
-    barY(),
-    pillWidth(),
-    barHeight(),
-  ]);
+  // Seed the first frame from the same constraints as the row. Invalidate samples
+  // on layout changes so a mode switch cannot reuse the previous pill's location.
+  const constraints = computed(() => ({
+    width: barWidth(),
+    left: leftPad(),
+    right: rightPad(),
+    top: idleTopPadding(),
+    idle: props.store.idle(),
+  }));
+  const measured = signal<{
+    constraints: ReturnType<typeof constraints>;
+    rect: WorldRectSample;
+  } | null>(null);
+  const destRect = computed<readonly [number, number, number, number]>((prev) => {
+    const c = constraints();
+    const sample = measured();
+    const rect = sample?.constraints === c ? sample.rect : null;
+    const next = rect
+      ? ([rect.x, rect.y, rect.width, rect.height] as const)
+      : ([
+          c.left + (contentWidth() - c.width) / 2 + (c.idle ? 0 : SEARCH_BAR_BACK_WIDTH),
+          c.top,
+          computeSearchBarPillWidth(c.width, c.idle),
+          c.idle ? SEARCH_BAR_IDLE_HEIGHT : SEARCH_BAR_RESULTS_HEIGHT,
+        ] as const);
+    return prev && prev.every((v, i) => v === next[i]) ? prev : next;
+  });
+  const pillWidth = () => destRect()[2];
+  const barHeight = () => destRect()[3];
 
   const requestedPillGlassMode = computed<GlassSurfaceMode>(() => {
     if (props.glassMode !== undefined) return props.glassMode();
@@ -355,16 +363,7 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
   effect(scope, () => {
     const spec = flightSpec();
     const glassSlots = pillGlassSlotsSig();
-    if (flightHandle.id !== null) {
-      flightHandle.update(spec, glassSlots);
-    } else {
-      // Pure-JS fallback when `__lim_glass_motion` is absent (e.g. unit tests).
-      const s = spec.spaceScale;
-      const [dx, dy, dw, dh] = spec.destRect;
-      pillShapeRect.set([0, 0, dw * s, dh * s]);
-      const mat = computeGlassSpaceMatrix(dx, dy, s);
-      pillTranslation.set(mat ?? skia().Matrix.identity());
-    }
+    flightHandle.update(spec, glassSlots);
   });
 
   const filterDisclosure = createDisclosureMotion(scope, {
@@ -815,7 +814,10 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
         align: 'center',
         shrink: 0,
         padding: computed(() => ({ top: idleTopPadding(), left: leftPad(), right: rightPad() })),
-        visual: fixed({ hit: HitMode.PassThroughSelf }),
+        visual: () => {
+          const transform = props.store.headerHideSlot();
+          return { hit: HitMode.PassThroughSelf, ...(transform ? { transform } : {}) };
+        },
       },
       SearchBarSection(scope, {
         store: props.store,
@@ -839,10 +841,32 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
           iconScale: iconScale.handle,
           toneAlpha: toneAlpha.handle,
         },
-        pillOrigin: () => [barX(), barY()] as const,
+        pillWidth,
+        onMountPill: (node) =>
+          scope.onCleanup(
+            observeWorldRect(node, (rect) => measured({ constraints: untrack(constraints), rect })),
+          ),
+        pillOrigin: () => [destRect()[0], destRect()[1]] as const,
         onPillSlotsChange: handlePillSlotsChange,
-        renderChromeExternally: true,
         onTextInputController: props.onTextInputController,
+      }),
+      SearchBarChromeLayer(scope, {
+        store: props.store,
+        width: props.width,
+        leftPad,
+        rightPad,
+        barWidth,
+        barY: idleTopPadding,
+        closeOrigin: () => [destRect()[0] + pillWidth() + SEARCH_BAR_IDLE_GAP, destRect()[1]],
+        dark: props.dark,
+        dpr,
+        ...(props.glassMode !== undefined ? { glassMode: props.glassMode } : {}),
+        ...(props.chrome !== undefined ? { chrome: props.chrome } : {}),
+        palette,
+        interactions: props.interactions,
+        reduced: props.reduced,
+        searchChromeShift: searchChromeShift.handle,
+        searchChromeAlpha: searchChromeAlpha.handle,
       }),
     ),
     Column(
@@ -880,23 +904,6 @@ export function SearchView(scope: Scope, props: SearchViewProps): LimChild {
           }),
       }),
     ),
-    SearchBarChromeLayer(scope, {
-      store: props.store,
-      width: props.width,
-      height: effectiveViewportHeight,
-      fieldX,
-      barY,
-      pillWidth,
-      dark: props.dark,
-      dpr,
-      ...(props.glassMode !== undefined ? { glassMode: props.glassMode } : {}),
-      ...(props.chrome !== undefined ? { chrome: props.chrome } : {}),
-      palette,
-      interactions: props.interactions,
-      reduced: props.reduced,
-      searchChromeShift: searchChromeShift.handle,
-      searchChromeAlpha: searchChromeAlpha.handle,
-    }),
   );
 }
 

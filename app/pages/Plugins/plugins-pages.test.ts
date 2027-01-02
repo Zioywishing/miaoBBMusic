@@ -1384,14 +1384,21 @@ describe('PluginsView & mountPluginsPage', () => {
     );
     flushAll();
 
-    // Verify centered 640dp padding inside 768dp tablet frame:
-    // frame.x = 185, available = 768, colW = 640 -> leftPad = 185 + 64 = 249, topPad = 56 + 8 = 64
+    // Center the 640dp column in the 768dp frame, keeping the scroll surface full width.
     const outerScroll = harness.mock.core.engine.children(harness.root)[0]!;
     const outerStyle = harness.mock.getNodeStyle(outerScroll);
     expect(outerStyle?.position).toBe(harness.mock.core.taffy.Position.Absolute);
     const contentNode = harness.mock.core.engine.children(outerScroll)[0]!;
     const contentStyle = harness.mock.getNodeStyle(contentNode);
-    expect((contentStyle?.padding?.left as unknown as DimLike)?.value).toBeCloseTo(249, 2);
+    const left = (contentStyle?.padding?.left as unknown as DimLike | undefined)?.value;
+    const right = (contentStyle?.padding?.right as unknown as DimLike | undefined)?.value;
+    expect(left).toBe(185);
+    expect(right).toBe(185);
+    expect(contentStyle?.alignItems).toBe(harness.mock.core.taffy.AlignItems.Center);
+    const column = harness.mock.core.engine.children(contentNode)[0]!;
+    const colWidth = dimLength(harness.mock.getNodeStyle(column)?.size?.width);
+    expect(colWidth).toBe(640);
+    expect(left! + (width() - left! - right! - colWidth!) / 2).toBeCloseTo(249, 2);
     expect((contentStyle?.padding?.top as unknown as DimLike)?.value).toBe(64);
     expect((contentStyle?.padding?.bottom as unknown as DimLike)?.value).toBe(edgeMargin(1138));
 

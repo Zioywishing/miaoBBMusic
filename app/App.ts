@@ -329,6 +329,7 @@ function mount(
       readonly safeArea?: Accessor<readonly [number, number, number, number]> | undefined;
     } = {
       drawer: selectors.stores.drawer,
+      controls: selectors.stores.playerControls,
       downloads: selectors.stores.downloads,
       overlay: selectors.stores.overlay,
       viewportWidth: ui.width,
@@ -711,7 +712,8 @@ function mount(
       navShiftSlot: navigationBar.navShiftSlot,
       miniShiftSlot: navigationBar.miniShiftSlot,
       miniMatrixSlot: miniPlayer.miniMatrixSlot,
-      miniProgressSlot: miniPlayer.miniProgressSlot,
+      miniPlaybackSlot: miniPlayer.miniPlaybackSlot,
+      searchHeaderHideSlot: searchTransitionOverlay.searchHeaderHideSlot,
       captureHideSlot: captureHideSlot.handle,
       pageBackdropHideSlot: pageBackdropHideSlot.handle,
       coverOverlaySlots: coverOverlay.slots,

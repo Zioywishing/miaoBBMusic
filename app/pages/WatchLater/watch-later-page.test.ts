@@ -27,7 +27,7 @@ import type { LoadFailure } from '../../contracts/loadFailure';
 import type { LibraryVideoItemProjection } from '../../contracts/library';
 import type { PageFrame } from '../../contracts/page';
 import type { WatchLaterProjection } from '../../contracts/watchLater';
-import { observedLayoutCount } from '../../native/layoutMeasure';
+import { observedLayoutCount, syncObservedLayouts } from '../../native/layoutMeasure';
 import type { LimMediaImageGlobal, MediaImageBindOptions } from '../../native/mediaImage';
 import type { LimMotionGlobal } from '../../native/motion';
 import {
@@ -236,6 +236,10 @@ interface TestHarness {
   readonly activeSlots: Set<SlotHandle>;
   readonly activeScrolls: Set<number>;
   readonly scrollThresholds: Map<number, number>;
+  readonly rectTweens: Map<number, SlotHandle<'vec4'>>;
+  readonly rectEvents: { kind: 'snap' | 'target'; x: number }[];
+  readonly fadeEvents: SpringEvent[];
+  readonly scalarTweens: Map<number, SlotHandle<'scalar'>>;
   readonly activeElastics: Set<number>;
   readonly activeSprings: Set<number>;
   readonly activeMediaBindings: Map<number, MediaBindingRecord>;
@@ -393,7 +397,47 @@ function setupHarness(width = 1280, height = 800): TestHarness {
     mock.core.engine.setSlot(rec.slot, mat);
   }
 
+  const rectTweens = new Map<number, SlotHandle<'vec4'>>();
+  const rectEvents: { kind: 'snap' | 'target'; x: number }[] = [];
+  const fadeEvents: SpringEvent[] = [];
+  const scalarTweens = new Map<number, SlotHandle<'scalar'>>();
+  let nextTweenId = 1;
   g.__lim_motion = {
+    createVec4Tween(slot) {
+      const id = nextTweenId++;
+      rectTweens.set(id, slot);
+      return id;
+    },
+    startVec4Tween(id, value) {
+      rectEvents.push({ kind: 'target', x: value[0] });
+      mock.core.engine.setSlot(rectTweens.get(id)!, value);
+      return 1;
+    },
+    snapVec4Tween(id, value) {
+      rectEvents.push({ kind: 'snap', x: value[0] });
+      mock.core.engine.setSlot(rectTweens.get(id)!, value);
+    },
+    createScalarTween(slot) {
+      const id = nextTweenId++;
+      scalarTweens.set(id, slot);
+      return id;
+    },
+    startScalarTween(id, target, options) {
+      if (options?.from !== undefined) fadeEvents.push({ kind: 'snap', value: options.from, id });
+      fadeEvents.push({ kind: 'target', value: target, id });
+      mock.core.engine.setSlot(scalarTweens.get(id)!, target);
+      return 1;
+    },
+    snapScalarTween(id, value) {
+      fadeEvents.push({ kind: 'snap', value, id });
+      mock.core.engine.setSlot(scalarTweens.get(id)!, value);
+    },
+    cancelTween() {},
+    destroyTween(id) {
+      rectTweens.delete(id);
+      scalarTweens.delete(id);
+    },
+
     createSpring(slot, params) {
       const id = nextSpringId++;
       activeSprings.add(id);
@@ -515,6 +559,10 @@ function setupHarness(width = 1280, height = 800): TestHarness {
     activeSlots,
     activeScrolls,
     scrollThresholds,
+    rectTweens,
+    rectEvents,
+    fadeEvents,
+    scalarTweens,
     activeElastics,
     activeSprings,
     activeMediaBindings,
@@ -538,7 +586,9 @@ function assertZeroLeaks(harness: TestHarness): void {
   expect(harness.mock.liveEffectCount()).toBe(0);
   expect(harness.activeScrolls.size).toBe(0);
   expect(getPrimaryScrollId()).toBeNull();
+  expect(harness.rectTweens.size).toBe(0);
   expect(harness.activeElastics.size).toBe(0);
+  expect(harness.scalarTweens.size).toBe(0);
   expect(harness.activeSprings.size).toBe(0);
   expect(harness.activeMediaBindings.size).toBe(0);
   expect(harness.activeCapabilities.size).toBe(0);
@@ -960,8 +1010,12 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
     expect(intents).toEqual([{ kind: 'watchLaterAction', op: 'setFilter', pending: true }]);
 
     // Host responds by syncing filterPending = true -> triggers animated underline + content fade
-    harness.springEvents.length = 0;
-    harness.elasticEvents.length = 0;
+    const measuredTab = unfinishedFilterTab[0];
+    const layout = harness.mock.core.engine.layout.bind(harness.mock.core.engine);
+    harness.mock.core.engine.layout = (n) => ({ ...layout(n), x: n === measuredTab ? 108 : 0 });
+    syncObservedLayouts(1, true);
+    harness.fadeEvents.length = 0;
+    harness.rectEvents.length = 0;
     store.sync(
       makeProjection({
         items,
@@ -972,15 +1026,15 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
     flushAll();
 
     expect(harness.a11yNodes.get(unfinishedFilterTab[0]!)?.selected).toBeTrue();
-    expect(harness.springEvents.some((e) => e.kind === 'snap' && e.value < 1)).toBeTrue();
-    expect(harness.springEvents.some((e) => e.kind === 'target' && e.value === 1)).toBeTrue();
-    expect(harness.elasticEvents.some((e) => e.kind === 'target' && e.tx > 0)).toBeTrue();
+    expect(harness.fadeEvents.some((e) => e.kind === 'snap' && e.value < 1)).toBeTrue();
+    expect(harness.fadeEvents.some((e) => e.kind === 'target' && e.value === 1)).toBeTrue();
+    expect(harness.rectEvents.some((e) => e.kind === 'target' && e.x > 0)).toBeTrue();
 
     // Under reducedMotion: switching back snaps immediately without dip/target animation
     reduced(true);
     flushAll();
-    harness.springEvents.length = 0;
-    harness.elasticEvents.length = 0;
+    harness.fadeEvents.length = 0;
+    harness.rectEvents.length = 0;
     store.sync(
       makeProjection({
         items,
@@ -989,9 +1043,9 @@ describe('WatchLaterView pure TS Signals UI, interactions, virtualization, theme
       }),
     );
     flushAll();
-    expect(harness.springEvents.some((e) => e.kind === 'snap' && e.value === 1)).toBeTrue();
-    expect(harness.springEvents.some((e) => e.kind === 'target')).toBeFalse();
-    expect(harness.elasticEvents.some((e) => e.kind === 'snap')).toBeTrue();
+    expect(harness.fadeEvents.some((e) => e.kind === 'snap' && e.value === 1)).toBeTrue();
+    expect(harness.fadeEvents.some((e) => e.kind === 'target')).toBeFalse();
+    expect(harness.rectEvents.some((e) => e.kind === 'snap')).toBeTrue();
 
     activeApp.unmount();
     activeApp = null;

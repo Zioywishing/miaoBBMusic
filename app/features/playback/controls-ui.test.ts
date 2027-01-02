@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import {
   ClipScope,
+  SlotKind,
   DrawOpKind,
   FilterNodeKind,
   HitMode,
@@ -31,7 +32,8 @@ import type {
   LimGlassMotionGlobal,
 } from '../../native/glassMotion';
 import { createAppInteractions } from '../../native/interactions';
-import { observedLayoutCount } from '../../native/layoutMeasure';
+import { flushMockMappings } from '../../native/motionMapping';
+import { observedLayoutCount, syncObservedLayouts } from '../../native/layoutMeasure';
 import type { LimMediaImageGlobal } from '../../native/mediaImage';
 import { resetMockTweens, stepMockTweens } from '../../native/motion';
 import type {
@@ -47,7 +49,7 @@ import { setTestUiIntentSink, type PlayerActionIntent } from '../../native/uiInt
 import { createPlayerControlsStore } from '../../stores/player/controls';
 import { DARK_PALETTE, HIT_TARGET_MIN, type ThemePalette } from '../../theme/tokens';
 import { GestureOverlay } from './GestureOverlay';
-import { computePauseBadgeDiameter } from './PlayerControls';
+import { computePauseBadgeDiameter } from './PauseBadge';
 import { PlayerStageView } from './PlayerStageView';
 import { PlayerTimeline } from './PlayerTimeline';
 
@@ -226,6 +228,8 @@ function setupHarness() {
     },
     unbindStage: (id) => stageBinds.delete(id),
     bindTimeline(nodes, slots, spec) {
+      // The stage adapter owns the label visual after binding.
+      mock.core.engine.setVisual(nodes.timeLabelNode, { hit: HitMode.IgnoreSubtree });
       const id = nextSurfaceId++;
       timelineBinds.set(id, { nodes, slots, spec });
       return { id };
@@ -558,7 +562,17 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
       Array.from(h.textsByNode.values()).some((t) => t.includes('01:00') && t.includes('副歌')),
     ).toBe(true);
 
+    const bubble = h.mock.core.engine
+      .children(h.mock.core.engine.parent(sliderNode)!)
+      .find((n) => h.mock.getNodeVisual(n)?.transform);
+    expect(bubble).toBeDefined();
+    const shift = h.mock.getNodeVisual(bubble!)!.transform as SlotHandle<'matrix'>;
+    flushMockMappings();
+    expect(h.mock.core.engine.getSlot(shift)[2]).toBeCloseTo(206 - 69);
     h.interactions.bridge.dispatchNodeDrag(sliderNode, 306, 22, DragPhase.Move);
+    flushAll();
+    flushMockMappings();
+    expect(h.mock.core.engine.getSlot(shift)[2]).toBeCloseTo(412 * 0.75 - 69);
     h.interactions.bridge.dispatchNodeDrag(sliderNode, 306, 22, DragPhase.Up);
     flushAll();
     expect(controls.scrubMs()).toBeNull();
@@ -666,7 +680,7 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     h.assertZeroLeaks();
   });
 
-  test('live offline state, desktop live Popover quality/line switch, and auto-next countdown work cleanly', () => {
+  test('live offline state, unified quality/line drawer dispatch, and auto-next countdown work cleanly', () => {
     const h = setupHarness();
     const stageSig = signal(
       baseStage({
@@ -720,11 +734,10 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     flushAll();
     h.interactions.bridge.dispatchNodeClick(h.findByLabel('切换直播画质')!);
     flushAll();
-    expect(controls.activeLivePopover()).toBe('quality');
-    h.interactions.bridge.dispatchNodeClick(h.findByLabel('原画')!);
-    flushAll();
-    expect(actions).toContainEqual({ kind: 'playerAction', op: 'setQuality', quality: 10000 });
-    expect(controls.activeLivePopover()).toBeNull();
+    expect(drawers).toEqual(['quality']);
+    expect(h.findByLabel('原画')).toBeUndefined();
+    expect(actions.some((a) => a.op === 'setQuality')).toBe(false);
+    expect(controls.controlsVisible()).toBe(true);
 
     width(480);
     flushAll();
@@ -953,6 +966,7 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     expect(bound.spec.dpr).toBe(2);
     expect(bound.spec.followStageFlight).toBe(true);
     expect(bound.hasGlassSlots).toBe(true);
+    expect(bound.spec.anchorNode).toBe(h.mock.core.engine.parent(h.findByLabel('继续播放')!)!);
 
     // Switching to audioOnly switches cleanly to dark circle fallback (detaches glass slots, keeps badge visible).
     stageSig(baseStage({ paused: true, videoReady: false, audioOnly: true, fullscreen: false }));
@@ -1010,7 +1024,7 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     );
     flushAll();
 
-    // All 9 fullscreen-sync slots + timeline trackMatrixSlot must be bound.
+    // All 9 fullscreen-sync slots + timeline inputs must be bound.
     const stageBind = Array.from(h.stageBinds.values())[0]!;
     expect(stageBind.slots.flightClipRectSlot).toBeDefined();
     expect(stageBind.slots.flightClipRadiusSlot).toBeDefined();
@@ -1023,7 +1037,8 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     expect(stageBind.slots.leftCenterShiftSlot).toBeDefined();
 
     const tlBind = Array.from(h.timelineBinds.values())[0]!;
-    expect(tlBind.slots.trackMatrixSlot).toBeDefined();
+    expect(tlBind.slots.playbackSlot.kind).toBe(SlotKind.Vec4);
+    expect(tlBind.slots.widthDeltaSlot.kind).toBe(SlotKind.Scalar);
 
     // 0.4.0 VOD bar parity:
     // - 72dp volume slider appears at stageW = 864 > 860 even when coarse = true!
@@ -1122,7 +1137,7 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     h.assertZeroLeaks();
   });
 
-  test('C2-03: fullscreen flight companion controls sync (spinnerShiftSlot, titleClipRectSlot, controls vertical slide, timeline hit trackMatrixSlot)', () => {
+  test('C2-03: fullscreen flight companion controls sync (spinnerShiftSlot, measured title clip, controls vertical slide, timeline hit rect)', () => {
     const h = setupHarness();
     const stageSig = signal(
       baseStage({
@@ -1163,12 +1178,11 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     const stageBind = Array.from(h.stageBinds.values())[0]!;
     const tlBind = Array.from(h.timelineBinds.values())[0]!;
 
-    // 1. spinnerShiftSlot & titleClipRectSlot bound to stage, and reserve widths passed in spec
     expect(stageBind.slots.spinnerShiftSlot).toBeDefined();
-    expect(stageBind.slots.titleClipRectSlot).toBeDefined();
-    expect(stageBind.spec.topRightToolsWidth).toBeGreaterThan(0);
-    expect(stageBind.spec.topLeftReserveWidth).toBeGreaterThan(0);
-
+    expect(stageBind.slots.contentWidthDeltaSlot).toBeDefined();
+    expect(stageBind.spec).not.toHaveProperty('topLeftReserveWidth');
+    expect(stageBind.spec).not.toHaveProperty('topRightToolsWidth');
+    expect(stageBind.slots).not.toHaveProperty('titleClipRectSlot');
     const allNodes = walk(h.root);
     // 2. Spinner wrapper uses spinnerShiftSlot transform
     const hasSpinnerTransform = allNodes.some(
@@ -1176,22 +1190,48 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     );
     expect(hasSpinnerTransform).toBe(true);
 
-    // 3. Fullscreen title wrapper clips via SlotRRect(titleClipRectSlot)
-    const hasTitleClip = allNodes.some((n) => {
-      const vis = h.mock.getNodeVisual(n);
-      return (
-        vis?.shape?.kind === 'SlotRRect' &&
-        vis.shape.rect === stageBind.slots.titleClipRectSlot &&
-        vis.clip !== undefined &&
-        vis.clip !== 'None'
-      );
-    });
-    expect(hasTitleClip).toBe(true);
-
-    // 4. PlayerTimeline interactive hit/scrub node directly carries trackMatrixSlot
+    const title = [...h.textsByNode].find(([, v]) => v === stageSig().title)![0];
+    const eng = h.mock.core.engine;
+    let wrapper = eng.parent(title)!;
+    while (
+      h.mock.getNodeVisual(wrapper)?.clip !== ClipScope.ContentAndChildren &&
+      eng.parent(wrapper)
+    )
+      wrapper = eng.parent(wrapper)!;
+    const titleVisual = h.mock.getNodeVisual(wrapper)!;
+    expect(titleVisual.clip).toBe(ClipScope.ContentAndChildren);
     const sliderNode = h.findByLabel('播放进度')!;
     expect(sliderNode).toBeDefined();
-    expect(h.mock.getNodeVisual(sliderNode)?.transform).toBe(tlBind.slots.trackMatrixSlot);
+    const rect = (node: NodeHandle) => {
+      const shape = h.mock.getNodeVisual(node)?.shape;
+      if (shape?.kind !== 'SlotRRect') throw new Error('Missing slot clip');
+      return eng.getSlot(shape.rect);
+    };
+    const layout = eng.layout.bind(eng);
+    eng.layout = (n) => (n === wrapper ? { x: 52, y: 0, width: 325.5, height: 19 } : layout(n));
+    syncObservedLayouts(0, true);
+    expect(rect(wrapper)).toEqual([0, 0, 325.5, 19]);
+    expect(h.mock.getNodeVisual(sliderNode)?.transform).toBeUndefined();
+    eng.setSlot(stageBind.slots.contentWidthDeltaSlot!, -41);
+    eng.setSlot(tlBind.slots.widthDeltaSlot, 80);
+    eng.setSlot(tlBind.slots.playbackSlot, [30000, 120000, 90000, 0]);
+    flushMockMappings();
+    expect(rect(wrapper)).toEqual([0, 0, 284.5, 19]);
+    expect(rect(sliderNode)).toEqual([0, 0, tlBind.spec.trackWidth + 80, 44]);
+    const timeCell = eng.parent(tlBind.nodes.timeLabelNode)!;
+    expect(h.mock.getNodeVisual(timeCell)?.clip).toBe(ClipScope.Children);
+    expect(rect(timeCell)).toEqual([4, 0, tlBind.spec.labelWidth - 41, 20]);
+    let ancestor = eng.parent(sliderNode);
+    while (ancestor && h.mock.getNodeVisual(ancestor)?.clip !== ClipScope.Children) {
+      expect(h.mock.getNodeVisual(ancestor)?.clip ?? ClipScope.None).toBe(ClipScope.None);
+      ancestor = eng.parent(ancestor);
+    }
+    expect(h.mock.getNodeVisual(ancestor!)?.shape).toMatchObject({
+      kind: 'SlotRRect',
+      rect: stageBind.slots.flightClipRectSlot,
+    });
+    expect(rect(tlBind.nodes.playedNode)[2]).toBeCloseTo((tlBind.spec.trackWidth + 80) * 0.25);
+    expect(rect(tlBind.nodes.bufferedNode)[2]).toBeCloseTo((tlBind.spec.trackWidth + 80) * 0.75);
 
     // 5. Controls hide drives subtle vertical slide (top -> -8dp, bottom -> +8dp) over 160ms
     const findSlideSlots = (): Array<{ node: NodeHandle; ty: number }> => {
@@ -1416,7 +1456,7 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     h.assertZeroLeaks();
   });
 
-  test('P1-07: PlayerTimeline animates 3dp <-> 5dp rail height over 120ms via native Matrix slot without Taffy relayout and honors reducedMotion', () => {
+  test('P1-07: PlayerTimeline animates 3dp <-> 5dp rail height over 120ms via native rectangle slots without Taffy relayout and honors reducedMotion', () => {
     const h = setupHarness();
     const stageSig = signal(baseStage({ durationMs: 120_000, positionMs: 30_000 }));
     const controls = createPlayerControlsStore();
@@ -1440,54 +1480,59 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
 
     const sliderNode = h.findByLabel('播放进度')!;
     expect(sliderNode).toBeDefined();
-    // Inside sliderNode -> trackHostNode -> railNode (with transform matrix slot scaling 3/5 <-> 1)
-    const walkNodes = (node: NodeHandle): NodeHandle[] => {
-      const out: NodeHandle[] = [node];
-      for (const c of h.mock.core.engine.children(node)) out.push(...walkNodes(c));
-      return out;
+    const { nodes, slots } = [...h.timelineBinds.values()][0]!;
+    const rail = h.mock.getNodeVisual(nodes.playedNode)?.shape;
+    if (rail?.kind !== 'SlotRRect') throw new Error('Missing mapped rail');
+    const eng = h.mock.core.engine;
+    const thumb = h.mock.getNodeVisual(nodes.thumbNode)!;
+    const opacity = thumb.layer!.opacity as SlotHandle<'scalar'>;
+    const matrix = thumb.transform as SlotHandle<'matrix'>;
+    const sample = () => {
+      flushMockMappings();
+      return eng.getSlot(rail.rect);
     };
-    const isMatrixHandle = (v: unknown): v is SlotHandle<'matrix'> =>
-      typeof v === 'object' && v !== null && '__limBrand' in v;
-    const railNode = walkNodes(sliderNode).find((n) => {
-      const tf = h.mock.getNodeVisual(n)?.transform;
-      if (isMatrixHandle(tf)) {
-        const mat = h.mock.core.engine.getSlot(tf);
-        return Array.isArray(mat) && Math.abs(mat[4] - 0.6) < 1e-3;
-      }
-      return false;
-    });
-    expect(railNode).toBeDefined();
-    const railSlot = h.mock.getNodeVisual(railNode!)!.transform as SlotHandle<'matrix'>;
-
-    // Resting rail is 3dp inside 5dp host (sy = 0.6, ty = 1.0)
-    const restMat = h.mock.core.engine.getSlot(railSlot);
-    expect(restMat[4]).toBeCloseTo(0.6, 4);
-    expect(restMat[5]).toBeCloseTo(1.0, 4);
-
-    // Hover -> smooth 120ms tween from sy=0.6 to sy=1.0 (5dp)
+    expect(sample()).toEqual([0, 20.5, 100, 3]);
+    expect(eng.getSlot(opacity)).toBe(0);
+    expect(eng.getSlot(matrix)[0]).toBeCloseTo(0.85);
     h.interactions.registry.dispatchHover([sliderNode]);
     flushAll();
     stepMockTweens(0.06);
-    const midHover = h.mock.core.engine.getSlot(railSlot);
-    expect(midHover[4]).toBeGreaterThan(0.6);
-    expect(midHover[4]).toBeLessThan(1.0);
+    const mid = sample();
+    expect(mid[3]).toBeGreaterThan(3);
+    expect(mid[3]).toBeLessThan(5);
+    expect(mid[1] + mid[3] / 2).toBe(22);
+    expect(eng.getSlot(opacity)).toBeCloseTo((mid[3] - 3) / 2);
     stepMockTweens(0.08);
-    const endHover = h.mock.core.engine.getSlot(railSlot);
-    expect(endHover[4]).toBeCloseTo(1.0, 4);
-    expect(endHover[5]).toBeCloseTo(0.0, 4);
-
-    // Leave hover -> smooth 120ms tween back to 3dp (sy=0.6)
+    expect(sample()).toEqual([0, 19.5, 100, 5]);
+    expect(eng.getSlot(matrix)[0]).toBe(1);
+    expect(eng.getSlot(matrix)[2]).toBe(97);
     h.interactions.registry.dispatchHover([]);
     flushAll();
     stepMockTweens(0.14);
-    expect(h.mock.core.engine.getSlot(railSlot)[4]).toBeCloseTo(0.6, 4);
-
-    // reducedMotion snaps immediately on hover without tween delay
+    expect(sample()[3]).toBe(3);
     reduced(true);
     flushAll();
     h.interactions.registry.dispatchHover([sliderNode]);
     flushAll();
-    expect(h.mock.core.engine.getSlot(railSlot)[4]).toBeCloseTo(1.0, 4);
+    expect(sample()[3]).toBe(5);
+    stageSig({ ...stageSig(), coarse: true });
+    flushAll();
+    expect(sample()[3]).toBe(3);
+    expect(eng.getSlot(opacity)).toBe(1);
+    eng.setSlot(slots.widthDeltaSlot, 200);
+    expect(sample()[2]).toBe(150);
+    expect(eng.getSlot(matrix)[2]).toBe(147);
+    expect(h.mock.getNodeStyle(nodes.thumbNode)?.size?.width).toEqual(
+      h.mock.core.taffy.Dimension.length(12),
+    );
+    h.interactions.bridge.dispatchNodeDrag(sliderNode, 300, 22, DragPhase.Down);
+    flushAll();
+    expect(controls.scrubMs()).toBe(60000);
+    expect(sample()).toEqual([0, 19.5, 300, 5]);
+    expect(eng.getSlot(slots.playbackSlot)[0]).toBe(30000);
+    h.interactions.bridge.dispatchNodeDrag(sliderNode, 300, 22, DragPhase.Cancel);
+    flushAll();
+    expect(sample()[2]).toBe(150);
 
     app.unmount();
     flushDeferredDisposals();
@@ -1725,5 +1770,172 @@ describe('PlayerStageView & PlayerControls UI rules', () => {
     app.unmount();
     flushDeferredDisposals();
     h.assertZeroLeaks();
+  });
+});
+
+describe('Measured player overlays', () => {
+  function mountStage(overrides: Partial<PlayerStageProjection>, initialWidth = 390) {
+    const h = setupHarness();
+    const stage = signal(baseStage(overrides));
+    const controls = createPlayerControlsStore();
+    const width = signal(initialWidth);
+    const drawers: DrawerSectionId[] = [];
+    const app = mountLimApp(
+      (scope) =>
+        PlayerStageView(scope, {
+          stage,
+          controls,
+          width,
+          height: () => 300,
+          palette: () => DARK_PALETTE,
+          reduced: () => true,
+          interactions: h.interactions.registry,
+          onOpenDrawer: (section) => drawers.push(section),
+        }),
+      { viewport: 0, root: h.root },
+    );
+    flushAll();
+    return {
+      ...h,
+      stage,
+      width,
+      drawers,
+      dispose: () => {
+        app.unmount();
+        flushDeferredDisposals();
+        h.assertZeroLeaks();
+      },
+    };
+  }
+
+  test('pause envelope and hit area share one centered Grid containing two solid bars', () => {
+    const h = mountStage({ paused: true, audioOnly: true });
+    try {
+      const hit = h.findByLabel('继续播放')!;
+      const grid = h.mock.core.engine.parent(hit)!;
+      const t = h.mock.core.taffy;
+      expect(h.mock.getNodeStyle(grid)?.display).toBe(t.Display.Grid);
+      expect(h.mock.getNodeStyle(hit)?.position).not.toBe(t.Position.Absolute);
+      const center = h.mock.getNodeStyle(h.mock.core.engine.parent(grid)!)!;
+      expect(center.alignItems).toBe(t.AlignItems.Center);
+      expect(center.justifyContent).toBe(t.JustifyContent.Center);
+      const layers = h.mock.core.engine.children(grid);
+      const bars = layers
+        .flatMap((n) => h.mock.core.engine.children(n))
+        .filter((n) => {
+          const size = h.mock.getNodeStyle(n)?.size;
+          return size?.width !== undefined && h.mock.getNodeVisual(n)?.shape?.kind === 'SelfRRect';
+        });
+      expect(bars).toHaveLength(2);
+      for (const bar of bars) {
+        expect(h.mock.getNodeStyle(bar)?.size?.width).toEqual(t.Dimension.length(60 * 0.09));
+        expect(h.mock.getNodeStyle(bar)?.size?.height).toEqual(t.Dimension.length(60 * 0.36));
+        expect(h.mock.getNodeVisual(bar)?.shape).toEqual({
+          kind: 'SelfRRect',
+          radius: (60 * 0.09) / 2,
+        });
+      }
+    } finally {
+      h.dispose();
+    }
+  });
+  test('loading shows a non-empty reason and honors the host reason on VOD', () => {
+    const h = mountStage({ loading: true, live: true, controlsVisible: false });
+    try {
+      const ringSize = (size: number) => {
+        const spinnerSlot = [...h.stageBinds.values()][0]!.slots.spinnerShiftSlot;
+        const wrapper = [...h.mock.setVisualCalls.keys()].find(
+          (n) => h.mock.getNodeVisual(n)?.transform === spinnerSlot,
+        )!;
+        const spin = h.mock.core.engine.children(wrapper)[0]!;
+        const d = h.mock.core.taffy.Dimension.length(size);
+        expect(h.mock.getNodeStyle(spin)?.size).toEqual({ width: d, height: d });
+      };
+      expect([...h.textsByNode.values()]).toContain('正在连接直播');
+      ringSize(22.4);
+      h.stage({ ...h.stage(), live: false, waitingReason: '正在切换清晰度' });
+      flushAll();
+      expect([...h.textsByNode.values()]).toContain('正在切换清晰度');
+      ringSize(24);
+    } finally {
+      h.dispose();
+    }
+  });
+  test('timeline binds raw playback inputs, exposes A before B and uses measured time cell', () => {
+    const h = mountStage({ loopA: 14000 }, 920);
+    try {
+      const bind = [...h.timelineBinds.values()][0]!;
+      expect(Object.keys(bind.slots).sort()).toEqual(['playbackSlot', 'widthDeltaSlot']);
+      expect(bind.spec.labelWidth).toBe(100);
+      expect([...h.textsByNode.values()]).toContain('A');
+      h.stage({ ...h.stage(), loopB: 16000 });
+      flushAll();
+      expect([...h.textsByNode.values()]).toContain('B');
+    } finally {
+      h.dispose();
+    }
+  });
+  test('wide live quality dispatches to the same drawer as narrow and coarse', () => {
+    const h = mountStage(
+      {
+        live: true,
+        liveQualities: [
+          { id: 80, label: '流畅' },
+          { id: 150, label: '高清' },
+        ],
+      },
+      960,
+    );
+    try {
+      h.interactions.bridge.dispatchNodeClick(h.findByLabel('切换直播画质')!);
+      expect(h.drawers).toEqual(['quality']);
+    } finally {
+      h.dispose();
+    }
+  });
+  test('gesture HUD follows the flying stage center and waits for no JS layout tick', () => {
+    const h = mountStage({ gestureHud: { mode: 'volume', value: 0.54 } });
+    try {
+      const eng = h.mock.core.engine;
+      const text = [...h.textsByNode].find(([, s]) => s === '音量 54%')![0];
+      let hud = eng.parent(text)!;
+      while (!h.mock.getNodeVisual(hud)?.transform && eng.parent(hud)) hud = eng.parent(hud)!;
+      expect(h.mock.getNodeStyle(hud)?.alignItems).toBe(h.mock.core.taffy.AlignItems.Center);
+      expect(h.mock.getNodeStyle(hud)?.justifyContent).toBe(
+        h.mock.core.taffy.JustifyContent.Center,
+      );
+      const transform = h.mock.getNodeVisual(hud)!.transform as SlotHandle<'matrix'>;
+      const stage = [...h.stageBinds.values()][0]!;
+      eng.setSlot(stage.slots.flightClipRectSlot!, [-20, -12, 510, 360]);
+      flushMockMappings();
+      expect(eng.getSlot(transform)).toEqual([1, 0, 40, 0, 1, 18, 0, 0, 1]);
+    } finally {
+      h.dispose();
+    }
+  });
+  test('auto-next hides both actions when the measured actions no longer fit', () => {
+    const h = mountStage({ autoNext: { title: '下一曲', seconds: 3 } }, 480);
+    try {
+      expect(h.findByLabel('立即播放')).toBeDefined();
+      const eng = h.mock.core.engine;
+      const slider = h.findByLabel('播放进度')!;
+      const footer = eng.parent(eng.parent(eng.parent(slider)!)!)!;
+      const layout = eng.layout.bind(eng);
+      let footerHeight = 262;
+      eng.layout = (n) =>
+        n === footer ? { x: 0, y: 0, width: 480, height: footerHeight } : layout(n);
+      syncObservedLayouts(0, true);
+      expect(h.findByLabel('立即播放')).toBeUndefined();
+      expect(h.findByLabel('取消')).toBeUndefined();
+      footerHeight = 96;
+      syncObservedLayouts(0, true);
+      expect(h.findByLabel('立即播放')).toBeDefined();
+      h.width(100);
+      flushAll();
+      expect(h.findByLabel('立即播放')).toBeUndefined();
+      expect(h.findByLabel('取消')).toBeUndefined();
+    } finally {
+      h.dispose();
+    }
   });
 });

@@ -305,10 +305,14 @@ pub(crate) fn drawer_projection(
     let section = normalize_section(input.section, live);
     let vw = if input.viewport_w.is_finite() { input.viewport_w.max(0.0) } else { 0.0 };
     let _vh = if input.viewport_h.is_finite() { input.viewport_h.max(0.0) } else { 0.0 };
-    let live_popup = is_live_selector(live, section) && vw >= 750.0;
-    let split = input.fullscreen && !live_popup && vw >= 960.0;
-    let embedded = !input.fullscreen && !live_popup && vw > 750.0;
-    let docked_right = !live_popup && (split || embedded || input.fullscreen);
+    // The TS layout resolves the actual anchored or modal surface from its measured bounds.
+    let selector = is_live_selector(live, section);
+    let live_popup = selector && input.anchor_rect.is_some_and(|r| {
+        r.iter().all(|v| v.is_finite()) && r[2] > 0. && r[3] > 0.
+    });
+    let split = input.fullscreen && !selector && vw >= 960.0;
+    let embedded = !input.fullscreen && !selector && vw > 750.0;
+    let docked_right = !selector && (split || embedded || input.fullscreen);
 
     let p_ui = &input.route.params["playerUi"];
     let (sup, obs) = (&p_ui["streamInfo"], &input.status.stream_info);

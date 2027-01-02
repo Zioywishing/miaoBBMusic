@@ -400,6 +400,7 @@ export function HistoryView(scope: Scope, props: HistoryViewProps): LimChild {
 
   const buildHistoryListBody = (listScope: Scope): LimChild =>
     VirtualList<HistoryVirtualRow>(listScope, {
+      contentWidth,
       items: virtualRows,
       keyOf: (row) => row.key,
       itemHeightOf: (row) => estimateHistoryVirtualRowHeight(row, contentWidth(), props.width()),

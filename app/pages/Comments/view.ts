@@ -5,6 +5,7 @@
  * instantiating any local store.
  */
 
+import { contentFrame } from '../../components/ContentFrame';
 import { HitMode, taffy, type TaffyStyle } from '@lim/ui-core';
 import {
   LimNode,
@@ -75,7 +76,7 @@ export interface CommentsViewProps {
   readonly interactions: InteractionRegistry;
 }
 
-export function resolveCommentsFrame(address: CommentsPageAddress): PageFrame {
+function commentsLayout(address: CommentsPageAddress) {
   const projected = address.snapshot?.commentsData?.frame;
   const snapFrame = address.snapshot?.frame;
   const src =
@@ -86,25 +87,25 @@ export function resolveCommentsFrame(address: CommentsPageAddress): PageFrame {
         : null;
 
   const safe = resolveWindowSafeInsets(address);
-  const top = address.safeInsets?.top ?? (src !== null ? src.top : safe.top);
-  const bottom = address.safeInsets?.bottom ?? (src !== null ? src.bottom : safe.bottom);
-  const rawW = src !== null ? src.width : address.w;
-  const availW = Math.max(1, rawW - safe.left - safe.right);
-  const railW = Math.min(availW, COMMENTS_MAX_RAIL_WIDTH);
-  const baseX = src !== null ? src.x : safe.left;
-  const x = baseX + Math.max(0, (availW - railW) * 0.5);
-  const y = src !== null ? src.y : top;
+  const top = Math.max(safe.top, src?.top ?? 0);
+  const bottom = Math.max(safe.bottom, src?.bottom ?? 0);
+  const {
+    leftPad: x,
+    rightPad,
+    contentWidth: railW,
+  } = contentFrame(address.w, src ?? { x: 0, width: address.w }, COMMENTS_MAX_RAIL_WIDTH, safe);
+  const y = Math.max(src?.y ?? 0, top);
   const vpH = address.viewportHeight > 0 ? address.viewportHeight : address.h;
   const height = Math.max(1, vpH - y - bottom);
 
   return {
-    x,
-    y,
-    width: railW,
-    height,
-    top,
-    bottom,
+    frame: { x, y, width: railW, height, top, bottom },
+    insets: { ...safe, left: x, right: rightPad },
   };
+}
+
+export function resolveCommentsFrame(address: CommentsPageAddress): PageFrame {
+  return commentsLayout(address).frame;
 }
 
 export function toDiscussionProjection(address: CommentsPageAddress): DiscussionProjection {
@@ -217,7 +218,7 @@ export function CommentsView(scope: Scope, props: CommentsViewProps): LimChild {
             height: t.Dimension.length(Math.max(1, props.viewportHeight())),
           },
           padding: {
-            top: t.LengthPercentage.length(Math.max(0, f.top)),
+            top: t.LengthPercentage.length(Math.max(0, f.y)),
             right: t.LengthPercentage.length(Math.max(0, safe.right)),
             bottom: t.LengthPercentage.length(Math.max(0, f.bottom)),
             left: t.LengthPercentage.length(Math.max(0, safe.left)),
@@ -377,13 +378,14 @@ export function mountCommentsPage(scope: Scope, ctx: CommentsPageContext): Mount
   const initial = untrack(ctx.address);
   store.sync(toDiscussionProjection(initial));
 
+  const layout = computed(() => commentsLayout(ctx.address()));
   const node = CommentsView(scope, {
     width: () => ctx.address().w,
     height: () => ctx.address().h,
     viewportHeight: () =>
       ctx.address().viewportHeight > 0 ? ctx.address().viewportHeight : ctx.address().h,
-    frame: () => resolveCommentsFrame(ctx.address()),
-    safeInsets: () => resolveWindowSafeInsets(ctx.address()),
+    frame: () => layout().frame,
+    safeInsets: () => layout().insets,
     coarse: () => ctx.address().coarse === true,
     loadFailure: () => normalizeLoadFailure(ctx.address().loadFailure),
     dark: ctx.dark,

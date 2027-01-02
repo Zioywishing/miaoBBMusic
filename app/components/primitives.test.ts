@@ -29,7 +29,7 @@ import { computeLocalStageSafeArea } from '../features/playback/stageSafeArea';
 import { createGlassEffects } from '../native/glass';
 import type { GlassBackdropSlots, GlassBackdropSpec, LimLiquidGlassGlobal } from '../native/glass';
 import { createAppInteractions } from '../native/interactions';
-import { observedLayoutCount } from '../native/layoutMeasure';
+import { observedLayoutCount, syncObservedLayouts } from '../native/layoutMeasure';
 import {
   bindCoverDecorSpec,
   bumpMediaImageStatusRevision,
@@ -895,10 +895,8 @@ describe('layout and surface UI primitives', () => {
 
     const surfaceNode = mock.core.engine.children(root)[0]!;
     const surfaceChildren = mock.core.engine.children(surfaceNode);
-    const shadowNode = surfaceChildren[0]!;
-    const plateNode = surfaceChildren[1]!;
-
-    // ElevationShadow sits behind the glass backdrop plate with ClipScope.None.
+    const [plateNode, shadowNode] = surfaceChildren as [typeof surfaceNode, typeof surfaceNode];
+    expect(surfaceChildren).toHaveLength(3);
     expect(mock.getNodeVisual(shadowNode)?.clip).toBe(ClipScope.None);
 
     // Liquid quality mode uses bindDeviceBackdrop + physical pixel transform (1 / dpr).
@@ -951,7 +949,7 @@ describe('layout and surface UI primitives', () => {
     emptyScope.dispose();
   });
 
-  test('Button, Card, and VideoCard badges use native SelfRRect with zero observeNodeLayout observers', () => {
+  test('SelfRRect shapes need no measurement and only the two bottom badge wrappers measure collision', () => {
     const { mock, root } = setupMockCore();
     const interactions = createAppInteractions();
     const paletteSig = signal<ThemePalette>(LIGHT_PALETTE);
@@ -1012,7 +1010,7 @@ describe('layout and surface UI primitives', () => {
       { viewport: 0, root },
     );
 
-    expect(observedLayoutCount()).toBe(0);
+    expect(observedLayoutCount()).toBe(2);
 
     const col = mock.core.engine.children(root)[0]!;
     const [primaryBtn, secondaryBtn, ghostBtn, cardNode, videoCardNode] =
@@ -1061,6 +1059,25 @@ describe('layout and surface UI primitives', () => {
       return s?.kind === NodeShapeKind.SelfRRect && 'radius' in s && s.radius === 6;
     });
     expect(badgeNodes).toHaveLength(3);
+    const [left, right] = badgeNodes.slice(1).map((n) => mock.core.engine.parent(n)!);
+    const engine = mock.core.engine;
+    const originalLayout = engine.layout.bind(engine);
+    const observed = new Set<typeof coverContainer>();
+    let badgeWidth = 130;
+    engine.layout = (node) => {
+      observed.add(node);
+      return { ...originalLayout(node), width: badgeWidth };
+    };
+    syncObservedLayouts(0, true);
+    expect(observed).toEqual(new Set([left!, right!]));
+    expect(mock.getNodeVisual(left!)?.layer?.opacity).toBe(0);
+    expect(mock.getNodeVisual(right!)?.layer).toBeUndefined();
+    observed.clear();
+    badgeWidth = 90;
+    syncObservedLayouts(0, true);
+    expect(observed).toEqual(new Set([left!, right!]));
+    expect(mock.getNodeVisual(left!)?.layer).toBeUndefined();
+    engine.layout = originalLayout;
 
     // VideoCard context menu resolves anchor via shared measureAnchorRect
     expect(
@@ -1597,7 +1614,7 @@ describe('layout and surface UI primitives', () => {
     assertZeroLeaks(mock);
   });
 
-  test('C1-5: GlassSurface renders 1dp center rim stroke on a separate ClipScope.None sibling across static, dynamic normal, and dynamic opacity branches with zero leaks', () => {
+  test('GlassSurface clips the inset rim with the tint and samples before the shadow', () => {
     const { mock, root } = setupMockCore();
 
     let liveEffects = 0;
@@ -1666,26 +1683,21 @@ describe('layout and surface UI primitives', () => {
     flushAll();
     const staticContainer = mock.core.engine.children(root)[0]!;
     const staticChildren = mock.core.engine.children(staticContainer);
-    expect(staticChildren).toHaveLength(3); // shadow, backdropPlate, rimPlate
-    const [, staticPlate, staticRimNode] = staticChildren;
-    const staticPlateVis = mock.getNodeVisual(staticPlate!)!;
-    const staticRimVis = mock.getNodeVisual(staticRimNode!)!;
+    expect(staticChildren).toHaveLength(2);
+    const staticPlateVis = mock.getNodeVisual(staticChildren[0]!)!;
     expect(staticPlateVis.clip).toBe(ClipScope.Content);
-    expect(staticPlateVis.content).toHaveLength(1); // tint only, NO rim stroke clipped by Content
-    expect(staticRimVis.clip).toBe(ClipScope.None);
-    expect(staticRimVis.hit).toBe(HitMode.IgnoreSubtree);
-    expect(staticRimVis.shape).toEqual(staticPlateVis.shape);
-    expect(staticRimVis.transform).toEqual(staticPlateVis.transform);
-    expect(staticRimVis.content).toHaveLength(1);
-    expect(staticRimVis.content![0]).toMatchObject({
+    expect(staticPlateVis.hit).toBe(HitMode.IgnoreSubtree);
+    expect(staticPlateVis.content).toHaveLength(2);
+    expect(staticPlateVis.shape).toMatchObject({ rect: [0, 0, 480, 120], rx: 60, ry: 60 });
+    expect(staticPlateVis.content![1]).toMatchObject({
       op: DrawOpKind.Shape,
-      geometry: { kind: NodeShapeKind.RRect, rect: [0, 0, 480, 120], rx: 60, ry: 60 },
-      paint: { style: PaintStyle.Stroke, strokeWidth: 2 },
+      geometry: { kind: NodeShapeKind.RRect, rect: [1, 1, 479, 119], rx: 59, ry: 59 },
+      paint: { style: PaintStyle.Stroke, strokeWidth: 2, color: [1, 1, 1, 110 / 255] },
     });
     staticApp.unmount();
     flushDeferredDisposals();
 
-    // 2. Dynamic normal branch (with toneAlphaSlot -> toneRimPaint shared on unclipped sibling)
+    // 2. Dynamic normal branch (with toneAlphaSlot -> toneRimPaint inside the plate)
     const dynNormalApp = mountLimApp(
       (s) =>
         GlassSurface(s, {
@@ -1710,34 +1722,25 @@ describe('layout and surface UI primitives', () => {
     flushAll();
     const dynNormalContainer = mock.core.engine.children(root)[0]!;
     const dynNormalChildren = mock.core.engine.children(dynNormalContainer);
-    expect(dynNormalChildren).toHaveLength(3); // shadow, backdropPlate, rimPlate
-    const [, dynNormalPlate, dynNormalRimNode] = dynNormalChildren;
-    const dynNormalPlateVis = mock.getNodeVisual(dynNormalPlate!)!;
-    const dynNormalRimVis = mock.getNodeVisual(dynNormalRimNode!)!;
+    expect(dynNormalChildren).toHaveLength(2);
+    const dynNormalPlateVis = mock.getNodeVisual(dynNormalChildren[0]!)!;
     expect(dynNormalPlateVis.clip).toBe(ClipScope.Content);
-    expect(dynNormalPlateVis.content).toHaveLength(1);
-    expect(dynNormalRimVis.clip).toBe(ClipScope.None);
-    expect(dynNormalRimVis.hit).toBe(HitMode.IgnoreSubtree);
-    expect(dynNormalRimVis.shape).toEqual({
+    expect(dynNormalPlateVis.hit).toBe(HitMode.IgnoreSubtree);
+    expect(dynNormalPlateVis.shape).toEqual({
       kind: NodeShapeKind.SlotRRect,
       rect: shapeRectSlot.handle,
     });
-    expect(dynNormalRimVis.transform).toBe(translationSlot.handle);
-    expect(dynNormalRimVis.content).toHaveLength(1);
-    const dynNormalRimOp = dynNormalRimVis.content![0]!;
-    expect(dynNormalRimOp.op).toBe(DrawOpKind.Shape);
-    if (dynNormalRimOp.op === DrawOpKind.Shape) {
-      expect(dynNormalRimOp.geometry).toEqual({
-        kind: NodeShapeKind.SlotRRect,
-        rect: shapeRectSlot.handle,
-      });
-      // Reactive toneRimPaint handle (not static PaintSpec)
-      expect(dynNormalRimOp.paint).toMatchObject({ __limBrand: 'ReactivePaintHandle' });
-    }
+    expect(dynNormalPlateVis.transform).toBe(translationSlot.handle);
+    expect(dynNormalPlateVis.content).toHaveLength(2);
+    expect(dynNormalPlateVis.content![1]).toMatchObject({
+      op: DrawOpKind.Shape,
+      geometry: { kind: NodeShapeKind.SlotRRect, rect: shapeRectSlot.handle, inset: 1 },
+      paint: { __limBrand: 'ReactivePaintHandle' },
+    });
     dynNormalApp.unmount();
     flushDeferredDisposals();
 
-    // 3. Dynamic opacity branch (rim sibling outside outer ClipScope.Children, sharing opacitySlot & transform)
+    // 3. Dynamic opacity branch (opacity and backdrop on one layer)
     const dynOpacityApp = mountLimApp(
       (s) =>
         GlassSurface(s, {
@@ -1764,20 +1767,21 @@ describe('layout and surface UI primitives', () => {
     flushAll();
     const dynOpacityContainer = mock.core.engine.children(root)[0]!;
     const dynOpacityChildren = mock.core.engine.children(dynOpacityContainer);
-    expect(dynOpacityChildren).toHaveLength(3); // shadow, outerPlate, rimPlate
-    const [, dynOpacityOuter, dynOpacityRimNode] = dynOpacityChildren;
-    const dynOpacityInner = mock.core.engine.children(dynOpacityOuter!)[0]!;
-    expect(mock.getNodeVisual(dynOpacityInner)?.content).toHaveLength(1);
-    const dynOpacityRimVis = mock.getNodeVisual(dynOpacityRimNode!)!;
-    expect(dynOpacityRimVis.clip).toBe(ClipScope.None);
-    expect(dynOpacityRimVis.hit).toBe(HitMode.IgnoreSubtree);
-    expect(dynOpacityRimVis.transform).toBe(translationSlot.handle);
-    expect(dynOpacityRimVis.layer?.opacity).toBe(opacitySlot.handle);
-    expect(dynOpacityRimVis.shape).toEqual({
-      kind: NodeShapeKind.SlotRRect,
-      rect: shapeRectSlot.handle,
+    expect(dynOpacityChildren).toHaveLength(2);
+    const outer = mock.getNodeVisual(dynOpacityChildren[0]!)!;
+    expect(outer.clip).toBe(ClipScope.Children);
+    expect(outer.transform).toBe(translationSlot.handle);
+    const inner = mock.getNodeVisual(mock.core.engine.children(dynOpacityChildren[0]!)[0]!)!;
+    expect(inner.clip).toBe(ClipScope.Content);
+    expect(inner.hit).toBe(HitMode.IgnoreSubtree);
+    expect(inner.shape).toEqual({ kind: NodeShapeKind.SlotRRect, rect: shapeRectSlot.handle });
+    expect(inner.layer?.opacity).toBe(opacitySlot.handle);
+    expect(inner.layer?.backdrop).toBeDefined();
+    expect(inner.content).toHaveLength(2);
+    expect(inner.content![1]).toMatchObject({
+      geometry: { kind: NodeShapeKind.SlotRRect, rect: shapeRectSlot.handle, inset: 1 },
+      paint: { __limBrand: 'ReactivePaintHandle' },
     });
-    expect(dynOpacityRimVis.content).toHaveLength(1);
     dynOpacityApp.unmount();
     flushDeferredDisposals();
 

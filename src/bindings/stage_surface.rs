@@ -9,8 +9,8 @@
 //!   native layers whose signatures exclude `moving` rect, `radius`, and `bars_alpha`:
 //!   during a paused 320 ms fullscreen transition or controls fade, **`picture_record_count`
 //!   delta is strictly `+0`**.
-//! - Playback timeline (`playedMatrixSlot`, `bufferedMatrixSlot`, `thumbMatrixSlot`,
-//!   and second-granular `timeLabelNode`) updates purely via native slots in `sync_slots`
+//! - The host publishes playback facts and the inset-adjusted width delta. Retained
+//!   mappings drive the timeline geometry, alongside a second-granular time label,
 //!   with **zero QuickJS re-entry, zero JSON serialization, zero layout pass, and zero plan compile**.
 
 #![forbid(unsafe_code)]
@@ -183,24 +183,11 @@ struct StageFlightSyncSlots {
     bottom_end_shift: Option<Slot<sk::Matrix>>,
     left_center_shift: Option<Slot<sk::Matrix>>,
     spinner_shift: Option<Slot<sk::Matrix>>,
-    title_clip_rect: Option<Slot<[f32; 4]>>,
+    content_width_delta: Option<Slot<f32>>,
 }
 
 fn mix_f32(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
-}
-
-fn estimate_flight_progress(start: [f32; 4], current: [f32; 4], target: [f32; 4]) -> f32 {
-    let mut best_span = 0.0_f32;
-    let mut best_p = 1.0_f32;
-    for ((&s, &c), &t) in start.iter().zip(current.iter()).zip(target.iter()) {
-        let span = (t - s).abs();
-        if span > best_span {
-            best_span = span;
-            best_p = ((c - s) / (t - s)).clamp(0.0, 1.0);
-        }
-    }
-    if best_span < 0.5 { 1.0 } else { best_p }
 }
 
 struct StageBinding {
@@ -226,9 +213,6 @@ struct StageBinding {
     resolved_poster: Option<sk::Image>,
     top_scrim_height: f32,
     bottom_scrim_height: f32,
-    top_right_tools_width: f32,
-    top_left_reserve_width: f32,
-    last_title_clip_rect: [f32; 4],
     color_matrix_state: Rc<RefCell<Option<[f32; 20]>>>,
     brightness_state: Rc<RefCell<f32>>,
     color_rev: f32,
@@ -252,7 +236,6 @@ struct StageBinding {
     last_rect: [f32; 4],
     last_radius: f32,
     last_flight_active: bool,
-    flight_start_rect: Option<[f32; 4]>,
     last_safe_delta: [f32; 4],
 }
 
@@ -362,26 +345,16 @@ impl NativeDraw for TimeLabelDraw {
 }
 
 struct TimelineBinding {
-    played_node: NodeId,
-    buffered_node: NodeId,
-    thumb_node: NodeId,
     time_label_node: NodeId,
-    played_matrix_slot: Slot<sk::Matrix>,
-    buffered_matrix_slot: Slot<sk::Matrix>,
-    thumb_matrix_slot: Slot<sk::Matrix>,
-    track_matrix_slot: Option<Slot<sk::Matrix>>,
-    last_track_matrix: sk::Matrix,
+    playback_slot: Slot<[f32; 4]>,
+    width_delta_slot: Slot<f32>,
     time_draw: Rc<TimeLabelDraw>,
-    track_width: f32,
-    thumb_size: f32,
     label_width: f32,
     label_height: f32,
     font_size: f32,
     show_total: bool,
     pip: bool,
     duration_ms: u64,
-    last_played_ratio: f32,
-    last_buffered_ratio: f32,
 }
 
 /// Host snapshot fed into `StageSurfaceStore::sync_stage` each `sync_slots` pass.
@@ -555,7 +528,7 @@ impl StageSurfaceStore {
         let mut dirty = false;
         let aspect_override = StageAspect::parse(input.aspect);
         let subtitle_cue = input.tracks.subtitle(input.position_ms);
-        let mut active_flight_widths: Option<(f32, f32, f32)> = None;
+        let mut width_delta = 0.0;
 
         for binding in self.stages.values_mut() {
             if !engine.contains_node(binding.clip_node)
@@ -583,24 +556,12 @@ impl StageSurfaceStore {
                 continue;
             }
 
-            if flight_active {
-                if !binding.last_flight_active || binding.flight_start_rect.is_none() {
-                    binding.flight_start_rect = Some(rect);
-                }
-            } else {
-                binding.flight_start_rect = None;
-            }
-
             let flight_p = if flight_active {
                 input
                     .flight_progress
                     .filter(|p| p.is_finite())
-                    .map(|p| p.clamp(0.0, 1.0))
-                    .unwrap_or_else(|| {
-                        binding
-                            .flight_start_rect
-                            .map_or(1.0, |start| estimate_flight_progress(start, rect, binding.resting_rect))
-                    })
+                    .ok_or_else(|| anyhow::anyhow!("missing fullscreen progress"))?
+                    .clamp(0.0, 1.0)
             } else {
                 1.0
             };
@@ -643,7 +604,7 @@ impl StageSurfaceStore {
             }
             if flight_active {
                 let rw = binding.resting_rect[2].max(1.0);
-                active_flight_widths = Some((sw, rw, safe_dl + safe_dr));
+                width_delta = sw - rw - safe_dl - safe_dr;
             }
             if rect_changed || radius_changed || flight_state_changed || safe_delta_changed {
                 binding.last_flight_active = flight_active;
@@ -733,24 +694,8 @@ impl StageSurfaceStore {
                     }
                 }
             }
-            if let Some(slot) = binding.flight_slots.title_clip_rect {
-                let active_w = if flight_active {
-                    sw
-                } else {
-                    binding.resting_rect[2]
-                };
-                let avail = (active_w
-                    - binding.top_left_reserve_width
-                    - binding.top_right_tools_width
-                    - safe_dl
-                    - safe_dr)
-                    .max(0.0);
-                let next_clip = [0.0, 0.0, avail, 64.0];
-                if binding.last_title_clip_rect != next_clip {
-                    binding.last_title_clip_rect = next_clip;
-                    engine.set_slot(slot, next_clip)?;
-                    dirty = true;
-                }
+            if let Some(slot) = binding.flight_slots.content_width_delta {
+                dirty |= engine.set_slot(slot, width_delta)?;
             }
 
             let effective_active = input.stage_active && binding.active;
@@ -1080,26 +1025,8 @@ impl StageSurfaceStore {
                 }
             }
         }
-        for tb in self.timelines.values_mut() {
-            let target_track_mat = if let Some((flight_w, rest_w, safe_horiz_delta)) = active_flight_widths {
-                let inset = (rest_w - tb.track_width).max(0.0);
-                let avail = flight_w - inset - safe_horiz_delta;
-                let sx = if tb.track_width > 1.0 && avail > 1.0 {
-                    (avail / tb.track_width).max(0.0001)
-                } else {
-                    (flight_w / rest_w).max(0.0001)
-                };
-                sk::Matrix::scale((sx, 1.0))
-            } else {
-                sk::Matrix::new_identity()
-            };
-            if let Some(slot) = tb.track_matrix_slot
-                && tb.last_track_matrix != target_track_mat
-            {
-                tb.last_track_matrix = target_track_mat;
-                engine.set_slot(slot, target_track_mat)?;
-                dirty = true;
-            }
+        for tb in self.timelines.values() {
+            dirty |= engine.set_slot(tb.width_delta_slot, width_delta)?;
         }
         Ok(dirty)
     }
@@ -1124,43 +1051,10 @@ impl StageSurfaceStore {
             } else {
                 tb.duration_ms
             };
-            let played_ratio = if dur > 0 {
-                (effective_pos as f64 / dur as f64).clamp(0.0, 1.0) as f32
-            } else {
-                0.0
-            };
-            let buffered_ratio = if dur > 0 {
-                (buffered_ms as f64 / dur as f64).clamp(0.0, 1.0) as f32
-            } else {
-                0.0
-            };
-            if (tb.last_played_ratio - played_ratio).abs() > 1e-5 {
-                tb.last_played_ratio = played_ratio;
-                if engine.contains_node(tb.played_node) {
-                    engine.set_slot(
-                        tb.played_matrix_slot,
-                        sk::Matrix::scale((played_ratio.max(0.0001), 1.0)),
-                    )?;
-                }
-                if engine.contains_node(tb.thumb_node) {
-                    let travel = (tb.track_width - tb.thumb_size).max(0.0);
-                    engine.set_slot(
-                        tb.thumb_matrix_slot,
-                        sk::Matrix::translate((travel * played_ratio, 0.0)),
-                    )?;
-                }
-                dirty = true;
-            }
-            if (tb.last_buffered_ratio - buffered_ratio).abs() > 1e-5 {
-                tb.last_buffered_ratio = buffered_ratio;
-                if engine.contains_node(tb.buffered_node) {
-                    engine.set_slot(
-                        tb.buffered_matrix_slot,
-                        sk::Matrix::scale((buffered_ratio.max(0.0001), 1.0)),
-                    )?;
-                }
-                dirty = true;
-            }
+            dirty |= engine.set_slot(
+                tb.playback_slot,
+                [effective_pos as f32, dur as f32, buffered_ms as f32, 0.0],
+            )?;
             if engine.contains_node(tb.time_label_node) {
                 let format = TimeLabelFormat {
                     width: tb.label_width,
@@ -1273,8 +1167,6 @@ struct ParsedStageSpec {
     bottom_base_inset: f32,
     top_scrim_height: f32,
     bottom_scrim_height: f32,
-    top_right_tools_width: f32,
-    top_left_reserve_width: f32,
 }
 
 fn parse_stage_spec(val: &JsValue<'_>) -> std::result::Result<ParsedStageSpec, String> {
@@ -1340,18 +1232,6 @@ fn parse_stage_spec(val: &JsValue<'_>) -> std::result::Result<ParsedStageSpec, S
         .and_then(|v| parse_f32(&v, "bottomScrimHeight").ok())
         .unwrap_or(0.0)
         .max(0.0);
-    let top_right_tools_width = obj
-        .get::<_, JsValue<'_>>("topRightToolsWidth")
-        .ok()
-        .and_then(|v| parse_f32(&v, "topRightToolsWidth").ok())
-        .unwrap_or(0.0)
-        .max(0.0);
-    let top_left_reserve_width = obj
-        .get::<_, JsValue<'_>>("topLeftReserveWidth")
-        .ok()
-        .and_then(|v| parse_f32(&v, "topLeftReserveWidth").ok())
-        .unwrap_or(0.0)
-        .max(0.0);
     Ok(ParsedStageSpec {
         rect,
         radius,
@@ -1366,8 +1246,6 @@ fn parse_stage_spec(val: &JsValue<'_>) -> std::result::Result<ParsedStageSpec, S
         bottom_base_inset,
         top_scrim_height,
         bottom_scrim_height,
-        top_right_tools_width,
-        top_left_reserve_width,
     })
 }
 
@@ -1411,8 +1289,6 @@ fn opt_slot_matrix<'js>(
 }
 
 struct ParsedTimelineSpec {
-    track_width: f32,
-    thumb_size: f32,
     label_width: f32,
     label_height: f32,
     font_size: f32,
@@ -1425,18 +1301,6 @@ fn parse_timeline_spec(val: &JsValue<'_>) -> std::result::Result<ParsedTimelineS
     let Some(obj) = val.as_object() else {
         return Err("TypeMismatch: expected timeline spec object".to_owned());
     };
-    let track_width = parse_f32(
-        &obj.get::<_, JsValue<'_>>("trackWidth")
-            .map_err(|e| format!("JsError: {e}"))?,
-        "trackWidth",
-    )?
-    .max(1.0);
-    let thumb_size = obj
-        .get::<_, JsValue<'_>>("thumbSize")
-        .ok()
-        .and_then(|v| parse_f32(&v, "thumbSize").ok())
-        .unwrap_or(12.0)
-        .max(0.0);
     let label_width = obj
         .get::<_, JsValue<'_>>("labelWidth")
         .ok()
@@ -1473,8 +1337,6 @@ fn parse_timeline_spec(val: &JsValue<'_>) -> std::result::Result<ParsedTimelineS
         .map(|v| v.round() as u64)
         .unwrap_or(0);
     Ok(ParsedTimelineSpec {
-        track_width,
-        thumb_size,
         label_width,
         label_height,
         font_size,
@@ -1716,17 +1578,15 @@ pub(crate) fn install<'js>(
                             "leftCenterShiftSlot",
                         )?,
                         spinner_shift: opt_slot_matrix(&ctx, &eng, &sobj, "spinnerShiftSlot")?,
-                        title_clip_rect: opt_slot_vec4(&ctx, &eng, &sobj, "titleClipRectSlot")?,
+                        content_width_delta: opt_slot_scalar(
+                            &ctx,
+                            &eng,
+                            &sobj,
+                            "contentWidthDeltaSlot",
+                        )?,
                     };
 
                     let spec = parse_stage_spec(&spec_val).map_err(|e| throw_js(&ctx, e))?;
-                    let init_title_clip = [
-                        0.0,
-                        0.0,
-                        (spec.rect[2] - spec.top_left_reserve_width - spec.top_right_tools_width)
-                            .max(0.0),
-                        64.0,
-                    ];
                     let color_matrix_state = Rc::new(RefCell::new(None));
                     let brightness_state = Rc::new(RefCell::new(1.0f32));
                     let danmaku_draw = CachedPictureDraw::default();
@@ -1746,9 +1606,6 @@ pub(crate) fn install<'js>(
                             }
                             if let Some(slot) = flight_slots.spinner_shift {
                                 let _ = engine.set_slot(slot, sk::Matrix::new_identity());
-                            }
-                            if let Some(slot) = flight_slots.title_clip_rect {
-                                let _ = engine.set_slot(slot, init_title_clip);
                             }
                             configure_stage_nodes(
                                 engine,
@@ -1799,9 +1656,6 @@ pub(crate) fn install<'js>(
                             resolved_poster: None,
                             top_scrim_height: spec.top_scrim_height,
                             bottom_scrim_height: spec.bottom_scrim_height,
-                            top_right_tools_width: spec.top_right_tools_width,
-                            top_left_reserve_width: spec.top_left_reserve_width,
-                            last_title_clip_rect: init_title_clip,
                             color_matrix_state,
                             brightness_state,
                             color_rev: 0.0,
@@ -1825,7 +1679,6 @@ pub(crate) fn install<'js>(
                             last_rect: spec.rect,
                             last_radius: spec.radius,
                             last_flight_active: false,
-                            flight_start_rect: None,
                             last_safe_delta: [0.0; 4],
                         },
                     );
@@ -1865,8 +1718,6 @@ pub(crate) fn install<'js>(
                         binding.bottom_base_inset = spec.bottom_base_inset;
                         binding.top_scrim_height = spec.top_scrim_height;
                         binding.bottom_scrim_height = spec.bottom_scrim_height;
-                        binding.top_right_tools_width = spec.top_right_tools_width;
-                        binding.top_left_reserve_width = spec.top_left_reserve_width;
                     }
                     Ok(())
                 },
@@ -1905,18 +1756,6 @@ pub(crate) fn install<'js>(
                     let Some(nobj) = nodes_val.as_object() else {
                         return Err(throw_js(&ctx, "TypeMismatch: expected timeline nodes object"));
                     };
-                    let played_node = to_js_binding(
-                        &ctx,
-                        eng.extract_node_id(&nobj.get::<_, JsValue<'_>>("playedNode")?),
-                    )?;
-                    let buffered_node = to_js_binding(
-                        &ctx,
-                        eng.extract_node_id(&nobj.get::<_, JsValue<'_>>("bufferedNode")?),
-                    )?;
-                    let thumb_node = to_js_binding(
-                        &ctx,
-                        eng.extract_node_id(&nobj.get::<_, JsValue<'_>>("thumbNode")?),
-                    )?;
                     let time_label_node = to_js_binding(
                         &ctx,
                         eng.extract_node_id(&nobj.get::<_, JsValue<'_>>("timeLabelNode")?),
@@ -1925,20 +1764,14 @@ pub(crate) fn install<'js>(
                     let Some(sobj) = slots_val.as_object() else {
                         return Err(throw_js(&ctx, "TypeMismatch: expected timeline slots object"));
                     };
-                    let played_matrix_slot = to_js_binding(
+                    let playback_slot = to_js_binding(
                         &ctx,
-                        eng.extract_slot_matrix(&sobj.get::<_, JsValue<'_>>("playedMatrixSlot")?),
+                        eng.extract_slot_vec4(&sobj.get::<_, JsValue<'_>>("playbackSlot")?),
                     )?;
-                    let buffered_matrix_slot = to_js_binding(
+                    let width_delta_slot = to_js_binding(
                         &ctx,
-                        eng.extract_slot_matrix(&sobj.get::<_, JsValue<'_>>("bufferedMatrixSlot")?),
+                        eng.extract_slot_scalar(&sobj.get::<_, JsValue<'_>>("widthDeltaSlot")?),
                     )?;
-                    let thumb_matrix_slot = to_js_binding(
-                        &ctx,
-                        eng.extract_slot_matrix(&sobj.get::<_, JsValue<'_>>("thumbMatrixSlot")?),
-                    )?;
-                    let track_matrix_slot =
-                        opt_slot_matrix(&ctx, &eng, &sobj, "trackMatrixSlot")?;
 
                     let spec = parse_timeline_spec(&spec_val).map_err(|e| throw_js(&ctx, e))?;
                     let fonts = st.borrow_mut().font_collection();
@@ -1979,26 +1812,16 @@ pub(crate) fn install<'js>(
                     store_mut.timelines.insert(
                         id,
                         TimelineBinding {
-                            played_node,
-                            buffered_node,
-                            thumb_node,
                             time_label_node,
-                            played_matrix_slot,
-                            buffered_matrix_slot,
-                            thumb_matrix_slot,
-                            track_matrix_slot,
-                            last_track_matrix: sk::Matrix::new_identity(),
+                            playback_slot,
+                            width_delta_slot,
                             time_draw,
-                            track_width: spec.track_width,
-                            thumb_size: spec.thumb_size,
                             label_width: spec.label_width,
                             label_height: spec.label_height,
                             font_size: spec.font_size,
                             show_total: spec.show_total,
                             pip: spec.pip,
                             duration_ms: spec.duration_ms,
-                            last_played_ratio: -1.0,
-                            last_buffered_ratio: -1.0,
                         },
                     );
                     let res = Object::new(ctx.clone())?;
@@ -2021,14 +1844,6 @@ pub(crate) fn install<'js>(
                     let spec = parse_timeline_spec(&spec_val).map_err(|e| throw_js(&ctx, e))?;
                     let mut store_mut = st.borrow_mut();
                     if let Some(tb) = store_mut.timelines.get_mut(&id) {
-                        if (tb.track_width - spec.track_width).abs() > 0.5
-                            || tb.duration_ms != spec.duration_ms
-                        {
-                            tb.last_played_ratio = -1.0;
-                            tb.last_buffered_ratio = -1.0;
-                        }
-                        tb.track_width = spec.track_width;
-                        tb.thumb_size = spec.thumb_size;
                         tb.label_width = spec.label_width;
                         tb.label_height = spec.label_height;
                         tb.font_size = spec.font_size;

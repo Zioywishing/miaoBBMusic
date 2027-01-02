@@ -50,10 +50,40 @@ describe('ElevationShadow', () => {
     expect(ld.contact).toEqual({ offsetY: 2, blur: 6, alpha: 0.36 });
 
     expect(ELEVATION_SHADOW_SKSL).toContain('outside_mask');
-    expect(ELEVATION_SHADOW_SKSL).toContain('smoothstep(-0.5, 0.5, d_here)');
+    expect(ELEVATION_SHADOW_SKSL).toContain('d_here <= 0.0');
+    expect(ELEVATION_SHADOW_SKSL).toContain('smoothstep(0.0, 0.5 / dpr, d_here)');
     expect(ELEVATION_SHADOW_SKSL).toContain('u_meta.yzw * alpha');
   });
 
+  test('passes the true DPR to the outside mask even in logical glass space', () => {
+    const { harness, root } = installMockCore();
+    const dpr = signal(2.25);
+    let ambient: unknown;
+    harness.setOnBindShaderPaintHook((spec) => {
+      ambient = spec.uniforms?.['u_layer1'];
+    });
+    const app = mountLimApp(
+      (s) =>
+        ElevationShadow(s, {
+          dark: fixed(false),
+          level: fixed('thumb'),
+          width: fixed(12),
+          height: fixed(12),
+          dpr,
+          spaceScale: fixed(1),
+        }),
+      { viewport: 0, root },
+    );
+    flushAll();
+    expect(harness.core.engine.getSlot(ambient as never)).toEqual([1, 4, 0.48, 2.25]);
+    dpr(3);
+    flushAll();
+    expect(harness.core.engine.getSlot(ambient as never)).toEqual([1, 4, 0.48, 3]);
+    expect(resolveElevationShadowSpec('thumb', true).contact.alpha).toBe(0);
+    app.unmount();
+    flushAll();
+    expect(harness.core.engine.slotCount()).toBe(0);
+  });
   test('uses #0f172a shadow RGB in light theme and #000000 in dark theme', () => {
     const { harness, root } = installMockCore();
     const origCreateSlot = harness.core.engine.createSlot.bind(harness.core.engine);

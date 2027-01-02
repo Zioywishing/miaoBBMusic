@@ -98,6 +98,7 @@ export interface PlayerDrawerProjection {
   readonly embedded: boolean;
   readonly dockedRight: boolean;
   readonly split: boolean;
+  /** Host has an anchor for a live selector. Presentation is resolved against the current viewport. */
   readonly livePopup: boolean;
   readonly stageRect: StageRectTuple;
   readonly anchorRect?: StageRectTuple | null | undefined;

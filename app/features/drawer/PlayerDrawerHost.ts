@@ -2,7 +2,7 @@
  * Unified player settings drawer host (`PlayerDrawerHost`).
  *
  * Replaces `src/drawer.rs`, `src/drawer_extensions.rs`, and `src/tracks/panel.rs` UI routing.
- * - `livePopup` (`live && quality|line && w >= 750`): anchored `<Popover>`
+ * - `livePopup` (`live quality/line, anchored and w > 600`): anchored `<Popover>`
  * - `split` (`fullscreen && w >= 960`): right-docked 360 dp split panel with zero scrim
  * - `embedded` (`!fullscreen && w > 750`): embedded right-column panel with zero scrim
  * - `modal` (narrow / narrow fullscreen): `<ModalSheet>` (`bottom-sheet` | `side-sheet`) with scrim
@@ -42,13 +42,15 @@ import {
   Row,
   ScrollView,
   Text,
-  computePopoverPlacement,
   createTabContentFade,
   type ModalSheetVariant,
   type PopoverPlacement,
 } from '../../components';
 import type { DrawerSectionId, PlayerDrawerProjection } from '../../contracts/drawer';
 import { createMatrixTweenController, createScalarTweenController } from '../../native/motion';
+import type { PlayerControlsStore } from '../../stores/player/controls';
+import { readingRailWidth, DRAWER_SPLIT_WIDTH, LIVE_COLUMN_GAP } from '../playback/stageSafeArea';
+import { isLiveOptions, liveOptionsLayout } from '../playback/LiveOptions';
 import type { DrawerStore } from '../../stores/drawer';
 import type { DownloadsPageStore } from '../../stores/downloads';
 import type { TsOverlayStore } from '../../stores/overlay';
@@ -57,7 +59,6 @@ import {
   DARK_PALETTE,
   HIT_TARGET_MIN,
   TYPOGRAPHY,
-  WIDE_BREAKPOINT,
   color4f,
   resolvePalette,
   type ThemePalette,
@@ -72,7 +73,7 @@ import { PluginsSection } from './PluginsSection';
 import { QueueSection } from './QueueSection';
 import { SubtitlesSection } from './SubtitlesSection';
 
-export const DRAWER_SPLIT_WIDTH = 360;
+export { DRAWER_SPLIT_WIDTH };
 const DRAWER_PAD_X = 16;
 const STANDARD_DURATION_SECS = DURATION.standard / 1000;
 const OPEN_MATRIX: Vec4 = [1, 1, 0, 0];
@@ -81,6 +82,7 @@ const DEFAULT_SAFE_AREA: readonly [number, number, number, number] = Object.free
 export type DrawerLayoutMode = 'closed' | 'livePopup' | 'split' | 'embedded' | 'modal';
 
 export interface PlayerDrawerHostProps {
+  readonly controls?: PlayerControlsStore | undefined;
   readonly drawer: DrawerStore;
   readonly downloads: DownloadsPageStore;
   readonly overlay: TsOverlayStore;
@@ -111,9 +113,12 @@ const SECTION_TITLES: Readonly<Record<DrawerSectionId, string>> = {
   extension: '播放器插件',
 };
 
-export function resolveDrawerLayoutMode(p: PlayerDrawerProjection | null): DrawerLayoutMode {
+export function resolveDrawerLayoutMode(
+  p: PlayerDrawerProjection | null,
+  placement: PopoverPlacement | null = null,
+): DrawerLayoutMode {
   if (p === null || !p.open) return 'closed';
-  if (p.livePopup) return 'livePopup';
+  if (isLiveOptions(p.live, p.section)) return placement ? 'livePopup' : 'modal';
   if (p.split) return 'split';
   if (p.embedded) return 'embedded';
   return 'modal';
@@ -124,7 +129,7 @@ export function resolveDrawerSectionTitle(p: PlayerDrawerProjection): string {
     const name = p.plugins.extensionDetail?.item?.name?.trim();
     if (name && name.length > 0) return name;
   }
-  if (p.livePopup && (p.section === 'quality' || p.section === 'line')) {
+  if (isLiveOptions(p.live, p.section)) {
     return `直播${SECTION_TITLES[p.section]}`;
   }
   if (p.section === 'queue') {
@@ -161,19 +166,17 @@ export function computeBottomSheetHeight(vh: number, p: PlayerDrawerProjection |
 }
 
 /**
- * Aligns wide embedded drawer width to the reading rail (`416` at `>= 1280`, else `368`),
- * falling back cleanly to `vw - (stageX + stageW)` when it matches the rail band.
+ * Before the reading column is measured, use the stage edge or the same Grid track when unmounted.
  */
 export function computeDockedDrawerWidth(vw: number, p: PlayerDrawerProjection | null): number {
   const safeVw = Math.max(1, vw);
   if (p?.split) return Math.min(safeVw, DRAWER_SPLIT_WIDTH);
   if (p?.embedded) {
-    const railWidth = safeVw >= WIDE_BREAKPOINT ? 416 : 368;
-    const remaining = safeVw - ((p.stageRect[0] ?? 0) + (p.stageRect[2] ?? 0));
-    if (remaining >= 280 && remaining < safeVw - 1 && Math.abs(remaining - railWidth) <= 32) {
-      return Math.round(remaining);
+    const remaining = safeVw - p.stageRect[0] - p.stageRect[2] - (p.live ? LIVE_COLUMN_GAP : 0);
+    if (p.stageRect[2] > 0 && remaining > 0 && remaining < safeVw) {
+      return remaining;
     }
-    return Math.min(safeVw, railWidth);
+    return Math.min(safeVw, readingRailWidth(safeVw));
   }
   return Math.min(safeVw, DRAWER_SPLIT_WIDTH);
 }
@@ -226,7 +229,9 @@ function DrawerPanelBody(
     interactions,
     reduced,
   } = opts;
-  const contentWidth = computed(() => Math.max(120, panelWidth() - DRAWER_PAD_X * 2));
+  const isSelector = computed(() => isLiveOptions(projection().live, projection().section));
+  const padX = computed(() => (isSelector() ? 5 : DRAWER_PAD_X));
+  const contentWidth = computed(() => Math.max(1, panelWidth() - padX() * 2));
   const scrollHeight = computed(() => Math.max(60, panelHeight() - 56));
   const sectionFade = createTabContentFade(scope, () => projection().section, reduced);
   const sectionSlideSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
@@ -364,10 +369,10 @@ function DrawerPanelBody(
         height: scrollHeight,
         contentStyle: computed(() => ({
           padding: {
-            left: t.LengthPercentage.length(DRAWER_PAD_X),
-            right: t.LengthPercentage.length(DRAWER_PAD_X),
-            top: t.LengthPercentage.length(12),
-            bottom: t.LengthPercentage.length(Math.max(16, safeBottom() + 12)),
+            left: t.LengthPercentage.length(padX()),
+            right: t.LengthPercentage.length(padX()),
+            top: t.LengthPercentage.length(isSelector() ? 5 : 12),
+            bottom: t.LengthPercentage.length(isSelector() ? 5 : Math.max(16, safeBottom() + 12)),
           },
         })),
       },
@@ -394,6 +399,7 @@ function DrawerPanelBody(
           when: () => isMediaSelectSection(projection().section),
           children: (s) =>
             MediaSelectSection(s, {
+              liveRowHeight: () => (isSelector() ? 44 : undefined),
               drawer,
               projection,
               contentWidth,
@@ -487,6 +493,7 @@ function DrawerPanelBody(
 type DockedPhase = 'closed' | 'opening' | 'open' | 'closing';
 
 interface FrozenDockedGeometry {
+  readonly top: number;
   readonly width: number;
   readonly height: number;
 }
@@ -511,8 +518,6 @@ export function PlayerDrawerHost(scope: Scope, props: PlayerDrawerHostProps): Li
     ];
   });
   const safeBottom = computed(() => safeInsets()[2]);
-
-  const mode = computed<DrawerLayoutMode>(() => resolveDrawerLayoutMode(drawer.projection()));
 
   // Preserve the last open projection so modal / popover / docked exit transitions
   // never blank out on frame 1 when `drawer.projection()` becomes closed or null.
@@ -541,47 +546,32 @@ export function PlayerDrawerHost(scope: Scope, props: PlayerDrawerHostProps): Li
     renderedProjection()?.fullscreen ? DARK_PALETTE : resolvePalette(props.dark()),
   );
 
-  const livePopupPlacement = computed<PopoverPlacement>(() => {
+  const liveOptions = computed(() => {
     const p = renderedProjection();
-    const vw = Math.max(1, viewportWidth());
-    const vh = Math.max(1, viewportHeight());
-    const [sTop, sRight, sBottom, sLeft] = safeInsets();
-    const padLeft = Math.max(8, sLeft + 8);
-    const padRight = Math.max(8, sRight + 8);
-    const padTop = Math.max(8, sTop + 8);
-    const padBottom = Math.max(8, sBottom + 8);
-    const count =
-      p?.section === 'line'
-        ? Math.max(2, p.liveLines.length)
-        : Math.max(2, p?.videoQualities.length ?? 3);
-    const hasRealAnchor =
-      p?.anchorRect != null && Number.isFinite(p.anchorRect[0]) && Number.isFinite(p.anchorRect[1]);
-    const anchor = hasRealAnchor
-      ? p!.anchorRect!
-      : ([
-          (p?.stageRect[0] ?? 0) + (p?.stageRect[2] ?? vw) - Math.max(96, padRight + 88),
-          (p?.stageRect[1] ?? 0) + (p?.stageRect[3] ?? vh) - Math.max(52, padBottom + 44),
-          80,
-          36,
-        ] as const);
-    const panelW = Math.max(160, Math.min(240, Math.round(anchor[2] + 32)));
-    const panelH = Math.min(240, count * HIT_TARGET_MIN + 16);
-    return computePopoverPlacement({
-      anchor: { x: anchor[0], y: anchor[1], width: anchor[2], height: anchor[3] },
-      viewport: {
-        x: padLeft,
-        y: padTop,
-        width: Math.max(1, vw - padLeft - padRight),
-        height: Math.max(1, vh - padTop - padBottom),
-      },
-      viewportHeight: vh,
-      panelWidth: panelW,
-      panelHeight: panelH,
-      align: 'end',
-      gap: 8,
-    });
+    if (!p || !isLiveOptions(p.live, p.section)) return null;
+    const key = p.section === 'line' ? 'line' : 'quality';
+    const anchor = p.livePopup ? (props.controls ? props.controls.rect(key) : p.anchorRect) : null;
+    const count = key === 'line' ? p.liveLines.length : p.videoQualities.length;
+    return liveOptionsLayout(
+      viewportWidth(),
+      viewportHeight(),
+      safeInsets(),
+      anchor,
+      count,
+      p.coarse,
+    );
   });
-
+  const mode = computed(() =>
+    resolveDrawerLayoutMode(drawer.projection(), liveOptions()?.placement ?? null),
+  );
+  // Popover needs an initial geometry even while closed. It freezes its actual placement on exit.
+  const closedPlacement: PopoverPlacement = {
+    panel: { x: 0, y: 0, width: 0, height: 0 },
+    pivotX: 0,
+    pivotY: 0,
+    flippedUp: false,
+  };
+  const livePopupPlacement = computed(() => liveOptions()?.placement ?? closedPlacement);
   const popoverChildrenMounted = signal(false);
   const modalChildrenMounted = signal(false);
 
@@ -608,42 +598,62 @@ export function PlayerDrawerHost(scope: Scope, props: PlayerDrawerHostProps): Li
         children: (innerScope, proj) =>
           Column(
             innerScope,
-            { width: () => livePopupPlacement().panel.width, padding: 6 },
-            MediaSelectSection(innerScope, {
-              drawer,
-              projection: proj,
-              contentWidth: () => Math.max(80, livePopupPlacement().panel.width - 12),
-              palette,
-              interactions,
-              reduced,
-              compact: () => true,
-            }),
+            { width: () => livePopupPlacement().panel.width, padding: 5 },
+            ScrollView(
+              innerScope,
+              {
+                axes: 'vertical',
+                drawer: true,
+                width: () => Math.max(1, livePopupPlacement().panel.width - 10),
+                height: () => Math.max(1, livePopupPlacement().panel.height - 10),
+              },
+              MediaSelectSection(innerScope, {
+                drawer,
+                projection: proj,
+                contentWidth: () => Math.max(1, livePopupPlacement().panel.width - 10),
+                palette,
+                interactions,
+                reduced,
+                liveRowHeight: () => liveOptions()?.row ?? 44,
+              }),
+            ),
           ),
       });
     },
   });
 
-  const dockedWidth = computed<number>(() =>
-    computeDockedDrawerWidth(viewportWidth(), renderedProjection()),
-  );
-
+  const reading = computed(() => props.controls?.rect('reading'));
+  const dockedWidth = computed(() => {
+    const p = renderedProjection();
+    const box = reading();
+    if (p?.embedded && box) return box[2];
+    return computeDockedDrawerWidth(viewportWidth(), p);
+  });
   const modalVariant = computed<ModalSheetVariant>(() =>
-    renderedProjection()?.dockedRight ? 'side-sheet' : 'bottom-sheet',
+    !liveOptions() && renderedProjection()?.dockedRight ? 'side-sheet' : 'bottom-sheet',
   );
   const modalSheetWidth = computed<number>(() => {
     const vw = Math.max(1, viewportWidth());
-    return modalVariant() === 'side-sheet' ? Math.min(vw * 0.88, DRAWER_SPLIT_WIDTH) : vw;
+    return (
+      liveOptions()?.width ??
+      (modalVariant() === 'side-sheet' ? Math.min(vw * 0.88, DRAWER_SPLIT_WIDTH) : vw)
+    );
   });
   const modalSheetHeight = computed<number>(() => {
     const vh = Math.max(1, viewportHeight());
     if (modalVariant() === 'side-sheet') return vh;
-    return computeBottomSheetHeight(vh, renderedProjection());
+    const p = renderedProjection();
+    const box = reading();
+    if (liveOptions()) return liveOptions()!.height;
+    if (p && !p.fullscreen && box) return Math.min(box[3], vh * 0.76, 620);
+    return computeBottomSheetHeight(vh, p);
   });
 
   const modalSheet = ModalSheet(scope, {
     open: () => mode() === 'modal',
     variant: modalVariant,
     presentationKey: modalVariant,
+    bottomInset: () => liveOptions()?.inset ?? 0,
     sheetWidth: modalSheetWidth,
     sheetHeight: modalSheetHeight,
     viewportWidth,
@@ -660,28 +670,47 @@ export function PlayerDrawerHost(scope: Scope, props: PlayerDrawerHostProps): Li
       return Show({
         when: renderedProjection,
         children: (innerScope, proj) =>
-          DrawerPanelBody(innerScope, {
-            drawer,
-            downloads,
-            overlay,
-            projection: proj,
-            panelWidth: modalSheetWidth,
-            panelHeight: modalSheetHeight,
-            safeBottom,
-            palette,
-            interactions,
-            reduced,
-            roundedTop: modalVariant() === 'bottom-sheet',
-            leftBorder: modalVariant() === 'side-sheet',
-          }),
+          Column(
+            innerScope,
+            {
+              width: () => (modalVariant() === 'side-sheet' ? modalSheetWidth() : viewportWidth()),
+              align: 'center',
+            },
+            DrawerPanelBody(innerScope, {
+              drawer,
+              downloads,
+              overlay,
+              projection: proj,
+              panelWidth: modalSheetWidth,
+              panelHeight: modalSheetHeight,
+              safeBottom,
+              palette,
+              interactions,
+              reduced,
+              roundedTop: modalVariant() === 'bottom-sheet',
+              leftBorder: modalVariant() === 'side-sheet',
+            }),
+          ),
       });
     },
   });
 
   // 160ms slide-in/out + fade transition for docked (`embedded` / `split`) drawer containers.
+  const dockedTop = computed(() =>
+    renderedProjection()?.embedded
+      ? Math.max(0, reading()?.[1] ?? renderedProjection()?.stageRect[1] ?? safeInsets()[0])
+      : 0,
+  );
+  const dockedHeight = computed(() =>
+    Math.max(
+      1,
+      renderedProjection()?.embedded && reading() ? reading()![3] : viewportHeight() - dockedTop(),
+    ),
+  );
   const readDockedGeom = (): FrozenDockedGeometry => ({
     width: dockedWidth(),
-    height: Math.max(1, viewportHeight()),
+    top: dockedTop(),
+    height: dockedHeight(),
   });
   const initialDockedGeom = untrack(readDockedGeom);
   const dockedMatrixSlot = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
@@ -866,7 +895,7 @@ export function PlayerDrawerHost(scope: Scope, props: PlayerDrawerHostProps): Li
 
   watch(
     scope,
-    () => [dockedWidth(), viewportHeight()] as const,
+    () => [dockedWidth(), dockedTop(), dockedHeight()] as const,
     () => {
       if (dockedPhase === 'opening' || dockedPhase === 'open') {
         frozenDockedGeom(untrack(readDockedGeom));
@@ -890,7 +919,7 @@ export function PlayerDrawerHost(scope: Scope, props: PlayerDrawerHostProps): Li
                 position: t.Position.Absolute,
                 inset: {
                   right: t.LengthPercentageAuto.length(0),
-                  top: t.LengthPercentageAuto.length(0),
+                  top: t.LengthPercentageAuto.length(frozenDockedGeom().top),
                 },
                 size: {
                   width: t.Dimension.length(dockedPanelWidth()),

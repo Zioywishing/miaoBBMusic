@@ -1497,7 +1497,15 @@ describe('Expired runId settled completion immunity', () => {
     handle.present(baseShellState(), { epoch: 1, revision: 1, expired: true });
     flushAll();
     expect(mock.core.engine.children(root)).toHaveLength(1);
-    const bannerNode = mock.core.engine.children(root)[0]!;
+    const anchor = mock.core.engine.children(root)[0]!;
+    expect(mock.getNodeStyle(anchor)?.justifyContent).toBe(mock.core.taffy.JustifyContent.Center);
+    const bannerNode = mock.core.engine.children(anchor)[0]!;
+    const actions = mock.core.engine.children(bannerNode);
+    expect(actions).toHaveLength(2);
+    expect(mock.getNodeStyle(bannerNode)?.alignItems).toBe(mock.core.taffy.AlignItems.Center);
+    expect(mock.getNodeStyle(actions[0]!)?.flexGrow).toBe(1);
+    expect(mock.getNodeStyle(actions[1]!)?.flexShrink).toBe(0);
+    expect(mock.getNodeStyle(actions[1]!)?.size?.width).toMatchObject({ value: 48 });
     expect(mock.getNodeVisual(bannerNode)?.shape).toEqual({ kind: 'SelfRRect', radius: 24 });
 
     const openRun = fakeMotion.startedScalarRuns[fakeMotion.startedScalarRuns.length - 1]!;

@@ -247,6 +247,16 @@ pub(crate) fn player_stage_projection(
     out.insert("paused".into(), json!(!active || status.paused));
     out.insert("ended".into(), json!(active && status.ended));
     out.insert("loading".into(), json!(active && status.loading));
+    if active
+        && status.loading
+        && let Some(reason) = status.stream_info["waitingReason"].as_str().map(str::trim)
+        && !reason.is_empty()
+        && reason.len() <= 96
+        && !reason.contains(['/', '\\', ':'])
+        && !reason.chars().any(char::is_control)
+    {
+        out.insert("waitingReason".into(), json!(reason));
+    }
     out.insert("error".into(), json!(error));
     out.insert("audioOnly".into(), json!(audio_only));
     out.insert("audioFocus".into(), json!(audio_focus));

@@ -476,9 +476,17 @@ export function createDrawerStore(
         emit({ kind: 'drawerAction', op: 'close' });
       }
     },
-    setQuality: (quality) => emit({ kind: 'playerAction', op: 'setQuality', quality }),
+    setQuality: (quality) => {
+      const live = untrack(projectionSig)?.live;
+      emit({ kind: 'playerAction', op: 'setQuality', quality });
+      if (live) emit({ kind: 'drawerAction', op: 'close' });
+    },
     setAudioQuality: (quality) => emit({ kind: 'playerAction', op: 'setAudioQuality', quality }),
-    setLine: (index) => emit({ kind: 'playerAction', op: 'setLine', index }),
+    setLine: (index) => {
+      const live = untrack(projectionSig)?.live;
+      emit({ kind: 'playerAction', op: 'setLine', index });
+      if (live) emit({ kind: 'drawerAction', op: 'close' });
+    },
     setSpeed: (speed) => emit({ kind: 'playerAction', op: 'setSpeed', speed }),
     setVolume: (volume) =>
       emit({ kind: 'playerAction', op: 'setVolume', volume: Math.max(0, Math.min(1, volume)) }),

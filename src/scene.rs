@@ -573,29 +573,27 @@ impl Scene {
         let Some(mut surface) = sk::surfaces::raster_n32_premul((pw, ph)) else {
             return Ok(None);
         };
-        let page_backdrop_slot = hide_backdrop
-            .then(|| self.script.page_backdrop_hide_slot())
-            .flatten();
-        let saved_backdrop = if hide_backdrop {
-            let prev = *engine.get_slot(self.backdrop_capture_hide)?;
-            engine.set_slot(self.backdrop_capture_hide, hidden_shift())?;
-            Some(prev)
-        } else {
-            None
-        };
-        let saved_page_backdrop = if let Some(slot) = page_backdrop_slot {
-            let prev = *engine.get_slot(slot)?;
-            engine.set_slot(slot, hidden_shift())?;
-            Some(prev)
-        } else {
-            None
-        };
-        let capture = self.capture_page_offscreen(engine, surface.canvas(), bg);
-        if let (Some(slot), Some(prev)) = (page_backdrop_slot, saved_page_backdrop) {
-            let _ = engine.set_slot(slot, prev);
+        // Snapshot the body alone. In particular the complete header shadow
+        // must be absent even outside the field's rounded clip.
+        let exclusions = [
+            self.script.search_header_hide_slot(),
+            hide_backdrop.then_some(self.backdrop_capture_hide),
+            self.script
+                .page_backdrop_hide_slot()
+                .filter(|_| hide_backdrop),
+        ];
+        let mut saved = Vec::with_capacity(exclusions.len());
+        for slot in exclusions.into_iter().flatten() {
+            saved.push((slot, *engine.get_slot(slot)?));
         }
-        if let Some(prev) = saved_backdrop {
-            let _ = engine.set_slot(self.backdrop_capture_hide, prev);
+        let capture = (|| -> Result<()> {
+            for &(slot, _) in &saved {
+                engine.set_slot(slot, hidden_shift())?;
+            }
+            self.capture_page_offscreen(engine, surface.canvas(), bg)
+        })();
+        for (slot, previous) in saved {
+            engine.set_slot(slot, previous)?;
         }
         capture?;
         Ok(Some(surface.image_snapshot()))

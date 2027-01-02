@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { flushAll, mountLimApp, signal, type MountedLimApp } from '@lim/signals-runtime';
-import { HitMode, type LimCoreGlobal, type NodeHandle } from '@lim/ui-core';
+import { HitMode, type SlotHandle, type LimCoreGlobal, type NodeHandle } from '@lim/ui-core';
 import {
   A11yRole,
   InteractionRegistry,
@@ -19,6 +19,7 @@ import type {
 import type { GlassBackdropSpec, LimLiquidGlassGlobal } from '../../native/glass';
 import type { LimMotionGlobal } from '../../native/motion';
 import type { UiIntent } from '../../native/uiIntents';
+import { syncObservedLayouts } from '../../native/layoutMeasure';
 import { createChromeStore } from '../../stores/chrome';
 import { createImageViewerStore } from '../../stores/imageViewer';
 import { createTsOverlayStore } from '../../stores/overlay';
@@ -294,6 +295,28 @@ afterEach(() => {
   }
 });
 
+// The strict core has no Taffy pass. Supply independent layout samples at the native boundary.
+function presentGallery(
+  h: TestHarness,
+  stage: readonly [number, number, number, number],
+  origins: Record<string, readonly [number, number]> = {},
+) {
+  const e = h.mock.core.engine;
+  const spatial = e.withSpatial.bind(e);
+  e.withSpatial = (vp, cb) =>
+    spatial(vp, (snap) =>
+      cb({
+        ...snap,
+        worldRect(node) {
+          const point = origins[h.a11yNodes.get(node)?.label ?? ''];
+          if (point) return { x: point[0], y: point[1], width: 44, height: 44 };
+          return { x: stage[0], y: stage[1], width: stage[2], height: stage[3] };
+        },
+      }),
+    );
+  syncObservedLayouts(1, true);
+}
+
 describe('ImageViewerStore bounded stepping & overlay menu assembly', () => {
   test('enforces index bounds on step and populates menu items from slide/post capabilities', () => {
     const intents: UiIntent[] = [];
@@ -303,6 +326,8 @@ describe('ImageViewerStore bounded stepping & overlay menu assembly', () => {
       overlay,
     });
 
+    store.step(1);
+    expect(intents).toEqual([]);
     store.sync(makeProjection({ index: 0, count: 3, canCopyPost: true }));
 
     // Out-of-bounds step(-1) at index 0 is ignored
@@ -389,6 +414,8 @@ describe('Image page & ImageViewerPanel native GallerySurface binding and chrome
     );
     flushAll();
 
+    expect(harness.activeGalleryBindings.size).toBe(0);
+    presentGallery(harness, [0, 76, 1024, 676]);
     // 1. Native GallerySurface bound with 3 image/fade slots + pose/alpha/loaded slots
     expect(harness.activeGalleryBindings.size).toBe(1);
     const binding = Array.from(harness.activeGalleryBindings.values())[0]!;
@@ -562,6 +589,67 @@ describe('Image page & ImageViewerPanel native GallerySurface binding and chrome
     expect(harness.mock.core.engine.slotCount()).toBe(0);
   });
 
+  test('gallery follows measured stage changes without replaying equal geometry', () => {
+    const harness = setupHarness(900, 600);
+    activeHarness = harness;
+    const engine = harness.mock.core.engine;
+    const spatial = engine.withSpatial.bind(engine);
+    let rect = { x: 23.5, y: 90, width: 815, height: 461 };
+    let scale = 0.96;
+    engine.withSpatial = (vp, cb) =>
+      spatial(vp, (snap) =>
+        cb({
+          ...snap,
+          worldRect: () => ({
+            x: 18 + rect.x * scale,
+            y: 12 + rect.y * scale,
+            width: rect.width * scale,
+            height: rect.height * scale,
+          }),
+          mapRect(from, to, box) {
+            const world = snap.mapRect(from, to, box);
+            expect(from).toBeNull();
+            expect(to).toBe(harness.findA11yNodes((s) => s.label === '图片查看器')[0]!);
+            return {
+              x: (world.x - 18) / scale,
+              y: (world.y - 12) / scale,
+              width: world.width / scale,
+              height: world.height / scale,
+            };
+          },
+        }),
+      );
+    const store = createImageViewerStore({
+      emitIntent: () => {},
+      overlay: createTsOverlayStore(() => {}),
+    });
+    activeApp = mountLimApp(
+      (scope) =>
+        mountImagePage(scope, {
+          address: signal(makeAddress(makeProjection(), { w: 900, h: 600 })),
+          dark: signal(false),
+          reduced: signal(true),
+          interactions: harness.interactions,
+          stores: { imageViewer: store },
+        }).node,
+      { viewport: 1, root: harness.root },
+    );
+    flushAll();
+    syncObservedLayouts(1, true);
+    const binding = [...harness.activeGalleryBindings.values()][0]!;
+    [23.5, 90, 815, 461].forEach((v, i) => expect(binding.spec.stageRect[i]).toBeCloseTo(v, 5));
+    const updates = harness.galleryUpdates.length;
+    scale = 1;
+    syncObservedLayouts(1, true);
+    expect(harness.galleryUpdates.length).toBe(updates);
+    rect = { ...rect, y: 104, height: 447 };
+    syncObservedLayouts(1, true);
+    syncObservedLayouts(1, true);
+    expect(binding.spec.stageRect).toEqual([23.5, 104, 815, 447]);
+    expect(harness.galleryUpdates).toHaveLength(updates + 1);
+    expect(harness.activeGalleryBindings.size).toBe(1);
+  });
+
   test('stage2d: ImageViewerPanel uses unified liquid GlassSurface with dpr, keeps alphaSlot on backdrop-only underlay (never parent of slides), and applies 4-side safe area', () => {
     const harness = setupHarness(1024, 768);
     activeHarness = harness;
@@ -633,8 +721,9 @@ describe('Image page & ImageViewerPanel native GallerySurface binding and chrome
     );
     flushAll();
 
-    // 1. Unified GlassSurface binds liquid device backdrop at dpr=2.5 for all 5 controls (counter, more, close, prev, next)
-    expect(deviceBinds.length).toBe(5);
+    presentGallery(harness, [48, 80, 932, 664]);
+    // Only the four icon controls use glass. The counter retains a plain-text hit area.
+    expect(deviceBinds.length).toBe(4);
     for (const spec of deviceBinds) {
       expect(spec.tier).toBe('ultra');
       expect(spec.dpr).toBe(2.5);
@@ -675,48 +764,55 @@ describe('Image page & ImageViewerPanel native GallerySurface binding and chrome
       return visit(harness.root);
     };
 
-    const insetLeft = (node: NodeHandle) =>
-      (harness.mock.getNodeStyle(node)?.inset?.left as { readonly value?: number } | undefined)
-        ?.value;
-    const insetTop = (node: NodeHandle) =>
-      (harness.mock.getNodeStyle(node)?.inset?.top as { readonly value?: number } | undefined)
-        ?.value;
-
-    // Top-left page counter pill at x = 48 + 16 = 64, y = 28
-    const counterNode = harness.findA11yNodes(
+    const t = harness.mock.core.taffy;
+    const control = (label: string) =>
+      harness.findA11yNodes((s) => s.role === A11yRole.Button && s.label === label)[0]!;
+    const counter = harness.findA11yNodes(
       (s) => s.role === A11yRole.Label && s.label === '2 / 3',
     )[0]!;
-    expect(counterNode).toBeDefined();
-    expect(insetLeft(counterNode)).toBe(64);
-    expect(insetTop(counterNode)).toBe(28);
-
-    // Top-right close button at x = 1024 - 44 - 16 - 44 = 920, y = 28
-    const closeBtn = harness.findA11yNodes(
-      (s) => s.role === A11yRole.Button && s.label === '关闭',
-    )[0]!;
-    const closeWrap = findParent(closeBtn)!;
-    expect(insetLeft(closeWrap)).toBe(920);
-    expect(insetTop(closeWrap)).toBe(28);
-
-    // Top-right more button left of close at x = 920 - 44 - 8 = 868, y = 28
-    const moreBtn = harness.findA11yNodes(
-      (s) => s.role === A11yRole.Button && s.label === '更多',
-    )[0]!;
-    const moreWrap = findParent(moreBtn)!;
-    expect(insetLeft(moreWrap)).toBe(868);
-    expect(insetTop(moreWrap)).toBe(28);
-
-    const prevBtn = harness.findA11yNodes(
-      (s) => s.role === A11yRole.Button && s.label === '上一张',
-    )[0]!;
-    const prevWrap = findParent(prevBtn)!;
-    expect(insetLeft(prevWrap)).toBe(64);
-
-    const nextBtn = harness.findA11yNodes(
-      (s) => s.role === A11yRole.Button && s.label === '下一张',
-    )[0]!;
-    const nextWrap = findParent(nextBtn)!;
-    expect(insetLeft(nextWrap)).toBe(920);
+    const close = control('关闭'),
+      more = control('更多'),
+      prev = control('上一张'),
+      next = control('下一张');
+    const top = findParent(counter)!;
+    expect(findParent(close)).toBe(top);
+    expect(findParent(more)).toBe(top);
+    const topChildren = harness.mock.core.engine.children(top);
+    expect(topChildren.indexOf(counter)).toBeLessThan(topChildren.indexOf(more));
+    expect(topChildren.indexOf(more)).toBeLessThan(topChildren.indexOf(close));
+    expect(harness.mock.getNodeStyle(counter)?.minSize?.width).toEqual(t.Dimension.length(44));
+    expect(harness.mock.getNodeVisual(counter)?.underlay).toBeUndefined();
+    const stage = findParent(findParent(prev)!)!;
+    expect(findParent(findParent(next)!)).toBe(stage);
+    const sides = harness.mock.core.engine.children(stage);
+    expect(sides[0]).toBe(findParent(prev)!);
+    expect(sides[2]).toBe(findParent(next)!);
+    for (const row of [stage, top]) {
+      expect(harness.mock.getNodeStyle(row)).toMatchObject({
+        flexDirection: t.FlexDirection.Row,
+        alignItems: t.AlignItems.Center,
+        padding: { left: t.LengthPercentage.length(16), right: t.LengthPercentage.length(16) },
+      });
+    }
+    for (const button of [close, more, prev, next]) {
+      expect(harness.mock.getNodeStyle(button)?.position).not.toBe(t.Position.Absolute);
+      expect(harness.mock.getNodeStyle(button)?.size).toEqual({
+        width: t.Dimension.length(44),
+        height: t.Dimension.length(44),
+      });
+    }
+    const chrome = findParent(stage)!;
+    expect(findParent(top)).toBe(chrome);
+    expect(harness.mock.getNodeStyle(chrome)).toMatchObject({
+      padding: {
+        left: t.LengthPercentage.length(48),
+        right: t.LengthPercentage.length(44),
+        top: t.LengthPercentage.length(28),
+        bottom: t.LengthPercentage.length(24),
+      },
+      gap: { height: t.LengthPercentage.length(8) },
+    });
+    expect(harness.mock.getNodeVisual(chrome)?.layer?.opacity).toBe(binding.slots.alphaSlot);
 
     // 4. Switching chrome.glassMode to liquidPerformance rebinds via balanced bindBackdrop
     const perfAddr = makeAddress(proj, {
@@ -729,7 +825,7 @@ describe('Image page & ImageViewerPanel native GallerySurface binding and chrome
     addr(perfAddr);
     mountedSync!(perfAddr);
     flushAll();
-    expect(balancedBinds.length).toBe(5);
+    expect(balancedBinds.length).toBe(4);
     for (const spec of balancedBinds) {
       expect(spec.tier).toBe('balanced');
       expect(spec.dpr).toBe(2.5);
@@ -841,7 +937,8 @@ describe('Image page & ImageViewerPanel native GallerySurface binding and chrome
     );
     flushAll();
 
-    expect(deviceBinds.length).toBe(5);
+    expect(deviceBinds.length).toBe(4);
+    presentGallery(harness, [40, 72, 924, 506]);
     expect(deviceBinds[0]!.dpr).toBe(3);
     const binding = Array.from(harness.activeGalleryBindings.values())[0]!;
     // toolbarBottom = max(14, 20) + 44 + 8 = 72; stageRect = [40, 72, 1000 - 40 - 36 = 924, 600 - 72 - 22 = 506]
@@ -858,7 +955,7 @@ describe('Image page & ImageViewerPanel native GallerySurface binding and chrome
     const harness = setupHarness(1000, 700);
     activeHarness = harness;
 
-    const boundOrigins: Array<readonly [number, number]> = [];
+    const originSlots: SlotHandle<'vec4'>[] = [];
     let nextEffectsId = 1;
     g.__lim_liquid_glass = {
       GLASS_SHADOW_PAD: 24,
@@ -867,13 +964,7 @@ describe('Image page & ImageViewerPanel native GallerySurface binding and chrome
       },
       destroyEffects() {},
       bindDeviceBackdrop(_effectsId, _spec, slots) {
-        const meta = harness.mock.core.engine.getSlot(slots.viewportMeta) as readonly [
-          number,
-          number,
-          number,
-          number,
-        ];
-        boundOrigins.push([meta[0], meta[1]]);
+        originSlots.push(slots.viewportMeta);
         return harness.mock.core.skia.bindBackdropFilter({
           kind: 'blur',
           sigmaX: 4,
@@ -931,19 +1022,18 @@ describe('Image page & ImageViewerPanel native GallerySurface binding and chrome
     );
     flushAll();
 
-    // 1. Exact viewportOrigin passed to all 5 GlassSurface controls at dpr=2.25:
-    // close (eager): [1000 - 12 - 16 - 44 = 928, 20]
-    // counter:       [10 + 16 = 26, 20]
-    // more:          [928 - 44 - 8 = 876, 20]
-    // stage:         y = 20 + 44 + 8 = 72, h = 700 - 72 - 18 = 610 -> arrowY = 72 + (610 - 44) * 0.5 = 355
-    // prev:          [26, 355], next: [928, 355]
-    expect(boundOrigins).toEqual([
-      [928, 20],
-      [26, 20],
-      [876, 20],
-      [26, 355],
-      [928, 355],
-    ]);
+    const points = {
+      关闭: [928, 20],
+      更多: [876, 20],
+      上一张: [26, 355],
+      下一张: [928, 355],
+    } as const;
+    presentGallery(harness, [10, 72, 978, 610], points);
+    const boundOrigins = originSlots.map((slot) =>
+      harness.mock.core.engine.getSlot(slot).slice(0, 2),
+    );
+    expect(boundOrigins).toHaveLength(4);
+    for (const point of Object.values(points)) expect(boundOrigins).toContainEqual([...point]);
 
     // 2. Native loading spinner clock is running when !reduced && !originalFailed
     expect(harness.clockCreates).toBe(1);
@@ -957,7 +1047,7 @@ describe('Image page & ImageViewerPanel native GallerySurface binding and chrome
     flushAll();
     expect(Array.from(harness.activeClocks.values())).toEqual([true]);
 
-    // 3. Coarse touch mode makes top-left `2 / 3` counter pill tappable to open slide/action menu,
+    // 3. Coarse touch mode makes top-left `2 / 3` counter tappable to open slide/action menu,
     // and originalFailed renders a clean plain-text retry button (no heavy underlay box/icon) + stops clock
     const coarseFailedAddr = makeAddress(
       makeProjection({ index: 1, count: 3, coarse: true, originalFailed: true }),
